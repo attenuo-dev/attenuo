@@ -37,6 +37,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use serde_json::Value;
@@ -902,6 +904,44 @@ fn truncated(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// The length of an Ed25519 public key (RFC 8032, section 5.1.5).
+pub(crate) const ED25519_KEY_BYTES: usize = 32;
+
+/// The length in bits of the big-endian number `n`, leading zero bytes aside.
+pub(crate) fn bit_length(n: &[u8]) -> usize {
+    let digits = &n[n.iter().position(|b| *b != 0).unwrap_or(n.len())..];
+    digits
+        .first()
+        .map_or(0, |top| digits.len() * 8 - top.leading_zeros() as usize)
+}
+
+/// The bits of the modulus of an RSA key; `None` for a key of another type.
+fn rsa_bits(jwk: &Jwk) -> Option<usize> {
+    let AlgorithmParameters::RSA(rsa) = &jwk.algorithm else {
+        return None;
+    };
+    Some(bit_length(&URL_SAFE_NO_PAD.decode(&rsa.n).ok()?))
+}
+
+/// The key that verifies what the holder of `jwk` signs. An Ed25519 `x` is the 32 bytes of the
+/// key (RFC 8037, section 2) and nothing else: `aws-lc-rs` also reads a
+/// `SubjectPublicKeyInfo` there.
+///
+/// # Errors
+///
+/// Why `jwk` is not such a key, without quoting it.
+pub(crate) fn verifying_key(jwk: &Jwk) -> Result<DecodingKey, String> {
+    let key = DecodingKey::from_jwk(jwk).map_err(|e| e.to_string())?;
+    if matches!(jwk.algorithm, AlgorithmParameters::OctetKeyPair(_))
+        && !key
+            .try_get_as_bytes()
+            .is_ok_and(|x| x.len() == ED25519_KEY_BYTES)
+    {
+        return Err("an Ed25519 key is 32 bytes".into());
+    }
+    Ok(key)
+}
+
 /// Keep the usable signature keys of a JWKS document.
 pub(crate) fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
     let Some(keys) = doc.get("keys").and_then(Value::as_array) else {
@@ -936,9 +976,21 @@ pub(crate) fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
                 Err(_) => continue, // an encryption algorithm
             },
         };
-        let Ok(key) = DecodingKey::from_jwk(&jwk) else {
-            continue;
+        let key = match verifying_key(&jwk) {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::debug!(%issuer, error = %e, "skipping a JWK that is not a usable key");
+                continue;
+            }
         };
+        if rsa_bits(&jwk).is_some_and(|n| n < 2048) {
+            // Kept, so that a token of this key is refused for its signature as before.
+            tracing::warn!(
+                %issuer,
+                kid = ?jwk.common.key_id,
+                "an RSA key of the JWKS has fewer than 2048 bits: no token signed with it is accepted"
+            );
+        }
         out.push(CachedKey {
             kid: jwk.common.key_id.clone(),
             alg,
@@ -1001,6 +1053,262 @@ mod tests {
     fn ed_jwk(kid: &str) -> Value {
         json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": kid,
                "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"})
+    }
+
+    /// A signer of one JWS algorithm, made with `aws-lc-rs` and not with `jsonwebtoken`.
+    type Sign = Box<dyn Fn(&[u8]) -> Vec<u8>>;
+
+    /// For each asymmetric algorithm of `jsonwebtoken`: a JWK without `alg`, and its signer.
+    fn one_key_per_algorithm() -> Vec<(Algorithm, Value, Sign)> {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
+        use aws_lc_rs::signature as lc;
+        use aws_lc_rs::signature::KeyPair as _;
+
+        let b64 = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
+        let mut out: Vec<(Algorithm, Value, Sign)> = Vec::new();
+        let paddings: [(Algorithm, &'static dyn lc::RsaEncoding); 6] = [
+            (Algorithm::RS256, &lc::RSA_PKCS1_SHA256),
+            (Algorithm::RS384, &lc::RSA_PKCS1_SHA384),
+            (Algorithm::RS512, &lc::RSA_PKCS1_SHA512),
+            (Algorithm::PS256, &lc::RSA_PSS_SHA256),
+            (Algorithm::PS384, &lc::RSA_PSS_SHA384),
+            (Algorithm::PS512, &lc::RSA_PSS_SHA512),
+        ];
+        for (alg, padding) in paddings {
+            let key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+            let public = key.public_key();
+            let jwk = json!({"kty": "RSA",
+                "n": b64(public.modulus().big_endian_without_leading_zero()),
+                "e": b64(public.exponent().big_endian_without_leading_zero())});
+            let sign = move |m: &[u8]| {
+                let mut sig = vec![0; key.public_modulus_len()];
+                key.sign(padding, &SystemRandom::new(), m, &mut sig)
+                    .unwrap();
+                sig
+            };
+            out.push((alg, jwk, Box::new(sign)));
+        }
+        for (alg, crv, signing) in [
+            (
+                Algorithm::ES256,
+                "P-256",
+                &lc::ECDSA_P256_SHA256_FIXED_SIGNING,
+            ),
+            (
+                Algorithm::ES384,
+                "P-384",
+                &lc::ECDSA_P384_SHA384_FIXED_SIGNING,
+            ),
+        ] {
+            let key = lc::EcdsaKeyPair::generate(signing).unwrap();
+            let point = &key.public_key().as_ref()[1..];
+            let (x, y) = point.split_at(point.len() / 2);
+            let jwk = json!({"kty": "EC", "crv": crv, "x": b64(x), "y": b64(y)});
+            let sign = move |m: &[u8]| {
+                let sig = key.sign(&SystemRandom::new(), m).unwrap();
+                sig.as_ref().to_vec()
+            };
+            out.push((alg, jwk, Box::new(sign)));
+        }
+        let key = lc::Ed25519KeyPair::generate().unwrap();
+        let jwk = json!({"kty": "OKP", "crv": "Ed25519", "x": b64(key.public_key().as_ref())});
+        let sign = move |m: &[u8]| key.sign(m).as_ref().to_vec();
+        out.push((Algorithm::EdDSA, jwk, Box::new(sign)));
+        out
+    }
+
+    /// The compact JWS of an empty payload under `alg`, signed with `sign`.
+    fn compact(alg: Algorithm, sign: &Sign) -> String {
+        let header = json!({ "alg": format!("{alg:?}") }).to_string();
+        let message = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode("{}")
+        );
+        let sig = URL_SAFE_NO_PAD.encode(sign(message.as_bytes()));
+        format!("{message}.{sig}")
+    }
+
+    /// Whether `token` verifies under `alg` with the one key of a set holding `jwk`, the way
+    /// the intake of an IdP, a WIP or an actor token checks it: the signature and nothing else.
+    fn verifies(jwk: &Value, alg: Algorithm, token: &str) -> bool {
+        let keys = parse_jwks(&json!({ "keys": [jwk] }), "https://idp.example");
+        let Ok(Some(key)) = select(&keys, None, alg) else {
+            return false;
+        };
+        let mut rules = jsonwebtoken::Validation::new(alg);
+        rules.validate_exp = false;
+        rules.validate_aud = false;
+        rules.required_spec_claims.clear();
+        jsonwebtoken::decode::<Value>(token, &key, &rules).is_ok()
+    }
+
+    /// Every algorithm a deployment can list verifies a signature that `jsonwebtoken` did not
+    /// make, and only with the key and the algorithm it was made with.
+    #[test]
+    fn every_asymmetric_algorithm_verifies_with_its_own_key_only() {
+        let keys = one_key_per_algorithm();
+        assert_eq!(keys.len(), 9);
+        for (alg, jwk, sign) in &keys {
+            let token = compact(*alg, sign);
+            for (other, other_jwk, _) in &keys {
+                assert_eq!(
+                    verifies(other_jwk, *alg, &token),
+                    alg == other,
+                    "{alg:?} token, {other:?} key"
+                );
+                // The header names one algorithm, the caller expects another.
+                assert_eq!(
+                    verifies(jwk, *other, &token),
+                    alg == other,
+                    "{alg:?} token read as {other:?}"
+                );
+            }
+            let (message, sig) = token.rsplit_once('.').unwrap();
+            let mut bytes = URL_SAFE_NO_PAD.decode(sig).unwrap();
+            let last = bytes.len() - 1;
+            for (what, bad) in [
+                ("cut short", bytes[..last].to_vec()),
+                ("one byte more", [&bytes[..], &[0]].concat()),
+                ("empty", Vec::new()),
+                ("zeros", vec![0; bytes.len()]),
+                ("one bit flipped", {
+                    bytes[last / 2] ^= 1;
+                    bytes
+                }),
+            ] {
+                let bad = format!("{message}.{}", URL_SAFE_NO_PAD.encode(bad));
+                assert!(!verifies(jwk, *alg, &bad), "{alg:?}: {what}");
+            }
+        }
+    }
+
+    /// An Ed25519 `x` is read in one encoding: 32 bytes. The same key as a
+    /// `SubjectPublicKeyInfo` is left out of the set, and so is any other length.
+    #[test]
+    fn an_ed25519_jwk_holds_the_32_bytes_of_the_key() {
+        let (alg, jwk, sign) = one_key_per_algorithm().pop().unwrap();
+        assert_eq!(alg, Algorithm::EdDSA);
+        let token = compact(alg, &sign);
+        assert!(verifies(&jwk, alg, &token));
+        let raw = URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap();
+        // RFC 8410, section 4: the DER in front of the key.
+        let spki = [&hex::decode("302a300506032b6570032100").unwrap()[..], &raw].concat();
+        for x in [spki, raw[1..].to_vec(), [&raw[..], &[0]].concat(), vec![]] {
+            let mut odd = jwk.clone();
+            odd["x"] = URL_SAFE_NO_PAD.encode(&x).into();
+            let set = json!({ "keys": [odd.clone(), jwk.clone()] });
+            assert_eq!(parse_jwks(&set, "i").len(), 1, "{} bytes", x.len());
+            assert!(!verifies(&odd, alg, &token), "{} bytes", x.len());
+        }
+    }
+
+    /// The modulus of an RSA key of 2047 bits whose private half was thrown away when it was
+    /// made, and its RS256 signature of the compact JWS of an empty payload.
+    const RSA_2047_N: &str =
+        "XvQNcfFx2EafTMD2jlG7Qy3eYeSr70E1p9I6kQg_2qS_-JIbprek2JgvLkAffru8P22CdEgCtMm7osNa\
+        pXyuX3pRCdFsJGtDi4-kd4WBnPWp1fIdySkQ1uvSFxc0XoeCFFXa3lx7h0lZzudbRDR3B2Ch2V95LoOM\
+        3qpbZjpz_Km9VSbBF_xlCjQThWENPPsRm_nqHrdisXXDi9buDBTYEN4N8awEJEKS-_Yd3Ijs-9sSrot-\
+        ZsYENIZVN9D7qjAK7yxJj1IGex38bHgOyz1Hgl0H_oJ-iWJ7EWuq4FMTkcTAGltL-G_KyKccg3Ci-nmY\
+        V75-z1ldokQ8u1oePU7Cyw";
+    const RSA_2047_SIG: &str =
+        "D8kejvf1Ia-bcs1qVm56yhraB6zYMvKyJPFYDpZWhnsNVbXzH2q_Lq9w9d4CyIjT9FNIxvh6zkbzqGa2\
+        qfsoETNAOODBgDFI91s1YmQghzQv2pnFen1I2Dd64pC744Ww-oF02wsECRjb3mnJ_a-KWMjFRrTPm_Aq\
+        LxS6v-OT0656yxPJiOiJ4pkj1PQvWE-lgJxx_27nx5bwDAd5Mvy4T4Tr1_cBeaxT3GyN74XyKD64U6im\
+        vvnFSG5NoS2-Mqu0i0WH-qZ5w_kF4gf4UYlFqy0X1l2oAgiIJpBan1fMP19jon4y1Ht-1sp2lw40u3Vt\
+        ZMeiK5NjsO2Kbbd4Fwas7A";
+
+    /// A signature that is right for its key of 2047 bits is refused all the same.
+    #[test]
+    fn a_token_of_a_short_rsa_key_is_refused() {
+        let jwk = json!({"kty": "RSA", "n": RSA_2047_N, "e": "AQAB"});
+        let sig = URL_SAFE_NO_PAD.decode(RSA_2047_SIG).unwrap();
+        let sign: Sign = Box::new(move |_| sig.clone());
+        let token = compact(Algorithm::RS256, &sign);
+        let n = URL_SAFE_NO_PAD.decode(RSA_2047_N).unwrap();
+        assert_eq!(bit_length(&n), 2047);
+        // The signature is right: a library call without the limit on the size takes it.
+        let (message, sig) = token.rsplit_once('.').unwrap();
+        aws_lc_rs::signature::RsaPublicKeyComponents {
+            n,
+            e: vec![1, 0, 1],
+        }
+        .verify(
+            &aws_lc_rs::signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+            message.as_bytes(),
+            &URL_SAFE_NO_PAD.decode(sig).unwrap(),
+        )
+        .unwrap();
+        assert!(!verifies(&jwk, Algorithm::RS256, &token));
+    }
+
+    /// Which members of a header beside `alg` make a token refused, its signature being right.
+    /// (The intakes refuse every `crit` themselves, before a key is looked up.)
+    #[test]
+    fn a_header_that_changes_how_the_token_is_read_is_refused() {
+        let (alg, jwk, sign) = one_key_per_algorithm().pop().unwrap();
+        let with = |members: &str| {
+            let header = format!(r#"{{"alg":"EdDSA"{members}}}"#);
+            let message = format!("{}.e30", URL_SAFE_NO_PAD.encode(header));
+            let sig = URL_SAFE_NO_PAD.encode(sign(message.as_bytes()));
+            verifies(&jwk, alg, &format!("{message}.{sig}"))
+        };
+        for taken in [
+            "",
+            r#","kid":"k","typ":"JWT""#,
+            r#","b64":true"#,
+            r#","nonce":"n","url":"u","enc":"e","zip":"z""#,
+            r#","nonce":null,"url":null,"enc":null,"zip":null"#,
+            r#","other":{"a":[1]}"#,
+            r#","jwk":{"kty":"AKP","alg":"ML-DSA-65","pub":"AA"}"#,
+            r#","jwk":{}"#,
+        ] {
+            assert!(with(taken), "{taken}");
+        }
+        for refused in [
+            r#","b64":false"#,
+            r#","b64":null"#,
+            r#","b64":"true""#,
+            r#","nonce":1"#,
+            r#","url":1"#,
+            r#","enc":1"#,
+            r#","zip":1"#,
+            r#","nonce":"n","nonce":"n""#,
+            r#","alg":"EdDSA""#,
+            r#","kid":1"#,
+            r#","jwk":"text""#,
+        ] {
+            assert!(!with(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_length_of_a_modulus_is_counted_in_bits() {
+        assert_eq!(bit_length(&[]), 0);
+        assert_eq!(bit_length(&[0, 0]), 0);
+        assert_eq!(bit_length(&[1]), 1);
+        assert_eq!(bit_length(&[0, 0x80, 0]), 16);
+        assert_eq!(bit_length(&[0x7f; 256]), 2047);
+        assert_eq!(bit_length(&[0xff; 256]), 2048);
+    }
+
+    /// Keys this version has no name for are left out; the rest of the set stays usable.
+    #[test]
+    fn keys_of_unknown_kinds_are_skipped() {
+        let mut new_alg = ed_jwk("alg");
+        new_alg["alg"] = "ML-DSA-65".into();
+        let doc = json!({"keys": [
+            {"kty": "AKP", "alg": "ML-DSA-65", "kid": "akp", "pub": "AA"},
+            {"kty": "EC", "crv": "secp256k1", "kid": "k1", "x": "AA", "y": "AA"},
+            {"kty": "OKP", "crv": "Ed448", "kid": "ed448", "x": "AA"},
+            {"kty": "RSA", "kid": "no-n", "e": "AQAB"},
+            new_alg,
+            "a string",
+            ed_jwk("good"),
+        ]});
+        let kids: Vec<_> = parse_jwks(&doc, "i").into_iter().map(|k| k.kid).collect();
+        assert_eq!(kids, [Some("good".to_owned())]);
     }
 
     #[test]

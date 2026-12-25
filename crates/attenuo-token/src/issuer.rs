@@ -5,7 +5,7 @@ use std::sync::Arc;
 use attenuo_core::{AgentId, CapabilitySet, DelegationChain, LeaseId, OriginatingUser};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use jsonwebtoken::{Algorithm, Header};
 use time::{Duration, OffsetDateTime};
 
 use crate::claims::{
@@ -119,9 +119,6 @@ pub struct Issuer {
     pub(crate) previous: Vec<PublicKey>,
     /// Which key signs the tokens, and the delegated keys that are trusted.
     pub(crate) delegation: Delegation,
-    /// The `jsonwebtoken` key of a file key; `None` for an external signer, whose tokens are
-    /// put together here ([`Issuer::sign_jws`]).
-    encoding_key: Option<EncodingKey>,
     config: IssuerConfig,
 }
 
@@ -165,12 +162,10 @@ impl Issuer {
     }
 
     fn with_key(config: IssuerConfig, key: SigningKey) -> Self {
-        let encoding_key = EncodingKey::from_ed_der(key.pkcs8_der());
         Self {
             key: Arc::new(IssuerKey::File(key)),
             previous: Vec::new(),
             delegation: Delegation::default(),
-            encoding_key: Some(encoding_key),
             config,
         }
     }
@@ -194,7 +189,6 @@ impl Issuer {
             key: Arc::new(IssuerKey::external(signer)?),
             previous: Vec::new(),
             delegation: Delegation::default(),
-            encoding_key: None,
             config,
         })
     }
@@ -361,17 +355,13 @@ impl Issuer {
         })
     }
 
-    /// The compact JWS of `claims` under `header`, signed with the issuer key: by `jsonwebtoken`
-    /// with a file key, as before external signers, or put together here the way `jsonwebtoken`
-    /// does it (base64url of the JSON of each, joined by `.`) and signed by the external signer.
+    /// The compact JWS of `claims` under `header`, signed with the issuer key: the file key or
+    /// the external signer.
     fn sign_jws<T: serde::Serialize>(
         &self,
         header: &Header,
         claims: &T,
     ) -> Result<String, TokenError> {
-        if let Some(key) = &self.encoding_key {
-            return Ok(jsonwebtoken::encode(header, claims, key)?);
-        }
         compact_jws(header, claims, |message| self.key.sign_raw(message))
     }
 
@@ -896,8 +886,8 @@ mod tests {
         );
     }
 
-    /// The JWS put together for an external signer is the token `jsonwebtoken` makes with a
-    /// file key holding the same private key, byte for byte (Ed25519 is deterministic).
+    /// The JWS put together here, for a file key and for an external signer, is the token
+    /// `jsonwebtoken` makes with the same private key, byte for byte (Ed25519 is deterministic).
     #[test]
     fn an_external_jws_is_the_file_jws() {
         let (file, external, _) = pair();
@@ -907,10 +897,50 @@ mod tests {
         header.typ = Some(TOKEN_TYPE.to_owned());
         header.kid = Some(file.key_id());
         let claims = serde_json::json!({"iss": "x", "n": 1, "s": "\u{e9}\"/"});
-        assert_eq!(
-            file.sign_jws(&header, &claims).unwrap(),
-            external.sign_jws(&header, &claims).unwrap()
-        );
+        let pem = file.private_key_pem();
+        let key = jsonwebtoken::EncodingKey::from_ed_pem(pem.as_bytes()).unwrap();
+        let expected = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        assert_eq!(file.sign_jws(&header, &claims).unwrap(), expected);
+        assert_eq!(external.sign_jws(&header, &claims).unwrap(), expected);
+    }
+
+    /// Every key file that loads signs tokens, whichever of the forms in use it has: PKCS#8
+    /// version 1, or version 2 with the public key under the tag of RFC 5958 or under the one
+    /// that older versions of `ring` wrote.
+    #[test]
+    fn every_form_of_key_file_signs_tokens() {
+        let made = SigningKey::generate().unwrap();
+        // The PKCS#8 of an Ed25519 key holds its 32 bytes from byte 16 on.
+        let seed = made.pkcs8_der()[16..48].to_vec();
+        let public = made.public_key().raw().to_vec();
+        let der = |version: u8, tail: &[u8]| {
+            let mut body = vec![2, 1, version, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 34, 4, 32];
+            body.extend_from_slice(&seed);
+            body.extend_from_slice(tail);
+            [&[0x30, u8::try_from(body.len()).unwrap()][..], &body].concat()
+        };
+        let now = datetime!(2026-12-24 12:00 UTC);
+        for (form, der) in [
+            ("version 1", der(0, &[])),
+            ("version 2", der(1, &[&[0x81, 33, 0][..], &public].concat())),
+            (
+                "version 2, older tag",
+                der(1, &[&[0xa1, 35, 3, 33, 0][..], &public].concat()),
+            ),
+        ] {
+            let pem = crate::keys::pem_encode(&der, "PRIVATE KEY");
+            let issuer = Issuer::from_pem(config(), &pem).unwrap();
+            let root = issuer
+                .issue_root(
+                    user(now),
+                    AgentId::new("planner"),
+                    CapabilitySet::from_iter([Capability::new("github", "read_*")]),
+                    None,
+                    now,
+                )
+                .unwrap_or_else(|e| panic!("{form}: {e:?}"));
+            issuer.verifier().verify(&root.token, now).unwrap();
+        }
     }
 
     #[test]
