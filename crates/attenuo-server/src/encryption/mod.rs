@@ -1,9 +1,8 @@
 //! Customer-held encryption keys in the server (ADR-0040): the key ring of each tenant.
 //!
 //! **Not reachable yet.** `[encryption]` is refused at start
-//! ([`crate::config::EncryptionSection::refuse_at_start`]) until plan PR 7 turns sealing on,
-//! and nothing in the server builds a [`ring::KeyRing`]: its tests build one with a fake key
-//! service. The audit writer (plan PR 5) and the lease store (plan PR 6) are its users.
+//! ([`crate::config::EncryptionSection::refuse_at_start`]) until plan PR 7 turns sealing on.
+//! Only the tests start a server that has it.
 //!
 //! The parts:
 //!
@@ -23,17 +22,40 @@
 //!   the tenant's ring. It has the records of the ring's keys written to the chain first,
 //!   through a [`sealer::KeyRecorder`].
 //! - `record_sealer`: the same sealer as the audit log uses it, for whole records.
-//! - [`wrapper::build_wrapper`]: the KEK an `[encryption]` section names.
+//! - [`wrapper`]: the key of `[encryption]` (the KEK), opened now for a command, or at its first
+//!   use for a server that starts without it.
 //! - [`import_check`]: the check of a stored key with a KEK, for a store that is imported and
 //!   for an auditor who opens exports offline.
+//! - [`service::Encryption`]: the keys of one running server, what its stores seal with: a ring
+//!   for each term, the platform's rows, and the timer's work.
+//! - [`measure`]: the metrics.
+//! - [`outage`]: when the keys cannot be used: the state, and the records about it.
+//! - `run_limits`: whether the keys of the run limits open, asked at a start and a takeover.
+//! - [`offline`]: the key, and a key ring, for the command that turns encryption on.
+//! - [`start`]: which stores and configs a server does not start with. Two of its rules are in
+//!   force already: a server without `[encryption]` refuses a store that holds sealed content,
+//!   and one where turning encryption on began.
+//! - [`of_server`]: what a server keeps of all this while it runs.
 
 pub mod chain_keys;
 pub mod import_check;
+pub mod measure;
+pub mod of_server;
+pub mod offline;
+pub mod outage;
 mod record_sealer;
 pub mod ring;
+mod run_limits;
 pub mod sealer;
+pub mod service;
+pub mod start;
 pub mod wrapper;
 
+// Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
+#[cfg(test)]
+mod cluster_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod read_page_tests;
 #[cfg(test)]
@@ -46,5 +68,7 @@ mod ring_value_tests;
 mod sealer_tests;
 #[cfg(test)]
 mod shown_entry_tests;
+#[cfg(test)]
+mod start_tests;
 #[cfg(test)]
 pub(crate) mod store_tests;

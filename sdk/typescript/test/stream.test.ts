@@ -211,6 +211,7 @@ describe("callToolStream", () => {
     "lease_revoked",
     "lease_expired",
     "lease_unknown",
+    "chain_not_issued",
     "lease_error",
     "unauthorized",
   ])("a cut with the reason %s is a DeniedError", async (reason) => {

@@ -19,7 +19,7 @@ use crate::tenant_chain::ready;
 use crate::{base, Schema};
 
 /// The leader epoch now.
-const EPOCH: &str = "(SELECT epoch FROM cluster_epoch WHERE id = 1)";
+pub(crate) const EPOCH: &str = "(SELECT epoch FROM cluster_epoch WHERE id = 1)";
 
 /// One sealed record of the vectors: its seq, the hash before it, its envelope, its entry
 /// hash, its record id and its tenant (none for the default chain).
@@ -91,7 +91,7 @@ fn with_dek(envelope: &str, dek: Value) -> String {
 }
 
 /// `text` as an SQL string literal.
-fn lit(text: &str) -> String {
+pub(crate) fn lit(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
@@ -1522,9 +1522,8 @@ fn a_shred_and_a_sealed_insert_of_its_key_wait_for_each_other() {
     assert_eq!(count("audit_pending"), "0");
 }
 
-/// Append `e` to `chain` as the runtime role, each column as the store writes it, and move the
-/// head over it.
-fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEntry) {
+/// The insert of `e` into `chain`, each column as the store writes it.
+pub(crate) fn entry_row(chain: Option<&str>, e: &attenuo_audit::AuditEntry) -> String {
     let r = &e.record;
     let json = e.stored_json();
     let (table, tenant_col, tenant_val) = match chain {
@@ -1561,13 +1560,18 @@ fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEn
         opt(&r.chain_id),
         EPOCH.to_string(),
     ];
-    let insert = format!(
+    format!(
         "INSERT INTO {table} ({tenant_col}seq, prev_hash, entry_hash, record_id, at, decision, \
          reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
          arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
          VALUES ({tenant_val}{})",
         values.join(", ")
-    );
+    )
+}
+
+/// Append `e` to `chain` as the runtime role, and move the head over it.
+fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEntry) {
+    let insert = entry_row(chain, e);
     runtime(
         schema,
         chain,
@@ -1745,5 +1749,49 @@ fn a_chain_with_sealed_rows_is_not_signed_above_them_or_pruned() {
         ] {
             assert!(err.to_string().contains("is sealed"), "{err}");
         }
+    }
+}
+
+/// A row in any of the three key tables says that a store is, or was, encrypted, and whose
+/// row it is. The server's own login reads it, under row-level security, for every tenant and
+/// without the leader lease; so does it read whether the console's accounts have a row.
+#[test]
+fn a_store_says_whether_anything_in_it_was_sealed() {
+    for (table, insert) in [
+        ("encryption_keys", key_row("zeta", "d1", "active")),
+        (
+            "encryption_state",
+            "INSERT INTO encryption_state VALUES ('zeta', NULL)".into(),
+        ),
+        (
+            "encryption_forget",
+            "INSERT INTO encryption_forget VALUES ('zeta', 1)".into(),
+        ),
+    ] {
+        let Some(schema) = ready("a_store_says_whether_anything_in_it_was_sealed") else {
+            return;
+        };
+        let mut config = schema.config.clone();
+        config.session_role = Some("attenuo_runtime".into());
+        // Nobody leads: a fence whose epoch no node holds.
+        let log =
+            attenuo_audit::PostgresAudit::open(&config, &attenuo_audit::Fence::new()).unwrap();
+        assert_eq!(log.encryption_row().unwrap(), None);
+        sql(&schema, &insert).unwrap();
+        let found = log.encryption_row().unwrap().expect(table);
+        assert_eq!((found.table, &*found.tenant), (table, "zeta"));
+        sql(&schema, &insert.replace("zeta", "default")).unwrap();
+        assert_eq!(log.encryption_row().unwrap().unwrap().tenant, "default");
+
+        assert_eq!(log.console_account_rows().unwrap(), None);
+        sql(
+            &schema,
+            "INSERT INTO console_group_members (group_id, account_id) VALUES ('g', 'a')",
+        )
+        .unwrap();
+        assert_eq!(
+            log.console_account_rows().unwrap(),
+            Some("console_group_members")
+        );
     }
 }

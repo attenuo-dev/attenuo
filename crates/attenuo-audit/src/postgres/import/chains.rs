@@ -50,7 +50,7 @@ use time::OffsetDateTime;
 
 use super::{
     format_check, get, insert_sql, pg_digest, refuse, row_check, tail_check, with_trigger_off,
-    AnchorTrigger, Batch, ImportError, ImportOptions, ImportStep, TableSpec, AUDIT, TABLES,
+    Batch, GuardOff, ImportError, ImportOptions, ImportStep, TableSpec, AUDIT, TABLES,
 };
 use crate::checkpoint::{
     verify_with_checkpoints_in, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
@@ -886,7 +886,7 @@ pub(super) fn copy(
         // The chain's own anchors, with the anchor insert trigger off for that insert only,
         // and only for a chain that has some.
         if !own.is_empty() {
-            with_trigger_off(tx, budget, AnchorTrigger::Tenant, |tx| {
+            with_trigger_off(tx, budget, GuardOff::TenantAnchors, |tx| {
                 insert_anchors(tx, tenant, &own, budget, bytes)?;
                 options.step(ImportStep::TenantAnchorTriggerOff, pid)
             })?;

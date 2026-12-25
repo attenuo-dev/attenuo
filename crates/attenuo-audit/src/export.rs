@@ -83,7 +83,7 @@ use crate::checkpoint::{
 use crate::error::AuditError;
 use crate::log::AuditEntry;
 use crate::opened_export::{not_evidence, refuse_opened, OPENED_FORMAT};
-use crate::sealed_log::AfterSealed;
+use crate::sealed_log::{starts_own_section, AfterSealed};
 use crate::strict_json::strict_json;
 use attenuo_core::{Decision, RecordKind, TenantId};
 
@@ -992,10 +992,10 @@ fn boundary_in(chain: &ChainRef, first: Option<u64>, last: Option<u64>) -> Optio
 /// tenant's own rows, so another record there means the header gives a form that is not the
 /// chain's.
 fn check_boundary(chain: &ChainRef, facts: &EntryFacts) -> Result<(), AuditError> {
-    let (Some(e), Some(tenant)) = (&facts.boundary_entry, chain.tenant()) else {
+    let Some(e) = &facts.boundary_entry else {
         return Ok(());
     };
-    if crate::tenant_import::is_an_import_record(&e.record, tenant) {
+    if starts_own_section(chain, e) {
         return Ok(());
     }
     Err(bad(format!(
@@ -1245,7 +1245,9 @@ pub struct LinkProblem {
 /// - no entry of the later file is in the clear when the log is sealed since an earlier one (it
 ///   holds a sealed entry, the record that encryption was turned on, or that of a key taken into
 ///   use), but the records that may be
-///   ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)).
+///   ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)). In a chain of the imported
+///   form this starts again at the header's `v2_from_seq`, when the entry there is the tenant's
+///   `tenant.import` record.
 ///
 /// And over all the files, whatever is between them: the record id of a sealed entry is on no
 /// other entry, sealed or in the clear. The first entry of each file that repeats one is
@@ -1273,8 +1275,9 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
     let mut after_sealed = AfterSealed::default();
     for (i, pair) in exports.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);
+        let form = form_of(a);
         for e in &a.entries {
-            after_sealed.passed(e);
+            after_sealed.passed(&form, e);
         }
         let mut fail = |reason: String| {
             out.push(LinkProblem {
@@ -1296,7 +1299,14 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
                 name(chain_of(b))
             ));
         }
-        if let Some(e) = b.entries.iter().find(|e| !after_sealed.allows(e)) {
+        // Up to where the tenant's own section starts in the later file: past it the walk of that
+        // file says what may be in the clear.
+        let form = form_of(b);
+        let mut held = b
+            .entries
+            .iter()
+            .take_while(|e| !starts_own_section(&form, e));
+        if let Some(e) = held.find(|e| !after_sealed.allows(&form, e)) {
             fail(format!(
                 "the log is encrypted from an earlier file on, and the later file's entry at seq \
                  {} is in the clear",
@@ -1348,6 +1358,16 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
     }
     out.extend(repeated_ids(exports));
     out
+}
+
+/// The chain the header of `export` names, in its form. One it does not name, or in no form a chain
+/// has, which the verify of the file refuses, is taken as the default chain, which is never an
+/// imported one.
+fn form_of(export: &Export) -> ChainRef {
+    let named = export.header.as_ref().and_then(|h| h.chain.as_ref());
+    named
+        .and_then(|c| c.chain_ref().ok())
+        .unwrap_or_else(ChainRef::default_chain)
 }
 
 /// The first entry of each file whose record id an entry before it has too, one of all that have

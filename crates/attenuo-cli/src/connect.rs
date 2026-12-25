@@ -571,8 +571,9 @@ pub(crate) enum Renewal {
     Renewed { expires_in: i64 },
     /// `lease_revoked`: final.
     Revoked,
-    /// The lease has expired or is unknown, or the token was refused: only a new token (with
-    /// a new lease) helps. The text says why, for the log.
+    /// The lease has expired or is unknown, the lease store holds another chain for it, or the
+    /// token was refused: only a new token (with a new lease) helps. The text says why, for the
+    /// log.
     NeedToken(String),
     /// Anything else: try again later. The text says why, for the log.
     Retry(String),
@@ -590,7 +591,7 @@ pub(crate) fn classify_renewal(status: u16, body: &str) -> Renewal {
     let code = stable_code(&v);
     match (status, code) {
         (400 | 401, Some(LEASE_REVOKED)) => Renewal::Revoked,
-        (400, Some(c @ ("lease_expired" | "lease_unknown"))) => {
+        (400, Some(c @ ("lease_expired" | "lease_unknown" | "chain_not_issued"))) => {
             Renewal::NeedToken(format!("HTTP 400 ({c})"))
         }
         (401, Some(c)) => Renewal::NeedToken(format!("HTTP 401 ({})", escape_controls(c))),
@@ -3037,7 +3038,7 @@ mod tests {
             classify_renewal(401, r#"{"error":"unauthorized","code":"lease_revoked"}"#),
             Renewal::Revoked
         );
-        for code in ["lease_expired", "lease_unknown"] {
+        for code in ["lease_expired", "lease_unknown", "chain_not_issued"] {
             assert!(matches!(
                 classify_renewal(
                     400,

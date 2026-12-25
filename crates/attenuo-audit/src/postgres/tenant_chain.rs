@@ -40,6 +40,7 @@ use std::time::Instant;
 use attenuo_core::{DecisionRecord, TenantId};
 use time::OffsetDateTime;
 
+use super::chain_key_reads::KeyReads;
 use super::deliveries::CHAINS_PER_READ;
 use super::log::{entry_of, seq_of, storable, Inner, PostgresAudit};
 use super::pool::Deadline;
@@ -49,6 +50,7 @@ use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{
     self, ChainTx, CheckpointTx, CommitFailure, Committed, ImportedBy, Item, Uncertain,
 };
+use crate::chain_keys::KeyHolders;
 use crate::chains::{
     check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
 };
@@ -949,6 +951,38 @@ pub(super) fn stored_in(tx: &mut Tx<'_>, tenant: &TenantId) -> Result<ChainRef, 
     }
 }
 
+/// [`stored_in`] of each of `tenants`, in one statement. A chain whose row is not a form this
+/// build reads is left out.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn stored_forms(
+    tx: &mut Tx<'_>,
+    tenants: &[&TenantId],
+) -> Result<BTreeMap<TenantId, ChainRef>, AuditError> {
+    let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
+    let rows = tx.query(
+        "SELECT genesis_version, base_seq, v2_from_seq, tenant FROM chain_meta \
+         WHERE tenant = ANY($1)",
+        &[&names],
+    )?;
+    let mut by_name = BTreeMap::new();
+    for row in &rows {
+        by_name.insert(get::<String>(row, 3)?, row);
+    }
+    Ok(tenants
+        .iter()
+        .filter_map(|t| {
+            let chain = match by_name.get(t.as_str()) {
+                Some(row) => chain_of_meta_row(t, row, 0).ok()?,
+                None => ChainRef::of(t),
+            };
+            Some(((*t).clone(), chain))
+        })
+        .collect())
+}
+
 /// Whether the tenant `t` holds any row of a chain: its form, its head, a row, a checkpoint
 /// or an anchor. An import is refused for a tenant that does.
 ///
@@ -1299,11 +1333,15 @@ fn bound_of(v: u64) -> i64 {
 impl PostgresAudit {
     /// The `kid`s that signed a row of the imported section of the chain of `tenant`
     /// (`trust::tenant_imported_kids`), read as a step of the chain's keys
-    /// ([`crate::key_step`]).
+    /// ([`crate::key_step`]), unless `read` has them.
     pub(super) fn imported_kids(
         &self,
         tenant: &TenantId,
+        read: &KeyReads,
     ) -> Result<std::collections::BTreeSet<String>, AuditError> {
+        if let Some(kids) = read.imported(tenant) {
+            return Ok(kids.clone());
+        }
         crate::chain_share::key_step(|| {
             self.load_fault()?;
             self.inner.store.tenant_snapshot(tenant, |tx| {
@@ -1314,14 +1352,44 @@ impl PostgresAudit {
     }
 }
 
-impl AuditChainsIn for PostgresAudit {
-    fn chain_set_signer(
+/// One change of the chains' keys, made while the caller holds them still
+/// ([`ChainKeys::changing`](crate::chain_keys::ChainKeys::changing)).
+pub(super) struct KeyChange {
+    /// Which chains hold each key.
+    holders: KeyHolders,
+    /// What was read of the store for many chains at once; empty in a change of one chain,
+    /// which reads what it needs itself.
+    read: KeyReads,
+}
+
+impl KeyChange {
+    /// A change that begins now, with nothing read.
+    pub(super) fn of(audit: &PostgresAudit) -> Self {
+        Self {
+            holders: audit.inner.chain_keys.holders(Trust::state),
+            read: KeyReads::default(),
+        }
+    }
+
+    /// Put what the chain of `tenant` holds now among the holders, after its keys changed.
+    fn renew(&mut self, audit: &PostgresAudit, tenant: &TenantId) {
+        let keys = &audit.inner.chain_keys;
+        if let Some(trust) = keys.given_trust(tenant) {
+            self.holders
+                .renew(tenant, &trust.state(), keys.own_kid(tenant));
+        }
+    }
+}
+
+impl PostgresAudit {
+    /// [`AuditChainsIn::chain_set_signer`] as a part of `change`.
+    fn set_signer_in(
         &self,
+        change: &mut KeyChange,
         tenant: &TenantId,
         signer: Option<attenuo_token::DetachedSigner>,
     ) -> Result<Option<String>, AuditError> {
         tenant_chain(tenant)?;
-        let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
             // A key another chain holds only under a ceiling may be taken as a signer: the
             // signer's private key is here, which a public key listed elsewhere never proves.
@@ -1329,18 +1397,20 @@ impl AuditChainsIn for PostgresAudit {
             // (`chain_apply_trust`), not here, and this chain trusts it only then
             // (`set_signer_pg`): a trust refused then leaves the other chain the key, and the
             // server then sets this chain's signer to none.
-            self.check_kids_against(tenant, &[s.kid()], false)?;
+            self.check_kids_against(&change.holders, tenant, &[s.kid()], false)?;
             // A store fault leaves the chain with no signer and no key (fail closed): neither
             // the new signer, which is not checked, nor the old one, which the new keys may
             // have dropped, signs or is trusted until the chain's keys are given again.
             let imported = match self
                 .signer_fault()
-                .and_then(|()| self.imported_kids(tenant))
+                .and_then(|()| self.imported_kids(tenant, &change.read))
             {
                 Ok(i) => i,
                 Err(e) => {
-                    self.inner.chain_keys.set_signer_pg(tenant, None);
-                    return Err(self.fail_closed(tenant, e));
+                    self.inner
+                        .chain_keys
+                        .set_signer(tenant, None, Trust::default);
+                    return Err(self.fail_closed(change, tenant, e));
                 }
             };
             let trust = self
@@ -1351,7 +1421,100 @@ impl AuditChainsIn for PostgresAudit {
                 .unwrap_or_default();
             crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
         }
-        Ok(self.inner.chain_keys.set_signer_pg(tenant, signer))
+        // A key another chain holds under a ceiling is not trusted here yet (`set_signer_pg`).
+        let capped = signer.as_ref().is_some_and(|s| {
+            self.inner.chain_keys.own_required()
+                && change
+                    .holders
+                    .others(tenant, &s.kid())
+                    .any(|(_, h)| h.capped)
+        });
+        let keys = &self.inner.chain_keys;
+        let before = keys.set_signer_pg(tenant, signer, capped);
+        change.renew(self, tenant);
+        Ok(before)
+    }
+
+    /// [`AuditChainsIn::chain_apply_trust`] as a part of `change`.
+    fn apply_trust_in(
+        &self,
+        change: &mut KeyChange,
+        tenant: &TenantId,
+        plan: crate::CheckpointTrust,
+    ) -> Result<(), AuditError> {
+        if tenant.is_default() {
+            return Ok(());
+        }
+        // Only the chain's own ceilings count for it: one of another chain's is left out with
+        // its key.
+        let mut plan = plan.for_chain(tenant);
+        // The keys the plan lists with no ceiling (in its trust, or as a source store's key).
+        // One it holds under a ceiling is read again from the stored rows below.
+        let listed: Vec<String> = plan
+            .kids()
+            .filter(|k| plan.ceiling(k).is_none())
+            .map(str::to_owned)
+            .collect();
+        // The store's keys, another chain's signer, and a key another chain lists with no
+        // ceiling refuse the plan, as before schema 20; a key another chain holds under a
+        // ceiling is settled below, never refusing the plan.
+        self.check_kids_against(&change.holders, tenant, &listed, false)?;
+        let signer = self.chain_signer_kid(tenant);
+        let contested = self.capped_elsewhere(
+            &change.holders,
+            tenant,
+            listed.iter().chain(signer.as_ref()),
+        );
+        // A store fault from here on puts in force a trust of the chain's signer alone and
+        // answers the fault: the keys this plan left out are no longer trusted (fail closed),
+        // and the rows other keys signed read as unsigned until the keys are given again.
+        // A chain whose keys are taken away holds none a source store could have signed with:
+        // nothing is read, so closing a chain waits for no busy store.
+        let imported = if signer.is_none() && plan.kids().next().is_none() {
+            std::collections::BTreeSet::new()
+        } else {
+            match self
+                .trust_fault()
+                .and_then(|()| self.imported_kids(tenant, &change.read))
+            {
+                Ok(i) => i,
+                Err(e) => return Err(self.fail_closed(change, tenant, e)),
+            }
+        };
+        let mut taken = match self.settle_contested(tenant, &mut plan, signer.as_deref(), contested)
+        {
+            Ok(t) => t,
+            Err(e) => return Err(self.fail_closed(change, tenant, e)),
+        };
+        let stored =
+            self.with_stored_ceilings(change, tenant, plan, &imported, Ceilings::PutInForce);
+        let (plan, from_stored) = match stored {
+            Ok(p) => p,
+            Err(e) => return Err(self.fail_closed(change, tenant, e)),
+        };
+        crate::chains::refuse_source_key_promoted(tenant, &imported, &plan, signer.as_deref())?;
+        taken.extend(from_stored);
+        // The other chains give up the keys taken before this trust is put in force. Readers do
+        // not hold `changing`, so in the moment between the two a reader may see no chain
+        // trust a key taken (fail closed). Never two: the signer's key was not added at the
+        // signer step while another chain held it under a ceiling (`set_signer_pg`), and a
+        // fault on the way here takes it before the signer-alone trust (`fail_closed`); a
+        // refusal leaves it with the other chain.
+        self.take_from_others(change, tenant, &taken);
+        self.inner.chain_keys.put_trust_pg(tenant, plan);
+        change.renew(self, tenant);
+        Ok(())
+    }
+}
+
+impl AuditChainsIn for PostgresAudit {
+    fn chain_set_signer(
+        &self,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError> {
+        let _changing = self.inner.chain_keys.changing();
+        self.set_signer_in(&mut KeyChange::of(self), tenant, signer)
     }
 
     fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String> {
@@ -1370,60 +1533,31 @@ impl AuditChainsIn for PostgresAudit {
         tenant: &TenantId,
         plan: crate::CheckpointTrust,
     ) -> Result<(), AuditError> {
-        if tenant.is_default() {
-            return Ok(());
-        }
         let _changing = self.inner.chain_keys.changing();
-        // Only the chain's own ceilings count for it: one of another chain's is left out with
-        // its key.
-        let mut plan = plan.for_chain(tenant);
-        // The keys the plan lists with no ceiling (in its trust, or as a source store's key).
-        // One it holds under a ceiling is read again from the stored rows below.
-        let listed: Vec<String> = plan
-            .kids()
-            .filter(|k| plan.ceiling(k).is_none())
-            .map(str::to_owned)
+        self.apply_trust_in(&mut KeyChange::of(self), tenant, plan)
+    }
+
+    fn chains_give_keys(&self, chains: Vec<crate::GiveKeys>) -> Vec<Result<(), AuditError>> {
+        let _changing = self.inner.chain_keys.changing();
+        let mut change = KeyChange::of(self);
+        let asked: Vec<_> = chains
+            .iter()
+            .filter_map(|c| {
+                let (_, trust) = c.keys.as_ref()?;
+                Some((c.tenant.clone(), trust.own_uncapped_keys()))
+            })
             .collect();
-        // The store's keys, another chain's signer, and a key another chain lists with no
-        // ceiling refuse the plan, as before schema 20; a key another chain holds under a
-        // ceiling is settled below, never refusing the plan.
-        self.check_kids_against(tenant, &listed, false)?;
-        let signer = self.chain_signer_kid(tenant);
-        let contested = self.capped_elsewhere(tenant, listed.iter().chain(signer.as_ref()));
-        // A store fault from here on puts in force a trust of the chain's signer alone and
-        // answers the fault: the keys this plan left out are no longer trusted (fail closed),
-        // and the rows other keys signed read as unsigned until the keys are given again.
-        // A chain whose keys are taken away holds none a source store could have signed with:
-        // nothing is read, so closing a chain waits for no busy store.
-        let imported = if signer.is_none() && plan.kids().next().is_none() {
-            std::collections::BTreeSet::new()
-        } else {
-            match self.trust_fault().and_then(|()| self.imported_kids(tenant)) {
-                Ok(i) => i,
-                Err(e) => return Err(self.fail_closed(tenant, e)),
-            }
-        };
-        let mut taken = match self.settle_contested(tenant, &mut plan, signer.as_deref(), contested)
-        {
-            Ok(t) => t,
-            Err(e) => return Err(self.fail_closed(tenant, e)),
-        };
-        let stored = self.with_stored_ceilings(tenant, plan, &imported, Ceilings::PutInForce);
-        let (plan, from_stored) = match stored {
-            Ok(p) => p,
-            Err(e) => return Err(self.fail_closed(tenant, e)),
-        };
-        crate::chains::refuse_source_key_promoted(tenant, &imported, &plan, signer.as_deref())?;
-        taken.extend(from_stored);
-        // The other chains give up the keys taken before this trust is put in force. Readers do
-        // not hold `changing`, so in the moment between the two a reader may see no chain
-        // trust a key taken (fail closed). Never two: the signer's key was not added at the
-        // signer step while another chain held it under a ceiling (`set_signer_pg`), and a
-        // fault on the way here takes it before the signer-alone trust (`fail_closed`); a
-        // refusal leaves it with the other chain.
-        self.take_from_others(tenant, &taken);
-        self.inner.chain_keys.put_trust_pg(tenant, plan);
-        Ok(())
+        change.read = self.key_reads(&asked);
+        let change = std::cell::RefCell::new(change);
+        crate::chains::give_each(
+            chains,
+            |t| self.chain_signer_kid(t),
+            |t, signer| {
+                self.set_signer_in(&mut change.borrow_mut(), t, signer)
+                    .map(drop)
+            },
+            |t, trust| self.apply_trust_in(&mut change.borrow_mut(), t, trust),
+        )
     }
 
     fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
@@ -1451,7 +1585,7 @@ impl AuditChainsIn for PostgresAudit {
     /// let a chain take a key another chain holds under a ceiling when it signs with it, or
     /// lists it and signed a retained row of its own chain with it (`settle_contested`).
     fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError> {
-        self.check_kids_against(tenant, kids, true)
+        self.check_kids_against(&KeyChange::of(self).holders, tenant, kids, true)
     }
 
     fn chains_own_keys_required(&self) -> bool {
@@ -1764,6 +1898,8 @@ impl AuditChainsIn for PostgresAudit {
             )? {
                 floors.insert(get::<String>(&r, 0)?, seq_of(get(&r, 1)?)?);
             }
+            // A chain has one checkpoint at a seq, so its head is signed when that one verifies.
+            let signed = trust::tenants_checkpoints_at(tx, &heads)?;
             let mut moved = Vec::new();
             for (t, head) in heads {
                 // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
@@ -1776,10 +1912,12 @@ impl AuditChainsIn for PostgresAudit {
                 {
                     continue;
                 }
-                let chain = ChainRef::of(&t);
-                let trust = self.inner.trust_of(&t);
                 let floor = floors.get(t.as_str()).copied().unwrap_or(0);
-                if trust::tenant_newest_signed_seq(tx, &trust, &chain, head)?.max(floor) < head {
+                let verifies = |cp| {
+                    let trust = self.inner.trust_of(&t);
+                    trust.tenant_checkpoint(&ChainRef::of(&t), cp)
+                };
+                if floor < head && !signed.get(&t).is_some_and(verifies) {
                     moved.push(t);
                 }
             }
@@ -2241,6 +2379,7 @@ impl PostgresAudit {
     /// no stored row keeps and `plan` does not list; neither when `purpose` is [`Ceilings::Asked`].
     pub(super) fn with_stored_ceilings(
         &self,
+        change: &KeyChange,
         tenant: &TenantId,
         mut plan: crate::CheckpointTrust,
         imported: &std::collections::BTreeSet<String>,
@@ -2266,6 +2405,8 @@ impl PostgresAudit {
         }
         let found = if signers.is_empty() {
             Vec::new()
+        } else if let Some(read) = change.read.ceilings(tenant, &signers) {
+            read
         } else {
             crate::chain_share::key_step(|| {
                 self.inner.store.tenant_snapshot(tenant, |tx| {
@@ -2273,28 +2414,26 @@ impl PostgresAudit {
                     let stored = super::nodes::verified_chain_ceilings(tx, tenant, &signers)?;
                     let mut found = Vec::with_capacity(stored.len());
                     for (kid, (key, ceiling)) in stored {
-                        let why = if plan.source.contains_key(&kid) {
-                            Some("is a source store's key")
-                        } else if imported.contains(&kid) {
-                            Some("signed a row of the chain's imported section")
-                        } else if !trust::tenant_signed_at_or_below(
-                            tx, &chain, &kid, &key, ceiling,
-                        )? {
-                            Some("signed no retained row of the chain at or below the ceiling")
-                        } else {
-                            None
-                        };
-                        found.push((kid, key, ceiling, why));
+                        // Not asked for a key that gets no ceiling anyway.
+                        let used = plan.source.contains_key(&kid)
+                            || imported.contains(&kid)
+                            || trust::tenant_signed_at_or_below(tx, &chain, &kid, &key, ceiling)?;
+                        found.push((kid, key, ceiling, used));
                     }
                     Ok(found)
                 })
             })?
         };
         let mut taken = Vec::new();
-        for (kid, key, ceiling, why) in found {
-            let why = match why {
-                Some(why) => Some(why),
-                None => self.held_elsewhere(tenant, &kid)?,
+        for (kid, key, ceiling, used) in found {
+            let why = if plan.source.contains_key(&kid) {
+                Some("is a source store's key")
+            } else if imported.contains(&kid) {
+                Some("signed a row of the chain's imported section")
+            } else if !used {
+                Some("signed no retained row of the chain at or below the ceiling")
+            } else {
+                self.held_elsewhere(&change.holders, tenant, &kid)?
             };
             if let Some(why) = why {
                 if told {
@@ -2333,6 +2472,7 @@ impl PostgresAudit {
     /// as a clash only when `capped` is set (a signer may take such a key).
     fn check_kids_against(
         &self,
+        holders: &KeyHolders,
         tenant: &TenantId,
         kids: &[String],
         capped: bool,
@@ -2352,15 +2492,7 @@ impl PostgresAudit {
             );
             store.extend(crate::AuditLog::checkpoint_signer_kid(self));
         }
-        let chains = self.inner.chain_keys.kids_by_chain(|t| {
-            let trust = self.chain_trust(t);
-            trust
-                .kids()
-                .filter(|k| capped || trust.ceiling(k).is_none())
-                .map(str::to_owned)
-                .collect()
-        });
-        crate::chain_keys::check_kids(tenant, kids, &store, &chains)
+        holders.check_kids(tenant, kids, &store, capped)
     }
 
     /// Why a key `kid` that the chain of `tenant` used may not be given a ceiling of that
@@ -2379,6 +2511,7 @@ impl PostgresAudit {
     /// A store fault while another chain's rows are read.
     fn held_elsewhere(
         &self,
+        holders: &KeyHolders,
         tenant: &TenantId,
         kid: &str,
     ) -> Result<Option<&'static str>, AuditError> {
@@ -2392,24 +2525,20 @@ impl PostgresAudit {
         {
             return Ok(Some("is the store's"));
         }
-        for other in self.inner.chain_keys.given() {
-            if other == *tenant {
-                continue;
-            }
-            if self.inner.chain_keys.own_kid(&other).as_deref() == Some(kid) {
+        for (other, held) in holders.others(tenant, kid) {
+            if held.signs {
                 return Ok(Some("is another chain's signer"));
             }
-            let theirs = self.chain_trust(&other);
-            if theirs.ceiling(kid).is_some() {
-                if other < *tenant {
+            if held.capped {
+                if other < tenant {
                     return Ok(Some(
                         "is under a ceiling of another chain whose name sorts first",
                     ));
                 }
                 continue;
             }
-            if let Some(key) = theirs.keys.get(kid) {
-                if self.chain_used(&other, kid, key)? {
+            if let Some(key) = self.chain_trust(other).keys.get(kid) {
+                if self.chain_used(other, kid, key)? {
                     return Ok(Some(
                         "is listed by another chain that signed a retained row of its own with it",
                     ));
@@ -2440,22 +2569,15 @@ impl PostgresAudit {
     /// The keys of `kids` that a chain other than `tenant`'s holds under a ceiling.
     fn capped_elsewhere<'k>(
         &self,
+        holders: &KeyHolders,
         tenant: &TenantId,
         kids: impl Iterator<Item = &'k String>,
     ) -> Vec<String> {
         if !self.inner.chain_keys.own_required() {
             return Vec::new();
         }
-        let others: Vec<crate::CheckpointTrust> = self
-            .inner
-            .chain_keys
-            .given()
-            .into_iter()
-            .filter(|o| o != tenant)
-            .map(|o| self.chain_trust(&o))
-            .collect();
         let mut out: Vec<String> = kids
-            .filter(|k| others.iter().any(|t| t.ceiling(k).is_some()))
+            .filter(|k| holders.others(tenant, k).any(|(_, h)| h.capped))
             .cloned()
             .collect();
         out.sort();
@@ -2519,18 +2641,25 @@ impl PostgresAudit {
     /// those refuse the key or leave it out before it is taken. Called with the chains' keys
     /// held still (`changing`), once every check passed and before this chain's trust is put
     /// in force.
-    fn take_from_others(&self, tenant: &TenantId, taken: &[(String, &'static str)]) {
+    fn take_from_others(
+        &self,
+        change: &mut KeyChange,
+        tenant: &TenantId,
+        taken: &[(String, &'static str)],
+    ) {
         if !self.inner.chain_keys.own_required() {
             return;
         }
-        for other in self.inner.chain_keys.given() {
-            if other == *tenant {
-                continue;
-            }
-            let Some(trust) = self.inner.chain_keys.given_trust(&other) else {
-                continue;
-            };
-            for (kid, how) in taken {
+        for (kid, how) in taken {
+            let others: Vec<TenantId> = change
+                .holders
+                .others(tenant, kid)
+                .map(|(t, _)| t.clone())
+                .collect();
+            for other in others {
+                let Some(trust) = self.inner.chain_keys.given_trust(&other) else {
+                    continue;
+                };
                 if trust.drop_key(kid) {
                     tracing::warn!(
                         tenant = %other,
@@ -2539,6 +2668,7 @@ impl PostgresAudit {
                         "another chain took a key the chain trusted (that chain {how}): the \
                          chain no longer trusts it, and the rows it signed read as unsigned"
                     );
+                    change.renew(self, &other);
                 }
             }
         }
@@ -2569,7 +2699,7 @@ impl PostgresAudit {
 
     /// Tests: a store too busy for one read of a step that gives a chain its keys
     /// ([`PostgresAudit::overload_next_key_steps`]).
-    fn load_fault(&self) -> Result<(), AuditError> {
+    pub(super) fn load_fault(&self) -> Result<(), AuditError> {
         #[cfg(any(test, feature = "testing"))]
         if super::log::armed(&self.inner.hooks.key_step_overloads) {
             return Err(AuditError::Overloaded(crate::chain_share::CONNECTIONS_FULL));
@@ -2584,7 +2714,7 @@ impl PostgresAudit {
     /// retries: the chain stays so until its keys are given again (a keys reload, a takeover,
     /// a start). The signer's key is first taken from any other chain that holds it under a
     /// ceiling (a signer's claim is the strongest), so no two chains trust it.
-    fn fail_closed(&self, tenant: &TenantId, e: AuditError) -> AuditError {
+    fn fail_closed(&self, change: &mut KeyChange, tenant: &TenantId, e: AuditError) -> AuditError {
         tracing::error!(
             tenant = %tenant,
             error = %e,
@@ -2592,11 +2722,12 @@ impl PostgresAudit {
              its signer was being set) until they are given again"
         );
         if let Some(kid) = self.inner.chain_keys.own_kid(tenant) {
-            self.take_from_others(tenant, &[(kid, "signs with it")]);
+            self.take_from_others(change, tenant, &[(kid, "signs with it")]);
         }
         self.inner
             .chain_keys
             .put_trust_pg(tenant, crate::CheckpointTrust::default());
+        change.renew(self, tenant);
         e
     }
 }
@@ -2609,19 +2740,20 @@ fn put_in_by_a_test() -> AuditError {
 impl crate::chain_keys::ChainKeys<super::trust::Trust> {
     /// [`ChainKeys::set_signer`] for the Postgres store: the chain's trust gains the new
     /// signer's key, as the store's trust gains its signer's, unless another chain holds that
-    /// key under a ceiling while own keys are required. Such a key is trusted once the chain's
-    /// trust is put in force and takes it from the other chain (`chain_apply_trust`, or
-    /// `fail_closed` on a store fault there), so no two chains trust it at once; until then a
-    /// checkpoint it signs for this chain reads as unsigned (fail closed).
+    /// key under a ceiling while own keys are required (`capped_elsewhere`). Such a key is
+    /// trusted once the chain's trust is put in force and takes it from the other chain
+    /// (`chain_apply_trust`, or `fail_closed` on a store fault there), so no two chains trust it
+    /// at once; until then a checkpoint it signs for this chain reads as unsigned (fail closed).
     pub(crate) fn set_signer_pg(
         &self,
         tenant: &TenantId,
         signer: Option<attenuo_token::DetachedSigner>,
+        capped_elsewhere: bool,
     ) -> Option<String> {
         let own = signer
             .as_ref()
-            .map(|s| (s.kid(), s.public_key()))
-            .filter(|(kid, _)| !self.capped_by_another(tenant, kid));
+            .filter(|_| !capped_elsewhere)
+            .map(|s| (s.kid(), s.public_key()));
         // The key is trusted before it signs, so a checkpoint it signs never reads as unsigned,
         // except a key another chain holds under a ceiling (`own` is then none): that one is
         // trusted only once the trust step has taken it.
@@ -2635,18 +2767,6 @@ impl crate::chain_keys::ChainKeys<super::trust::Trust> {
             }
             trust
         })
-    }
-
-    /// Whether a chain other than `tenant`'s holds `kid` under a ceiling, while own keys are
-    /// required (before, a key is not one chain's alone).
-    fn capped_by_another(&self, tenant: &TenantId, kid: &str) -> bool {
-        self.own_required()
-            && self.given().iter().any(|o| {
-                o != tenant
-                    && self
-                        .given_trust(o)
-                        .is_some_and(|t| t.state().ceiling(kid).is_some())
-            })
     }
 
     /// Put `plan` in force for the chain of `tenant`, its own signer's key added: its keys

@@ -48,6 +48,19 @@ pub struct ChainOwed {
 /// (`sink_notes`); on Postgres it does nothing.
 pub(crate) const SINK_NOTES_STEP: u32 = 27;
 
+/// The keys one chain gets from [`AuditChainsIn::chains_give_keys`].
+#[derive(Debug)]
+pub struct GiveKeys {
+    /// The chain's tenant, not the default one.
+    pub tenant: TenantId,
+    /// The key that signs it and the keys it trusts; `None`: it has none from now on.
+    pub keys: Option<(attenuo_token::DetachedSigner, crate::CheckpointTrust)>,
+    /// The chain has this signer object already, when the signer in force has its `kid`: that
+    /// signer stays and only the trust is put in force again. A chain refused its keys is left
+    /// as it is then, and its caller closes it.
+    pub kept: bool,
+}
+
 /// The chains of the tenants other than the default (see the module docs). Every method but
 /// [`chains_owed`](Self::chains_owed) refuses the default tenant ([`tenant_chain`]): its chain
 /// is the store's log itself.
@@ -361,6 +374,16 @@ pub trait AuditChainsIn: Send + Sync {
         tenant: &TenantId,
         plan: crate::CheckpointTrust,
     ) -> Result<(), AuditError>;
+
+    /// Give each chain of `chains` its keys, one after another in that order, and answer for
+    /// each: what [`chain_set_signer`](Self::chain_set_signer) and then
+    /// [`chain_apply_trust`](Self::chain_apply_trust) do for it; on SQLite and on Postgres as
+    /// one change of the chains' keys. A chain refused its keys is closed at once (no signer, no
+    /// trusted key), before the next one is given its own, unless [`GiveKeys::kept`] is set. On
+    /// Postgres what these steps read of the store is read for many chains together.
+    ///
+    /// One answer for each of `chains`, in their order: the errors of the two calls.
+    fn chains_give_keys(&self, chains: Vec<GiveKeys>) -> Vec<Result<(), AuditError>>;
 
     /// What the chain of `tenant` trusts now: its own trust, the store's for a chain never
     /// given keys (own keys not required), nothing for a chain with no keys.
@@ -1026,6 +1049,42 @@ pub(crate) fn issuance_of(entries: Vec<AuditEntry>, wanted: &[&LeaseId]) -> Vec<
         }
     }
     found.into_values().collect()
+}
+
+/// [`AuditChainsIn::chains_give_keys`] for a store: each of `chains` in turn, with the store's
+/// two steps. `signer_kid` answers which key signs a chain now.
+pub(crate) fn give_each(
+    chains: Vec<GiveKeys>,
+    signer_kid: impl Fn(&TenantId) -> Option<String>,
+    set_signer: impl Fn(&TenantId, Option<attenuo_token::DetachedSigner>) -> Result<(), AuditError>,
+    apply_trust: impl Fn(&TenantId, crate::CheckpointTrust) -> Result<(), AuditError>,
+) -> Vec<Result<(), AuditError>> {
+    let close = |tenant: &TenantId| {
+        let unset = set_signer(tenant, None);
+        unset.and(apply_trust(tenant, crate::CheckpointTrust::default()))
+    };
+    let give = |of: GiveKeys| {
+        let GiveKeys { tenant, keys, kept } = of;
+        let Some((signer, trust)) = keys else {
+            return close(&tenant);
+        };
+        // The signer first: a chain first given keys trusts its signer from the start, so it
+        // never has an entry with no signer (which would read as a chain with no key).
+        let signs = kept && signer_kid(&tenant).as_deref() == Some(&signer.kid());
+        let set = if signs {
+            Ok(())
+        } else {
+            set_signer(&tenant, Some(signer))
+        };
+        let given = set.and_then(|()| apply_trust(&tenant, trust));
+        if given.is_err() && !kept {
+            if let Err(e) = close(&tenant) {
+                tracing::error!(tenant = %tenant, error = %e, "the tenant's chain keys were not taken away");
+            }
+        }
+        given
+    };
+    chains.into_iter().map(give).collect()
 }
 
 /// The last seq a store can hold.

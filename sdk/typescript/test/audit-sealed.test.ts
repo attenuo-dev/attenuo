@@ -1,7 +1,9 @@
 // Offline verification of sealed entries, without any key. The files are in testdata/sealed-logs.
 // The Rust test `sealed_logs` of attenuo-audit writes them, with verdicts.json (what the Rust
 // verifier answers for each file and edit) and clear-after-sealed.json (which clear records may
-// follow a sealed entry). The cases and their names are those of
+// follow a sealed entry). made-up-logs.json has logs of those records in an order drawn from a
+// fixed seed, and what the Rust verifier answers. imported-verdicts.json has the same as
+// verdicts.json for chains brought in from an encrypted store. The cases and their names are those of
 // sdk/python/tests/test_audit_sealed.py.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -30,7 +32,10 @@ const VERDICTS: { cases: Obj[]; sets: Obj[] } = JSON.parse(read("verdicts.json")
 const CASES = VERDICTS.cases;
 const SETS = VERDICTS.sets;
 const RULE: { cases: Obj[]; entries: Obj[] } = JSON.parse(read("clear-after-sealed.json"));
+const MADE_UP: { plain: Obj; sealed: Obj; logs: Obj[] } = JSON.parse(read("made-up-logs.json"));
 const JWKS: { keys: unknown[] } = JSON.parse(read("jwks.json"));
+const IMPORTED: { chain: string; cases: Obj[] } = JSON.parse(read("imported-verdicts.json"));
+const IMPORTED_JWKS: { keys: unknown[] } = JSON.parse(read("imported-jwks.json"));
 
 /**
  * The lines of a file after each replacement (of the first occurrence), without the lines `drop`
@@ -72,6 +77,7 @@ describe("the shared verdicts", () => {
     expect(SETS.length).toBeGreaterThan(14);
     expect(RULE.cases.length).toBeGreaterThan(120);
     expect(RULE.cases.filter((c) => c.starts_the_rule === true).length).toBe(12);
+    expect(MADE_UP.logs.length).toBe(400);
   });
 
   it.each(CASES.map((c) => [c.name as string, c] as const))(
@@ -143,6 +149,48 @@ describe("the shared verdicts", () => {
       expect(got.ok).toBe(reports.every((f) => f.ok) && links.length === 0);
     },
   );
+
+  it.each(IMPORTED.cases.map((c) => [c.name as string, c] as const))(
+    "each imported chain is judged as in rust: %s",
+    async (_, c) => {
+      const texts = (c.files as Obj[]).map((f) =>
+        lines(f.file as string, f.replace as Replace[], f.drop_lines as number[]),
+      );
+      const through = c.imported_through as number | null;
+      const run = verifyExports(texts, {
+        checkpointPublicKeys: IMPORTED_JWKS,
+        tenant: IMPORTED.chain,
+        ...(through === null ? {} : { sourcePublicKeys: JWKS, importedThrough: through }),
+      });
+      if (c.error !== null) {
+        const e: unknown = await run.then(
+          () => undefined,
+          (x: unknown) => x,
+        );
+        expect(e).toBeInstanceOf(ExportError);
+        const want = (c.error as string).replace("invalid audit export: ", "");
+        expect((e as Error).message).toBe(want);
+        return;
+      }
+      const got = await run;
+      const reports = c.reports as Obj[];
+      expect(got.files.map(asRust)).toEqual(reports);
+      expect(got.files.every((f) => f.chain?.tenant === IMPORTED.chain)).toBe(true);
+      expect(got.links).toEqual(c.links);
+      const links = c.links as Obj[];
+      expect(got.ok).toBe(reports.every((f) => f.ok === true) && links.length === 0);
+    },
+  );
+
+  it("the shared imported cases are all there", () => {
+    const ok = IMPORTED.cases.filter(
+      (c) =>
+        c.error === null &&
+        (c.links as Obj[]).length === 0 &&
+        (c.reports as Obj[]).every((r) => r.ok === true),
+    );
+    expect([ok.length, IMPORTED.cases.length - ok.length]).toEqual([15, 21]);
+  });
 });
 
 /**
@@ -211,6 +259,45 @@ describe("clear records after a sealed one", () => {
       expect((await run).firstBadSeq).toBe(c.starts_the_rule === true ? 2 : undefined);
     },
   );
+
+  // A log is one file or two. An entry is `plain`, `sealed`, or the number of a case of
+  // clear-after-sealed.json. No file has a checkpoint, so each is verified for itself too: an
+  // unsigned end is taken of the last file of a log only.
+  it("each made-up log is judged as in rust", async () => {
+    const own: Record<string, Obj> = { plain: MADE_UP.plain, sealed: MADE_UP.sealed };
+    const header = JSON.parse(lines("sealed.jsonl")[0] as string) as Obj;
+    for (const log of MADE_UP.logs) {
+      let seq = 0;
+      let prev = GENESIS_HASH;
+      const texts: string[][] = [];
+      for (const file of log.files as string[]) {
+        const first = seq + 1;
+        const entries: string[] = [];
+        for (const name of file.split(" ")) {
+          const record = own[name] ?? (RULE.cases[Number(name)]?.record as Obj);
+          seq += 1;
+          const hash = await entryHash(seq, prev, record);
+          const entry = { type: "entry", seq, prev_hash: prev, record, entry_hash: hash };
+          entries.push(JSON.stringify(entry));
+          prev = hash;
+        }
+        texts.push([JSON.stringify({ ...header, from: first, to: seq }), ...entries]);
+      }
+      const reports: Obj[] = [];
+      for (const text of texts) {
+        const f = await verifyExport(text, { checkpointPublicKeys: JWKS, allowUnsignedTail: true });
+        reports.push({
+          ok: f.ok,
+          first_bad_seq: f.firstBadSeq ?? null,
+          sealed_entries: f.sealedEntries ?? 0,
+        });
+      }
+      const name = (log.files as string[]).join(" | ");
+      expect(reports, name).toEqual(log.reports);
+      const whole = await verifyExports(texts, { checkpointPublicKeys: JWKS });
+      expect(whole.links, name).toEqual(log.links);
+    }
+  });
 
   it("no clear entry follows a sealed one of an earlier file", async () => {
     const archive = lines("sealed-archive.jsonl");

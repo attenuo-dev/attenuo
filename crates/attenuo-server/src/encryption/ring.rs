@@ -145,8 +145,8 @@
 //!
 //! The ring's own three are marked in the cache for as long as they are in its state
 //! ([`KeyCache::own`]): what is opened to read pushes out the other keys of the tenant first, so
-//! readers do not take from the ring what it seals with. The cache keeps no more keys for the
-//! marks.
+//! readers do not take from the ring what it seals with. The marks end with the ring's term
+//! ([`KeyRing::end_term`]), and the cache keeps no more keys for them.
 //!
 //! # The key is held to the store before a key is made
 //!
@@ -818,7 +818,8 @@ struct VouchedRow {
 /// pushes out the keys that were opened to read before it ([`KeyCache::own`]).
 struct Own<H> {
     held: Arc<H>,
-    _mark: OwnKey,
+    /// Gone at the end of the term the ring was made for ([`KeyRing::end_term`]).
+    mark: Option<OwnKey>,
 }
 
 /// The key in the place `own`, if any.
@@ -1364,7 +1365,7 @@ impl KeyRing {
             self.state().make_failed = Some((self.clock.now(), failure));
             let tenant = self.tenant.as_str();
             if e.is_changed_store() {
-                // The caller has the error. A line for each back-off would fill the log.
+                // The server says so once, at the change (`outage.rs`).
                 tracing::debug!(
                     tenant,
                     error = %e,
@@ -3513,7 +3514,26 @@ impl KeyRing {
     fn own<H, K>(&self, held: &Arc<H>, kept: &Kept<K>) -> Own<H> {
         Own {
             held: held.clone(),
-            _mark: self.cache.own(&kept.handle()),
+            mark: Some(self.cache.own(&kept.handle())),
+        }
+    }
+
+    /// The term the ring was made for is over: its keys are no longer kept in the cache before
+    /// those that were opened to read. The keys stay until [`KeyRing::let_go`]. From memory
+    /// alone.
+    pub fn end_term(&self) {
+        let mut st = self.state();
+        let State {
+            active,
+            spare,
+            index,
+            ..
+        } = &mut *st;
+        for own in [active, spare].into_iter().flatten() {
+            own.mark = None;
+        }
+        if let Some(own) = index {
+            own.mark = None;
         }
     }
 
@@ -3537,17 +3557,59 @@ impl KeyRing {
         self.retire_deferred();
     }
 
-    /// Let go of every key object the ring keeps and retire the rows of its sealing DEKs, when
-    /// the ring is not to seal again. The cache keeps the tenant's keys: a ring made after this
-    /// one reads with them. Whether every row was retired; if not, call it again.
+    /// Let go of every key object the ring keeps and retire the rows of its sealing DEKs, at
+    /// the end of the term the ring was made for. The cache keeps the tenant's keys: the ring
+    /// of the next term reads with them. Whether every row was retired; if not, call it again.
     pub fn let_go(&self) -> bool {
         self.drop_all(None);
         self.state().retire_later.is_empty()
     }
 
+    /// Whether the DEK `id` can be had to open with: it is asked for as an open of a value does.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::open_value`].
+    pub fn dek_opens(&self, id: &str) -> Result<(), RingError> {
+        self.dek_for_open(id, self.generation().into()).map(drop)
+    }
+
+    /// Whether the ring holds the keys to seal with now, so that asking for them makes none.
+    pub fn has_keys_to_seal(&self) -> bool {
+        let (active, index) = {
+            let st = self.state();
+            (held(&st.active), held(&st.index))
+        };
+        let now = self.clock.now();
+        let young =
+            |ix: Arc<HeldIndex>| age(wall_of(&now), ix.kept.born) < self.config.index_key_max_age;
+        active.is_some_and(|a| self.dek_usable(&a, &now)) && index.is_some_and(young)
+    }
+
+    /// Whether a key to seal with could be made now, for a ring that holds none: what the timer
+    /// asks to learn that an outage is over. The KEK gives a key of the store back, and then wraps
+    /// a key that is thrown away: one that opens and does not wrap is no KEK to seal with. No row
+    /// is written and no key is kept.
+    ///
+    /// # Errors
+    ///
+    /// Why no key can be made; within [`MAKE_BACKOFF`] of a failure the same again, with no call.
+    pub fn could_make_a_key(&self) -> Result<(), RingError> {
+        self.backing_off()?;
+        let generation = self.generation();
+        let id = new_id("ix");
+        let (_, material) =
+            IndexKey::generate(self.tenant.as_str(), &id).map_err(RingError::Seal)?;
+        let ctx = self.context(&id, KeyPurpose::Index)?;
+        self.held(generation, true)?;
+        self.wrap(&material, &ctx, generation)
+            .map(drop)
+            .map_err(|e| self.hold_back(e))
+    }
+
     /// Hold the KEK to the store now, by the newest keys that the tenant's chain vouches for
-    /// (the module docs), whatever the ring holds: the question to ask before anything is
-    /// sealed. The two are then read into the cache, which serves them through an
+    /// (the module docs), whatever the ring holds: what a start and a takeover ask before
+    /// anything is sealed. The two are then read into the cache, which serves them through an
     /// outage that comes next. Nothing is made or written.
     ///
     /// # Errors
@@ -3555,7 +3617,8 @@ impl KeyRing {
     /// Why no key can be made: [`RingError::WrongKey`] for another KEK than the store's. A row
     /// that the KEK refuses alone is no error, since a new key is made in its place.
     pub fn check_newest(&self) -> Result<(), RingError> {
-        // Another thread can let the keys go in between: once more then.
+        // The timer of a node that takes its term over at this moment can let the keys go in
+        // between: once more then.
         match self.read_newest() {
             Err(RingError::NotKept | RingError::Dropped) => self.read_newest(),
             answer => answer,

@@ -65,6 +65,13 @@ pub(super) fn key_entries(
 }
 
 impl OpenTx for AnyTx<'_> {
+    fn stored_form(&mut self) -> Result<ChainRef, AuditError> {
+        match self {
+            Self::Default(_) => Ok(ChainRef::default_chain()),
+            Self::Tenant(t) => t.stored().cloned(),
+        }
+    }
+
     fn entries_after(
         &mut self,
         after: u64,

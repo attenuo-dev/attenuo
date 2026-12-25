@@ -72,6 +72,7 @@ fn setup(policies: &str, amount: bool, track: TrackUsage) -> Setup {
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     Setup {
         pipeline,
         leases,

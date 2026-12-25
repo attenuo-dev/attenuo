@@ -78,15 +78,15 @@ impl Login {
     }
 }
 
-struct Db {
+pub(crate) struct Db {
     /// The schema as the test cluster's superuser, for what its owner does.
-    config: PostgresConfig,
+    pub(crate) config: PostgresConfig,
     /// The server's logins of a start from the config.
     runtime: Login,
     prune: Login,
-    admin: PostgresLeaseStore,
+    pub(crate) admin: PostgresLeaseStore,
     reader: Arc<attenuo_audit::ClusterStore>,
-    dir: tempfile::TempDir,
+    pub(crate) dir: tempfile::TempDir,
     /// Whether the schema was enabled for tenancy, which a start with tenancy on needs.
     enabled: std::sync::atomic::AtomicBool,
     /// `[tenancy] reuse_names` of the next [`Db::start`].
@@ -99,7 +99,7 @@ struct Db {
 }
 
 impl Db {
-    async fn new(test: &str) -> Option<Self> {
+    pub(crate) async fn new(test: &str) -> Option<Self> {
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -239,6 +239,17 @@ impl Db {
         std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
     }
 
+    /// Set `[section] key = value` in the shared config file.
+    fn set_in_config(&self, section: &str, key: &str, value: i64) {
+        let path = self.dir.path().join("attenuo.toml");
+        let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let empty = || toml::Value::Table(toml::Table::new());
+        let section = file.entry(section).or_insert_with(empty);
+        let section = section.as_table_mut().unwrap();
+        section.insert(key.into(), toml::Value::Integer(value));
+        std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+    }
+
     /// A node with every key in `vault`, those of `tenants` pinned.
     async fn node_with_vault(
         &self,
@@ -299,7 +310,7 @@ impl Db {
         Node { state: Some(state) }
     }
 
-    fn run_out(&self) {
+    pub(crate) fn run_out(&self) {
         self.admin
             .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
             .unwrap();
@@ -339,16 +350,16 @@ impl Drop for Db {
     }
 }
 
-struct Node {
-    state: Option<Arc<AppState>>,
+pub(crate) struct Node {
+    pub(crate) state: Option<Arc<AppState>>,
 }
 
 impl Node {
-    fn state(&self) -> &Arc<AppState> {
+    pub(crate) fn state(&self) -> &Arc<AppState> {
         self.state.as_ref().unwrap()
     }
 
-    async fn tick(&self) -> Role {
+    pub(crate) async fn tick(&self) -> Role {
         self.try_tick().await.unwrap()
     }
 
@@ -360,7 +371,7 @@ impl Node {
             .map_err(|e| e.to_string())
     }
 
-    async fn ready(&self) -> Option<u64> {
+    pub(crate) async fn ready(&self) -> Option<u64> {
         self.state().leadership.ensure_ready().await;
         self.state().leadership.serving_epoch()
     }
@@ -381,7 +392,7 @@ impl Node {
 
     /// The takeover just tried failed, and only for a reason that names `why`.
     #[track_caller]
-    fn refused_to_lead_for(&self, why: &str) {
+    pub(crate) fn refused_to_lead_for(&self, why: &str) {
         let failed = self.state().leadership.takeover_failures();
         assert!(
             !failed.is_empty() && failed.iter().all(|e| e.contains(why)),
@@ -401,6 +412,9 @@ impl Node {
     }
 }
 
+/// The node steps down as it stops, so the lease is free at once, whatever its length: a
+/// standby whose timer runs may lead before the test's next statement. A test that does
+/// something between the two which needs the epoch to stay pauses the standby's ticks first.
 impl Drop for Node {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
@@ -1703,8 +1717,9 @@ async fn a_real_start_judges_each_tenants_chain_under_its_own_keys() {
 /// checkpoint's signing gave.
 async fn three_records_in(
     node: &Node,
-    tenants: &'static [&'static str],
+    tenants: &[&str],
 ) -> Vec<Result<attenuo_audit::Checkpoint, attenuo_audit::AuditError>> {
+    let tenants: Vec<String> = tenants.iter().map(|t| (*t).to_owned()).collect();
     let state = Arc::clone(node.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
     crate::cluster::scoped(
@@ -3982,7 +3997,10 @@ async fn changed_rows_of_the_digests_in_force_refuse_the_takeover() {
     let a = db.node_with_vault("a", &vault, &tenants).await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
-    let sql = |sql: &str| db.admin.execute_batch(sql).unwrap();
+    let sql = |sql: &str| {
+        let done = db.admin.execute_batch(sql);
+        done.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
     sql("CREATE TABLE rows_before AS SELECT name, digest FROM cluster_in_force_entries");
     // One that is off has the digest of its last keys in a row.
     db.write_tenant("off", "enabled = false\n");
@@ -4022,10 +4040,14 @@ async fn changed_rows_of_the_digests_in_force_refuse_the_takeover() {
 
     let kept = in_force_on(&db).await["tenant-keys-kept:off"].clone();
     assert!(kept.is_string());
+    // b leads only once the test ticks it: a's stop lets the lease go, and b's own timer could
+    // take the next epoch before the row is written, which is then refused.
+    b.state().leadership.pause_ticks(true);
     drop(a);
     sql("UPDATE cluster_in_force_entries SET digest = 'x' WHERE name = 'tenant-keys-kept:off'");
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    b.state().leadership.pause_ticks(false);
     assert_eq!(b.ready().await, None, "served on rows nobody signed");
     let why = b.state().leadership.takeover_failures();
     assert!(why[0].starts_with("cluster_digest_mismatch"), "{why:?}");
@@ -7884,12 +7906,32 @@ fn unit_log(node: &Node) -> Arc<attenuo_audit::PostgresAudit> {
     Arc::clone(store.audit().unwrap())
 }
 
+/// A transaction of a session of its own that holds the row of a tenant's name. Dropped, it ends
+/// the transaction and waits until it has ended: only then is the row free, and a node whose lock
+/// timeout is short reads it at once.
+struct HeldName {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    /// The session's thread, once the row is held.
+    session: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl Drop for HeldName {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let session = self.session.lock().unwrap().take();
+        let ended = session.map(|s| tokio::task::block_in_place(|| s.join()));
+        if !std::thread::panicking() {
+            assert!(
+                !matches!(ended, Some(Err(_))),
+                "the session that held the name failed"
+            );
+        }
+    }
+}
+
 /// A session of its own that takes the row of `tenant`'s name when the function is run, and holds
-/// it until the sender is dropped.
-fn holder_of_the_name(
-    db: &Db,
-    tenant: &str,
-) -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+/// it until the [`HeldName`] is dropped.
+fn holder_of_the_name(db: &Db, tenant: &str) -> (HeldName, impl FnOnce() + Send + 'static) {
     let long = Duration::from_secs(120);
     let mut patient = db.config.clone();
     patient.idle_in_transaction_timeout = long;
@@ -7899,8 +7941,13 @@ fn holder_of_the_name(
     let sql = format!("SELECT state FROM tenant_names WHERE tenant = '{tenant}' FOR UPDATE");
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (holds, held) = std::sync::mpsc::channel();
+    let session = Arc::new(std::sync::Mutex::new(None));
+    let name = HeldName {
+        release: Some(release),
+        session: Arc::clone(&session),
+    };
     let hold = move || {
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             holder
                 .with_raw_tx(|tx| {
                     tx.value_text(&sql)?;
@@ -7910,25 +7957,22 @@ fn holder_of_the_name(
                 })
                 .unwrap();
         });
+        *session.lock().unwrap() = Some(thread);
         held.recv().unwrap();
     };
-    (release, hold)
+    (name, hold)
 }
 
 /// Another session holds the row of `tenant`'s name from the moment the next commit of
 /// `node` fails until the answer is dropped.
-fn hold_the_name_after_the_commit(
-    db: &Db,
-    node: &Node,
-    tenant: &str,
-) -> std::sync::mpsc::Sender<()> {
+fn hold_the_name_after_the_commit(db: &Db, node: &Node, tenant: &str) -> HeldName {
     let (release, hold) = holder_of_the_name(db, tenant);
     unit_log(node).before_next_lookup(hold);
     release
 }
 
 /// Another session holds the row of `tenant`'s name from now until the answer is dropped.
-fn hold_the_name(db: &Db, tenant: &str) -> std::sync::mpsc::Sender<()> {
+fn hold_the_name(db: &Db, tenant: &str) -> HeldName {
     let (release, hold) = holder_of_the_name(db, tenant);
     tokio::task::block_in_place(hold);
     release
@@ -10379,13 +10423,14 @@ async fn a_reload_asks_a_busy_store_three_times_once() {
         assert_eq!(names, ["acme", "beta", "gamma"], "{body}");
     };
     // gamma's import is read first, in another step of the reload than the chains' keys: that
-    // is asked three times, then acme's and beta's keys once each.
+    // is asked three times, then once for the keys of all chains together, and acme's and
+    // beta's once each.
     audit.postgres().overload_next_key_steps(ARMED);
     held(&reload_tenants_on(&a).await.expect("the tenants reload"));
-    assert_eq!(asked(), 3 + 1 + 1);
+    assert_eq!(asked(), 3 + 1 + 1 + 1);
     audit.postgres().overload_next_key_steps(ARMED);
     held(&reload_tenants_on(&a).await.expect("the tenants reload"));
-    assert_eq!(asked(), 3 + 1 + 1, "a new reload starts fresh");
+    assert_eq!(asked(), 3 + 1 + 1 + 1, "a new reload starts fresh");
     audit.postgres().overload_next_key_steps(0);
     let body = reload_tenants_on(&a).await.expect("the tenants reload");
     assert_eq!(
@@ -10393,6 +10438,76 @@ async fn a_reload_asks_a_busy_store_three_times_once() {
         (&json!([]), &json!(true))
     );
     served_on(&a, &marker).await;
+}
+
+/// A tenant refused for its import is closed, unless it keeps its entry, and the tenants before
+/// and after it get their keys. When the store's tenancy facts cannot be read, each tenant is
+/// refused with an error of its own and its chain has no key; once they can be, the others have
+/// their keys again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_refused_for_its_import_keeps_no_other_from_its_keys() {
+    let Some(db) = Db::new("a_tenant_refused_for_its_import_keeps_no_other_from_its_keys").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, marker, _) = leader_with_gamma(&db, &url, &["acme", "omega"]).await;
+    let state = a.state();
+    // With `kept` every tenant keeps the entry it has in the keyring.
+    let install = |kept: bool| async move {
+        let state = Arc::clone(state);
+        let refused = tokio::task::spawn_blocking(move || {
+            let next = state.tenants().keyring();
+            let none = crate::tenancy::keys::Keyring::new();
+            let before = if kept { &*next } else { &none };
+            let refused = crate::state::install_chain_keys(&state, &next, before);
+            let codes = refused.iter().map(|(n, r)| (n.clone(), r.why.code()));
+            codes.collect::<Vec<_>>()
+        });
+        refused.await.unwrap()
+    };
+    let with_keys = || {
+        let audit = a.state().unscoped_audit();
+        let has = |name: &&str| {
+            let tenant = attenuo_core::TenantId::parse(name).unwrap();
+            let trusts = audit.chain_trust(&tenant).kids().count() > 0;
+            let signs = audit.chain_signer_kid(&tenant).is_some();
+            assert_eq!(signs, trusts, "{name}");
+            signs
+        };
+        ["acme", "gamma", "omega"]
+            .into_iter()
+            .filter(has)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(install(false).await, []);
+    assert_eq!(with_keys(), ["acme", "gamma", "omega"]);
+
+    db.spoil_import_marker(&marker);
+    // The chain of a tenant that keeps its entry is left to the caller.
+    for (kept, with) in [
+        (true, &["acme", "gamma", "omega"][..]),
+        (false, &["acme", "omega"][..]),
+    ] {
+        let refused = install(kept).await;
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].0, "gamma");
+        assert_eq!(with_keys(), with, "{kept}");
+    }
+
+    let rename = |from: &str, to: &str| {
+        db.admin
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("audit_meta", "audit_meta_away");
+    let refused = install(false).await;
+    let names: Vec<_> = refused.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["acme", "gamma", "omega"], "{refused:?}");
+    assert_eq!(with_keys(), [""; 0]);
+    rename("audit_meta_away", "audit_meta");
+    assert_eq!(install(false).await.len(), 1);
+    assert_eq!(with_keys(), ["acme", "omega"]);
 }
 
 /// So is one a takeover asks: the re-read of every tenant's keys is one pass, and so is its
@@ -10435,12 +10550,12 @@ async fn a_takeovers_passes_ask_a_busy_store_three_times_once_each() {
     let (term, epoch) = a.state().leadership.serving().expect("a serves");
     let scope = Some(crate::cluster::Scope::Term { term, epoch });
 
-    // The two imports are read under the keys read again: three times, then once. Then acme's
-    // chain is given its keys: once.
+    // The two imports are read under the keys read again: three times, then once. Then what
+    // the chains' keys need is read for all of them together, once, and for acme's, once.
     audit.postgres().overload_next_key_steps(ARMED);
     let reread = crate::tenancy::key_reload::reread_for_takeover(a.state());
     crate::cluster::scoped(scope, reread).await.unwrap();
-    assert_eq!(asked(), 3 + 1 + 1);
+    assert_eq!(asked(), 3 + 1 + 1 + 1);
     assert_eq!(without_keys(), ["acme", "delta", "gamma"]);
     serves_all().await;
 
@@ -12636,4 +12751,151 @@ async fn a_start_takes_the_section_for_a_scim_provider() {
         scim.tokens().check("provider", now),
         crate::console_scim::TokenCheck::Live
     );
+}
+
+/// The start of a node beside a leader, and a takeover, send the database the same statements
+/// for 20 tenants as for 300, each with a chain of its own, and those of one page of chains
+/// more (a page has 256). One statement for each tenant would be 280 more.
+///
+/// The threads of `ON_A_TIMER` are counted apart: what they send grows with the time a step
+/// takes, so with the load of the machine. Each may send what its rounds in that time cost, a
+/// cost that does not depend on the number of tenants. The claim of the lease, which the
+/// lease's thread sends, is counted on its own, with the renewals paused. The signer of a new
+/// leader looks at each chain once, in the background and after the node serves: on a slow
+/// machine a part of that falls into the time of the takeover, so it has a bound for each chain.
+///
+/// What this does not show: a statement for each tenant that the lease's thread sends once in a
+/// start, and not in each round. The bound of its rounds has room for 300 of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_and_a_takeover_send_no_statement_for_each_tenant() {
+    const LEASE: &str = "attenuo-leader-lease";
+    const SIGNER: &str = "attenuo-audit-pg-signer";
+    /// The threads that send on a timer, the time between two rounds, and the most statements
+    /// of a round: the drain of the pending records, the liveness marker, and the ticks of the
+    /// lease (`Db::node_of` sets their time).
+    const ON_A_TIMER: [(&str, Duration, u64); 3] = [
+        ("attenuo-audit-pg-drain", Duration::from_secs(1), 5),
+        ("attenuo-dpop-liveness", Duration::from_secs(5), 6),
+        (LEASE, Duration::from_millis(200), 12),
+    ];
+    type ByThread = std::collections::BTreeMap<String, u64>;
+    /// What each thread of `ON_A_TIMER` sent since `before`, the signer, and all others.
+    fn since(before: &ByThread, now: &ByThread) -> ([u64; 3], u64, u64) {
+        let of = |name: &str| {
+            let n = |m: &ByThread| m.get(name).copied().unwrap_or_default();
+            n(now) - n(before)
+        };
+        let timers = ON_A_TIMER.map(|(name, ..)| of(name));
+        let signer = of(SIGNER);
+        let all: u64 = now.keys().map(|name| of(name)).sum();
+        (timers, signer, all - signer - timers.iter().sum::<u64>())
+    }
+    let mut sent = Vec::new();
+    for tenants in [20, 300] {
+        let test = "a_start_and_a_takeover_send_no_statement_for_each_tenant";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let names: Vec<String> = (0..tenants).map(|n| format!("tenant-{n:04}")).collect();
+        for name in &names {
+            db.write_tenant(name, "");
+        }
+        let a = db.node_with_key_files("a").await;
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for signed in three_records_in(&a, &names).await {
+            signed.unwrap();
+        }
+        let count = || attenuo_audit::postgres::statements_of_schema(&db.config.schema);
+        // Two nodes run in a window at most, and a round may be under way at each end of it.
+        let within_their_rounds = |step: &str, timers: [u64; 3], took: Duration| {
+            for ((name, every, round), sent) in ON_A_TIMER.into_iter().zip(timers) {
+                let rounds = u64::try_from(took.as_millis() / every.as_millis()).unwrap() + 2;
+                assert!(
+                    sent <= 2 * rounds * round,
+                    "{tenants} tenants, {step}: {name} sent {sent} statements in {took:?}"
+                );
+            }
+        };
+        let (before, began) = (count(), Instant::now());
+        let b = db.node_with_key_files("b").await;
+        let (timers, signer, start) = since(&before, &count());
+        let took = began.elapsed();
+        println!("{tenants} tenants, {took:?}: start {start}, {timers:?}, signer {signer}");
+        within_their_rounds("start", timers, took);
+        // All was signed before, and a node that does not lead signs nothing.
+        assert!(
+            signer < 40,
+            "{tenants} tenants, start: the signer sent {signer}"
+        );
+        // While a leads: b's own timer would claim the lease as soon as a is gone.
+        b.state().leadership.pause_ticks(true);
+        drop(a);
+        db.run_out();
+        let before = count();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        let claimed = count();
+        let ([.., claim], ..) = since(&before, &claimed);
+        let began = Instant::now();
+        b.state().leadership.pause_ticks(false);
+        assert_eq!(b.ready().await, Some(2));
+        let now = count();
+        let took = began.elapsed();
+        let (timers, ..) = since(&claimed, &now);
+        let (_, signer, takeover) = since(&before, &now);
+        println!(
+            "{tenants} tenants, {took:?}: claim {claim}, takeover {takeover}, {timers:?}, \
+             signer {signer}"
+        );
+        within_their_rounds("takeover", timers, took);
+        assert!(
+            signer <= 10 * (tenants + 2),
+            "{tenants} tenants, takeover: the signer sent {signer}"
+        );
+        sent.push((start, claim, takeover));
+    }
+    let [few, many] = sent[..] else {
+        panic!("{sent:?}");
+    };
+    println!("statements of a start, of a claim of the lease and of a takeover: {sent:?}");
+    assert!(
+        few.0 > 0 && few.1 > 0 && few.2 > 0,
+        "nothing was counted: {sent:?}"
+    );
+    assert_eq!(few.1, many.1, "the claim of the lease: {sent:?}");
+    // The page more is 10 at the start and 22 at the takeover; a connection opened meanwhile
+    // is 2 more.
+    assert!(many.0 < few.0 + 20 && many.2 < few.2 + 40, "{sent:?}");
+}
+
+/// The number of tenants the operator guide names: a leader starts with 2,000 tenants, each
+/// gets a chain, a second node starts beside it, and takes over inside the time a takeover has
+/// ([`crate::cluster::RELOAD_TIMEOUT`]), at its first try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_thousand_tenants_start_and_change_the_leader() {
+    let test = "two_thousand_tenants_start_and_change_the_leader";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    // Each tenant needs a place of its own in each share.
+    db.set_in_config("limits", "max_in_flight", 4096);
+    db.set_in_config("audit", "append_queue_max", 4096);
+    let names: Vec<String> = (0..2_000).map(|n| format!("tenant-{n:04}")).collect();
+    for name in &names {
+        db.write_tenant(name, "");
+    }
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for signed in three_records_in(&a, &names).await {
+        signed.unwrap();
+    }
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
 }

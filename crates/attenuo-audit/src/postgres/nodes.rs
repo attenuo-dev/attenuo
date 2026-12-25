@@ -462,7 +462,7 @@ pub(super) fn verified_ceilings(
         &[&CEILING_ROWS_MAX],
     )?;
     full_read(&rows, None);
-    lowest_verified(&rows, None, keys)
+    Ok(lowest_verified(&ceilings_in(&rows)?, None, keys))
 }
 
 /// The keys the default chain's keys dropped, by the stored ceilings of that chain ([`drops`]).
@@ -587,12 +587,64 @@ pub(super) fn verified_chain_ceilings(
         concat!(
             "SELECT ",
             ceiling_columns!(),
-            " FROM audit_key_ceilings WHERE chain = $1 ORDER BY kid, signer_kid LIMIT $2"
+            " FROM audit_key_ceilings WHERE COALESCE(chain, '') = $1 \
+             ORDER BY kid, signer_kid LIMIT $2"
         ),
         &[&chain.as_str(), &CEILING_ROWS_MAX],
     )?;
     full_read(&rows, Some(chain.as_str()));
-    lowest_verified(&rows, Some(chain.as_str()), keys)
+    Ok(lowest_verified(
+        &ceilings_in(&rows)?,
+        Some(chain.as_str()),
+        keys,
+    ))
+}
+
+/// The stored key ceilings of each chain of `chains`, verified or not, in one statement; at
+/// most `most` of one chain. A chain with more is left out: its rows are to be read on their own
+/// ([`verified_chain_ceilings`]).
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn ceilings_of_chains(
+    tx: &mut Tx<'_>,
+    chains: &[&attenuo_core::TenantId],
+    most: i64,
+) -> Result<BTreeMap<attenuo_core::TenantId, Vec<KeyCeiling>>, AuditError> {
+    let names: Vec<&str> = chains.iter().map(|t| t.as_str()).collect();
+    let rows = tx.query(
+        concat!(
+            "SELECT k.* FROM unnest($1::text[]) AS c(name) CROSS JOIN LATERAL (SELECT ",
+            ceiling_columns!(),
+            " FROM audit_key_ceilings WHERE COALESCE(chain, '') = c.name \
+             ORDER BY kid, signer_kid LIMIT $2) k"
+        ),
+        &[&names, &most.saturating_add(1)],
+    )?;
+    let mut out: BTreeMap<_, _> = chains.iter().map(|t| ((*t).clone(), Vec::new())).collect();
+    for row in &rows {
+        let name: Option<String> = get(row, 6)?;
+        let of = name.and_then(|n| chains.iter().find(|t| t.as_str() == n));
+        let Some(tenant) = of else {
+            return Err(AuditError::Storage(
+                "a key ceiling of a chain that was not asked for".into(),
+            ));
+        };
+        let Some(kept) = out.get_mut(*tenant) else {
+            continue;
+        };
+        if i64::try_from(kept.len()).is_ok_and(|n| n < most) {
+            kept.push(ceiling_of(row)?);
+        } else {
+            out.remove(*tenant);
+        }
+    }
+    Ok(out)
+}
+
+fn ceilings_in(rows: &[tokio_postgres::Row]) -> Result<Vec<KeyCeiling>, AuditError> {
+    rows.iter().map(ceiling_of).collect()
 }
 
 /// Log a read of the key ceilings of `chain` (`None`: the default chain) that reached
@@ -611,14 +663,13 @@ fn full_read(rows: &[tokio_postgres::Row], chain: Option<&str>) {
 
 /// The rows of `rows` that verify as rows of `chain` under `keys`, as `kid` to (public key,
 /// lowest ceiling); on the default chain 0 only when there is no other.
-fn lowest_verified(
-    rows: &[tokio_postgres::Row],
+pub(super) fn lowest_verified(
+    rows: &[KeyCeiling],
     chain: Option<&str>,
     keys: &CheckpointKeys,
-) -> Result<BTreeMap<String, (Vec<u8>, u64)>, AuditError> {
+) -> BTreeMap<String, (Vec<u8>, u64)> {
     let mut out: BTreeMap<String, (Vec<u8>, u64)> = BTreeMap::new();
-    for row in rows {
-        let c = ceiling_of(row)?;
+    for c in rows {
         if c.verify_in(chain, keys).is_err() {
             continue;
         }
@@ -631,11 +682,11 @@ fn lowest_verified(
                 }
             }
             None => {
-                out.insert(c.kid, (c.public_key, c.ceiling));
+                out.insert(c.kid.clone(), (c.public_key.clone(), c.ceiling));
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Whether this build may lead on a schema at `version` (its version and the newest step's
@@ -681,7 +732,7 @@ impl ClusterStore {
             .map_err(|_| AuditError::Storage("could not generate a node nonce".into()))?;
         let mut config = config.clone();
         config.pool_size = config.pool_size.clamp(1, 2);
-        let store = PostgresLeaseStore::open(&config, fence)?;
+        let store = PostgresLeaseStore::open_for_key_rows(&config, fence)?;
         let budget_keys = store.cached_budget_keys().map(str::to_owned);
         Ok(Self {
             store,

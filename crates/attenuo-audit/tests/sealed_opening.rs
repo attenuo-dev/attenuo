@@ -11,13 +11,19 @@ use std::sync::Arc;
 use attenuo_audit::record_seal::testing::TestRecordSealing;
 use attenuo_audit::record_seal::{RecordSealer, RecordSealing};
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, CommitFault, KeyRowsIn, SqliteAudit, SqliteLeaseStore,
+    AuditChainsIn, AuditError, AuditLog, ChainRef, CommitFault, KeyRowsIn, SqliteAudit,
+    SqliteLeaseStore,
 };
 use attenuo_core::TenantId;
 use attenuo_token::{Issuer, IssuerConfig};
 use common::archives::{
     a_copy_of_an_archived_record_is_found, a_lowered_reader_version_writes_no_archive,
     an_archive_has_the_format_of_its_rows,
+};
+use common::imported::{
+    a_changed_form_is_not_followed, a_store_judges_the_golden_file, an_imported_chain_is_pruned,
+    an_imported_chain_starts_its_own_encryption, another_record_after_the_source_latches, Rows,
+    WHOLE,
 };
 use common::opening::{
     a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
@@ -31,10 +37,11 @@ use common::pruning::{
     a_prune_over_a_foreign_entry_latches, a_prune_the_guards_answer_asks_for_no_key,
     a_sealed_chain_is_pruned, a_sealed_chain_is_pruned_under_load,
     a_signer_goes_on_after_the_prune_of_another_handle, prunes_on_a_chain_with_no_signer,
+    the_records_of_an_outage_vouch_for_no_key,
 };
 use common::record;
 use common::sealed::{encrypted, sealing_of, Sealed, PLAIN};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 fn issuer() -> Issuer {
     Issuer::generate(IssuerConfig {
@@ -222,6 +229,11 @@ fn a_sealed_entry_under_many_clear_ones_is_found() {
 }
 
 #[test]
+fn records_of_an_outage_vouch_for_no_key() {
+    on_file(|s, _, _| the_records_of_an_outage_vouch_for_no_key(s));
+}
+
+#[test]
 fn a_prune_that_is_not_made_writes_nothing() {
     on_file(|s, _, _| a_prune_not_made_writes_nothing(s));
 }
@@ -299,6 +311,150 @@ fn a_lowered_reader_version_hides_no_sealed_entry_from_the_signer() {
             );
         });
     }
+}
+
+/// Put the rows of an imported chain into the file. Its triggers refuse a sealed row whose key it
+/// does not hold, so they are off meanwhile.
+fn plant(path: &Path, rows: &Rows) {
+    let conn = Connection::open(path).unwrap();
+    let triggers: Vec<String> = conn
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    drop_triggers(&conn);
+    let meta = rows.chain.meta();
+    conn.execute(
+        "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, genesis_hash, base_seq) \
+         VALUES ('acme', ?1, ?2, ?3, ?4)",
+        params![
+            meta.genesis_version(),
+            meta.v2_from_seq() as i64,
+            rows.chain.genesis_hash(),
+            meta.base_seq() as i64
+        ],
+    )
+    .unwrap();
+    for e in &rows.entries {
+        common::rows::insert(&conn, Some("acme"), e).unwrap();
+    }
+    if let Some(a) = &rows.anchor {
+        conn.execute(
+            "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+             prune_entry_hash, archive_sha256, at, kid, signature, state) \
+             VALUES ('acme', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'done')",
+            params![
+                a.through_seq as i64,
+                a.through_hash,
+                a.prune_seq as i64,
+                a.prune_entry_hash,
+                a.archive_sha256,
+                a.at,
+                a.kid,
+                a.signature
+            ],
+        )
+        .unwrap();
+    }
+    for cp in &rows.checkpoints {
+        conn.execute(
+            "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+             VALUES ('acme', ?1, ?2, ?3, ?4, ?5)",
+            params![cp.seq as i64, cp.head_hash, cp.at, cp.kid, cp.signature],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', ?1)",
+        [&rows.marker],
+    )
+    .unwrap();
+    for sql in triggers {
+        conn.execute_batch(&sql).unwrap();
+    }
+}
+
+/// Write the `chain_meta` row of `acme` for `chain`, and the marker of an import, over what the file
+/// has, as someone who can write it could. Its triggers stay off.
+fn write_form(path: &Path, chain: &ChainRef, marker: &str) {
+    let conn = Connection::open(path).unwrap();
+    drop_triggers(&conn);
+    let meta = chain.meta();
+    let changed = conn
+        .execute(
+            "UPDATE chain_meta SET genesis_version = ?1, v2_from_seq = ?2, genesis_hash = ?3, \
+             base_seq = ?4 WHERE tenant = 'acme'",
+            params![
+                meta.genesis_version(),
+                meta.v2_from_seq() as i64,
+                chain.genesis_hash(),
+                meta.base_seq() as i64
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    conn.execute(
+        "INSERT OR REPLACE INTO audit_meta (key, value) VALUES ('tenant_import:acme', ?1)",
+        [marker],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_chain_whose_stored_form_was_changed_is_not_signed() {
+    on_file(|s, path, issuer| {
+        a_changed_form_is_not_followed(
+            s,
+            |chain, marker| write_form(path, chain, marker),
+            || SqliteAudit::open(path).unwrap(),
+            || signed(path, issuer),
+        );
+    });
+}
+
+/// Every whole golden file of an imported chain, walked in a store as it is in a file.
+#[test]
+fn the_golden_imported_chains_are_judged_in_a_store() {
+    for case in WHOLE {
+        on_file(|s, path, _| a_store_judges_the_golden_file(s, case, |rows| plant(path, rows)));
+    }
+}
+
+#[test]
+fn an_imported_chain_of_an_encrypted_source_goes_on() {
+    for source in ["imported-sealed.jsonl", "imported-pruned-source.jsonl"] {
+        for from_checkpoint in [false, true] {
+            on_file(|s, path, issuer| {
+                an_imported_chain_starts_its_own_encryption(
+                    s,
+                    source,
+                    from_checkpoint,
+                    |rows| plant(path, rows),
+                    || SqliteAudit::open(path).unwrap(),
+                    || signed(path, issuer),
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn another_record_after_an_encrypted_source_latches_the_signer() {
+    on_file(|s, path, _| another_record_after_the_source_latches(s, |rows| plant(path, rows)));
+}
+
+#[test]
+fn an_imported_chain_of_an_encrypted_source_is_pruned() {
+    on_file(|s, path, issuer| {
+        an_imported_chain_is_pruned(
+            s,
+            |rows| plant(path, rows),
+            || SqliteAudit::open(path).unwrap(),
+            || signed(path, issuer),
+        );
+    });
 }
 
 /// Drop every trigger of the file, as someone who can write it could.

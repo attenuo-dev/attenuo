@@ -1339,4 +1339,4 @@ mod egress_proxy_tests;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]
-mod cluster_tests;
+pub(crate) mod cluster_tests;

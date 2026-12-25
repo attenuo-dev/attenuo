@@ -30,6 +30,8 @@ mod console;
 mod console_accounts;
 mod delegated_keys;
 mod enable;
+mod enable_encryption;
+mod encryption_rows;
 #[cfg(test)]
 mod engine_tests;
 mod export_cursor;
@@ -91,9 +93,12 @@ pub use compact::{
     compact, CompactError, CompactOptions, CompactReport, CompactState, SpaceCheck, SpacePlace,
     TableDigest, TenantChainWalk, AFTER_VACUUM_STEPS, COMPACT_BUSY_TIMEOUT,
 };
-use connection::reader_of;
+#[cfg(any(test, feature = "testing"))]
+use connection::secure_delete_is_on;
 pub use connection::Durability;
+use connection::{reader_of, secure_delete};
 pub use enable::enable_tenancy;
+pub use enable_encryption::SqliteEncryptionStep;
 #[cfg(any(test, feature = "testing"))]
 pub use export_cursor::EXPORT_SYNCS;
 pub use export_cursor::{ExportCursor, ExportDrop, ExportProgress, ExportSinkSpec, ExportStart};

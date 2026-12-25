@@ -2181,6 +2181,29 @@ impl SqliteAudit {
         self.schema
     }
 
+    /// Have SQLite overwrite what a change of this connection deletes with zeros
+    /// (`secure_delete`), so that a clear value replaced by a sealed one, or a row that was
+    /// deleted, does not stay readable in the database file. For a store with customer-held
+    /// keys. The copies SQLite keeps in the write-ahead log go with its next reset.
+    ///
+    /// # Errors
+    ///
+    /// The database refuses the setting.
+    pub fn secure_delete(&self) -> Result<(), AuditError> {
+        super::secure_delete(&*self.inner.conn.lock()?)
+    }
+
+    /// Tests: whether [`secure_delete`](Self::secure_delete) is on.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn secure_delete_is_on_for_tests(&self) -> Result<bool, AuditError> {
+        super::secure_delete_is_on(&*self.inner.conn.lock()?)
+    }
+
     /// Keep `held` until this store is closed: it is dropped after the store's drop has
     /// joined its threads (the writer, the checkpoint signer, the WAL checkpointer) and
     /// closed its connections, the last close's WAL checkpoint included. For what must outlive
