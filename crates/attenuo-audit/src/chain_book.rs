@@ -121,10 +121,9 @@ pub(crate) struct ChainBook<E> {
     handed: BTreeMap<TenantId, Handed>,
     /// The pass that last served each chain, and what it answered for that chain.
     served: BTreeMap<TenantId, (u64, Result<(), E>)>,
-    /// The pass that last answered the callers of each chain with an error, and that error, until
-    /// a pass answers callers with a success. Kept apart from `served`: a pass that did not look
-    /// at the chain says nothing of what is in it, and a later pass that nobody asked for does not
-    /// take the answer from a caller who has not read it yet.
+    /// The pass that last answered the callers of each chain with an error, and that error. Kept
+    /// apart from `served`: a pass that did not look at the chain says nothing of what is in it,
+    /// and a later pass does not take the answer from a caller who has not read it yet.
     told: BTreeMap<TenantId, (u64, E)>,
     /// Why the last pass could not read which chains there are, until a pass can again.
     unread: Option<E>,
@@ -421,9 +420,8 @@ impl<E: Clone> ChainBook<E> {
         result: Result<(), E>,
     ) {
         if self.meet(tenant, pass) {
-            match &result {
-                Ok(()) => drop(self.told.remove(tenant)),
-                Err(e) => drop(self.told.insert(tenant.clone(), (pass, e.clone()))),
+            if let Err(e) = &result {
+                self.told.insert(tenant.clone(), (pass, e.clone()));
             }
         }
         if let Some(h) = head {
@@ -810,6 +808,7 @@ mod tests {
             assert_eq!(b.answer(&a, first + 3), None);
             b.served(first + 3, &a, Some(3), Ok(()));
             assert_eq!(b.answer(&a, first + 3), Some(Ok(())));
+            assert_eq!(b.answer(&a, first), failed("down"));
         }
         // Another caller is turned away later: that is no answer for the one who was served.
         b.turn_away(15, &a, "no key".into());
