@@ -166,7 +166,7 @@ On Postgres, use `$PG` in place of `--db`. The store is now `pending`: marked, a
 
 Do this:
 
-1. Start the node with the new config. It stays up, does not lead, and logs one error line for each try:
+1. Start the node with the new config. It stays up and does not lead. It logs one error line each time it tries to take over and is refused. The first try can take up to `[leases] maintenance_interval_seconds` (a minute by default) after the start; a `GET /leaderz` to the node starts it at once. After a refusal the node tries again a second later, then after longer waits, of 30 seconds at most:
 
    ```text
    takeover refused: this node's files differ from the ones the last leader enforced (cluster_digest_mismatch) ... differing=... accept_value=<64 hex characters>@<epoch>.<seq>
