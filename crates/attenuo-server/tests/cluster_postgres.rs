@@ -5212,6 +5212,91 @@ async fn a_new_leader_refuses_the_dpop_proofs_the_old_one_accepted() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// A key-bound token takes the `DPoP` scheme only, on Postgres as on SQLite
+/// (`tests/dpop.rs`, `tests/approvals.rs`): sent as `Bearer` it is `dpop_required` whatever
+/// proof comes with it, at the proxy, `POST /token/renew`, AuthZEN and `GET /approvals/{id}`,
+/// and the same proof then passes with the `DPoP` scheme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_bound_token_is_refused_as_a_bearer_token_on_postgres() {
+    use attenuo_token::DpopKey;
+    let Some(db) = Db::new("a_key_bound_token_is_refused_as_a_bearer_token_on_postgres").await
+    else {
+        return;
+    };
+    db.write_config(&Files {
+        token: "dpop = \"optional\"",
+        ..Files::default()
+    });
+    db.write_policy(
+        "@id(\"allow\")\npermit(principal, action, resource);\n\n\
+         @id(\"ask\")\n@obligation(\"approval\")\nforbid(principal, action, resource)\n\
+         when { !context.approval.present };",
+    );
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let now = time::OffsetDateTime::now_utc;
+    let key = DpopKey::generate().unwrap();
+    let root_url = a.main.url("/admin/root-token");
+    let resp = a
+        .client
+        .post(&root_url)
+        .bearer_auth(ADMIN)
+        .header("DPoP", key.proof("POST", &root_url, None, now()))
+        .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                      "agent": "planner", "capabilities": ["github:*"]}))
+        .send()
+        .await
+        .unwrap();
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["token_type"], "DPoP", "{v}");
+    let token = v["access_token"].as_str().unwrap().to_owned();
+    // Refused as `Bearer`, then taken as `DPoP` with the same proof: the answer's body.
+    let send = async |method: reqwest::Method, path: &str, body: Value| -> Value {
+        let url = a.main.url(path);
+        let proof = key.proof(method.as_str(), &url, Some(&token), now());
+        let with = |scheme: &str| {
+            a.client
+                .request(method.clone(), &url)
+                .header("authorization", format!("{scheme} {token}"))
+                .header("DPoP", &proof)
+                .json(&body)
+                .send()
+        };
+        let resp = with("Bearer").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            resp.headers()["www-authenticate"],
+            "DPoP error=\"invalid_token\", error_description=\"dpop_required\", \
+             algs=\"EdDSA ES256\"",
+            "{path}"
+        );
+        let resp = with("DPoP").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        resp.json().await.unwrap()
+    };
+    let post = reqwest::Method::POST;
+    let v = send(post.clone(), "/mcp/github", read_file_call()).await;
+    let id = v["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the call was not gated: {v}"))
+        .to_owned();
+    send(post.clone(), "/token/renew", json!({})).await;
+    let read = json!({
+        "subject": {"type": "agent", "id": ""},
+        "action": {"name": "read_file"},
+        "resource": {"type": "tool", "id": "github/read_file"},
+    });
+    send(post, "/access/v1/evaluation", read).await;
+    let v = send(
+        reqwest::Method::GET,
+        &format!("/approvals/{id}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(v["approval_id"], id, "{v}");
+}
+
 /// The takeover's schema and record-format gates (ADR-0037 section 9; plan PR 7b-2b): a
 /// standby that started on a database this build runs on does not lead once the database
 /// says it needs a newer reader (`attenuo store activate-format` ran meanwhile), nor once a

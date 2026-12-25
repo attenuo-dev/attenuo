@@ -1158,14 +1158,28 @@ async fn a_dpop_bound_retry_needs_its_proof() {
     let url = h.server.url(&format!("/approvals/{}", g.approval_id));
     let resp = h.client.get(&url).bearer_auth(&token).send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // As `Bearer` it is refused with a proof too, which is not used up.
+    let proof = key.proof("GET", &url, Some(&token), OffsetDateTime::now_utc());
+    let resp = h
+        .client
+        .get(&url)
+        .bearer_auth(&token)
+        .header("DPoP", &proof)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers()["www-authenticate"],
+        "DPoP error=\"invalid_token\", error_description=\"dpop_required\", algs=\"EdDSA ES256\""
+    );
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"], "dpop_required", "{v}");
     let resp = h
         .client
         .get(&url)
         .header("authorization", format!("DPoP {token}"))
-        .header(
-            "DPoP",
-            key.proof("GET", &url, Some(&token), OffsetDateTime::now_utc()),
-        )
+        .header("DPoP", &proof)
         .send()
         .await
         .unwrap();
