@@ -1,0 +1,349 @@
+//! The single-use markers of the tokens an outside issuer signs, across tenants: a `jti` is one
+//! tenant's own, and a token that two tenants accept is used once in the whole store.
+
+use axum::http::StatusCode;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+use super::*;
+
+/// An issuer on loopback that every tenant and the default tenant trust, for ID tokens, ID-JAGs
+/// and actor tokens. It signs with ES256, so signing one text twice gives two signatures.
+struct Issuer {
+    url: String,
+    pair: EcdsaKeyPair,
+    _server: attenuo_proxy::testing::Spawned,
+}
+
+/// What a token of the issuer is used as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    IdToken,
+    IdJag,
+    Actor,
+    Approval,
+}
+
+impl Issuer {
+    async fn start() -> Self {
+        let rng = SystemRandom::new();
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng).unwrap();
+        let point = pair.public_key().as_ref().to_vec();
+        let coordinate = |of: std::ops::Range<usize>| URL_SAFE_NO_PAD.encode(&point[of]);
+        let keys = json!({"keys": [{
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "k1",
+            "x": coordinate(1..33), "y": coordinate(33..65),
+        }]});
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || async move { axum::Json(keys) }),
+        );
+        let server = attenuo_proxy::testing::spawn_router(app).await.unwrap();
+        Self {
+            url: format!("http://{}", server.addr),
+            pair,
+            _server: server,
+        }
+    }
+
+    /// The signing input of a token of `kind` for `tenant`, with `claims` on top of the usual
+    /// ones.
+    fn text(&self, kind: Kind, tenant: &str, claims: &Value, now: time::OffsetDateTime) -> String {
+        let now = now.unix_timestamp();
+        let (typ, sub, aud) = match kind {
+            Kind::IdToken => ("JWT", "alice", "coder".to_owned()),
+            Kind::Approval => ("JWT", "alice", "planner".to_owned()),
+            Kind::Actor => ("JWT", "coder", "attenuo".to_owned()),
+            Kind::IdJag => (
+                "oauth-id-jag+jwt",
+                "alice",
+                format!("{PUBLIC}{}", prefix(tenant)),
+            ),
+        };
+        let mut all = json!({
+            "iss": self.url, "sub": sub, "aud": aud, "iat": now, "exp": now + 300,
+        });
+        if kind == Kind::IdJag {
+            all["client_id"] = json!("coder");
+        }
+        for (name, value) in claims.as_object().unwrap() {
+            all[name] = value.clone();
+        }
+        let header = json!({"alg": "ES256", "typ": typ, "kid": "k1"});
+        [header, all]
+            .map(|part| URL_SAFE_NO_PAD.encode(part.to_string()))
+            .join(".")
+    }
+
+    fn sign(&self, text: &str) -> String {
+        let signature = self
+            .pair
+            .sign(&SystemRandom::new(), text.as_bytes())
+            .unwrap();
+        format!("{text}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()))
+    }
+
+    /// The sections with which a tenant trusts this issuer.
+    fn sections(&self) -> String {
+        let source = format!(
+            "issuer = \"{0}\"\njwks_url = \"{0}/jwks\"\nallowed_algs = [\"ES256\"]\n",
+            self.url
+        );
+        format!(
+            "[[idps]]\n{source}[[actor_trust]]\n{source}audience = \"attenuo\"\n\
+             [[root_grants]]\nissuer = \"{}\"\nagent = \"coder\"\n\
+             capabilities = [\"github:*\"]\n",
+            self.url
+        )
+    }
+}
+
+fn prefix(tenant: &str) -> String {
+    if tenant == "default" {
+        String::new()
+    } else {
+        format!("/t/{tenant}")
+    }
+}
+
+struct Served {
+    _f: Fixture,
+    app: axum::Router,
+    state: Arc<AppState>,
+    issuer: Issuer,
+}
+
+/// A server whose tenants `alpha` and `beta` and whose default tenant trust one issuer, with
+/// `limits` in `alpha`'s file.
+async fn served(limits: &str) -> Served {
+    let issuer = Issuer::start().await;
+    let mut f = Fixture::new();
+    // The store is a file, as in a deployment.
+    f.config.audit.sqlite_path = f._tmp.path().join("attenuo.sqlite").display().to_string();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    f.edit_tenant("alpha", |t| format!("{t}{}{limits}", issuer.sections()));
+    f.edit_tenant("beta", |t| format!("{t}{}", issuer.sections()));
+    // The fixture's policies ask for an approval at `alpha` and the default tenant only.
+    let policies = f.tenant_dir("beta").join("policies.cedar");
+    std::fs::write(policies, policy("beta")).unwrap();
+    #[derive(serde::Deserialize)]
+    struct Trust {
+        idps: Vec<crate::config::IdpConfig>,
+        actor_trust: Vec<crate::config::ActorTrustConfig>,
+        root_grants: Vec<crate::config::RootGrant>,
+    }
+    let trust: Trust = toml::from_str(&issuer.sections()).unwrap();
+    f.config.idps.extend(trust.idps);
+    f.config.actor_trust.extend(trust.actor_trust);
+    f.config.root_grants.extend(trust.root_grants);
+    let (app, state) = f.server();
+    Served {
+        _f: f,
+        app,
+        state,
+        issuer,
+    }
+}
+
+impl Served {
+    /// Use `token` as a token of `kind` at `name`. `None` when it is accepted, else the code of
+    /// the refusal.
+    async fn present(&self, kind: Kind, name: &str, token: &str) -> Option<String> {
+        let t = tenant(&self.state, name).await;
+        let path = format!("{}/token", prefix(name));
+        let a = match kind {
+            Kind::IdToken => {
+                let mut body = exchange_body(token, &secret(name, "coder"));
+                body["subject_token_type"] = json!("urn:ietf:params:oauth:token-type:id_token");
+                send(&self.app, "POST", &path, &[], Some(body)).await
+            }
+            Kind::IdJag => {
+                let mut body = exchange_body("", &secret(name, "coder"));
+                let fields = body.as_object_mut().unwrap();
+                for unused in ["subject_token", "subject_token_type", "actor"] {
+                    fields.remove(unused);
+                }
+                body["grant_type"] = json!("urn:ietf:params:oauth:grant-type:jwt-bearer");
+                body["assertion"] = json!(token);
+                send(&self.app, "POST", &path, &[], Some(body)).await
+            }
+            Kind::Actor => {
+                // A new root each time: a parent token delegates to one agent once.
+                let mut body = exchange_body(&mint_root(&self.state, &t).0, "");
+                let fields = body.as_object_mut().unwrap();
+                fields.remove("client_id");
+                fields.remove("client_secret");
+                body["actor_token"] = json!(token);
+                body["actor_token_type"] = body["subject_token_type"].clone();
+                send(&self.app, "POST", &path, &[], Some(body)).await
+            }
+            Kind::Approval => {
+                // An approval of its own each time, asked for by a run of the issuer's user.
+                let (root, _) = mint_root_of(&self.state, &t, None, &self.issuer.url);
+                let ask = send(
+                    &self.app,
+                    "POST",
+                    &format!("{}/access/v1/evaluation", prefix(name)),
+                    &[("authorization", &bearer(&root))],
+                    Some(authzen_body("delete_repo")),
+                )
+                .await
+                .json();
+                let id = ask["context"]["approval_id"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("an approval: {ask}"));
+                send(
+                    &self.app,
+                    "POST",
+                    &format!("{}/approvals/{id}", prefix(name)),
+                    &[("authorization", &bearer(token))],
+                    Some(json!({"decision": "grant"})),
+                )
+                .await
+            }
+        };
+        (a.status != StatusCode::OK).then(|| a.code())
+    }
+
+    fn held(&self, name: &str) -> Option<usize> {
+        self.state.replay.share_held(name, self.state.now())
+    }
+}
+
+/// One ID token or actor token that two tenants accept is used once: whichever tenant takes it
+/// first, it is a replay at the other, with another signature over the same text too. That
+/// refusal writes nothing: another token with the same `jti` is still accepted there, once,
+/// since a `jti` is one tenant's own.
+#[tokio::test]
+async fn a_token_that_two_tenants_accept_is_used_once() {
+    let s = served("").await;
+    let now = s.state.now();
+    let pairs = [
+        ("default", "alpha"),
+        ("alpha", "default"),
+        ("alpha", "beta"),
+        ("beta", "alpha"),
+    ];
+    let replayed = Some("replayed".to_owned());
+    for kind in [Kind::IdToken, Kind::Actor, Kind::Approval] {
+        for (n, (first, second)) in pairs.into_iter().enumerate() {
+            let at = format!("{kind:?}: {first}, then {second}");
+            let jti = json!({ "jti": format!("{kind:?}-{n}") });
+            let text = s.issuer.text(kind, first, &jti, now);
+            let (token, again) = (s.issuer.sign(&text), s.issuer.sign(&text));
+            assert_ne!(token, again, "two signatures of one text");
+            assert_eq!(s.present(kind, first, &token).await, None, "{at}");
+            let held = (s.held(first), s.held(second));
+            assert_eq!(s.present(kind, second, &token).await, replayed, "{at}");
+            assert_eq!(s.present(kind, second, &again).await, replayed, "{at}");
+            assert_eq!((s.held(first), s.held(second)), held, "{at}");
+
+            let mut same_jti = jti.clone();
+            same_jti["note"] = json!("another token");
+            let other = s.issuer.sign(&s.issuer.text(kind, second, &same_jti, now));
+            assert_eq!(s.present(kind, first, &other).await, replayed, "{at}");
+            assert_eq!(s.present(kind, second, &other).await, None, "{at}");
+            assert_eq!(s.present(kind, second, &other).await, replayed, "{at}");
+        }
+        // Without a `jti` there is one marker, the same at every tenant.
+        let no_jti = json!({ "note": format!("{kind:?}") });
+        let token = s.issuer.sign(&s.issuer.text(kind, "alpha", &no_jti, now));
+        let held = s.held("alpha");
+        assert_eq!(s.present(kind, "alpha", &token).await, None, "{kind:?}");
+        // An exchange has a marker of its own beside the actor token's.
+        let more = if kind == Kind::Actor { 2 } else { 1 };
+        assert_eq!(s.held("alpha"), held.map(|h| h + more), "{kind:?}");
+        for name in ["beta", "default", "alpha"] {
+            assert_eq!(s.present(kind, name, &token).await, replayed, "{kind:?}");
+        }
+    }
+}
+
+/// An ID-JAG names one tenant's issuer URL as its audience: its `jti` is used once in each
+/// tenant, and leaves one marker.
+#[tokio::test]
+async fn the_jti_of_an_id_jag_is_used_once_in_each_tenant() {
+    let s = served("").await;
+    let (now, jti) = (s.state.now(), json!({"jti": "the-same-jti"}));
+    for name in ["default", "alpha", "beta"] {
+        let text = s.issuer.text(Kind::IdJag, name, &jti, now);
+        for other in ["default", "alpha", "beta"].iter().filter(|o| **o != name) {
+            assert_eq!(
+                s.present(Kind::IdJag, other, &s.issuer.sign(&text)).await,
+                Some("audience_mismatch".into()),
+                "made for {name}, at {other}"
+            );
+        }
+        let used = s.present(Kind::IdJag, name, &s.issuer.sign(&text)).await;
+        assert_eq!(used, None, "{name}");
+        let used = s.present(Kind::IdJag, name, &s.issuer.sign(&text)).await;
+        assert_eq!(used, Some("replayed".into()), "{name}");
+        let mine = (name != "default").then_some(1);
+        assert_eq!(s.held(name), mine, "{name}");
+    }
+}
+
+/// Both markers count against the share of the tenant whose request it is. A tenant with one
+/// place left records neither, so the token it was refused for is still good at another tenant,
+/// whose requests its full share does not touch.
+#[tokio::test]
+async fn both_markers_count_against_the_share_of_the_tenant_that_took_the_token() {
+    let s = served("[limits]\nreplay_capacity = 3\n").await;
+    let now = s.state.now();
+    let token = |jti: &str| {
+        let claims = json!({ "jti": jti });
+        let text = s.issuer.text(Kind::IdToken, "alpha", &claims, now);
+        s.issuer.sign(&text)
+    };
+    let present = |name: &'static str, token: String| {
+        let s = &s;
+        async move { s.present(Kind::IdToken, name, &token).await }
+    };
+    assert_eq!(present("alpha", token("a")).await, None);
+    assert_eq!((s.held("alpha"), s.held("beta")), (Some(2), Some(0)));
+    let full = Some("replay_cache_full".to_owned());
+    let refused = token("b");
+    assert_eq!(present("alpha", refused.clone()).await, full);
+    assert_eq!(s.held("alpha"), Some(2));
+    assert_eq!(present("beta", refused.clone()).await, None);
+    assert_eq!((s.held("alpha"), s.held("beta")), (Some(2), Some(2)));
+    assert_eq!(present("default", token("c")).await, None);
+    // A full share still tells a replay from a new token.
+    let replayed = Some("replayed".to_owned());
+    assert_eq!(present("alpha", refused).await, replayed);
+    assert_eq!(present("alpha", token("d")).await, full);
+}
+
+/// The default tenant's markers from before tenancy was turned on, or stored by the last
+/// release, still refuse the token there. They are no other tenant's.
+#[tokio::test]
+async fn a_marker_from_before_tenants_still_refuses_the_token() {
+    let s = served("").await;
+    let now = s.state.now();
+    let default = attenuo_core::TenantId::default_tenant();
+    let until = now.unix_timestamp() + 360;
+    for (kind, namespace) in [
+        (Kind::IdToken, "idp"),
+        (Kind::IdJag, "idp"),
+        (Kind::Actor, "actor"),
+        (Kind::Approval, "idp"),
+    ] {
+        let jti = format!("old-{kind:?}");
+        let stored = format!("{namespace}\n{}\n{jti}", s.issuer.url);
+        s.state
+            .replay
+            .use_once(&default, &stored, until, now)
+            .unwrap();
+        for (name, refused) in [("default", Some("replayed".to_owned())), ("alpha", None)] {
+            let text = s.issuer.text(kind, name, &json!({ "jti": jti }), now);
+            let token = s.issuer.sign(&text);
+            assert_eq!(s.present(kind, name, &token).await, refused, "{kind:?}");
+        }
+    }
+}

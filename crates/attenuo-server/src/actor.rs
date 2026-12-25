@@ -30,7 +30,7 @@
 //! 5. `sub` is mapped to an agent id by `subject_to_agent`.
 //!
 //! The caller then checks that the agent equals the request's `actor`, uses the token once
-//! ([`VerifiedActor::replay_key`]) and caps the new token's expiry at the actor token's `exp`.
+//! ([`VerifiedActor::replay_keys`]) and caps the new token's expiry at the actor token's `exp`.
 //!
 //! Every rejection is `400 invalid_request` (RFC 8693 §2.2.2) with a stable `error_description`
 //! sub-code starting `actor_token_`, except `jwks_unavailable` (`503 temporarily_unavailable`).
@@ -50,6 +50,7 @@ use crate::config::{ActorTrustConfig, SubjectToAgent};
 use crate::error::ApiError;
 use crate::idp::jwks::{JwksCache, JwksError};
 use crate::idp::{numeric_date, optional_numeric_date, NotANumericDate};
+use crate::replay::UsedAt;
 
 /// RFC 8693 §3 token type the `actor_token_type` must name.
 pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
@@ -207,23 +208,17 @@ pub struct VerifiedActor {
 }
 
 impl VerifiedActor {
-    /// The key under which the token is used once: (entry, `jti`), or, without a `jti`, the
-    /// SHA-256 of the JWS signing input (not of the signature, which may be malleable, SR-29).
-    pub fn replay_key(&self, token: &str) -> String {
-        use sha2::{Digest, Sha256};
-        match &self.jti {
-            Some(jti) => format!("actor\n{}\n{jti}", self.trust),
-            None => {
-                let input = token
-                    .trim()
-                    .rsplit_once('.')
-                    .map_or(token, |(input, _sig)| input);
-                format!(
-                    "actor-sha256\n{}",
-                    hex::encode(Sha256::digest(input.as_bytes()))
-                )
-            }
-        }
+    /// The keys under which the token is used once at `at`, all recorded together
+    /// (`crate::replay`): it may be valid at two tenants, so it has a second one with tenancy
+    /// on.
+    pub fn replay_keys(&self, token: &str, at: UsedAt<'_>) -> Vec<String> {
+        let used = crate::replay::Credential {
+            kind: "actor",
+            issuer: &self.trust,
+            jti: self.jti.as_deref(),
+            jws: token,
+        };
+        used.keys_at(at)
     }
 
     /// Until when the replay entry must live: `exp` plus the skew.
@@ -1032,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_key_uses_jti_or_the_signing_input() {
+    fn the_keys_of_an_actor_token_name_its_tenant_or_its_signing_input() {
         let v = |jti: Option<&str>| VerifiedActor {
             agent: "coder".into(),
             subject: "s".into(),
@@ -1041,12 +1036,32 @@ mod tests {
             clock_skew_seconds: 5,
             jti: jti.map(Into::into),
         };
+        use attenuo_core::TenantId;
+        let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
+        let at = |tenant, tenancy| UsedAt { tenant, tenancy };
+        // SHA-256 of `h.p`.
+        let digest =
+            "actor-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let first = "actor\nspiffe://example.org\nj";
+        let token = v(Some("j"));
+        assert_eq!(token.replay_keys("h.p.s", at(&default, false)), [first]);
         assert_eq!(
-            v(Some("j")).replay_key("a.b.c"),
-            "actor\nspiffe://example.org\nj"
+            token.replay_keys("h.p.s", at(&default, true)),
+            [first, digest]
         );
-        assert_eq!(v(None).replay_key("h.p.s1"), v(None).replay_key("h.p.s2"));
-        assert_ne!(v(None).replay_key("h.p.s"), v(None).replay_key("h.q.s"));
+        assert_eq!(
+            token.replay_keys("h.p.another-signature", at(&acme, true)),
+            [
+                "tenant-actor\n[\"acme\",\"spiffe://example.org\",\"j\"]",
+                digest
+            ]
+        );
+        for (tenant, tenancy) in [(&default, false), (&default, true), (&acme, true)] {
+            let at = at(tenant, tenancy);
+            assert_eq!(v(None).replay_keys("h.p.s1", at), [digest]);
+            assert_eq!(v(None).replay_keys("h.p.s2", at), [digest]);
+            assert_ne!(v(None).replay_keys("h.q.s", at), [digest]);
+        }
         assert_eq!(v(None).replay_until(), 15);
     }
 }

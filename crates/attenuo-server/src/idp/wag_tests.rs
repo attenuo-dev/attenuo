@@ -540,9 +540,16 @@ async fn a_good_wag_verifies_to_the_prefixed_principal() {
     assert_eq!(v.sub, "agent-7");
     assert_eq!(v.expires_at, 1_000_200);
     assert_eq!(v.replay_until, 1_000_260);
+    let default = attenuo_core::TenantId::default_tenant();
+    let jti = c["jti"].as_str().unwrap();
     assert_eq!(
-        v.replay_key,
-        format!("wag\n{WIP}\n\n{}", c["jti"].as_str().unwrap())
+        replay_key(&reg.entries[0].config, &v.jti, &default),
+        format!("wag\n{WIP}\n\n{jti}")
+    );
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    assert_eq!(
+        replay_key(&reg.entries[0].config, &v.jti, &acme),
+        format!("tenant-wag\n[\"acme\",\"{WIP}\",\"\",\"{jti}\"]")
     );
     let user = originating_user(&reg.entries[0], &v).unwrap();
     assert_eq!(user.subject, v.principal);
@@ -817,7 +824,11 @@ async fn entry_match_is_exact_r6_r8() {
     c["org"] = "acme".into();
     let w = verify(&reg, &wip.sign(&c)).await.unwrap();
     assert_eq!(w.principal, "a/x");
-    assert_ne!(v.replay_key, w.replay_key);
+    let default = attenuo_core::TenantId::default_tenant();
+    let key =
+        |v: &VerifiedWag, entry: usize| replay_key(&reg.entries[entry].config, &v.jti, &default);
+    assert_eq!(v.jti, w.jti);
+    assert_ne!(key(&v, 0), key(&w, 1));
     let member = audit_member(reg.find(&wip.sign(&c)).unwrap(), &w, None);
     assert_eq!(member["tenant"], "acme");
 }
@@ -1385,7 +1396,8 @@ async fn a_full_share_answers_a_grant_used_meanwhile_as_a_replay() {
     c["exp"] = (t + 200).into();
     c["jti"] = jti.clone().into();
     let wag = wip.sign(&c);
-    let key = replay_key(&entry.config, &jti);
+    let default = attenuo_core::TenantId::default_tenant();
+    let key = replay_key(&entry.config, &jti, &default);
     let weak = Arc::downgrade(&state);
     share.set_hook(move || {
         if let Some(state) = weak.upgrade() {
@@ -1428,7 +1440,7 @@ async fn a_grant_refused_by_the_entry_rate_is_not_used_up() {
         got.1
     );
     let tenant = state.tenants().default_tenant();
-    let key = replay_key(&tenant.wags.entries[0].config, &jti);
+    let key = replay_key(&tenant.wags.entries[0].config, &jti, tenant.id());
     assert!(!state
         .replay
         .is_used(

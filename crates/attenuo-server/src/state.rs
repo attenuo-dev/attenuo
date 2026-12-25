@@ -1317,6 +1317,17 @@ impl AppState {
         self.tenancy.as_ref()
     }
 
+    /// Where a credential of a request to `tenant` is used up, for its single-use markers.
+    pub(crate) fn used_at<'a>(
+        &self,
+        tenant: &'a attenuo_core::TenantId,
+    ) -> crate::replay::UsedAt<'a> {
+        crate::replay::UsedAt {
+            tenant,
+            tenancy: self.tenancy.is_some(),
+        }
+    }
+
     /// The store's key for what is shown of the tenants' files ([`crate::tenancy::digests`]):
     /// `None` without tenancy, when there are no such files.
     pub(crate) fn tenant_file_key(&self) -> Option<&attenuo_audit::TenantFileKey> {

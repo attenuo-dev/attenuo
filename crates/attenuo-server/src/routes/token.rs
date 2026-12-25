@@ -789,11 +789,16 @@ fn exchange_verified(
     // at hop 0. If this refuses, the token just minted is dropped before its lease is
     // registered, so it could not be used anyway.
     let exchange_key = format!("exchange\n{}\n{}", parent.claims.jti, req.actor.0);
-    let actor_key =
-        actor.map(|(verified, token)| (verified.replay_key(token), verified.replay_until()));
+    let actor_keys = actor.map(|(verified, token)| {
+        let used_at = state.used_at(tenant.id());
+        (
+            verified.replay_keys(token, used_at),
+            verified.replay_until(),
+        )
+    });
     let mut keys = vec![(exchange_key.as_str(), parent.claims.exp)];
-    if let Some((key, until)) = &actor_key {
-        keys.push((key.as_str(), *until));
+    if let Some((actor_keys, until)) = &actor_keys {
+        keys.extend(crate::replay::until(actor_keys, *until));
     }
     let replay_failure = |r: ReplayRefusal| match r {
         ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),

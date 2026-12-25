@@ -580,7 +580,7 @@ pub async fn user_decide(
     let id2 = id.clone();
     let a = tenant.blocking(&state, move |_, t| load(t, &id2)).await?;
     let verified = verify_user(&tenant, &a, &token, now).await?;
-    let replay_key = verified.replay_key(&token);
+    let replay_keys = verified.replay_keys(&token, state.used_at(tenant.id()));
     let replay_until = verified
         .expires_at
         .saturating_add(i64::try_from(verified.clock_skew_seconds).unwrap_or(i64::MAX));
@@ -594,8 +594,8 @@ pub async fn user_decide(
             // Before the ID token is used up; `decide` asks again.
             crate::tenancy::require_in_force_to_commit(s, &deciding, "id_token")?;
             // Used once, like an intake credential: a token the agent saw cannot approve.
-            s.replay
-                .use_once(deciding.id(), &replay_key, replay_until, now)?;
+            let keys = crate::replay::until(&replay_keys, replay_until);
+            s.replay.use_all_once(deciding.id(), &keys, now)?;
             decide(s, &deciding, &id, grant, approver, now)
         })
         .await?;

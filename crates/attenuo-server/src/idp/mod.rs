@@ -30,8 +30,8 @@
 //!    once on an unknown `kid`.
 //! 5. Signature, then what the payload says the credential is ([`check_payload_kind`]): one with
 //!    an `events` member, and an ID token whose `token_use` or `typ` claim names another kind,
-//!    are refused (`typ_mismatch`). Then `iss` (exact), `aud` (string or array containing the expected value),
-//!    `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
+//!    are refused (`typ_mismatch`). Then `iss` (exact), `aud` (string or array containing the
+//!    expected value), `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
 //!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty, and within the rules of
 //!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no
 //!    white space at either end; `invalid_subject` otherwise).
@@ -85,6 +85,7 @@ use time::OffsetDateTime;
 
 use crate::config::{IdpConfig, IdpCredential};
 use crate::error::ApiError;
+use crate::replay::UsedAt;
 use jwks::{JwksCache, JwksError};
 
 /// RFC 8693 §3 token type of an OIDC ID token.
@@ -350,27 +351,20 @@ pub struct VerifiedAssertion {
 }
 
 impl VerifiedAssertion {
-    /// The key under which the credential is used once: (`iss`, `jti`), or, when it has no
-    /// `jti`, the SHA-256 of its JWS signing input (`header.payload`).
-    ///
-    /// Not of the whole credential: ECDSA signatures are malleable (`(r, s)` and `(r, n - s)`
-    /// both verify), so a hash over the signature would let one ES256/ES384 ID token be
-    /// re-encoded into a "new" credential and redeemed twice (SR-29). The signing input is
-    /// exactly what the signature covers, so it cannot change without failing verification.
-    pub fn replay_key(&self, credential: &str) -> String {
-        use sha2::{Digest, Sha256};
-        match self.claims.get("jti").and_then(Value::as_str) {
-            Some(jti) if !jti.is_empty() => format!("idp\n{}\n{jti}", self.issuer),
-            _ => {
-                let signing_input = credential
-                    .trim()
-                    .rsplit_once('.')
-                    .map_or(credential, |(input, _signature)| input);
-                format!(
-                    "idp-sha256\n{}",
-                    hex::encode(Sha256::digest(signing_input.as_bytes()))
-                )
-            }
+    /// The keys under which the credential is used once at `at`, all recorded together
+    /// (`crate::replay`): an ID-JAG names one tenant's issuer URL as its audience and has one;
+    /// an ID token may be valid at two tenants and has a second one with tenancy on.
+    pub fn replay_keys(&self, credential: &str, at: UsedAt<'_>) -> Vec<String> {
+        let jti = self.claims.get("jti").and_then(Value::as_str);
+        let used = crate::replay::Credential {
+            kind: "idp",
+            issuer: &self.issuer,
+            jti: jti.filter(|j| !j.is_empty()),
+            jws: credential,
+        };
+        match self.kind {
+            CredentialKind::IdToken => used.keys_at(at),
+            CredentialKind::IdJag => vec![used.key_at(at.tenant)],
         }
     }
 }
@@ -1748,11 +1742,12 @@ mod tests {
         assert_eq!(peek("!.!.!").unwrap_err().description(), "malformed_token");
     }
 
-    /// SR-29: without `jti`, the replay key covers what the signature covers and nothing else.
+    /// The exact bytes of the keys: markers stored by a build before tenants keep counting.
     #[test]
-    fn replay_key_ignores_the_signature_encoding() {
-        let v = |claims: Value| VerifiedAssertion {
-            kind: CredentialKind::IdToken,
+    fn the_keys_of_a_credential_name_its_tenant_or_its_signing_input() {
+        use attenuo_core::TenantId;
+        let v = |kind, claims: Value| VerifiedAssertion {
+            kind,
             issuer: "https://idp".into(),
             subject: "alice".into(),
             claims: claims.as_object().unwrap().clone(),
@@ -1760,13 +1755,35 @@ mod tests {
             expires_at: 0,
             clock_skew_seconds: 0,
         };
-        let no_jti = v(json!({}));
+        let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
+        let at = |tenant, tenancy| UsedAt { tenant, tenancy };
+        // SHA-256 of `h.p`.
+        let digest = "idp-sha256\n51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let first = "idp\nhttps://idp\nj1";
+        let acmes = "tenant-idp\n[\"acme\",\"https://idp\",\"j1\"]";
+
+        let id_token = v(CredentialKind::IdToken, json!({"jti": "j1"}));
+        assert_eq!(id_token.replay_keys("h.p.s", at(&default, false)), [first]);
         assert_eq!(
-            no_jti.replay_key("h.p.sig-one"),
-            no_jti.replay_key("h.p.sig-two")
+            id_token.replay_keys("h.p.s", at(&default, true)),
+            [first, digest]
         );
-        assert_ne!(no_jti.replay_key("h.p.s"), no_jti.replay_key("h.q.s"));
-        let with_jti = v(json!({"jti": "j1"}));
-        assert_eq!(with_jti.replay_key("a.b.c"), "idp\nhttps://idp\nj1");
+        assert_eq!(
+            id_token.replay_keys(" h.p.another-signature ", at(&acme, true)),
+            [acmes, digest]
+        );
+        let id_jag = v(CredentialKind::IdJag, json!({"jti": "j1"}));
+        assert_eq!(id_jag.replay_keys("h.p.s", at(&default, true)), [first]);
+        assert_eq!(id_jag.replay_keys("h.p.s", at(&acme, true)), [acmes]);
+        // SR-29: without a `jti`, what the signature covers and nothing else.
+        for claims in [json!({}), json!({"jti": ""})] {
+            let no_jti = v(CredentialKind::IdToken, claims);
+            for (tenant, tenancy) in [(&default, false), (&default, true), (&acme, true)] {
+                for jws in ["h.p.sig-one", "h.p.sig-two"] {
+                    assert_eq!(no_jti.replay_keys(jws, at(tenant, tenancy)), [digest]);
+                }
+                assert_ne!(no_jti.replay_keys("h.q.s", at(tenant, tenancy)), [digest]);
+            }
+        }
     }
 }

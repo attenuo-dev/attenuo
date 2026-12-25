@@ -1313,6 +1313,61 @@ async fn a_takeover_counts_each_tenants_replay_markers_again() {
     assert_eq!(b.state().replay.share_held("beta", now), Some(0));
 }
 
+/// The markers of an ID token on Postgres, as `single_use_tests` has them on SQLite: taken at
+/// `acme`, the token is a replay at `beta` and at the default tenant, and leaves no marker there,
+/// so another token with its `jti` is still taken at each, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
+    use crate::replay::{until, Credential, ReplayRefusal};
+    let Some(db) = Db::new("a_token_that_two_tenants_accept_is_used_once_on_postgres").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let present = |name: &'static str, jws: &'static str| {
+        let state = Arc::clone(&state);
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move {
+                state
+                    .blocking(move |s| {
+                        // `default` is no name a tenant can take, so it does not parse.
+                        let tenant = attenuo_core::TenantId::parse(name)
+                            .unwrap_or_else(|_| attenuo_core::TenantId::default_tenant());
+                        let token = Credential {
+                            kind: "idp",
+                            issuer: "https://idp.example",
+                            jti: Some("j1"),
+                            jws,
+                        };
+                        let keys = token.keys_at(s.used_at(&tenant));
+                        assert_eq!(keys.len(), 2);
+                        let now = s.now();
+                        let exp = now.unix_timestamp() + 600;
+                        s.replay.use_all_once(&tenant, &until(&keys, exp), now)
+                    })
+                    .await
+            },
+        )
+    };
+    let held = |name: &str| state.replay.share_held(name, state.now());
+    let replayed = Err(ReplayRefusal::Replayed);
+    assert_eq!(present("acme", "h.p.s").await, Ok(()));
+    for name in ["beta", "default"] {
+        assert_eq!(present(name, "h.p.again").await, replayed, "{name}");
+    }
+    assert_eq!((held("acme"), held("beta")), (Some(2), Some(0)));
+    assert_eq!(present("beta", "h.of-beta.s").await, Ok(()));
+    assert_eq!(present("default", "h.of-default.s").await, Ok(()));
+    assert_eq!(present("beta", "h.of-beta-too.s").await, replayed);
+    assert_eq!((held("acme"), held("beta")), (Some(2), Some(2)));
+}
+
 /// On Postgres the units of an issuance write with a lease store of the audit log's own: the
 /// server gives it the tenant's quotas too, so a unit past `max_live_leases` is refused as the
 /// lease store's own write is, and writes nothing.
