@@ -534,6 +534,17 @@ pub struct DigestOverride {
 }
 
 impl DigestOverride {
+    /// What accepts files of `digests` over `row`, the newest record of the digests in force:
+    /// what a takeover takes, prints when it refuses, and `GET /admin/cluster` shows.
+    #[cfg(feature = "postgres")]
+    fn of(digests: &Digests, row: &attenuo_audit::InForceRecord) -> Self {
+        Self {
+            combined: digests.combined(),
+            epoch: row.epoch,
+            seq: row.seq,
+        }
+    }
+
     /// The value an operator passes: `<combined>@<epoch>.<seq>`.
     pub fn value(&self) -> String {
         format!("{}@{}.{}", self.combined, self.epoch, self.seq)
@@ -1228,6 +1239,14 @@ pub(crate) struct OnDisk {
     pub(crate) unread: BTreeMap<&'static str, String>,
     /// Each tenant whose files could not be read, with why (its digest is [`UNREADABLE`]).
     pub(crate) tenant_errors: BTreeMap<String, String>,
+    /// The names with a directory here that no node of the cluster loads, because they are
+    /// retired: they have no digest, as in the memory of a node that took over.
+    pub(crate) retired_directories: std::collections::BTreeSet<String>,
+    /// The tenants whose files the last load here refused, when they are still not the ones in
+    /// memory. A takeover that refuses them again keeps what is in memory, and one that takes
+    /// them has the files' digest: which is not known before it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) refused_at_load: std::collections::BTreeSet<String>,
     /// Why the platform guard's file could not be read (its digest is [`UNREADABLE`]), when
     /// it could not.
     pub(crate) guard_error: Option<String>,
@@ -1256,6 +1275,16 @@ impl OnDisk {
             tenants_read || !(s.starts_with(TENANT_PREFIX) || s.starts_with(TENANT_KEYS_PREFIX))
         });
         drift
+    }
+
+    /// Whether these digests are the ones a takeover of this node would compare, as far as a
+    /// report can know: every file was read, and no tenant's were refused at the last load.
+    #[cfg(feature = "postgres")]
+    fn as_a_takeover_reads(&self) -> bool {
+        let read = |d: &String| d != UNCHECKED && d != UNREADABLE;
+        self.unread.is_empty()
+            && self.refused_at_load.is_empty()
+            && self.digests.0.values().all(read)
     }
 
     /// Whether this node did not read `set`.
@@ -1331,6 +1360,9 @@ impl OnDisk {
         // The sets, and what stands for all tenants: never one per tenant.
         let mut of = self.unread.iter().map(|(n, e)| (*n, e.as_str()));
         put("unread", self.unread.len(), errors(&mut of));
+        let retired = &self.retired_directories;
+        let first: Vec<&String> = retired.iter().take(SHOWN_NAMES).collect();
+        put("retired_directories", retired.len(), json!(first));
         if let Some(e) = &self.guard_error {
             v["guard_error"] = json!(cut(e));
         }
@@ -1349,6 +1381,9 @@ impl OnDisk {
                 .iter()
                 .map(|(n, e)| (n.clone(), json!({ "error": e })))
                 .collect::<serde_json::Map<_, _>>());
+        }
+        if !self.retired_directories.is_empty() {
+            v["retired_directories"] = json!(self.retired_directories);
         }
         if let Some(e) = &self.guard_error {
             v["guard_error"] = json!(e);
@@ -1467,6 +1502,8 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         keys,
         tls_certificate: None,
         tenant_errors: BTreeMap::new(),
+        retired_directories: std::collections::BTreeSet::new(),
+        refused_at_load: std::collections::BTreeSet::new(),
         guard_error: None,
         key_errors: BTreeMap::new(),
         platform_keys: None,
@@ -1474,6 +1511,8 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     };
     if let Some(tenants) = tenants {
         tenants.put_in(&mut on_disk, state.tenant_file_key());
+        let memory = state.tenants().others();
+        on_disk.refused_at_load = refused_at_load(&memory, &on_disk.digests, &in_memory(state));
     }
     // The `tls` set is the settings read at start-up (a reload changes none of them); the
     // certificate is read, as a reload would, to report it and to find a file it would refuse.
@@ -1486,6 +1525,29 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         }
     };
     Ok(on_disk)
+}
+
+/// The tenants of `tenants` whose files the last load refused (it kept the digest in `memory`,
+/// or none), and whose digest in `files` is another one ([`OnDisk::refused_at_load`]).
+fn refused_at_load(
+    tenants: &crate::tenancy::Tenants,
+    files: &Digests,
+    memory: &Digests,
+) -> std::collections::BTreeSet<String> {
+    let refused = tenants
+        .entries
+        .iter()
+        .filter(|(_, e)| e.last_error.is_some());
+    refused
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let set = format!("{TENANT_PREFIX}{name}");
+            files
+                .of(&set)
+                .is_some_and(|f| !same_digest(Some(f), memory.of(&set)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The policy file of [`on_disk`]: nothing without `policy.policies_path`.
@@ -1663,8 +1725,11 @@ struct TenancyFound {
     /// The guard's digest, or why its file cannot be read; the outer error is why it was not
     /// read in time.
     guard: Result<Result<String, String>, String>,
-    /// Each tenant directory found; the error is why they were not read in time.
+    /// Each tenant directory found, without those in `retired`; the error is why they were not
+    /// read in time, or that the retired names are not known.
     tenants: Result<crate::tenancy::FilesStates, String>,
+    /// The retired names with a directory ([`OnDisk::retired_directories`]).
+    retired: std::collections::BTreeSet<String>,
     /// The keys digests ([`keys_on_disk`]).
     keys: BTreeMap<String, Result<String, &'static str>>,
     platform_keys: Option<attenuo_audit::CheckpointKeys>,
@@ -1697,19 +1762,62 @@ async fn tenancy_on_disk(state: &Arc<AppState>) -> Result<Option<TenancyFound>, 
             Ok(found) => Ok(found.map_err(|e| format!("tenants: {e}"))?),
             Err(why) => Err(why),
         };
+        let (tenants, retired) = without_retired(state, tenants).await;
         let none = BTreeMap::new();
         let keys = keys_on_disk(state, &tenancy, tenants.as_ref().unwrap_or(&none)).await;
-        Ok::<_, String>((tenants, keys))
+        Ok::<_, String>((tenants, retired, keys))
     };
     let (guard, tenants) = tokio::join!(guard, tenants);
-    let (tenants, (keys, platform_keys)) = tenants?;
+    let (tenants, retired, (keys, platform_keys)) = tenants?;
     Ok(Some(TenancyFound {
         guard,
         tenants,
+        retired,
         keys,
         platform_keys,
         tenancy,
     }))
+}
+
+/// `found` without the directories of retired names, and those names. No node of a cluster loads
+/// such a directory (on Postgres only the schema owner's step serves the name again), so the
+/// last leader has no digest of it in force and a takeover has none either. When the names
+/// cannot be read it is not known which directories count, so none was read.
+#[cfg(feature = "postgres")]
+async fn without_retired(
+    state: &Arc<AppState>,
+    found: Result<crate::tenancy::FilesStates, String>,
+) -> (
+    Result<crate::tenancy::FilesStates, String>,
+    std::collections::BTreeSet<String>,
+) {
+    let none = std::collections::BTreeSet::new();
+    let mut found = match found {
+        Ok(found) if state.leadership.cluster_store().is_some() => found,
+        other => return (other, none),
+    };
+    let names = state.blocking(crate::tenancy::names::retired_names).await;
+    let mut retired = match names {
+        Ok(names) => names,
+        Err(e) => {
+            let why = format!("the retired names could not be read: {e}");
+            return (Err(why), none);
+        }
+    };
+    retired.retain(|name| found.remove(name).is_some());
+    (Ok(found), retired)
+}
+
+/// Without Postgres there is no cluster, and no digests in force.
+#[cfg(not(feature = "postgres"))]
+async fn without_retired(
+    _: &Arc<AppState>,
+    found: Result<crate::tenancy::FilesStates, String>,
+) -> (
+    Result<crate::tenancy::FilesStates, String>,
+    std::collections::BTreeSet<String>,
+) {
+    (found, std::collections::BTreeSet::new())
 }
 
 impl TenancyFound {
@@ -1779,6 +1887,7 @@ impl TenancyFound {
             }
         }
         on_disk.platform_keys = self.platform_keys;
+        on_disk.retired_directories = self.retired;
     }
 }
 
@@ -2558,11 +2667,9 @@ async fn promote_on_postgres(
         };
     // The value that accepts these files over the newest record: what the refusal prints,
     // and what an acceptance must be. With no record at all there is nothing to override.
-    let wanted = found.as_ref().map(|Recorded { row, .. }| DigestOverride {
-        combined: combined.clone(),
-        epoch: row.epoch,
-        seq: row.seq,
-    });
+    let wanted = found
+        .as_ref()
+        .map(|Recorded { row, .. }| DigestOverride::of(&memory, row));
     let armed = state.leadership.accepted_digests();
     let accepted = match (&armed, &wanted) {
         (Some(a), Some(w)) if a.accepts(&w.combined, w.epoch, w.seq) => Some(a.value()),
@@ -4696,32 +4803,19 @@ pub(crate) fn reports(state: &AppState) -> bool {
 
 /// The value of `--accept-cluster-digests` that accepts this node's files over `row`, the
 /// newest record of the digests in force: the combined digest a takeover compares (of what
-/// its reload puts in force), then the record. From the files on disk when they give every
-/// digest; with keys this node does not read between takeovers (those of an external signer),
-/// or files not read in time, the value its last refused takeover printed over that same record;
-/// otherwise `None`.
+/// its reload puts in force), then the record ([`DigestOverride::of`], as the takeover makes it).
+/// From the files on disk when they give every digest a takeover compares
+/// ([`OnDisk::as_a_takeover_reads`]); with keys this node does not read between takeovers (those
+/// of an external signer), files not read in time, or a tenant's files that its last load
+/// refused, the value its last refused takeover printed over that same record; otherwise `None`.
 #[cfg(feature = "postgres")]
 fn accept_value(
     files: Option<&OnDisk>,
     leadership: &crate::cluster::Leadership,
     row: &attenuo_audit::InForceRecord,
 ) -> Option<String> {
-    let all_read = files.filter(|f| {
-        f.unread.is_empty()
-            && f.digests
-                .0
-                .values()
-                .all(|d| d != UNCHECKED && d != UNREADABLE)
-    });
-    if let Some(f) = all_read {
-        return Some(
-            DigestOverride {
-                combined: f.digests.combined(),
-                epoch: row.epoch,
-                seq: row.seq,
-            }
-            .value(),
-        );
+    if let Some(f) = files.filter(|f| f.as_a_takeover_reads()) {
+        return Some(DigestOverride::of(&f.digests, row).value());
     }
     leadership
         .refused_override()
@@ -5156,6 +5250,8 @@ mod tests {
             keys: attenuo_audit::CheckpointKeys::default(),
             tls_certificate: Some(sha.clone()),
             tenant_errors: (0..5_000).map(|t| (name(t), long.clone())).collect(),
+            retired_directories: (0..5_000).map(name).collect(),
+            refused_at_load: std::collections::BTreeSet::new(),
             guard_error: Some(long.clone()),
             key_errors: (0..5_000)
                 .map(|t| (name(t), "key_file_unreadable"))
@@ -5177,6 +5273,11 @@ mod tests {
             assert_eq!(v[errors].as_object().unwrap().len(), SHOWN_NAMES);
             assert_eq!(v[format!("{errors}_left_out")], json!(4_984));
         }
+        assert_eq!(
+            v["retired_directories"].as_array().unwrap().len(),
+            SHOWN_NAMES
+        );
+        assert_eq!(v["retired_directories_left_out"], json!(4_984));
         assert_eq!(v["tenant_entries"], json!(15_000));
         assert_eq!(
             v["digests"]["tenants"],
@@ -5202,6 +5303,8 @@ mod tests {
         let plain = OnDisk {
             digests: digests(&[("keys", "1"), ("tls", NONE)]),
             tenant_errors: BTreeMap::new(),
+            retired_directories: std::collections::BTreeSet::new(),
+            refused_at_load: std::collections::BTreeSet::new(),
             key_errors: BTreeMap::new(),
             guard_error: None,
             unread: BTreeMap::new(),
@@ -5364,6 +5467,43 @@ mod tests {
         assert_eq!(a.drift(&b), ["guard", "tenant:acme"]);
     }
 
+    /// A tenant whose files the last load refused counts while the files are not those in
+    /// memory. With the same files, or none on disk, a takeover's digest of it is known.
+    #[test]
+    fn a_refused_tenant_counts_while_its_files_are_not_those_in_memory() {
+        let refused = |why: Option<&str>| crate::tenancy::TenantEntry {
+            last_error: why.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut tenants = crate::tenancy::Tenants::default();
+        for (name, why) in [
+            ("changed", Some("why")),
+            ("gone", Some("why")),
+            ("loaded", None),
+            ("never", Some("why")),
+            ("same", Some("why")),
+        ] {
+            tenants.entries.insert(name.into(), refused(why));
+        }
+        let files = digests(&[
+            ("tenant:changed", "2"),
+            ("tenant:loaded", "2"),
+            ("tenant:never", "2"),
+            ("tenant:same", "1"),
+        ]);
+        let memory = digests(&[
+            ("tenant:changed", "1"),
+            ("tenant:gone", "1"),
+            ("tenant:loaded", "1"),
+            ("tenant:same", "1"),
+        ]);
+        let counted = refused_at_load(&tenants, &files, &memory);
+        assert_eq!(
+            counted.into_iter().collect::<Vec<_>>(),
+            ["changed", "never"]
+        );
+    }
+
     /// The value `GET /admin/cluster` shows to accept this node's files is the one a takeover
     /// compares: from the files when every digest was read; with keys not read between
     /// takeovers (an external signer's), the value the last refused takeover printed over the same
@@ -5386,6 +5526,8 @@ mod tests {
             keys: attenuo_audit::CheckpointKeys::default(),
             tls_certificate: None,
             tenant_errors: BTreeMap::new(),
+            retired_directories: std::collections::BTreeSet::new(),
+            refused_at_load: std::collections::BTreeSet::new(),
             guard_error: None,
             key_errors: BTreeMap::new(),
             platform_keys: None,
@@ -5402,6 +5544,10 @@ mod tests {
         let mut late = files("1");
         late.unread.insert(TENANT_FILES, "why".into());
         assert_eq!(accept_value(Some(&late), &leadership, &row(3, 4)), None);
+        // Nor when the last load refused a tenant's files: whether a takeover does is not known.
+        let mut refused = files("1");
+        refused.refused_at_load.insert("acme".into());
+        assert_eq!(accept_value(Some(&refused), &leadership, &row(3, 4)), None);
         // The check of the digests in force: not known when it failed and the keys it takes are
         // among those not read, and only then.
         assert_eq!(late.verified(false, &["keys"], false), Some(false));

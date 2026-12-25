@@ -8255,6 +8255,150 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
         .is_some());
 }
 
+/// Tick `node` until its takeover is refused once more, and give the value the refusal printed.
+async fn refused_takeover(node: &Node) -> String {
+    let leadership = &node.state().leadership;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while leadership.refused_override().is_none() {
+        assert!(Instant::now() < deadline, "no takeover was refused");
+        node.tick().await;
+        assert_eq!(node.ready().await, None, "served with files that differ");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    leadership.refused_override().unwrap().value()
+}
+
+/// Tick `node` until it serves.
+async fn lead(node: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while node.ready().await.is_none() {
+        assert!(Instant::now() < deadline, "it does not serve");
+        node.tick().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The directory of a retired tenant that is still on disk has no digest in the files, as it
+/// has none in the memory of a node that took over: it is no drift on the leader, on a standby
+/// that loaded the tenant before or on one started after, and no gauge says so. It is named in
+/// `files.retired_directories`. With another change on the files, the value that
+/// `GET /admin/cluster` shows is the one a refused takeover prints, and the one it accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_directory_of_a_retired_tenant_is_no_difference() {
+    let Some(db) = Db::new("the_directory_of_a_retired_tenant_is_no_difference").await else {
+        return;
+    };
+    let url = String::new();
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "display_name = \"Beta\"\n");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    retire_on(&a, "acme").await.unwrap();
+    assert!(db.tenants().join("acme").join("tenant.toml").exists());
+    let c = db.start_with("c", &url, false).await.expect("c starts");
+    assert_eq!(c.tick().await, Role::Standby);
+    let gauge = |node: &Node| -> u64 {
+        let drift = &node.state().leadership.counters().digest_drift;
+        let of = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::SeqCst);
+        drift.iter().map(of).sum()
+    };
+    for (name, node) in [("a", &a), ("b", &b), ("c", &c)] {
+        let row = ends(db.report_of(node)).await;
+        assert_eq!(row["drift"], json!([]), "{name}: {row}");
+        let named = &row["files"]["retired_directories"];
+        assert_eq!(*named, json!(["acme"]), "{name}: {row}");
+        assert_eq!(gauge(node), 0, "{name}");
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["drift"], json!([]), "{name}: {body}");
+        let files = &body["files"];
+        assert_eq!(files["retired_directories"], json!(["acme"]), "{name}");
+        let digests = files["digests"].as_object().unwrap();
+        let of_acme = |k: &String| k.ends_with(":acme");
+        assert!(!digests.keys().any(of_acme), "{name}: {body}");
+        assert!(digests.contains_key("tenant:beta"), "{name}: {body}");
+    }
+    // While the names cannot be read, which directories count is not known.
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        db.admin.execute_batch(&sql).unwrap();
+    };
+    rename("tenant_names", "tenant_names_away");
+    let body = ends(route_of(&b)).await;
+    rename("tenant_names_away", "tenant_names");
+    let why = &body["files"]["unread"]["tenants"]["error"];
+    let why = why.as_str().unwrap_or_else(|| panic!("{body}"));
+    assert!(why.starts_with("the retired names could not"), "{why}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+
+    db.write_tenant("beta", "display_name = \"Other\"\n");
+    let mut shown = Vec::new();
+    for node in [&b, &c] {
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["drift"], json!(["tenant:beta"]), "{body}");
+        shown.push(
+            body["in_force"]["accept_value"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(shown[0], shown[1]);
+    drop((a, c));
+    db.run_out();
+    let promotion = promotion_arguments(&b);
+    assert_eq!(refused_takeover(&b).await, shown[0]);
+    let args = promotion.lock().unwrap().take().expect("a promotion");
+    assert_eq!(args["differing"], json!(["tenant:beta"]), "{args}");
+    let accepted = b.state().leadership.accept_cluster_digests(&shown[0]);
+    accepted.unwrap();
+    lead(&b).await;
+    let row = ends(db.report_of(&b)).await;
+    assert_eq!(row["drift"], json!([]), "{row}");
+    assert_eq!(gauge(&b), 0);
+}
+
+/// The files of a tenant that the last load refused: a takeover that refuses them again keeps
+/// what is in memory, so the digest of those files is not what it compares. No value is shown
+/// for it until a takeover printed one, and that one is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_accept_value_is_shown_for_files_the_last_load_refused() {
+    let Some(db) = Db::new("no_accept_value_is_shown_for_files_the_last_load_refused").await else {
+        return;
+    };
+    let url = String::new();
+    for tenant in ["acme", "beta"] {
+        db.write_tenant(tenant, "");
+        db.write_key(tenant, &new_key());
+    }
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    // The report reads the bytes of the policy file, a load reads the policies.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "no policy").unwrap();
+    db.write_tenant("acme", WITH_POLICIES);
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    assert!(last_error_on(&b, "acme").is_some());
+    let value = |body: &Value| body["in_force"]["accept_value"].clone();
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(value(&body), Value::Null, "{body}");
+    drop(a);
+    db.run_out();
+    let printed = refused_takeover(&b).await;
+    let body = ends(route_of(&b)).await;
+    assert_eq!(value(&body), json!(printed), "{body}");
+    let accepted = b.state().leadership.accept_cluster_digests(&printed);
+    accepted.unwrap();
+    lead(&b).await;
+}
+
 /// Append `n` records to the chain of `tenant` on the leader `node`, as its requests would.
 async fn activity_on(node: &Node, tenant: &str, n: usize) {
     let tenant = attenuo_core::TenantId::parse(tenant).unwrap();
