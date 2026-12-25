@@ -40,17 +40,24 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use super::routes::{dispatch, Inner};
+use crate::limits::Limits;
 use crate::state::AppState;
 
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with [`handlers`].
-pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    routes_to(handlers(state))
+/// `caps` as [`routes_to`] takes it.
+pub(crate) fn routes(state: &Arc<AppState>, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
+    routes_to(handlers(state), caps)
 }
 
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with `handlers`, a
 /// router of the handlers at their unprefixed paths behind their gate: [`handlers`] on the
 /// admin API, `crate::admin_ui::tenant_handlers` on the console listener.
-pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
+///
+/// Every listener counts a call in the tenant's one admin share. The main listener does so with
+/// its in-flight cap ([`crate::limits::shed`]) and passes no `caps`; a listener without that cap
+/// passes the server's, and each of these routes takes its place there itself
+/// ([`crate::limits::admin_place`]). Only these: no platform route goes through it.
+pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
     let inner = Inner::Handlers(handlers);
     let to = |inner: &Inner| {
         let inner = inner.clone();
@@ -59,7 +66,7 @@ pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
             async move { dispatch(state, inner, req).await }
         }
     };
-    Router::new()
+    let routes = Router::new()
         .route("/t/{tenant}/admin/whoami", get(to(&inner)))
         .route("/t/{tenant}/admin/readyz", get(to(&inner)))
         .route("/t/{tenant}/admin/leases/revoke", post(to(&inner)))
@@ -87,7 +94,15 @@ pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
         .route(
             "/t/{tenant}/admin/approvals/{id}",
             get(to(&inner)).post(to(&inner)),
-        )
+        );
+    let routes = match caps {
+        Some(limits) => routes.route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(limits),
+            crate::limits::admin_place,
+        )),
+        None => routes,
+    };
+    routes
         // The admin headers on every answer, the dispatch's `404 tenant_unknown` for an
         // unknown tenant included: an out-of-scope answer (which `require_admin` gives inside,
         // with these headers) is then the same, headers and all, as an unknown tenant's.

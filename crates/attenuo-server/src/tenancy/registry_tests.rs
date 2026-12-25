@@ -1931,3 +1931,277 @@ async fn a_reload_asks_for_signatures_for_the_new_tenants_only() {
     // Two tenants more at a start: four signatures more.
     assert_eq!(started_with[1] - started_with[0], 4, "{started_with:?}");
 }
+
+/// Every kind of file a tenant can name beside its policies: the field, as a refusal names it,
+/// and what `tenant.toml` holds for it, with `{}` for the path. Each follows a `[policy]
+/// policies_path`.
+pub(super) fn files_beside_the_policies() -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = [
+        ("[policy] catalog_path", "catalog_path = \"{}\""),
+        ("[policy] schema_path", "schema_path = \"{}\""),
+        (
+            "[[idps]] `https://idp.example.com` ca_pem_path",
+            "[[idps]]\nissuer = \"https://idp.example.com\"\nca_pem_path = \"{}\"",
+        ),
+        (
+            "[[actor_trust]] `https://idp.example.com` ca_pem_path",
+            "[[actor_trust]]\nissuer = \"https://idp.example.com\"\naudience = \"attenuo\"\n\
+             ca_pem_path = \"{}\"",
+        ),
+        (
+            "[[upstreams]] `github` credential secret_path",
+            "[[upstreams]]\nname = \"github\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{}\"",
+        ),
+        (
+            "[approvals.notify] secret_path",
+            "[approvals.notify]\nurl = \"https://hooks.example.com/a\"\nsecret_path = \"{}\"",
+        ),
+        (
+            "[leases.notify] secret_path",
+            "[leases.notify]\nurl = \"https://hooks.example.com/l\"\nsecret_path = \"{}\"",
+        ),
+    ]
+    .map(|(field, toml)| (field.to_owned(), toml.to_owned()))
+    .to_vec();
+    for (key, other) in [
+        ("client_secret_path", ""),
+        ("ca_pem_path", "client_secret_path = \"other\"\n"),
+    ] {
+        all.push((
+            format!("[[token_brokers]] `sts` {key}"),
+            format!(
+                "[[token_brokers]]\nname = \"sts\"\nidp = \"https://idp.example.com\"\n\
+                 token_url = \"https://idp.example.com/token\"\nclient_id = \"attenuo\"\n\
+                 grant = \"token_exchange\"\nclient_auth = \"client_secret_basic\"\n\
+                 assertion_audience = \"https://idp.example.com\"\n{other}{key} = \"{{}}\""
+            ),
+        ));
+    }
+    for section in ["agents", "peps"] {
+        for key in [
+            "ca_pem_path",
+            "tls_client_ca_pem_path",
+            "tls_client_crl_issuer_pem_path",
+            "tls_client_spiffe_bundle_ca_pem_path",
+            "tls_client_spiffe_bundle_bootstrap_path",
+            // The server writes this one, so it is in no digest.
+            "tls_client_spiffe_bundle_state_path",
+            "tls_client_crl_paths",
+        ] {
+            let path = if key == "tls_client_crl_paths" {
+                "[\"other\", \"{}\"]"
+            } else {
+                "\"{}\""
+            };
+            all.push((
+                format!("[[{section}]] `coder` {key}"),
+                format!("[[{section}]]\nid = \"coder\"\n{key} = {path}"),
+            ));
+        }
+    }
+    for key in [
+        "token_path",
+        "hmac_secret_path",
+        "ca_pem_path",
+        "client_cert_pem_path",
+        "client_key_pem_path",
+    ] {
+        all.push((
+            format!("[[audit.export]] `siem` {key}"),
+            format!(
+                "[[audit.export]]\nname = \"siem\"\nformat = \"webhook\"\n\
+                 url = \"https://hooks.example.com/e\"\n{key} = \"{{}}\""
+            ),
+        ));
+    }
+    all
+}
+
+const OWN_FILE: &str = "a tenant's policy file must be a file of its own";
+
+/// A tenant's policy file is no other file of the tenant, whatever that other file is for: the
+/// tenant is refused at load, and by the reading of its files that a policy reload and a node's
+/// report make. With a file of its own for each, both take the paths.
+#[test]
+fn a_policy_file_that_is_another_file_of_the_tenant_too_is_refused() {
+    let f = Fixture::new();
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    f.write("acme", "");
+    f.secret("acme", "policy.cedar", POLICY);
+    f.secret("acme", "other", "of its own");
+    f.secret("acme", "own", "of its own too");
+    for (field, toml) in files_beside_the_policies() {
+        let with = |path: &str| {
+            let toml = toml.replace("{}", path);
+            f.write(
+                "acme",
+                &format!("[policy]\npolicies_path = \"policy.cedar\"\n{toml}\n"),
+            );
+        };
+        with("own");
+        let read = spec::file_digests(&f.dir, &id).unwrap_or_else(|e| panic!("{field}: {e}"));
+        assert_eq!(
+            read[1..]
+                .iter()
+                .filter(|(n, _)| n == "policy.cedar")
+                .count(),
+            1
+        );
+        if let Err(e) = f.load("acme") {
+            assert!(!e.contains(OWN_FILE), "{field}: {e}");
+        }
+        for same in ["policy.cedar", "./policy.cedar"] {
+            with(same);
+            let want = format!(
+                "tenant `acme`: {field} `{same}` is the file of [policy] policies_path too: \
+                 {OWN_FILE}"
+            );
+            for e in [
+                f.refused("acme"),
+                spec::file_digests(&f.dir, &id).unwrap_err(),
+            ] {
+                assert!(e.starts_with(&want), "{field}: {e}");
+            }
+        }
+    }
+    f.write("acme", "[policy]\npolicies_path = \"tenant.toml\"\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("is the tenant's tenant.toml") && e.contains(OWN_FILE),
+        "{e}"
+    );
+    // Without a policy file there is nothing it could be, and two other fields may share one.
+    f.write(
+        "acme",
+        "[policy]\ncatalog_path = \"own\"\nschema_path = \"own\"\n",
+    );
+    spec::file_digests(&f.dir, &id).unwrap();
+}
+
+/// A tenant that uses each secret a policy file could be loads whole when each has its own file,
+/// also when that file holds the very bytes of the policy file.
+#[test]
+fn a_tenant_whose_secrets_have_files_of_their_own_loads() {
+    let f = Fixture::new();
+    f.write("acme", "");
+    // Printable, with no space, and long enough: a policy that is a secret by every other rule.
+    let both = "forbid(principal,action,resource);";
+    let toml = |approvals: &str, leases: &str, sink: &str, upstream: &str| {
+        format!(
+            "[policy]\npolicies_path = \"policy.cedar\"\n\
+             [[upstreams]]\nname = \"github\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{upstream}\"\n\
+             [approvals.notify]\nurl = \"https://hooks.example.com/a\"\n\
+             secret_path = \"{approvals}\"\n\
+             [leases.notify]\nurl = \"https://hooks.example.com/l\"\n\
+             secret_path = \"{leases}\"\n\
+             [[audit.export]]\nname = \"siem\"\nformat = \"webhook\"\n\
+             url = \"https://hooks.example.com/e\"\nhmac_secret_path = \"{sink}\"\n"
+        )
+    };
+    for name in ["policy.cedar", "a", "l", "s", "u"] {
+        f.secret("acme", name, both);
+    }
+    f.write("acme", &toml("a", "l", "s", "u"));
+    f.load("acme").unwrap();
+    for (paths, field) in [
+        (
+            ["policy.cedar", "l", "s", "u"],
+            "[approvals.notify] secret_path",
+        ),
+        (
+            ["a", "policy.cedar", "s", "u"],
+            "[leases.notify] secret_path",
+        ),
+        (
+            ["a", "l", "policy.cedar", "u"],
+            "[[audit.export]] `siem` hmac_secret_path",
+        ),
+        (
+            ["a", "l", "s", "policy.cedar"],
+            "[[upstreams]] `github` credential secret_path",
+        ),
+    ] {
+        f.write("acme", &toml(paths[0], paths[1], paths[2], paths[3]));
+        let e = f.refused("acme");
+        assert!(e.contains(field) && e.contains(OWN_FILE), "{field}: {e}");
+    }
+}
+
+/// A link to the policy file is the policy file, whichever of the two paths is the link and
+/// wherever on the way it is, and so is a hard link to it, which no path shows. A link to another
+/// file is that file.
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_policy_file_is_the_policy_file() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.write("acme", "");
+    let root = f.root("acme");
+    f.secret("acme", "real/policy.cedar", &format!("{POLICY}\n"));
+    f.secret("acme", "real/secret", &hex64('s'));
+    symlink("real/policy.cedar", root.join("to-policy")).unwrap();
+    symlink("to-policy", root.join("to-link")).unwrap();
+    symlink("real", root.join("dir")).unwrap();
+    symlink("real/secret", root.join("to-secret")).unwrap();
+    let names = |policy: &str, secret: &str| {
+        f.write(
+            "acme",
+            &format!(
+                "[policy]\npolicies_path = \"{policy}\"\n\
+                 [approvals.notify]\nurl = \"https://hooks.example.com/a\"\n\
+                 secret_path = \"{secret}\"\n"
+            ),
+        );
+    };
+    for policy in ["real/policy.cedar", "to-policy", "dir/policy.cedar"] {
+        names(policy, "to-secret");
+        f.load("acme").unwrap();
+        for secret in [
+            "real/policy.cedar",
+            "to-policy",
+            "to-link",
+            "dir/policy.cedar",
+        ] {
+            names(policy, secret);
+            let e = f.refused("acme");
+            let want = format!(
+                "[approvals.notify] secret_path `{secret}` is the file of [policy] \
+                 policies_path too: {OWN_FILE}"
+            );
+            assert!(e.contains(&want), "{policy}, {secret}: {e}");
+        }
+    }
+    std::fs::hard_link(root.join("real/policy.cedar"), root.join("hard")).unwrap();
+    names("real/policy.cedar", "hard");
+    let e = f.refused("acme");
+    let want = "[approvals.notify] secret_path `hard` is the file of [policy] policies_path too";
+    assert!(e.contains(want), "{e}");
+}
+
+/// Where the file system ignores case, another spelling of the policy file is the policy file.
+#[cfg(target_os = "macos")]
+#[test]
+fn another_spelling_of_the_policy_file_is_the_policy_file() {
+    let f = Fixture::new();
+    f.write("acme", "");
+    f.secret("acme", "policy.cedar", POLICY);
+    let root = f.root("acme");
+    if !root.join("Policy.cedar").exists() {
+        eprintln!("not run: this file system tells the two spellings apart");
+        return;
+    }
+    for (policy, catalog) in [
+        ("policy.cedar", "Policy.cedar"),
+        ("Policy.cedar", "policy.cedar"),
+        ("Tenant.toml", "policy.cedar"),
+    ] {
+        f.write(
+            "acme",
+            &format!("[policy]\npolicies_path = \"{policy}\"\ncatalog_path = \"{catalog}\"\n"),
+        );
+        let e = f.refused("acme");
+        assert!(e.contains(OWN_FILE), "{policy}, {catalog}: {e}");
+    }
+}

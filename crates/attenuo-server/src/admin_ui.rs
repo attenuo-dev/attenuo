@@ -598,7 +598,8 @@ fn router_with(
             oidc: oidc.clone(),
         });
         let handlers = tenant_handlers(&state, ctx, config.admin_ui.allow_write);
-        api.merge(crate::tenancy::admin_routes::routes_to(handlers).with_state(state.clone()))
+        let caps = Some(&state.limits);
+        api.merge(crate::tenancy::admin_routes::routes_to(handlers, caps).with_state(state.clone()))
     } else {
         api
     };
