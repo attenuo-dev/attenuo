@@ -193,6 +193,11 @@ impl ValueKey {
         Self(hmac::Key::new(hmac::HMAC_SHA256, secret))
     }
 
+    /// Whether `other` is the same key.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        crate::hmac_keys::same(&self.0, &other.0)
+    }
+
     /// A fresh random key (the memory store's, which lives as long as its counters).
     pub(crate) fn random() -> Result<Self, AuditError> {
         let rng = ring::rand::SystemRandom::new();

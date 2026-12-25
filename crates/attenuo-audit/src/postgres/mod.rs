@@ -122,6 +122,14 @@ macro_rules! encryption_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of the table of replaced keys, so that the one list
+/// makes both [`REPLACED_TENANT_TABLES`] and the row-level security statements of its migration.
+macro_rules! replaced_tenant_tables {
+    ($then:ident) => {
+        $then!("encryption_replaced")
+    };
+}
+
 /// Calls the macro `$then` with the name of the table of delegated token keys (ADR-0041
 /// section 2), so that the one list makes both [`DELEGATION_TENANT_TABLES`] and the row-level
 /// security statements of its migration.
@@ -196,7 +204,7 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
-use crate::hmac_keys::{HmacKeys, HmacSlot, SealedKeys, HMAC_KEYS};
+use crate::hmac_keys::{self, HmacKeys, HmacSlot, RunLimitKeysIn, SealedKeys, HMAC_KEYS};
 use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
 pub use crate::store_copy::digest::TableDigest;
@@ -301,6 +309,44 @@ pub(crate) fn replication_role_refused(found: &str) -> AuditError {
          the audit triggers would not fire; remove the setting (ALTER ROLE or ALTER DATABASE \
          ... RESET session_replication_role, or postgresql.conf) (ADR-0037 section 8)"
     ))
+}
+
+impl RunLimitKeysIn for PostgresLeaseStore {
+    fn sealed_run_limit_keys(&self) -> Result<Option<[String; 3]>, AuditError> {
+        hmac_keys::sealed_texts(&self.snapshot(Self::budget_keys_now)?)
+    }
+
+    /// The runtime role may only read `budget_meta`: the schema's function
+    /// `encryption_replace_run_limit_keys` writes the rows.
+    fn replace_run_limit_keys(
+        &self,
+        before: &[String; 3],
+        now: &[String; 3],
+    ) -> Result<bool, AuditError> {
+        hmac_keys::check_envelopes(now)?;
+        let (old, new) = (before.as_slice(), now.as_slice());
+        let replaced = self.tenant_write(&TenantId::default_tenant(), |tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            let r = tx.query_one(
+                "SELECT encryption_replace_run_limit_keys($1, $2)",
+                &[&old, &new],
+            )?;
+            get(&r, 0)
+        })?;
+        if replaced {
+            self.hmac.resealed(before, now)?;
+        }
+        Ok(replaced)
+    }
+}
+
+/// The keys of `budget_meta` that a handle charges with, as a takeover compares them.
+#[derive(Clone)]
+pub(crate) struct BudgetKeys {
+    /// As the handle read them at open ([`budget_keys_text`]).
+    read: String,
+    /// The handle's own, which takes up the texts of the same keys sealed again.
+    hmac: Arc<HmacSlot>,
 }
 
 /// The budget keys as one text, to compare (`key=value` lines, in key order).
@@ -870,14 +916,24 @@ pub(crate) const TENANT_TABLES_21: &[&str] = &TABLES_21;
 /// The table of delegated token keys, with a `tenant` column.
 pub(crate) const DELEGATION_TENANT_TABLES: &[&str] = delegation_tenant_tables!(table_names);
 
-const ALL_TENANT_TABLES: [&str; TENANT_TABLES_21.len() + DELEGATION_TENANT_TABLES.len()] =
+const TABLES_23: [&str; TENANT_TABLES_21.len() + DELEGATION_TENANT_TABLES.len()] =
     joined(TENANT_TABLES_21, DELEGATION_TENANT_TABLES);
+
+/// The tenant tables from the schema that adds the delegated token keys to the one before the
+/// replaced keys.
+pub(crate) const TENANT_TABLES_23: &[&str] = &TABLES_23;
+
+/// The table of what a rewrap replaced, with a `tenant` column.
+pub(crate) const REPLACED_TENANT_TABLES: &[&str] = replaced_tenant_tables!(table_names);
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_23.len() + REPLACED_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_23, REPLACED_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
 /// tenants' audit chains from schema 14, the pending records from schema 15, the notices and
 /// the tenants' export cursors from schema 17, the tables of encryption keys from schema 21,
-/// then the delegated token keys).
+/// then the delegated token keys and the replaced keys).
 /// The start-up check refuses a schema where one of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
@@ -1873,9 +1929,27 @@ impl PostgresLeaseStore {
         Ok(store)
     }
 
-    /// The budget keys this handle read at open, as one text (`None` for a prune's handle).
-    pub(crate) fn cached_budget_keys(&self) -> Option<&str> {
-        self.budget_keys.as_deref()
+    /// The budget keys this handle read at open (`None` for a prune's handle).
+    pub(crate) fn cached_budget_keys(&self) -> Option<BudgetKeys> {
+        self.budget_keys.as_ref().map(|read| BudgetKeys {
+            read: read.clone(),
+            hmac: self.hmac.clone(),
+        })
+    }
+
+    /// The three keys of `budget_meta`, name and value as stored.
+    fn budget_keys_now(
+        tx: &mut Tx<'_>,
+    ) -> Result<std::collections::BTreeMap<String, String>, AuditError> {
+        let mut keys = std::collections::BTreeMap::new();
+        for r in tx.query(
+            "SELECT key, value FROM budget_meta \
+             WHERE key IN ('value_key', 'span_key', 'user_key')",
+            &[],
+        )? {
+            keys.insert(get(&r, 0)?, get(&r, 1)?);
+        }
+        Ok(keys)
     }
 
     /// Read `budget_meta` again and compare it with the keys each of `cached` read at open
@@ -1884,34 +1958,36 @@ impl PostgresLeaseStore {
     /// stores before it would charge caps, run limits and windows under the old keys, so every
     /// counter would start again at 0. A plain read, run by a takeover before it leads.
     ///
+    /// Sealed keys can also differ since they were sealed again (a rewrap), and no key can be
+    /// asked for here to tell which it is. So a handle whose keys are sealed takes the new texts
+    /// up, and one that has its keys open gives out none until the new texts were opened and hold
+    /// the same ones ([`HmacSlot::take_up`]). Once they were found to be others, this refuses.
+    ///
     /// # Errors
     ///
-    /// [`AuditError::Storage`] when one of them differs; a store fault.
-    pub(crate) fn check_budget_keys(&self, cached: &[String]) -> Result<(), AuditError> {
+    /// [`AuditError::Storage`] when one of them differs in another way; a store fault.
+    pub(crate) fn check_budget_keys(&self, cached: &[BudgetKeys]) -> Result<(), AuditError> {
         if cached.is_empty() {
             return Ok(());
         }
-        let now = self.snapshot(|tx| {
-            let mut keys = std::collections::BTreeMap::new();
-            for r in tx.query(
-                "SELECT key, value FROM budget_meta \
-                 WHERE key IN ('value_key', 'span_key', 'user_key')",
-                &[],
-            )? {
-                let k: String = get(&r, 0)?;
-                let v: String = get(&r, 1)?;
-                keys.insert(k, v);
-            }
-            Ok(keys)
-        })?;
-        let now = budget_keys_text(&now);
-        if cached.iter().all(|c| *c == now) {
+        let reads: Vec<u64> = cached.iter().map(|keys| keys.hmac.ask()).collect();
+        let rows = self.snapshot(Self::budget_keys_now)?;
+        let now = budget_keys_text(&rows);
+        let mut same = true;
+        for (keys, read) in cached.iter().zip(reads) {
+            same &= if keys.hmac.take_up(read, &rows)? {
+                !keys.hmac.has_other_keys()
+            } else {
+                keys.read == now
+            };
+        }
+        if same {
             return Ok(());
         }
         // `attenuo store enable-encryption` seals them, and nothing turns them back.
         // A clear key is hex, a sealed one an envelope in JSON.
         let sealed = |keys: &str| keys.contains('{');
-        if sealed(&now) && !cached.iter().any(|c| sealed(c)) {
+        if sealed(&now) && !cached.iter().any(|c| sealed(&c.read)) {
             return Err(AuditError::Storage(
                 "encryption was turned on for the store (`attenuo store enable-encryption`) since \
                  this node opened it: it does not lead over it; restart the node, with \
@@ -1919,12 +1995,7 @@ impl PostgresLeaseStore {
                     .into(),
             ));
         }
-        Err(AuditError::Storage(
-            "the budget keys in budget_meta are not the ones this node read when it opened \
-             its stores (an import replaced them since): it does not lead with them, or every \
-             cap, run limit and window would start again at 0; restart the node"
-                .into(),
-        ))
+        Err(crate::hmac_keys::other_keys())
     }
 
     fn assemble(

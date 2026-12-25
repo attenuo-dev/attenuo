@@ -24,6 +24,8 @@ on_both!(
     a_store_opens_while_the_key_service_is_down_and_works_after,
     a_change_unit_opens_the_keys_before_its_transaction,
     a_sealed_key_moved_or_changed_is_refused,
+    the_keys_are_sealed_again_under_a_newer_data_key,
+    keys_that_do_not_all_open_are_not_sealed_again,
 );
 
 const KEYS: [&str; 3] = ["value_key", "span_key", "user_key"];
@@ -281,4 +283,89 @@ fn a_sealed_key_moved_or_changed_is_refused(f: &dyn Factory) {
     }
     let db = f.open_second(&first);
     assert_eq!(db.leases.budget_used(&per_repo(2)).unwrap(), vec![0]);
+}
+
+/// The three keys sealed again under a newer data key: the same keys, so every count goes on, in
+/// the store that did it, in one open since before and in one opened after. Done once, and only
+/// over the texts that were read.
+fn the_keys_are_sealed_again_under_a_newer_data_key(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let (db, keys) = (&bed.db, bed.keys.sealer("default"));
+    let exp = t0() + Duration::hours(1);
+    db.leases.register(&run(), None, exp).unwrap();
+    charge(db, "d-1", 9).unwrap();
+    db.leases.add_spans(&run(), 1, &prints()).unwrap();
+    let other = f.open_second(db);
+    assert_eq!(held(&other).unwrap(), (vec![1], vec![1], 2));
+
+    let rows = || KEYS.map(|name| stored(f, db, name));
+    let before = rows();
+    assert_eq!(
+        db.raw.sealed_run_limit_keys().unwrap(),
+        Some(before.clone())
+    );
+    // Under the key in use already.
+    assert!(!db.raw.reseal_run_limit_keys(&keys).unwrap());
+    assert_eq!(rows(), before);
+
+    keys.rotate_dek();
+    assert!(db.raw.reseal_run_limit_keys(&keys).unwrap());
+    let now = rows();
+    for (old, new) in before.iter().zip(&now) {
+        assert!(old.contains("\"dek-1\"") && !old.contains("\"dek-2\""));
+        assert!(new.contains("\"dek-2\"") && !new.contains("\"dek-1\""));
+    }
+    assert!(!db.raw.reseal_run_limit_keys(&keys).unwrap(), "done");
+    assert_eq!(rows(), now);
+
+    let after = f.open_second(db);
+    for (i, db) in [db, &other, &after].into_iter().enumerate() {
+        let n = i as u64 + 1;
+        assert_eq!(held(db).unwrap(), (vec![n], vec![n], 2));
+        charge(db, &format!("d-{}", i + 2), 9).unwrap();
+    }
+
+    // Over other texts than the ones that were read, and with a key in the clear.
+    assert!(!db.raw.replace_run_limit_keys(&before, &before).unwrap());
+    let mut one_old = now.clone();
+    one_old[2].clone_from(&before[2]);
+    assert!(!db.raw.replace_run_limit_keys(&one_old, &before).unwrap());
+    let mut one_clear = before.clone();
+    one_clear[1] = "ab".repeat(32);
+    let clear = db.raw.replace_run_limit_keys(&now, &one_clear);
+    assert!(is_refused(&clear), "{clear:?}");
+    assert_eq!(rows(), now);
+    assert_eq!(held(db).unwrap(), (vec![4], vec![4], 2));
+}
+
+/// Nothing is written unless all three keys open and are keys, and never under another
+/// tenant's.
+fn keys_that_do_not_all_open_are_not_sealed_again(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let (db, keys) = (&bed.db, bed.keys.sealer("default"));
+    let rows = || KEYS.map(|name| stored(f, db, name));
+    let before = rows();
+    let set = |name: &str, text: &str| {
+        let sql = format!("UPDATE budget_meta SET value = '{text}' WHERE key = '{name}'");
+        f.exec(db, &sql);
+    };
+    keys.rotate_dek();
+    for (i, name) in KEYS.into_iter().enumerate() {
+        for text in [before[(i + 1) % 3].clone(), keys.hmac_key(name, "zq")] {
+            set(name, &text);
+            let held = rows();
+            let got = db.raw.reseal_run_limit_keys(&keys);
+            assert!(is_refused(&got), "{name}: {got:?}");
+            assert_eq!(rows(), held, "{name}");
+        }
+        set(name, &before[i]);
+    }
+    let theirs = db.raw.reseal_run_limit_keys(&bed.keys.sealer("tenant-x"));
+    assert!(is_refused(&theirs), "{theirs:?}");
+    go_down(&bed);
+    let down = db.raw.reseal_run_limit_keys(&keys);
+    assert!(is_unavailable(&down), "{down:?}");
+    assert_eq!(rows(), before);
+    bed.keys.no_hook();
+    assert!(db.raw.reseal_run_limit_keys(&keys).unwrap());
 }

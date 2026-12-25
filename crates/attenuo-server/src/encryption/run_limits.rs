@@ -14,10 +14,18 @@
 //! When they do not open and the key service has a part in it (it cannot be used, or refuses the
 //! tenant's keys), nothing is said here: `outage.rs` tells that. When the others do open, the log
 //! says so once, and readiness until they open. The timer asks again until then, so a row that is
-//! put back is found with no restart. The three rows of `budget_meta` are read once, when the
-//! store opens: when one of those is damaged, a restart is needed after it is put back, and the log
-//! says so. A store whose key row is gone altogether is refused at a start before this
+//! put back is found with no restart. The three rows of `budget_meta` are read when
+//! the store opens, and on Postgres at each takeover: when one of those is damaged, a restart is
+//! needed after it is put back (on Postgres another takeover does as well), and the log says so. A store whose key row is gone altogether is refused at a start before this
 //! (`start.rs`).
+//!
+//! **Other keys.** On Postgres the rows are read again at each takeover. A node whose keys are open
+//! and that finds others there would count under the wrong ones, or refuse every call that is
+//! counted, so it does not lead: the takeover fails, or, when they could not be opened then and
+//! the timer opens them later, the node gives up its lead
+//! ([`Encryption::has_other_run_limit_keys`]).
+//! Another node, or this one once it is restarted, reads the keys that stand in the store and
+//! leads. The rule is the one that clear keys have.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -132,11 +140,16 @@ impl Encryption {
     ///
     /// # Errors
     ///
-    /// A store fault. That they do not open is none: the state says so ([`Encryption::state`]).
+    /// The store holds other keys than the ones this node opened; a store fault. That they do not
+    /// open is none: the state says so ([`Encryption::state`]).
     pub fn open_run_limit_keys(&self) -> Result<(), AuditError> {
         let watched = &self.0.run_limits;
-        let all = watched.keys.get().into_iter().flatten();
-        let left: Vec<_> = all.filter(|k| !k.are_open()).collect();
+        let all = || watched.keys.get().into_iter().flatten();
+        if let Some(others) = all().find(|k| k.were_replaced()) {
+            // It says so, and asks for no key.
+            return others.open(Arc::new(self.clone()));
+        }
+        let left: Vec<_> = all().filter(|k| !k.are_open()).collect();
         if left.is_empty() {
             watched.opened();
             return Ok(());
@@ -175,6 +188,13 @@ impl Encryption {
         }
         watched.opened();
         Ok(())
+    }
+
+    /// Whether the store was found to hold other keys of the run limits than the ones this node
+    /// opened: it must not lead (the module docs).
+    pub fn has_other_run_limit_keys(&self) -> bool {
+        let mut watched = self.0.run_limits.keys.get().into_iter().flatten();
+        watched.any(RunLimitKeys::were_replaced)
     }
 }
 

@@ -353,7 +353,8 @@ fn the_migration_adds_one_table_and_rewrites_none() {
                     "SELECT string_agg(c.relname || '=' || pg_relation_filenode(c.oid), ' ' \
                      ORDER BY c.relname) FROM pg_class c WHERE c.relkind = 'r' \
                      AND c.relnamespace = '{s}'::regnamespace \
-                     AND c.relname NOT IN ('delegated_keys', 'cluster_in_force_entries')"
+                     AND c.relname NOT IN ('delegated_keys', 'cluster_in_force_entries', \
+                     'encryption_replaced')"
                 ))
             })
             .unwrap()

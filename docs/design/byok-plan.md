@@ -108,7 +108,7 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 - **Mutations.** Drop the v3 branch from the `tenant_audit` trigger: its vector test fails. Leave `record_id` non-unique in `tenant_audit`: the duplicate test fails. Let the runtime role write `entry_hash_sealed`: the guard test fails.
 - **Must not break.** Migration tests, `SchemaTooNew`, `attenuo store import` of a store at the previous version, the Postgres fault suite.
 - **As built.** Migration 21 on both stores (`crates/attenuo-audit/src/postgres/migrations.rs` and `crates/attenuo-audit/src/sqlite/migrations.rs`); tests in `crates/attenuo-audit/tests/postgres/customer_keys.rs`, `tests/customer_keys.rs`, `tests/migrations.rs` and the row-level security tests. Nothing writes the new forms and `[encryption]` is still refused at start. Choices where the plan left a detail open:
-  1. On Postgres the three tables are tenant tables, under the same `tenant_rows` and `platform_read` policies as the others, checked at open. The runtime role may read and insert them. It may update only `encryption_keys (state, claimed_by, claimed_epoch, retired_at)`, `encryption_state (values_sealed_at)` and `encryption_forget (generation)`, and may delete from none of them. A rewrap (a new `wrapped` and `kek_version`) needs a grant that the rotation work adds.
+  1. On Postgres the three tables are tenant tables, under the same `tenant_rows` and `platform_read` policies as the others, checked at open. The runtime role may read and insert them. It may update only `encryption_keys (state, claimed_by, claimed_epoch, retired_at)`, `encryption_state (values_sealed_at)` and `encryption_forget (generation)`, and may delete from none of them. A rewrap (a new `wrapped` and `kek_version`) goes through a function that the rotation work adds (PR 10), not through a grant.
   2. `encryption_shred(tenant)` is `SECURITY DEFINER` with a fixed `search_path`; only the runtime role may run it (not `PUBLIC`), and open checks it with the other definer functions. It refuses the default tenant, the platform and a name that is not a tenant name, and runs only in a transaction whose `attenuo.tenant` is that tenant. It deletes the tenant's key rows, raises the tenant's forget marker by one (a new marker starts at 1) and returns the number of rows deleted.
   3. The forget marker table is `encryption_forget (tenant, generation)`: triggers refuse a delete, a rename and a truncate, a new marker other than 1 and any change of the generation but up by exactly one (so the runtime role cannot push a marker to the largest value at once). In `encryption_state (tenant, values_sealed_at)`, `values_sealed_at` never changes once set, and rows are never deleted, renamed or truncated. SQLite has triggers that do the same, and they refuse a second insert for a tenant instead of replacing the row, so the code that writes these rows updates first and inserts only when no row is there.
   4. `encryption_keys` checks the form of every column, on both stores: tenant, key id (1 to 64 of `A-Z a-z 0-9 - _`), purpose (`dek` or `index`), backend, KEK reference and version, wrapped bytes (1 to 8192), commitment (64 lowercase hex digits), `claimed_by` (a node id, `<name>/<32 hex digits>`), `claimed_epoch` (not negative), `created_at` and `retired_at` (RFC 3339, as `audit.at` on Postgres: a check of the form and a cast to `timestamptz` in a trigger, so a time of the right form that is no time is refused; on SQLite the same range by `strftime`, the year and the offset). `encryption_state.values_sealed_at` is held the same way. A `spare` row names its node and epoch, and `retired_at` is set exactly when the state is `retired`. No trigger orders the states; the key ring does.
@@ -1420,6 +1420,42 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | it takes any record that may stand in the clear | `the_record_of_a_rewrap_is_read_apart` |
   | it does not compare the record with the key's own | `the_record_of_a_rewrap_is_read_apart` |
   | it takes one of a key without a record | `the_record_of_a_rewrap_is_read_apart` |
+
+- **As built, the second part.** What the stores do is in the [ADR-0040 amendment on them](../decisions/0040-customer-held-encryption-keys.md#amendment-2026-12-25-what-the-stores-do-in-a-rewrap). In the code: `Rewrapped` and `KeyRowsIn::replace_wrapped_key` (`crates/attenuo-audit/src/key_rows.rs`) for the memory, SQLite and Postgres stores; `RunLimitKeysIn` and `HmacSlot` (`src/hmac_keys.rs`); schema 28 (`V_REPLACED` in `src/postgres/migrations.rs`; on SQLite only the version moves). In the server: `encryption/run_limits.rs`, and `Leadership::give_up` in `cluster.rs`, which the timer of the keys calls. Nothing calls the replacing functions outside the tests.
+
+  Every place that deletes a key row deletes what was kept of it. There is one, the function `encryption_shred`; no statement of the server deletes a key row, on either store, and SQLite has no shred yet. A test reads the newest text of every function of the schema and the sources of every crate, so a second place cannot come in without its half (`whatever_deletes_a_key_row_deletes_what_was_kept_of_it`). The same test holds the list of the files that name the table: no export, key bundle or tenant import is among them. `attenuo store import` reads SQLite files, which have no such table, and refuses a target that has a row in it.
+
+  Mutations made by hand, one at a time, each reverted:
+
+  | Mutation | Failed |
+  |---|---|
+  | the function does not compare the bytes that were read | `a_wrapped_key_is_replaced_by_the_function_alone_and_what_it_was_is_kept`, `of_two_runs_at_once_one_replaces_the_key` |
+  | it takes an older version of the same KEK | `a_wrapped_key_is_replaced_by_the_function_alone_and_what_it_was_is_kept` |
+  | it keeps nothing of what it replaces | `a_key_in_use_is_replaced_without_a_wait`, `a_shred_takes_what_was_replaced_too`, `a_wrapped_key_is_replaced_by_the_function_alone_and_what_it_was_is_kept` and 3 more |
+  | it keeps the new bytes in place of the old ones | `a_wrapped_key_is_replaced_by_the_function_alone_and_what_it_was_is_kept`, `what_was_replaced_keeps_to_its_tenant` |
+  | it reads the row without a lock | `of_two_runs_at_once_one_replaces_the_key` |
+  | its lock waits for a record that is being sealed under the key | `a_key_in_use_is_replaced_without_a_wait` |
+  | it runs in a transaction that names no tenant | `a_wrapped_key_is_replaced_by_the_function_alone_and_what_it_was_is_kept` |
+  | a trigger on the kept rows is not seen at an open | `nothing_is_replaced_that_was_not_kept` |
+  | a shred leaves the kept rows | `whatever_deletes_a_key_row_deletes_what_was_kept_of_it`, `a_shred_takes_what_was_replaced_too` |
+  | the server's login may read the kept rows | `what_was_replaced_is_out_of_reach_of_the_servers_logins` |
+  | a run-limit key is replaced by any text | `the_run_limit_keys_are_replaced_together_and_only_by_sealed_ones` |
+  | a clear run-limit key is replaced | `the_run_limit_keys_are_replaced_together_and_only_by_sealed_ones` |
+  | the three texts are not compared with those that were read | `the_run_limit_keys_are_replaced_together_and_only_by_sealed_ones`, `the_keys_are_sealed_again_under_a_newer_data_key` |
+  | the new run-limit keys are kept in place of the old ones | `the_run_limit_keys_are_replaced_together_and_only_by_sealed_ones` |
+  | the run-limit keys are replaced in the scope of any tenant | `the_run_limit_keys_are_replaced_together_and_only_by_sealed_ones` |
+  | SQLite does not compare the bytes | `key_rows_a_wrapped_key_is_replaced_over_the_bytes_that_were_read` |
+  | SQLite takes an older version | `key_rows_a_wrapped_key_is_replaced_over_the_bytes_that_were_read` |
+  | a third text ends "other keys" | `other_keys_are_never_given_out` |
+  | a late answer of a rewrap replaces what was read since | `a_late_answer_of_a_rewrap_changes_nothing_that_was_read_since` |
+  | an older read replaces a newer one | `an_older_read_does_not_replace_a_newer_one` |
+  | new envelopes are taken up without a compare | `enable_encryption_a_node_with_other_run_limit_keys_is_refused`, `a_late_answer_of_a_rewrap_changes_nothing_that_was_read_since`, `an_older_read_does_not_replace_a_newer_one` and 2 more |
+  | any keys pass the compare | `enable_encryption_a_node_with_other_run_limit_keys_is_refused`, `a_late_answer_of_a_rewrap_changes_nothing_that_was_read_since`, `an_older_read_does_not_replace_a_newer_one` and 1 more |
+  | the compare is of envelopes that changed meanwhile | `keys_that_were_not_opened_yet_are_read_again` |
+  | a takeover does not ask whether the keys were found to be others | `enable_encryption_a_node_with_other_run_limit_keys_is_refused` |
+  | other keys are sealed in place of the ones that were opened | `keys_that_do_not_all_open_are_not_sealed_again`, `the_keys_are_sealed_again_under_a_newer_data_key` |
+  | the timer does not give up the lead | `a_node_with_other_run_limit_keys_never_leads` |
+  | a takeover goes on with keys that do not open for another reason than an outage | `a_node_with_other_run_limit_keys_never_leads` |
 
 ### PR 11. One key per tenant. Security review.
 

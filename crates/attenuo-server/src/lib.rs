@@ -1477,6 +1477,12 @@ async fn key_ticks(
                 tracing::error!("a run of the timer of [encryption] panicked; it goes on");
             },
         }
+        if keys.has_other_run_limit_keys() {
+            leadership.give_up(
+                "the keys of the run limits in the store are not the ones this node opened (an \
+                 import replaced them since, for example): restart the node",
+            );
+        }
     }
 }
 

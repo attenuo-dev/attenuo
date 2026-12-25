@@ -483,6 +483,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
 /// The Postgres tables the import knows that have no SQLite counterpart: those the
 /// migration made and leaves as they are. A schema with any other table is refused.
 pub(crate) const POSTGRES_ONLY: &[&str] = &[
+    "encryption_replaced",
     "schema_migrations",
     "audit_meta",
     "audit_head",

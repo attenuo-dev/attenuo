@@ -821,16 +821,25 @@ fn key_rows_are_deleted_only_through_the_shred() {
     assert_eq!(count("other"), 1);
 }
 
-/// `encryption_shred` is checked at open, as the fence's function is: `SECURITY DEFINER`, its
-/// `search_path` fixed, not executable by `PUBLIC`. Each change is refused, and the schema
-/// opens again once it is put back.
+/// `encryption_shred` and the functions that replace a key are checked at open, as the fence's
+/// function is: `SECURITY DEFINER`, their `search_path` fixed, not executable by `PUBLIC`. Each
+/// change is refused, and the schema opens again once it is put back.
 #[test]
-fn the_shred_function_is_checked_at_open() {
-    let Some(schema) = ready("the_shred_function_is_checked_at_open") else {
+fn the_functions_that_write_key_rows_are_checked_at_open() {
+    let Some(schema) = ready("the_functions_that_write_key_rows_are_checked_at_open") else {
         return;
     };
+    for f in [
+        "encryption_shred(text)",
+        "encryption_replace_wrapped(text, bytea, text, text, bigint, bytea)",
+        "encryption_replace_run_limit_keys(text[], text[])",
+    ] {
+        is_checked_at_open(&schema, f);
+    }
+}
+
+fn is_checked_at_open(schema: &Schema, f: &str) {
     let s = schema.config.schema.clone();
-    let f = "encryption_shred(text)";
     let open = || PostgresLeaseStore::open(&schema.config, &schema.fence).map(|_| ());
     open().unwrap();
     let fixed = format!("ALTER FUNCTION {f} SET search_path = pg_catalog, {s}, pg_temp");
@@ -855,7 +864,7 @@ fn the_shred_function_is_checked_at_open() {
         schema.admin.execute_batch(&change).unwrap();
         let err = open().unwrap_err();
         assert!(
-            err.to_string().contains("encryption_shred"),
+            err.to_string().contains(f.split('(').next().unwrap()),
             "{change}: {err}"
         );
         schema.admin.execute_batch(&undo).unwrap();

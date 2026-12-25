@@ -355,6 +355,10 @@ fn every_tenant_table_is_checked() {
     want.extend(PLATFORM_TABLES);
     // Schema 21: the customer-held keys, each tenant's sealing time and forget marker, in
     // [`TABLES`] with the rest.
+    // The bytes a rewrap replaced: the runtime role has no grant on the table at all
+    // (`what_was_replaced_is_out_of_reach_of_the_servers_logins` and
+    // `what_was_replaced_keeps_to_its_tenant` in `replaced_keys.rs`).
+    want.push("encryption_replaced");
     want.sort_unstable();
     assert_eq!(found, want.join(","));
 }

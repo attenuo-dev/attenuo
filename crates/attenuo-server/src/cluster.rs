@@ -1192,6 +1192,22 @@ impl Leadership {
         }
     }
 
+    /// Give up the lead of the term this node serves, for `why`: another node takes over. This one
+    /// tries again when it next takes the lease, and its takeover holds it to the same rule.
+    /// Nothing on a node that does not serve, or without a lease.
+    pub(crate) fn give_up(&self, why: &str) {
+        let Some(pair) = self.serving().filter(|_| !self.is_single()) else {
+            return;
+        };
+        tracing::error!(
+            term = pair.0,
+            epoch = pair.1,
+            error = why,
+            "this node gives up its lead"
+        );
+        self.step_down(pair);
+    }
+
     /// Stop the lease thread and give the lease up, at a server's stop: a tick in flight ends
     /// first, then the thread steps down and ends, and this returns once it has. From then on
     /// the node never renews the lease, even while a request or a task still holds the state

@@ -212,6 +212,58 @@ pub(crate) fn valid_commitment(commitment: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The schema version whose step lets the server on Postgres replace a wrapped key and the sealed
+/// run-limit keys, and keeps what it replaced (`encryption_replaced`). SQLite takes the number
+/// and changes nothing.
+pub(crate) const REPLACED_KEYS_SCHEMA: u32 = 28;
+
+/// What a rewrap puts in the place of a row's wrapped key: the same key, wrapped again.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Rewrapped {
+    /// The KEK's backend.
+    pub kek_backend: String,
+    /// The KEK's printable reference.
+    pub kek_ref: String,
+    /// The KEK version that wrapped it.
+    pub kek_version: u32,
+    /// The wrapped bytes.
+    pub wrapped: Vec<u8>,
+}
+
+impl fmt::Debug for Rewrapped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rewrapped")
+            .field("kek_backend", &self.kek_backend)
+            .field("kek_ref", &self.kek_ref)
+            .field("kek_version", &self.kek_version)
+            .field("wrapped_len", &self.wrapped.len())
+            .finish()
+    }
+}
+
+impl Rewrapped {
+    /// Whether each member is of the form [`KeyRow::check`] asks of its column.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] naming the first that is not.
+    pub fn check(&self) -> Result<(), AuditError> {
+        if !valid_kek_backend(&self.kek_backend) {
+            return Err(invalid("KEK backend"));
+        }
+        if !valid_kek_ref(&self.kek_ref) {
+            return Err(invalid("KEK reference"));
+        }
+        if self.kek_version == 0 {
+            return Err(invalid("KEK version"));
+        }
+        if self.wrapped.is_empty() || self.wrapped.len() > MAX_WRAPPED {
+            return Err(invalid("wrapped key"));
+        }
+        Ok(())
+    }
+}
+
 fn invalid(what: &str) -> AuditError {
     AuditError::Storage(format!("a key row's {what} is not of the stored form"))
 }
@@ -288,8 +340,8 @@ pub(crate) fn sort_rows(rows: &mut [KeyRow]) {
 /// tenant is unknown to every other, and two tenants may hold rows of the same id.
 ///
 /// The writes are the key ring's: a new row, a spare made active by the node that claimed it,
-/// a row retired. No method deletes a row or changes its key: a row is deleted only by a shred
-/// (schema 21's `encryption_shred` on Postgres, plan PR 12), and a rewrap is plan PR 10.
+/// a row retired, a row's key wrapped again. No method deletes a row: that does only a shred
+/// (schema 21's `encryption_shred` on Postgres, plan PR 12).
 ///
 /// # Errors
 ///
@@ -360,6 +412,24 @@ pub trait KeyRowsIn: Send + Sync {
         tenant: &TenantId,
         id: &str,
         at: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
+
+    /// Put `now` in the place of the wrapped key of the row `id` of `tenant`, with its KEK's
+    /// backend, reference and version, in one write, only while the row holds the bytes
+    /// `before`, and never an older version of the same KEK. Nothing else of the row changes, in
+    /// whichever state it is. Returns whether it changed. That `now` holds the same key is for
+    /// the caller to know: it unwraps it and compares before.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a `now` not of the stored form ([`Rewrapped::check`]); a
+    /// store fault.
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
     ) -> Result<bool, AuditError>;
 
     /// Since when every value of `tenant` in this store is sealed
@@ -522,6 +592,31 @@ impl KeyRowsIn for MemoryKeyRows {
             Some(r) if r.state == KeyRowState::Spare => {
                 r.state = KeyRowState::Retired;
                 r.retired_at = Some(at.to_offset(time::UtcOffset::UTC));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
+    ) -> Result<bool, AuditError> {
+        now.check()?;
+        let mut rows = self.0.lock()?;
+        match rows.get_mut(&(tenant.clone(), id.to_owned())) {
+            Some(r)
+                if r.wrapped == before
+                    && ((&r.kek_backend, &r.kek_ref) != (&now.kek_backend, &now.kek_ref)
+                        || r.kek_version <= now.kek_version) =>
+            {
+                r.kek_backend.clone_from(&now.kek_backend);
+                r.kek_ref.clone_from(&now.kek_ref);
+                r.kek_version = now.kek_version;
+                r.wrapped.clone_from(&now.wrapped);
                 Ok(true)
             }
             _ => Ok(false),

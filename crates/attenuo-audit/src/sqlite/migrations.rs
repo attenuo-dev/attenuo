@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 27;
+pub const SCHEMA_VERSION: u32 = crate::key_rows::REPLACED_KEYS_SCHEMA;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -297,6 +297,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       checkpoint sink took, so that a start does not send it once more \
                       (tenancy design section 4.19)",
         apply: |conn| Ok(conn.execute_batch(super::sink_notes::SINK_NOTES_SCHEMA)?),
+    },
+    Migration {
+        version: crate::key_rows::REPLACED_KEYS_SCHEMA,
+        description: "nothing: on Postgres the step adds the two functions that replace a wrapped \
+                      key and the sealed run-limit keys, and the table of what they replaced. On \
+                      SQLite the server writes the rows itself, and whoever can write the file \
+                      could change them all along",
+        apply: |_| Ok(()),
     },
 ];
 
