@@ -18,7 +18,7 @@
 //!   node renewing).
 //!
 //! **Many tenants.** What the full check reads of the tenants' chains it reads for
-//! [`CHAINS_PER_READ`] of them at a time ([`FullCheck::read`]): one statement for each kind of
+//! [`CHAINS_PER_READ`] of them at a time (`FullCheck::read`): one statement for each kind of
 //! row, and [`crate::sink::reference::READS_AT_ONCE`] chains from the sink side by side. Each
 //! chain is then judged alone, by its own rows, answer and keys, in the order of the names, so
 //! the outcome does not depend on which answer came first. All reads of the sink in one run
