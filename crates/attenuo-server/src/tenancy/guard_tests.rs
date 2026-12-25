@@ -20,6 +20,7 @@ use crate::error::ApiError;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
 use crate::tenancy::admin_scope_tests::platform_records_of;
+use crate::tenancy::meeting_for_tests::Meeting;
 use crate::tenant::{TenantCtx, TenantState};
 
 const PUBLIC: &str = "https://attenuo.example";
@@ -2010,7 +2011,10 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     // The tests' constructor is that start, on a store it marked first.
     let tests = body_of(code, "    pub(crate) fn on_enabled_store_for_tests(");
     let tests: String = tests.split_whitespace().collect();
-    assert!(tests.ends_with("Self::start(&config,clock,storage,TenancyStart::Accepted(resolver))"));
+    // It gives no `[encryption]` start of its own: the default is that of a shipped server.
+    assert!(tests.ends_with(
+        "Self::start(&config,clock,storage,TenancyStart::Accepted(resolver),&Default::default(),)"
+    ));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
@@ -2053,7 +2057,11 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
         ),
         (
             "Shipped",
-            vec!["from_config_with", "from_config_with_clock"],
+            vec![
+                "from_config_accepting_encryption_for_tests",
+                "from_config_with",
+                "from_config_with_clock",
+            ],
         ),
         (
             "WithoutStoreRules",
@@ -3691,35 +3699,52 @@ fn digest_in_force(state: &AppState, tenant: &str) -> String {
 }
 
 /// The policy reload of a tenant passes while the one of another tenant waits for a file that
-/// does not answer. That one is refused at its limit, with what is in force unchanged.
+/// does not answer. Such a one is refused at its limit, with what is in force unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenants_policy_reload_does_not_wait_for_another_tenants() {
     let f = Fixture::new(None);
     let (_, state) = f.server();
     state.tenancy().unwrap().reload.make_room_for(2);
     let alpha = tenant(&state, "alpha").await;
-    let before = digest_in_force(&state, "alpha");
     change_policy(&f, "alpha", "changed");
     change_policy(&f, "beta", "changed");
+    // Alpha's read ends when the test lets it go and not before: the reads may take ten times
+    // what beta gets below for its answer. So a beta that waits for alpha gets none, however fast
+    // the machine is, and one that does not has a minute on a slow one.
     let release = hold_reads(&state, "tenant `alpha`", "no read");
-    let limit = std::time::Duration::from_secs(4);
     let of_alpha = crate::reload_reads::of_tenant("alpha");
-    state.reload_reads.set_limit(&of_alpha, limit);
-    let hangs = sent(&state, "alpha");
+    let of_beta = std::time::Duration::from_secs(60);
+    let long = of_beta * 10;
+    let limits = [("tenant `", long), ("every read of a policy reload", long)];
+    state.reload_reads.set_limits(&limits);
+    let waits = sent(&state, "alpha");
     reached("alpha reads", || state.reload_reads.unended(&of_alpha) == 1).await;
 
-    let answer = in_time(reload_tenant(&state, "beta")).await.unwrap();
-    assert!(!hangs.is_finished(), "beta waited for alpha");
+    let answer = tokio::time::timeout(of_beta, reload_tenant(&state, "beta")).await;
+    let answer = answer.expect("beta waits for alpha").unwrap();
+    assert!(!waits.is_finished(), "alpha's read did not wait");
     assert_eq!(answer["changed"], true, "{answer}");
     assert_eq!(answer["digest"], digest_in_force(&state, "beta").as_str());
+    drop(release);
+    let answer = in_time(waits).await.unwrap().unwrap();
+    assert_eq!(answer["changed"], true, "{answer}");
 
-    let err = in_time(hangs).await.unwrap().unwrap_err();
+    // A read of alpha's that never ends, with a limit it reaches.
+    let alpha_before = tenant(&state, "alpha").await;
+    let before = digest_in_force(&state, "alpha");
+    let recorded = |t: &TenantState| records_of(t, crate::tenancy::policy_reload::TOOL);
+    assert_eq!(recorded(&alpha).len(), 1);
+    change_policy(&f, "alpha", "changed again");
+    let release = hold_reads(&state, "tenant `alpha`", &of_alpha);
+    let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
     assert_eq!(err.stable_code(), "tenant_files_not_read", "{}", err.detail);
     assert_eq!(digest_in_force(&state, "alpha"), before);
-    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
-    let recorded = records_of(&alpha, crate::tenancy::policy_reload::TOOL);
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].decision, attenuo_core::Decision::Deny);
+    assert!(Arc::ptr_eq(&alpha_before, &tenant(&state, "alpha").await));
+    let decided = recorded(&alpha);
+    let of = |d| decided.iter().filter(|r| r.decision == d).count();
+    assert_eq!(decided.len(), 2);
+    assert_eq!(of(attenuo_core::Decision::Allow), 1);
+    assert_eq!(of(attenuo_core::Decision::Deny), 1);
     assert!(state.tenancy().unwrap().reload.is_free());
     drop(release);
     in_time(state.reload_reads.all_ended()).await;
@@ -3838,13 +3863,12 @@ async fn two_tenants_that_reload_at_the_same_moment_both_change() {
             change_policy(&f, name, &format!("round {round}"));
         }
         // Both at the last step before their record at the same time.
-        let together = Arc::new(std::sync::Barrier::new(2));
-        before_checks(&state, move |_| {
-            together.wait();
-        });
+        let together = Meeting::default();
+        before_checks(&state, move |_| together.wait());
         let both = [sent(&state, "alpha"), sent(&state, "beta")];
         for (name, answer) in ["alpha", "beta"].into_iter().zip(both) {
-            let answer = in_time(answer).await.unwrap().unwrap();
+            let answer = tokio::time::timeout(Meeting::ANSWER_LIMIT, answer).await;
+            let answer = answer.expect("in time").unwrap().unwrap();
             assert_eq!(answer["changed"], true, "{name}, {round}: {answer}");
             assert_eq!(
                 answer["digest"],

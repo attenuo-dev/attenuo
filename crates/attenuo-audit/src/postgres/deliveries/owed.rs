@@ -120,6 +120,7 @@ impl PostgresAudit {
                 Some(ChainOwed {
                     anchors: Vec::new(),
                     checkpoint: checkpoint.filter(|cp| !delivered(cp, newest)),
+                    delivered: None,
                 })
             })
             .collect())

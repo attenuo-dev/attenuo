@@ -443,9 +443,13 @@ fn runs_with_audit(
         .build()
         .unwrap();
     let audit = Arc::new(MemoryAudit::new());
-    let pipeline = Pipeline::new(Arc::new(SharedPolicy::new(engine)), leases, audit.clone());
+    let pipeline = Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases.clone(),
+        audit.clone(),
+    );
     let root = |lease: &str| {
-        DelegationChain::root(
+        let chain = DelegationChain::root(
             OriginatingUser {
                 subject: "alice".into(),
                 issuer: "idp".into(),
@@ -458,7 +462,8 @@ fn runs_with_audit(
             Duration::hours(1),
             LeaseId::new(lease),
         )
-        .unwrap()
+        .unwrap();
+        super::bind_hops(&*leases, chain)
     };
     (Arc::new(pipeline), root("l1"), now, root("l2"), audit)
 }
@@ -801,6 +806,7 @@ fn declining_run_with_policy(
         LeaseId::new("l1"),
     )
     .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
     (pipeline, chain, now, leases, audit, policy)
 }
 

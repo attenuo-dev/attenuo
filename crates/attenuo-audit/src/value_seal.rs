@@ -293,6 +293,11 @@ const DISPLAY: SealedColumn = carrier("console_sessions", "display", "subject", 
 const CLAIMS: SealedColumn = value("console_sessions", "claims");
 const SESSION_SUBJECT: SealedColumn = tag_of("console_sessions", "subject");
 
+/// The platform's HMAC keys (`crate::hmac_keys`): sealed by the step that turns encryption on, and
+/// read when a store needs them. Not in [`SEALED_COLUMNS`], which are the columns of a tenant's
+/// content.
+pub(crate) const HMAC_KEY: SealedColumn = value("budget_meta", "value");
+
 /// Every column whose content is sealed or tagged when its tenant is encrypted (ADR-0040
 /// section 1).
 pub const SEALED_COLUMNS: [SealedColumn; 16] = [
@@ -438,6 +443,84 @@ fn is_tag(text: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
+}
+
+/// [`stored_form`] of a carrier, with what the tag column beside it adds: `stored` is the
+/// carrier's text (`None` for a `NULL`), `tag_text` that of the tag column `tag` of the same row.
+///
+/// - While the tenant's clear rows are read, `approvals.arguments` beside a call hash that is no
+///   tag is clear, whatever it looks like (the module's text says why).
+/// - A `NULL` is a clear value: no sealed carrier is `NULL`.
+/// - Beside a clear carrier the tag column is clear, and beside an envelope it has the form of a
+///   tag. Whether it is the right tag only the index key says.
+///
+/// # Errors
+///
+/// As [`stored_form`], and for a tag column that does not fit its carrier.
+fn carried_form(
+    column: &SealedColumn,
+    stored: Option<&[u8]>,
+    tag: &SealedColumn,
+    tag_text: &str,
+    sealer: bool,
+    values_sealed: bool,
+) -> Result<StoredForm, AuditError> {
+    let by_hash = *column == ARGUMENTS && !(sealer && (values_sealed || is_tag(tag_text)));
+    let form = match stored {
+        Some(_) if by_hash => StoredForm::Clear,
+        Some(text) => stored_form(column, text, sealer, values_sealed)?,
+        None if sealer && values_sealed => {
+            return Err(refused(column, "a clear value where every value is sealed"))
+        }
+        None => StoredForm::Clear,
+    };
+    match form {
+        StoredForm::Clear => clear_beside_clear(tag, tag_text)?,
+        StoredForm::Envelope(_) if !is_tag(tag_text) => {
+            return Err(refused(tag, "no tag beside a sealed value"))
+        }
+        StoredForm::Envelope(_) => {}
+    }
+    Ok(form)
+}
+
+/// The data key each sealed value of one stored row of `table` is under, with its column, for a
+/// command that moves rows as they are stored. Each cell is judged by the code [`ValueReader`]
+/// reads it with, [`stored_form`] and [`carried_form`], as that of a tenant that has a sealer;
+/// nothing is opened. `cell` gives the bytes of a column, or `None` for a `NULL`;
+/// `values_sealed` is whether the row's tenant has its `values_sealed_at`. A tag column names no
+/// key: the index key of a tag is inside the envelope of its carrier.
+///
+/// # Errors
+///
+/// [`AuditError::Sealing`] of kind `Refused` for a row a server would refuse whatever its keys
+/// are: a broken envelope, a clear value where every value is sealed, a tag column that does not
+/// fit its carrier.
+#[cfg(feature = "postgres")]
+pub(crate) fn data_keys_of_row<'c>(
+    table: &str,
+    cell: impl Fn(&str) -> Option<&'c [u8]>,
+    values_sealed: bool,
+) -> Result<Vec<(SealedColumn, String)>, AuditError> {
+    let mut keys = Vec::new();
+    for column in SEALED_COLUMNS.iter().filter(|c| c.table == table) {
+        let stored = cell(column.column);
+        let form = match (column.holds, stored) {
+            (Holds::Carrier { tag, .. }, _) => {
+                let tag_text = cell(tag).and_then(|t| std::str::from_utf8(t).ok());
+                let tag = tag_of(column.table, tag);
+                let text = tag_text.unwrap_or_default();
+                carried_form(column, stored, &tag, text, true, values_sealed)?
+            }
+            (Holds::Value, Some(text)) => stored_form(column, text, true, values_sealed)?,
+            // A tag is judged with its carrier.
+            (Holds::Tag, _) | (Holds::Value, None) => continue,
+        };
+        if let StoredForm::Envelope(e) = form {
+            keys.push((*column, e.dek().to_owned()));
+        }
+    }
+    Ok(keys)
 }
 
 /// A tag column beside a clear carrier: it must be clear too.
@@ -922,17 +1005,35 @@ impl<'a> ValueReader<'a> {
         stored: &'t [u8],
     ) -> Result<Opened<'t>, AuditError> {
         let form = stored_form(column, stored, self.sealer.is_some(), self.values_sealed)?;
-        match (form, self.sealer) {
-            (StoredForm::Clear, _) => Ok(Opened::Clear(stored)),
-            (StoredForm::Envelope(envelope), Some(sealer)) => {
-                let parts = [KeyPart::Text(key)];
-                sealer
-                    .open(&cell(column, self.tenant, &parts), &envelope.to_json())
-                    .map(Opened::Sealed)
-            }
-            // `stored_form` refuses an envelope when there is no sealer.
-            (StoredForm::Envelope(_), None) => Err(refused(column, "no sealer")),
+        match form {
+            StoredForm::Clear => Ok(Opened::Clear(stored)),
+            StoredForm::Envelope(e) => self.open_envelope(column, key, &e).map(Opened::Sealed),
         }
+    }
+
+    fn open_envelope(
+        &self,
+        column: &SealedColumn,
+        key: &str,
+        envelope: &ValueEnvelope,
+    ) -> Result<Zeroizing<Vec<u8>>, AuditError> {
+        // `stored_form` refuses an envelope when there is no sealer.
+        let sealer = self.sealer.ok_or_else(|| refused(column, "no sealer"))?;
+        let parts = [KeyPart::Text(key)];
+        sealer.open(&cell(column, self.tenant, &parts), &envelope.to_json())
+    }
+
+    /// [`carried_form`] for this reader's tenant.
+    fn carried(
+        &self,
+        column: &SealedColumn,
+        stored: Option<&str>,
+        tag: &SealedColumn,
+        tag_text: &str,
+    ) -> Result<StoredForm, AuditError> {
+        let sealer = self.sealer.is_some();
+        let stored = stored.map(str::as_bytes);
+        carried_form(column, stored, tag, tag_text, sealer, self.values_sealed)
     }
 
     /// Check the tag column `column` of a row whose carrier was opened from an envelope:
@@ -964,17 +1065,11 @@ impl<'a> ValueReader<'a> {
     /// hash's tag does not match; [`AuditError::Serde`] for a clear cell that does not decode;
     /// a store or chain fault.
     pub fn approval(&self, id: &str, cells: &ApprovalCells) -> Result<ApprovalContent, AuditError> {
-        let stored = cells.arguments.as_bytes();
-        // The row's hash says what the arguments are, while clear rows are read: a tag there
-        // means that they are sealed, and a hash that they are clear, whatever they look like.
-        let by_hash = self.sealer.is_none() || (!self.values_sealed && !is_tag(&cells.call_hash));
-        let opened = if by_hash {
-            Opened::Clear(stored)
-        } else {
-            self.open(&ARGUMENTS, id, stored)?
-        };
-        let (arguments, call_hash) = match opened {
-            Opened::Sealed(b) => {
+        let stored = &cells.arguments;
+        let form = self.carried(&ARGUMENTS, Some(stored), &CALL_HASH, &cells.call_hash)?;
+        let (arguments, call_hash) = match form {
+            StoredForm::Envelope(e) => {
+                let b = self.open_envelope(&ARGUMENTS, id, &e)?;
                 let c: ArgumentsCarrier<Value> = sealed_json(&ARGUMENTS, &b)?;
                 self.check_tag(
                     &CALL_HASH,
@@ -985,10 +1080,7 @@ impl<'a> ValueReader<'a> {
                 )?;
                 (c.arguments, c.call_hash)
             }
-            clear @ Opened::Clear(_) => {
-                clear_beside_clear(&CALL_HASH, &cells.call_hash)?;
-                (clear.json(&ARGUMENTS)?, cells.call_hash.clone())
-            }
+            StoredForm::Clear => (serde_json::from_str(stored)?, cells.call_hash.clone()),
         };
         let text = |column: &SealedColumn, stored: &str| {
             self.open(column, id, stored.as_bytes())?.text(column)
@@ -1033,13 +1125,10 @@ impl<'a> ValueReader<'a> {
     ///
     /// As [`approval`](Self::approval).
     pub fn lease_user(&self, lease: &str, cells: &LeaseUserCells) -> Result<LeaseUser, AuditError> {
-        let opened = cells
-            .issuer
-            .as_deref()
-            .map(|i| self.open(&LEASE_ISSUER, lease, i.as_bytes()))
-            .transpose()?;
-        match opened {
-            Some(Opened::Sealed(b)) => {
+        let stored = cells.issuer.as_deref();
+        match self.carried(&LEASE_ISSUER, stored, &LEASE_SUBJECT, &cells.subject)? {
+            StoredForm::Envelope(e) => {
+                let b = self.open_envelope(&LEASE_ISSUER, lease, &e)?;
                 let c: IssuerCarrier = sealed_json(&LEASE_ISSUER, &b)?;
                 self.check_tag(
                     &LEASE_SUBJECT,
@@ -1053,20 +1142,10 @@ impl<'a> ValueReader<'a> {
                     subject: c.subject,
                 })
             }
-            clear => {
-                // A row with no issuer is a clear row, so it is read only while clear rows are.
-                if clear.is_none() && self.sealer.is_some() && self.values_sealed {
-                    return Err(refused(
-                        &LEASE_ISSUER,
-                        "a clear value where every value is sealed",
-                    ));
-                }
-                clear_beside_clear(&LEASE_SUBJECT, &cells.subject)?;
-                Ok(LeaseUser {
-                    issuer: clear.map(|c| c.text(&LEASE_ISSUER)).transpose()?,
-                    subject: cells.subject.clone(),
-                })
-            }
+            StoredForm::Clear => Ok(LeaseUser {
+                issuer: cells.issuer.clone(),
+                subject: cells.subject.clone(),
+            }),
         }
     }
 

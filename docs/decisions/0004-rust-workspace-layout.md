@@ -1,5 +1,5 @@
 ---
-status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13, 2026-12-22, 2026-12-23 and 2026-12-24, see [More Information](#more-information))
+status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13, 2026-12-22, 2026-12-23, 2026-12-24 and 2026-12-25, see [More Information](#more-information))
 date: 2026-10-22
 decision-makers: [7Mudit]
 consulted: []
@@ -172,6 +172,10 @@ The decision still stands. With plan PR 9 of ADR-0040, the HTTP client for Vault
 
 The decision still stands. `attenuo tenant import` must know the id of every key the target's servers hold, and `attenuo-cli` now depends on `attenuo-server`, without its optional features, for one read-only function: `attenuo_server::tenancy::held_kids`. The config and the key files are then read by the server's own code, and not by a second reader that could miss a key the server trusts. The server never depends on the CLI.
 
+### Amendment 2026-12-24: the CLI opens a key through the server crate
+
+The decision still stands, and no edge changes. `attenuo store enable-encryption` (ADR-0040, plan PR 7) uses the same dependency for more than a read: `attenuo_server::encryption::offline` opens the customer's key and makes the first keys of a stopped store with the key ring a server uses, and `attenuo_server::encryption::start` holds the rules of a start. So the CLI is no longer only a thin client for this one command: it holds keys in memory while the command runs. It does not depend on `attenuo-kms` itself; `offline` gives it the few names it needs.
+
 ```text
 top      attenuo-cli     ──► core, token, policy, audit, server
          attenuo-server  ──► core, token, policy, audit, proxy, kms
@@ -192,3 +196,18 @@ top      attenuo-cli     ──► core, token, policy, audit, kms, server
          attenuo-server  ──► core, token, policy, audit, proxy, kms
 ```
 
+### Amendment 2026-12-25: `attenuo-encryption`
+
+The decision still stands. A library crate joins the layout, as the amendment above said it would: `attenuo-encryption`, over `attenuo-core`, `attenuo-audit` and `attenuo-kms`. It holds the `[encryption]` section with its checks, the code that opens the key it names (`build_wrapper`, `OpeningWrapper`), and the check of a stored key with it (`key_check`, `KekCheck`). They moved from `attenuo-server` with the same names and signatures. `attenuo_server::config` re-exports the section and its bounds; the names that 0.6.0 had there still work, and a test names each. The key ring, the sealers and the rules of a start stay in the server.
+
+`attenuo audit verify --open` now uses nothing of the server. The CLI keeps its edge to the server for `tenant import` and `store enable-encryption`, so a build of the CLI still builds both; another program that opens a log needs only the new crate, `attenuo-audit` and `attenuo-kms`.
+
+The reader of a CA file (`ca_pem_path`) moved from the server to `attenuo-kms` (`ca_file`), since the Vault key needs it. The server's own reader still asks the files of a tenants reload first and then calls that one, so there is one copy of the limits and of the parsing.
+
+```text
+middle   attenuo-encryption ──► core, audit, kms
+top      attenuo-cli        ──► core, token, policy, audit, kms, encryption, server
+         attenuo-server     ──► core, token, policy, audit, proxy, kms, encryption
+```
+
+Every edge points downward, and no new external crate enters the workspace.

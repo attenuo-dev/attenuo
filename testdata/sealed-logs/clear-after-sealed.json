@@ -804,6 +804,238 @@
     },
     {
       "may_follow": true,
+      "name": "a record that the keys were wrapped again",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, with no key named",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, with a digest of a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "session_id": "s",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, with a text",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "note": "a text",
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "a text",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, of a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": false,
+      "name": "a record that the keys were wrapped again, denied",
+      "record": {
+        "agents": [],
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "deny",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      },
+      "starts_the_rule": false
+    },
+    {
+      "may_follow": true,
       "name": "a data key's record by the admin token",
       "record": {
         "agents": [],
@@ -1123,7 +1355,7 @@
         "originating_subject": "urn:attenuo:admin:key-ring",
         "reason": "admin_action",
         "server": "attenuo",
-        "tool": "encryption.rewrap"
+        "tool": "encryption.forget"
       },
       "starts_the_rule": false
     },

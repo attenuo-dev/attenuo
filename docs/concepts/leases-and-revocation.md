@@ -14,6 +14,8 @@ The token's own expiry is fixed when it is minted. A root token lives what the r
 
 Before policy runs, the server checks every lease in the chain. A lease must be known, not revoked and not expired. If any check fails, the call is denied with one of these reasons: `lease_revoked`, `lease_expired` or `lease_unknown`. The token can still verify as a JWT. It makes no difference.
 
+A lease also belongs to one chain. When the server issues a token, it records with the lease a digest of the chain up to that hop: the user, the agents, what each may do, the times and the leases. The check compares the chain in the token with those records. If they differ, the call is denied with `chain_not_issued`, though every lease is live and the token's signature is good.
+
 Requests that carry no decision, such as `initialize`, `tools/list` or a session `GET`, get the same check. They are refused with HTTP 401, and the refusal is a `deny` record with the same reason, so a client that opens a new session for every call still leaves a trace after the revocation.
 
 If the store cannot be read, the answer is deny (`lease_error`). Losing a row denies. It never allows.

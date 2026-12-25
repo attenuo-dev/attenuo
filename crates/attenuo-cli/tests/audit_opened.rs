@@ -245,14 +245,7 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
         whole(&std::fs::read_to_string(&shm.0).unwrap());
     }
 
-    // As `/dev/stdout`, but a command that wrongly replaces the link does not harm the host.
-    let stdout_link = s.path("stdout");
-    std::os::unix::fs::symlink("/proc/self/fd/1", &stdout_link).unwrap();
-    let to_stdout = open_to(stdout_link.to_str().unwrap());
-    let (stdout, _) = exits(&s.run(&to_stdout.each_ref().map(|a| &**a)).await, 0);
-    whole(&stdout);
-    assert!(stdout_link.is_symlink());
-    // For the same reason only where the command could not replace it: not as root.
+    // Only where a command that wrongly replaces it could not: not as root.
     let probe = InDir(Path::new("/dev").join(format!("attenuo-test-{}", std::process::id())));
     if std::fs::File::create_new(&probe.0).is_err() {
         exits(
@@ -269,19 +262,31 @@ async fn an_opened_copy_is_private_wherever_its_file_is() {
     exits(&s.export_to("fifo").await, 0);
     whole(&reader.join().unwrap());
 
-    let redirected = s.path("redirected.jsonl");
-    let file = std::fs::File::create(&redirected).unwrap();
-    std::fs::set_permissions(&redirected, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut c: Command = attenuo();
-    c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
-        .args(["--server", &s.server.url("")])
-        .args(to_stdout)
-        .stdout(file)
-        .stderr(std::process::Stdio::piped());
-    let run = tokio::task::spawn_blocking(move || c.spawn().unwrap().wait_with_output());
-    exits(&run.await.unwrap().unwrap(), 0);
-    whole(&std::fs::read_to_string(&redirected).unwrap());
-    assert_eq!(mode(&redirected), 0o600);
+    // Linux only: the link leads into `/proc`, which other systems do not have.
+    #[cfg(target_os = "linux")]
+    {
+        // As `/dev/stdout`, but a command that wrongly replaces the link does not harm the host.
+        let stdout_link = s.path("stdout");
+        std::os::unix::fs::symlink("/proc/self/fd/1", &stdout_link).unwrap();
+        let to_stdout = open_to(stdout_link.to_str().unwrap());
+        let (stdout, _) = exits(&s.run(&to_stdout.each_ref().map(|a| &**a)).await, 0);
+        whole(&stdout);
+        assert!(stdout_link.is_symlink());
+
+        let redirected = s.path("redirected.jsonl");
+        let file = std::fs::File::create(&redirected).unwrap();
+        std::fs::set_permissions(&redirected, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut c: Command = attenuo();
+        c.env("ATTENUO_ADMIN_TOKEN", ADMIN)
+            .args(["--server", &s.server.url("")])
+            .args(to_stdout)
+            .stdout(file)
+            .stderr(std::process::Stdio::piped());
+        let run = tokio::task::spawn_blocking(move || c.spawn().unwrap().wait_with_output());
+        exits(&run.await.unwrap().unwrap(), 0);
+        whole(&std::fs::read_to_string(&redirected).unwrap());
+        assert_eq!(mode(&redirected), 0o600);
+    }
     s.no_partial_files();
 }
 

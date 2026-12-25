@@ -42,6 +42,30 @@ impl ChainKeyRecords for Own {
     ) -> Result<Vec<DecisionRecord>, AuditError> {
         self.records().key_records(tenant, tool)
     }
+
+    fn append_key_state(
+        &self,
+        tenant: &TenantId,
+        record: DecisionRecord,
+    ) -> Result<AuditEntry, AuditError> {
+        self.records().append_key_state(tenant, record)
+    }
+
+    fn key_states(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
+        self.records().key_states(tenant)
+    }
+
+    fn append_rewrap(
+        &self,
+        tenant: &TenantId,
+        record: DecisionRecord,
+    ) -> Result<AuditEntry, AuditError> {
+        self.records().append_rewrap(tenant, record)
+    }
+
+    fn rewraps(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
+        self.records().rewraps(tenant)
+    }
 }
 
 /// The server's own store of leases, where the rows of keys are.

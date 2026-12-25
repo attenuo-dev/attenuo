@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 26;
+pub const SCHEMA_VERSION: u32 = 27;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -290,6 +290,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         description: "nothing: on Postgres the step makes room for a second ceiling of a key that \
                       was dropped twice, and SQLite stores no key ceilings",
         apply: |_| Ok(()),
+    },
+    Migration {
+        version: crate::chains::SINK_NOTES_STEP,
+        description: "`sink_notes`, empty: the newest checkpoint of each chain that the \
+                      checkpoint sink took, so that a start does not send it once more \
+                      (tenancy design section 4.19)",
+        apply: |conn| Ok(conn.execute_batch(super::sink_notes::SINK_NOTES_SCHEMA)?),
     },
 ];
 
@@ -1455,11 +1462,12 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
-/// The SQL of [`undo_delegated_keys_sql`]; the index of migration 24 goes first.
+/// The SQL of [`undo_delegated_keys_sql`]; the table of the notes of deliveries and the index
+/// of migration 24 go first.
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_delegated_keys {
     () => {
-        "DROP INDEX tenant_audit_admin_idx; DROP TABLE delegated_keys; "
+        "DROP TABLE sink_notes; DROP INDEX tenant_audit_admin_idx; DROP TABLE delegated_keys; "
     };
 }
 
@@ -1925,8 +1933,8 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
-    // The table of the delegated token keys, where the copy has it.
-    conn.execute_batch("DROP TABLE IF EXISTS delegated_keys;")?;
+    // The notes of deliveries and the table of the delegated token keys, where the copy has them.
+    conn.execute_batch("DROP TABLE IF EXISTS sink_notes; DROP TABLE IF EXISTS delegated_keys;")?;
     // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
     if table_exists_rusqlite(conn, "encryption_keys")? {
         conn.execute_batch(undo_customer_keys_tables!())?;

@@ -54,6 +54,7 @@ use crate::budget::{ChargeOutcome, HopLimit};
 use crate::chain::ChainRef;
 use crate::chain_engine::{self, ChainTx, Item};
 use crate::error::{AuditError, SealingFault};
+use crate::hmac_keys::HmacKeys;
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::AuditEntry;
 use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecordsIn, RecordedChangesIn};
@@ -354,6 +355,10 @@ impl<'a> PgUnit<'a> {
             None => ChainRef::default_chain(),
         };
         let seal = self.audit.inner.sealing.ready_or_without(&chain);
+        // The run-limit keys too, for a charge or spans the unit writes later. Once they were
+        // opened this does nothing. A unit that needs none does not fail for them, and one that
+        // does fails there ([`Writer::hmac_keys`]).
+        let _ = store.hmac.get(&store.sealing);
         // The chain's turn first, as an append takes it (`commit_tenant`), then the place,
         // then the connection; the prune gate comes later, at the head's lock.
         let turn = match &self.tenant {
@@ -740,6 +745,14 @@ impl Writer for PgUnit<'_> {
         let ready = Ready::prepare(tenant, sealer)?;
         st.ready = Some(ready.clone());
         Ok(ready)
+    }
+
+    fn hmac_keys(&self) -> Result<&HmacKeys, AuditError> {
+        let store = self.store();
+        if self.st.borrow().conn.is_some() {
+            return store.hmac.held();
+        }
+        store.hmac.get(&store.sealing)
     }
 }
 

@@ -48,7 +48,7 @@ const AFTER: usize = 15;
 /// opens it until the import finishes).
 pub(crate) struct Target {
     pub(crate) config: PostgresConfig,
-    dropper: PostgresLeaseStore,
+    pub(crate) dropper: PostgresLeaseStore,
 }
 
 impl Target {
@@ -654,6 +654,21 @@ pub(crate) fn setup(test: &str) -> Option<(PostgresConfig, Issuer, tempfile::Tem
     Some((config, issuer(), tempfile::tempdir().unwrap()))
 }
 
+/// Note in the file at `path` that a sink took the newest checkpoint of its log.
+fn note_newest_delivered(path: &Path) {
+    let log = SqliteAudit::open(path)
+        .unwrap()
+        .with_delivery_sink("a-sink");
+    let cp = log.checkpoints_before(u64::MAX, 1).unwrap().remove(0);
+    log.chain_note_delivered(
+        &attenuo_core::TenantId::default_tenant(),
+        cp.seq,
+        &cp.head_hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+}
+
 /// The plan's round trip: a pruned store with approvals, counters and markers is copied,
 /// verifies on Postgres with the same report, every table's digest matches, and the copy is
 /// a working store: a node leads it, its log verifies and takes the next entry, a new
@@ -666,6 +681,7 @@ fn a_pruned_store_round_trips() {
     };
     let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
     console_rows(&path);
+    note_newest_delivered(&path);
     let before = file_digest(&path);
     let source_report = {
         let log = SqliteAudit::open(&path).unwrap();
@@ -713,6 +729,14 @@ fn a_pruned_store_round_trips() {
             .not_copied
             .iter()
             .any(|n| n.contains("console_sessions")),
+        "{:?}",
+        report.not_copied
+    );
+    // Nor is the note of what the source's sink took: a delivery on Postgres is a signed row.
+    assert_eq!(target.int("SELECT count(*) FROM checkpoint_deliveries"), 0);
+    assert!(!report.tables.iter().any(|d| d.table == "sink_notes"));
+    assert!(
+        report.not_copied.iter().any(|n| n.contains("sink_notes")),
         "{:?}",
         report.not_copied
     );

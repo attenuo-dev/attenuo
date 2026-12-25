@@ -22,11 +22,11 @@ use attenuo_audit::open_check::{
 use attenuo_audit::seal::KeyMaterial;
 use attenuo_audit::{KeyRefusal, KeyRow};
 use attenuo_core::TenantId;
+use attenuo_encryption::build_wrapper;
+use attenuo_encryption::EncryptionSection;
+use attenuo_encryption::KekCheck;
 use attenuo_kms::process::{mark_not_dumpable, Dumpable};
 use attenuo_kms::read_private_file;
-use attenuo_server::config::EncryptionSection;
-use attenuo_server::encryption::import_check::KekCheck;
-use attenuo_server::encryption::wrapper::build_wrapper;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -94,7 +94,9 @@ struct NoKek;
 
 impl KeyUnwrap for NoKek {
     fn unwrap_key(&self, _: &TenantId, _: &KeyRow) -> Result<KeyMaterial, KeyRefusal> {
-        Err(KeyRefusal::Unavailable)
+        Err(KeyRefusal::Unavailable {
+            cause: "unavailable",
+        })
     }
 }
 

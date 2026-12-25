@@ -157,6 +157,11 @@ pub(crate) mod refused_keys;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
+// Every test of this crate that captures log lines needs it, whatever other tests run beside it.
+#[cfg(test)]
+#[allow(dead_code, unreachable_pub, unsafe_code)]
+#[path = "../../attenuo-audit/tests/common/two_dispatchers.rs"]
+mod two_dispatchers;
 #[cfg(test)]
 pub(crate) mod vault_for_tests;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.
@@ -1428,6 +1433,65 @@ async fn maintenance_ticks(state: Arc<AppState>, stop: impl std::future::Future<
     }
 }
 
+/// The timer of the keys of `[encryption]` ([`encryption::service::Encryption::run`]), every
+/// `period`, or every [`encryption::service::Encryption::period`] with `None`, until `stop`
+/// resolves; it ends at once without the section. It also runs when a record about an
+/// outage waits, and on a node that does not lead, which lets go of its keys. A key service
+/// that hangs holds a thread for blocking work until the call's own deadline, and neither the
+/// runs' caller nor the stop, which does not wait for a run in progress.
+async fn key_ticks(
+    state: Arc<AppState>,
+    period: Option<std::time::Duration>,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    let Some(keys) = state.encryption().keys().cloned() else {
+        return;
+    };
+    let leadership = Arc::clone(&state.leadership);
+    // The run holds the keys and not the state: a stop that goes past it can drop the state.
+    drop(state);
+    tokio::pin!(stop);
+    let period = period.unwrap_or_else(|| keys.period());
+    let mut timer = cluster::JobTimer::new(period, &leadership);
+    let mut idle = tokio::time::interval(period);
+    // It is asked all the time, also while the node serves; one run is due after a gap, not one
+    // for each period of it.
+    idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let scope = tokio::select! {
+            () = &mut stop => return,
+            scope = timer.next(&leadership) => scope,
+            () = keys.record_due() => leadership
+                .serving()
+                .map(|(term, epoch)| cluster::Scope::Term { term, epoch }),
+            () = tick_not_serving(&mut idle, &leadership) => None,
+        };
+        let run = keys.clone();
+        let run = cluster::scoped(scope, async move {
+            let carry = telemetry::Carry::capture();
+            let work = move || state::on_blocking_thread(|| carry.run(|| run.run()));
+            tokio::task::spawn_blocking(work).await
+        });
+        tokio::select! {
+            () = &mut stop => return,
+            ran = run => if ran.is_err() {
+                tracing::error!("a run of the timer of [encryption] panicked; it goes on");
+            },
+        }
+    }
+}
+
+/// Resolves at a tick of `idle` at which the node does not serve. The role is asked at each
+/// tick: a wait that began while the node led ends once it lost its lease.
+async fn tick_not_serving(idle: &mut tokio::time::Interval, leadership: &cluster::Leadership) {
+    loop {
+        idle.tick().await;
+        if leadership.serving().is_none() {
+            return;
+        }
+    }
+}
+
 /// How long `[audit.sink]`, `[approvals.notify]`, `[leases.notify]` and `[[audit.export]]`
 /// keep delivering what they have queued after a shutdown signal. They share this one grace:
 /// [`run`] stops them side by side, by the same deadline.
@@ -1588,6 +1652,16 @@ pub async fn run(
         let ticks = checkpoint_ticks(state.clone(), state.checkpoint_interval, stopped());
         tasks.push((
             "checkpoint timer",
+            tokio::spawn(async move {
+                ticks.await;
+                Ok(())
+            }),
+        ));
+    }
+    if state.encryption().keys().is_some() {
+        let ticks = key_ticks(state.clone(), None, stopped());
+        tasks.push((
+            "encryption keys",
             tokio::spawn(async move {
                 ticks.await;
                 Ok(())

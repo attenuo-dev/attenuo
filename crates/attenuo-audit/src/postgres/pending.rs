@@ -182,22 +182,7 @@ pub(super) fn drain_in<T: DrainTx>(
         let record_id: String = get(row, 1)?;
         let json: String = get(row, 2)?;
         let slack: bool = get(row, 3)?;
-        let item = item_of(&json).map_err(|e| AuditError::Corrupt {
-            seq: 0,
-            detail: format!("pending record {id} does not decode: {e}"),
-        })?;
-        if sealed && !item.is_sealed() && !stays_clear(&item.record) {
-            return Err(AuditError::Corrupt {
-                seq: 0,
-                detail: format!("pending record {id} is not sealed, in a log of sealed records"),
-            });
-        }
-        if item.record.id.to_string() != record_id {
-            return Err(AuditError::Corrupt {
-                seq: 0,
-                detail: format!("pending record {id} names another record id"),
-            });
-        }
+        let item = checked_item(id, &record_id, &json, sealed)?;
         // Entry `s` is taken while `s - last` is below the limit, as `append_in` counts.
         let fits = match limits {
             None => true,
@@ -234,6 +219,84 @@ pub(super) fn drain_in<T: DrainTx>(
         ids,
         entries: appended.entries,
     })
+}
+
+/// What the pending row `id` holds, whose record is `record_id`.
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`], as [`drain_in`].
+fn checked_item(id: i64, record_id: &str, json: &str, sealed: bool) -> Result<Item, AuditError> {
+    let corrupt = |why: String| AuditError::Corrupt {
+        seq: 0,
+        detail: format!("pending record {id} {why}"),
+    };
+    let item = item_of(json).map_err(|e| corrupt(format!("does not decode: {e}")))?;
+    if sealed && !item.is_sealed() && !stays_clear(&item.record) {
+        return Err(corrupt("is not sealed, in a log of sealed records".into()));
+    }
+    if item.record.id.to_string() != record_id {
+        return Err(corrupt("names another record id".into()));
+    }
+    Ok(item)
+}
+
+/// Drain every pending row of the default tenant into the default chain, in `ctx`'s write
+/// transaction, with no bound of unsigned entries: for an offline command, which has no signer.
+/// The records are clear ones.
+///
+/// # Errors
+///
+/// As [`drain_in`].
+pub(super) fn drain_all(ctx: &mut PgChainTx<'_, '_>) -> Result<(), AuditError> {
+    loop {
+        let drained = drain_in(ctx, None, false)?;
+        if drained.ids.is_empty() {
+            return Ok(());
+        }
+        ctx.flush()?;
+        delete_drained(ctx, &drained.ids)?;
+    }
+}
+
+/// Whether [`drain_all`] could drain the pending rows, read in the platform scope: each decodes,
+/// is the default tenant's, and is in no chain yet. Nothing is written.
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for the first row that could not be drained; a store fault.
+pub(super) fn can_drain(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    let mut after: i64 = 0;
+    loop {
+        let rows = tx.query(
+            "SELECT p.id, p.record_id, p.record_json, p.tenant, \
+             EXISTS (SELECT 1 FROM audit a WHERE a.record_id = p.record_id) \
+             FROM audit_pending p WHERE p.id > $1 ORDER BY p.id LIMIT $2",
+            &[&after, &MAX_DRAIN],
+        )?;
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
+        after = get(last, 0)?;
+        for row in &rows {
+            let id: i64 = get(row, 0)?;
+            let (record_id, json): (String, String) = (get(row, 1)?, get(row, 2)?);
+            let (tenant, chained): (String, bool) = (get(row, 3)?, get(row, 4)?);
+            let why = if tenant != attenuo_core::tenant::DEFAULT_TENANT {
+                "is not the default tenant's"
+            } else if checked_item(id, &record_id, &json, false)?.is_sealed() {
+                "is sealed, and encryption was never turned on"
+            } else if chained {
+                "is in the audit log already"
+            } else {
+                continue;
+            };
+            return Err(AuditError::Corrupt {
+                seq: 0,
+                detail: format!("pending record {id} {why}"),
+            });
+        }
+    }
 }
 
 /// What a pending row holds: a record's canonical JSON, or a sealed record's envelope.

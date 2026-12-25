@@ -21,6 +21,8 @@ A server runs on the result with [`[store] backend = "postgres"`](../reference/c
 - A backup of the SQLite file (`attenuo audit backup`).
 - For a store tenancy was turned on for: a directory of the public keys of every other audit chain, given with `--jwks-dir`. Put each tenant's JWK Set (with its retired keys) in `<tenant>.json`, the platform chain's in `platform.json`, and for a tenant whose chain was imported from another store, that store's keys in `<tenant>.source.json`. Each chain is verified under its own file only, and a key listed for two chains is refused. Such a store holds records of the second record format, so only a build that reads it can import the store.
 
+A store whose content is sealed under a key you hold ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)) cannot be imported in this version, which refuses it with `encryption`. Encryption cannot be turned on yet either, so no server has written such a store. The import of one becomes available with encryption itself ([what it will do](../reference/cli.md#store-import)).
+
 In the examples, `PG` stands for the connection flags:
 
 ```sh
@@ -117,7 +119,7 @@ The older the switch, the more is lost going back. Decide soon after the import.
 
 ## What is not carried over
 
-- **The delivery record** (`checkpoint_deliveries`). SQLite kept what the sink took in memory. The first leader ships the newest checkpoint again, and a prune waits until a delivery is recorded.
+- **The delivery record** (`checkpoint_deliveries`). The SQLite file has an unsigned note of what the sink took, and the import leaves it out. The first leader ships the newest checkpoint again, and a prune waits until a delivery is recorded.
 - **Leadership.** The leader rows start at epoch 0; the first node to start becomes the first leader.
 - **Rows below the newest prune anchor** that the prune had not deleted yet. They are not part of the retained log, and their archive holds them.
 - **The SQLite file's own lock and schema history.** Postgres keeps its own.
@@ -145,5 +147,6 @@ A refusal (exit 2) writes nothing. The code says which check refused:
 | `chain_unsigned`, `tenancy_records_unsigned` | A store with tenancy on: a chain other than the default keeps rows and no signed checkpoint, or a record that turned tenancy on is past its chain's newest checkpoint (and, for the default chain's record, past its newest anchor's boundary too). Without a signature, only the hash chain vouches for it, and anyone who can write the file can make one. | Start the server on the file until it signs a checkpoint of each chain, stop it, then import again. |
 | `tenant_rows_without_tenancy`, `tenancy_marker_mismatch`, `tenancy_records_mismatch` | The tenant chains, export cursors or names and the `tenancy` marker do not agree as a server's start judges them: a `chain_meta` row, export cursor or name without the marker (a row of a chain `chain_meta` does not list is `bad_value` first), a marker changed by hand or with `min_reader_version` below 2, or the records that turned tenancy on are not where the marker says. A server would refuse to start on such a file too. | The file was changed outside attenuo. Import a backup. |
 | `tenant_import_unrecorded`, `tenant_import_mismatch` | A tenant's chain was imported but has no import marker, or an import marker names no imported chain, is not a JSON object, or does not name as `source_jwks` the keys of `<tenant>.source.json`. | Give the keys the tenant's chain was imported with as `<tenant>.source.json`. If they are right, the file was changed outside attenuo: import a backup. |
+| `encryption` | The file holds customer-held encryption keys, or an export cursor whose blind key is wrapped. This version does not import them, and no released server writes them. | Import a backup from before the keys were written, or wait for the version that can turn encryption on. |
 | `not_owner` | The login is not a member of the role that owns the schema. | Log in as `attenuo_migrate`. |
 | `not_empty` | The schema holds rows, a node led it, or an import finished in it. | Drop it and migrate it again, or use another schema. |

@@ -10,7 +10,7 @@
 //!
 //! The keys follow ADR-0040 section 5. The cache times are the bounds of
 //! `attenuo_kms::KeyCache` and are checked by it; `dek_max_age_seconds` and
-//! `index_key_max_age_seconds` are the key ring's (`crate::encryption::ring`).
+//! `index_key_max_age_seconds` are the key ring's (`attenuo-server`, `encryption/ring.rs`).
 
 use std::path::PathBuf;
 
@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 
 /// The fewest `max_cached_keys`: the key ring's own three keys and those of a page that asks for
 /// the fewest ([`MAX_UNWRAPS_PER_REQUEST_RANGE`]).
-pub const MIN_CACHED_KEYS: usize = OWN_KEYS + MAX_UNWRAPS_PER_REQUEST_RANGE.0;
-/// The keys the key ring keeps for itself: the data key it seals with, its spare and the index
-/// key.
-const OWN_KEYS: usize = crate::encryption::ring::RESERVED_KEYS;
+pub const MIN_CACHED_KEYS: usize = RESERVED_KEYS + MAX_UNWRAPS_PER_REQUEST_RANGE.0;
+/// The keys the server's key ring keeps for itself: the data key it seals with, its spare and the
+/// index key.
+pub const RESERVED_KEYS: usize = 3;
 /// The default `dek_max_age_seconds`: one day.
 pub const DEFAULT_DEK_MAX_AGE_SECONDS: u64 = 86_400;
 /// The shortest and longest `dek_max_age_seconds`: one hour to seven days.
@@ -37,6 +37,11 @@ pub const DEFAULT_MAX_UNWRAPS_PER_REQUEST: usize = 64;
 /// data key and its index key, and three that find out what a refusal of one of them means. No
 /// page has more than a thousand entries.
 pub const MAX_UNWRAPS_PER_REQUEST_RANGE: (usize, usize) = (5, 1000);
+
+/// The section of the Vault connection, for messages.
+pub(crate) const VAULT_SECTION: &str = "[encryption.vault]";
+/// What crosses that connection beside the token, for messages.
+const VAULT_CARRIES: &str = "every key it wraps";
 
 /// Where the key encryption key (KEK) is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +102,8 @@ pub struct EncryptionSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptionVaultSection {
-    /// The Vault address (`https://...`).
+    /// The Vault server: scheme, host and port. `https://`, or `http://` to a loopback address
+    /// written as one (`127.0.0.1`), as in `[issuer.vault]`.
     pub address: String,
     /// The Transit mount. Default `transit`.
     #[serde(default = "default_mount")]
@@ -186,7 +192,7 @@ impl EncryptionSection {
         if !(lo..=hi).contains(&self.max_unwraps_per_request) {
             anyhow::bail!("[encryption] max_unwraps_per_request must be from {lo} to {hi}");
         }
-        let room = self.max_cached_keys - OWN_KEYS;
+        let room = self.max_cached_keys - RESERVED_KEYS;
         if self.max_unwraps_per_request > room {
             anyhow::bail!(
                 "[encryption] max_unwraps_per_request must be at most {room} with max_cached_keys \
@@ -215,21 +221,11 @@ impl EncryptionSection {
                 let Some(v) = &self.vault else {
                     anyhow::bail!("[encryption.vault] is required with backend = \"vault\"");
                 };
-                if !v.address.starts_with("https://") {
-                    anyhow::bail!("[encryption.vault] address must be an https:// URL");
-                }
-                let name_ok = |s: &str| {
-                    !s.is_empty()
-                        && s.len() <= 128
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                };
-                if !name_ok(&v.mount) {
-                    anyhow::bail!("[encryption.vault] mount is not a Transit mount name");
-                }
-                if !name_ok(&v.key) {
-                    anyhow::bail!("[encryption.vault] key is not a Transit key name");
-                }
+                // The rules of `[issuer.vault]`, which is reached the same way.
+                let at = VAULT_SECTION;
+                attenuo_kms::vault::check_address(at, VAULT_CARRIES, &v.address)?;
+                attenuo_kms::vault::check_mount(at, &v.mount)?;
+                attenuo_kms::vault::check_key(at, &v.key)?;
             }
         }
         Ok(())
@@ -361,10 +357,6 @@ mod tests {
             .unwrap();
             s.check().unwrap();
         }
-        assert_eq!(
-            crate::encryption::ring::RingConfig::from_section(&at_the_bound).max_opened_keys,
-            5
-        );
     }
 
     #[test]

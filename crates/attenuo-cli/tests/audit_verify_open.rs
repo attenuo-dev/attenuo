@@ -1,6 +1,7 @@
 //! `attenuo audit verify --file ... --open` on the golden files of `testdata/sealed-logs/`: a
 //! real key file wraps the keys those files were sealed with (the key of id `X` is the SHA-256
-//! of the text `X`), and the command unwraps them and opens every sealed entry. No server runs.
+//! of the text `X`), and the command unwraps them and opens every sealed entry. One test has a
+//! fake Vault in the place of the key file. No server runs.
 
 #![cfg(unix)]
 
@@ -8,6 +9,7 @@
 #[path = "../../attenuo-audit/tests/common/mod.rs"]
 mod audit_common;
 mod common;
+mod fake_vault;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -16,10 +18,13 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::{KeyBundle, KeyRow, KeyRowPurpose, KeyRowState};
 use attenuo_core::TenantId;
-use attenuo_kms::{FileWrapper, KeyPurpose, KeyWrapper as _, WrapContext};
+use attenuo_encryption::build_wrapper;
+use attenuo_kms::{FileWrapper, KeyPurpose, KeyWrapper, WrapContext};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use common::{attenuo, sha256_hex};
+use fake_vault::wrap::{Fault, Op};
+use fake_vault::{FakeVault, Mode};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
@@ -75,6 +80,22 @@ impl Auditor {
     /// The golden files' keys have ids that say their purpose: `-i1` and `-d1`.
     fn row(&self, tenant: &str, id: &str, wrapped_as: &str, commitment: String) -> KeyRow {
         let kek = FileWrapper::open(self.path("kek")).unwrap();
+        // Where the server has the key file, which is not where the auditor has it.
+        let kek_ref = "/etc/attenuo/kek";
+        KeyRow {
+            kek_ref: kek_ref.into(),
+            ..Self::row_by(&kek, tenant, id, wrapped_as, commitment)
+        }
+    }
+
+    /// As [`Self::row`], wrapped by `kek`.
+    fn row_by(
+        kek: &dyn KeyWrapper,
+        tenant: &str,
+        id: &str,
+        wrapped_as: &str,
+        commitment: String,
+    ) -> KeyRow {
         let (purpose, of) = match id.contains("-i") {
             true => (KeyRowPurpose::Index, KeyPurpose::Index),
             false => (KeyRowPurpose::Dek, KeyPurpose::Dek),
@@ -88,8 +109,7 @@ impl Auditor {
             id: id.into(),
             purpose,
             kek_backend: kek.backend().into(),
-            // Where the server has the key file, which is not where the auditor has it.
-            kek_ref: "/etc/attenuo/kek".into(),
+            kek_ref: kek.key_ref().into(),
             kek_version: wrapped.kek_version(),
             wrapped: wrapped.as_bytes().to_vec(),
             commitment,
@@ -237,6 +257,66 @@ fn a_log_enabled_later_with_an_outage_opens() {
     for tool in attenuo_audit::sealed_log::KEY_STATE_TOOLS {
         assert!(text.contains(tool), "the file has no record of {tool}");
     }
+}
+
+/// The KEK in Vault, reached with the auditor's own token: every entry opens and each key is asked
+/// for once. A refusal of the key is told from a Vault that does not answer, and the token is in
+/// nothing that is printed, with the log at the lowest level.
+#[test]
+fn a_key_in_vault_opens_the_entries() {
+    let a = Auditor::new();
+    let vault = FakeVault::start("transit", "issuer");
+    vault.make_wrap_key("kek");
+    write_private(&a.path("vault-token"), &vault.token());
+    let section = format!(
+        "backend = \"vault\"\n[VAULT]\naddress = {:?}\nkey = \"kek\"\ntoken_path = {:?}\n",
+        vault.address(),
+        a.path("vault-token")
+    );
+    a.kms(&format!(
+        "[encryption]\n{}",
+        section.replace("[VAULT]", "[encryption.vault]")
+    ));
+    let kek = toml::from_str(&section.replace("[VAULT]", "[vault]")).unwrap();
+    let kek = build_wrapper(&kek).unwrap();
+    let rows = ["default-d1", "default-d2", "default-i1"].map(|id| {
+        let commitment = recorded_commitment("sealed.jsonl", id);
+        Auditor::row_by(&*kek, "default", id, "default", commitment)
+    });
+    a.bundle("default", rows.into());
+
+    // Both streams of a run, with its log at the lowest level.
+    let says_no_token = |out: &Output, code: i32| {
+        let said = [&out.stdout[..], &out.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        assert!(!said.contains(&vault.token()), "the token is printed");
+        assert_eq!(out.status.code(), Some(code), "{said}");
+    };
+    let opens = || {
+        let (code, v) = a.json(&["sealed.jsonl"], &[]);
+        assert_eq!((code, &v["ok"]), (Some(0), &json!(true)), "{v}");
+        assert_eq!(v["open"], open_member(4, 4, 3, json!([])));
+        says_no_token(&a.verify(&[&golden("sealed.jsonl")], &[]), 0);
+    };
+    let (code, _) = a.json(&["sealed.jsonl"], &[]);
+    assert_eq!((code, vault.calls(Op::Decrypt)), (Some(0), 3));
+    opens();
+
+    let does_not = |class: &str| {
+        let (code, v) = a.json(&["sealed.jsonl"], &[]);
+        assert_eq!((code, &v["ok"]), (Some(1), &json!(false)), "{v}");
+        assert_eq!(v["open"]["opened"], 0, "{v}");
+        assert_eq!(v["open"]["not_opened"][0]["class"], class, "{v}");
+        says_no_token(&a.verify(&[&golden("sealed.jsonl")], &[]), 1);
+    };
+    let denied = Fault::Errors(403, vec!["permission denied".into()]);
+    vault.set_fault(Op::Decrypt, Some(denied));
+    does_not("kek_refused");
+    vault.set_fault(Op::Decrypt, None);
+    vault.set_mode(Mode::Down);
+    does_not("key_service_away");
+    vault.set_mode(Mode::Normal);
+    opens();
 }
 
 /// A tenant's log, whose sealed records hold everything but the header: nothing of them is in
@@ -684,4 +764,12 @@ fn the_options_go_together() {
     let (code, e) = run(&["--open", "--keys", "k", "--kms", "k"]);
     assert_eq!(code, Some(1), "{e}");
     assert!(e.contains("give the files with --file"), "{e}");
+}
+
+/// The command opens a log with `attenuo-encryption` and uses nothing of the server.
+#[test]
+fn the_command_uses_nothing_of_the_server() {
+    let code = include_str!("../src/open_cmd.rs");
+    assert!(code.contains("attenuo_encryption::"));
+    assert!(!code.contains("attenuo_server"));
 }

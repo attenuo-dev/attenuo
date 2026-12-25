@@ -154,6 +154,8 @@ macro_rules! with_cases {
             register_race_concurrent_ends_revoked_or_refused => cases::race::concurrent_ends_revoked_or_refused, [];
             // Item 3. Write-once records.
             write_once_bindings => cases::leases::bindings_are_write_once, [];
+            leases_check_all_answers_the_bindings => cases::leases::check_all_answers_the_bindings_in_the_order_asked, [];
+            leases_a_chain_holds_only_for_the_leases_issued_for_it => cases::leases::a_chain_holds_only_for_the_leases_issued_for_it, [];
             write_once_subjects => cases::leases::subjects_are_write_once_and_only_for_known_leases, [];
             write_once_resources => cases::leases::lease_resources_are_write_once_and_only_for_known_leases, [];
             write_once_cnf => cases::leases::lease_cnf_is_write_once_and_only_for_known_leases, [];
@@ -245,6 +247,7 @@ macro_rules! with_cases {
             chains_the_platform_chains_key_is_never_the_stores_to_keep => cases::chains::the_platform_chains_key_is_never_the_stores_to_keep, [SignedLog, SecondHandle];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
             chains_each_prune_anchor_is_owed_until_it_is_shipped => cases::chains::each_prune_anchor_is_owed_until_it_is_shipped, [SignedLog];
+            chains_a_delivery_told_to_a_store_without_a_sink_changes_nothing => cases::chains::a_delivery_told_to_a_store_without_a_sink_changes_nothing, [SignedLog];
             chains_a_tenants_export_never_yields_another_tenants_row => cases::chains::a_tenants_export_never_yields_another_tenants_row, [SignedLog];
             chains_a_tenants_export_cursors_are_its_own => cases::chains::a_tenants_export_cursors_are_its_own, [SignedLog];
             // The keys of the tenants' chains (multi-tenancy plan PR 7).
@@ -253,6 +256,7 @@ macro_rules! with_cases {
             chain_keys_a_store_signed_checkpoint_stops_counting_under_own_keys => cases::chain_keys::a_store_signed_checkpoint_stops_counting_under_own_keys, [SignedLog];
             chain_keys_own_keys_required_leave_a_keyless_chain_unsigned => cases::chain_keys::own_keys_required_leave_a_keyless_chain_unsigned, [SignedLog];
             chain_keys_a_tenant_handle_changes_only_its_own_chain => cases::chain_keys::a_tenant_handle_changes_only_its_own_chain, [SignedLog];
+            chain_keys_chains_given_their_keys_together_end_as_one_by_one => cases::chain_keys::chains_given_their_keys_together_end_as_one_by_one, [SignedLog];
             chain_keys_no_key_serves_two_chains => cases::chain_keys::no_key_serves_two_chains, [SignedLog];
             chain_keys_a_tenant_chain_refuses_a_key_of_another_tenant_chain => cases::chain_keys::a_tenant_chain_refuses_a_key_of_another_tenant_chain, [];
             chain_keys_the_store_refuses_a_key_shared_with_its_own_chain => cases::chain_keys::the_store_refuses_a_key_shared_with_its_own_chain, [SignedLog];

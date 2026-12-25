@@ -20,6 +20,8 @@ use crate::tenant::TenantState;
 
 // Said again here, for the source scans, which read each file by itself.
 #[cfg(test)]
+mod key_bundle_tests;
+#[cfg(test)]
 mod opened_reads_tests;
 #[cfg(test)]
 pub(crate) mod revoke_place_tests;
@@ -5488,7 +5490,8 @@ async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
 }
 
 /// What runs on the main listener refuses no operator of a tenant on `[admin] listen` or on the
-/// console: neither the tenant's own calls there, nor the global cap in use.
+/// console: neither the tenant's own calls there, nor the tenants' total in use, nor the global
+/// cap in use. Each is in use alone at first, so a listener that takes only one of them is seen.
 #[tokio::test]
 async fn a_busy_main_listener_leaves_a_tenants_admins_their_share_elsewhere() {
     let mut f = Fixture::new();
@@ -5500,17 +5503,47 @@ async fn a_busy_main_listener_leaves_a_tenants_admins_their_share_elsewhere() {
     // A path of an admin route counts there as any other path of the tenant.
     let (status, body) = get(&main, "/t/alpha/admin/whoami", &token).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let served = |what: &'static str| {
+        let (listeners, token) = ([admin.clone(), console.clone()], token.clone());
+        async move {
+            for listener in &listeners {
+                let (status, body) = get(listener, "/t/alpha/admin/whoami", &token).await;
+                assert_eq!(status, StatusCode::OK, "{what}: {body}");
+            }
+        }
+    };
+    served("the tenant's main share").await;
+    drop(held);
+
+    let total = state.limits.take_tenants_total();
+    assert_eq!(total.len(), state.limits.tenants_in_flight_total());
+    // The main listener has no place for any tenant.
+    let jwks = "/t/beta/.well-known/jwks.json";
+    let (status, body) = send(&main, "GET", jwks, None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    served("the tenants' total").await;
+    drop(total);
+
     let cap = state.limits.take_global_cap();
-    for listener in [&admin, &console] {
-        let (status, body) = get(listener, "/t/alpha/admin/whoami", &token).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
-    drop((held, cap));
+    let (status, body) = send(&main, "GET", jwks, None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    served("the global cap").await;
+
+    // And all of them at once.
+    drop(cap);
+    let held = state.limits.take_all_of("alpha");
+    let total = state.limits.take_tenants_total();
+    let cap = state.limits.take_global_cap();
+    served("all three").await;
+    drop((held, total, cap));
+    let (status, body) = send(&main, "GET", jwks, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// Without tenancy no listener has a share, and `[admin] listen` and the console have no cap:
 /// with the global cap in use the main listener alone refuses, and a tenant's path is an unknown
-/// path on every one of them.
+/// path on every one of them, with the very answer of a path that no route has: a tenant's route
+/// that is mounted answers `404` too, but says that it knows no such tenant.
 #[tokio::test]
 async fn without_tenancy_no_listener_has_an_admin_share() {
     for private in [true, false] {
@@ -5536,6 +5569,23 @@ async fn without_tenancy_no_listener_has_an_admin_share() {
                 got
             }
         };
+        for (at, listener) in [("main", &main), ("admin", &admin), ("console", &console)] {
+            let token = legacy();
+            for (method, body) in [("GET", None), ("POST", Some(json!({})))] {
+                let unknown = "/no/such/path";
+                let unknown = send(listener, method, unknown, Some(&token), body.clone()).await;
+                assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{at}: {}", unknown.1);
+                for path in [
+                    "/t/alpha/admin/whoami",
+                    "/t/alpha/admin/leases/revoke",
+                    "/t/alpha/admin/policies/reload",
+                    "/t/default/admin/whoami",
+                ] {
+                    let answer = send(listener, method, path, Some(&token), body.clone()).await;
+                    assert_eq!(answer, unknown, "{at}: {method} {path}");
+                }
+            }
+        }
         let on_main = if private { [404; 3] } else { [200, 200, 404] };
         assert_eq!(ask(&main).await, on_main);
         let cap = state.limits.take_global_cap();

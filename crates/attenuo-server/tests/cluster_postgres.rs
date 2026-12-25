@@ -104,7 +104,7 @@ struct Db {
 
 impl Db {
     async fn new(test: &str) -> Option<Self> {
-        hang_watchdog();
+        common::hang_watchdog::hang_watchdog();
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -2191,6 +2191,11 @@ async fn a_failing_takeover_backs_off() {
     let failed = || b.counters().takeover_reloads[1].load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(failed(), 1);
     assert!(b.state().leadership.backing_off());
+    // Its first wait is 1 s, which a slow database alone can take: this one lasts for all that
+    // follows.
+    b.state()
+        .leadership
+        .set_reload_wait(Duration::from_secs(300));
     assert!(eventually(|| b.state().leadership.state().role == Role::Standby).await);
     // Within the wait: ticks do not take the lease, requests start no reload.
     for _ in 0..20 {
@@ -2210,6 +2215,9 @@ async fn a_failing_takeover_backs_off() {
     assert!(b.state().leadership.backing_off());
     // After the wait it takes the lease and tries once more; fixed, it serves.
     db.write_policy("permit(principal, action, resource);");
+    b.state()
+        .leadership
+        .set_reload_wait(attenuo_server::cluster::FIRST_RELOAD_BACKOFF);
     b.state().leadership.pause_ticks(false);
     eventually_serving(&b)
         .await
@@ -3177,27 +3185,6 @@ async fn no_takeover_starts_before_the_last_one_stepped_down() {
         .filter(|t| t.ends_with(".reload") || t == PROMOTE)
         .collect();
     assert_eq!(tools, [PROMOTE, PROMOTE], "a record of the attempt cut off");
-}
-
-/// No run of this test binary hangs forever: the first test that starts a node (or a
-/// schema) starts a thread that aborts the process past 15 minutes, a deadlock in the
-/// code under test included (a lock that never comes back cannot be timed out from inside
-/// the test). A run on a loaded machine takes about a minute.
-fn hang_watchdog() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("hang-watchdog".into())
-            .spawn(|| {
-                let (_never, wait) = std::sync::mpsc::channel::<()>();
-                let _ = wait.recv_timeout(std::time::Duration::from_secs(15 * 60));
-                eprintln!(
-                    "{}: still running after 15 minutes: aborting",
-                    module_path!()
-                );
-                std::process::abort();
-            });
-    });
 }
 
 // ---- Plan PR 7b-2a: the digests in force, the promotion record, the key ceilings, the clock.
@@ -7548,6 +7535,61 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+}
+
+/// A node without `[encryption]` does not start over a database that holds sealed content,
+/// whether it would lead or stand by, and never takes the lease. Before that row, it starts;
+/// and a standby that started before it does not lead: its takeover fails before it writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_encryption_refuses_a_sealed_database() {
+    let Some(db) = Db::new("a_node_without_encryption_refuses_a_sealed_database").await else {
+        return;
+    };
+    let leader = db
+        .node_with("node-a", Duration::from_secs(60), MARGIN)
+        .await;
+    assert_eq!(leader.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(leader.ready().await, Some(1));
+    let standby = db.node("node-c").await;
+    for n in [&leader, &standby] {
+        n.state().leadership.pause_ticks(true);
+    }
+    assert_eq!(standby.tick().await, Role::Standby);
+    db.admin
+        .execute_batch(
+            "BEGIN; SET LOCAL attenuo.tenant = 'acme'; \
+             INSERT INTO encryption_state (tenant, values_sealed_at) \
+             VALUES ('acme', '2026-12-10T00:00:00Z'); COMMIT",
+        )
+        .unwrap();
+    let refused = |e: String| {
+        assert!(
+            e.contains("tenant `acme`") && e.contains("[encryption] section back"),
+            "{e}"
+        );
+    };
+    refused(db.try_node("node-b").await.err().expect("as a standby"));
+    drop(leader);
+    let head = || -> i64 {
+        db.admin
+            .with_raw_tx(|tx| tx.value_i64("SELECT seq FROM audit_head WHERE id = 1"))
+            .unwrap()
+    };
+    let (failed, at) = (takeover_count(&standby, false), head());
+    db.run_out();
+    assert_eq!(standby.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(standby.ready().await, None, "it led over a sealed store");
+    assert_eq!(takeover_count(&standby, false), failed + 1);
+    assert_eq!(head(), at, "the refused takeover wrote a record");
+    drop(standby);
+    db.run_out();
+    refused(db.try_node("node-a").await.err().expect("as the leader"));
+    db.admin
+        .execute_batch(
+            "DO $$ BEGIN IF (SELECT lease_until FROM cluster_lease) <> '-infinity' THEN \
+             RAISE EXCEPTION 'the refused node took the lease'; END IF; END $$",
+        )
+        .unwrap();
 }
 
 /// A decision record to append to a chain.

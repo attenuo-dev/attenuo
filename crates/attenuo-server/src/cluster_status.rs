@@ -2905,7 +2905,13 @@ pub(crate) fn record_in_force_now(state: &AppState) {
         // Read before the digests: whoever asked by now has made its change.
         let all = asked.load(SeqCst);
         let wanted = in_force_wanted(state);
-        let digests = in_memory(state);
+        let digests = {
+            let read = in_memory(state);
+            // Part of the read: whatever comes after it here comes after the hook too.
+            #[cfg(test)]
+            after_in_force_read(state);
+            read
+        };
         let written = record_alone(state, store, epoch, &digests);
         note_in_force(state, wanted, written.is_ok());
         *tried = (epoch, all);
@@ -2920,6 +2926,20 @@ pub(crate) fn record_in_force_now(state: &AppState) {
         }
     }
     let _ = state;
+}
+
+/// Tests: run the hook of [`crate::tenancy::Tenancy::after_in_force_read`].
+#[cfg(all(test, feature = "postgres"))]
+fn after_in_force_read(state: &AppState) {
+    let hook = state.tenancy().and_then(|t| {
+        t.after_in_force_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    if let Some(h) = hook {
+        h("the digests in force");
+    }
 }
 
 /// The mark that the digests in force need another record

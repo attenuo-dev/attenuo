@@ -9,7 +9,7 @@ Nothing here evaluates policy.
 
 ## In the workspace
 
-It depends on `attenuo-core` and `attenuo-token` (for checkpoint signatures). `attenuo-server` and `attenuo-cli` (`attenuo audit verify --file`) depend on it. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md).
+It depends on `attenuo-core` and `attenuo-token` (for checkpoint signatures). `attenuo-server`, `attenuo-encryption` and `attenuo-cli` (`attenuo audit verify --file`) depend on it. The workspace layout and the dependency rules between crates are in [ADR-0004](https://github.com/attenuo-dev/attenuo/blob/main/docs/decisions/0004-rust-workspace-layout.md).
 
 The API is not stable before 1.0; see [API compatibility](https://github.com/attenuo-dev/attenuo/blob/main/docs/reference/api-compatibility.md).
 

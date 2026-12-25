@@ -38,6 +38,27 @@ pub struct ChainOwed {
     pub anchors: Vec<StoredAnchor>,
     /// Its newest checkpoint, unless a delivery of it or of a later one is recorded.
     pub checkpoint: Option<Checkpoint>,
+    /// How far the sink is noted to have the chain (SQLite): the seq of a checkpoint that the
+    /// chain holds and that verifies. The server's own count of what it delivered goes on from
+    /// there. `None` on Postgres, where a prune reads the recorded deliveries itself.
+    pub delivered: Option<u64>,
+}
+
+/// The schema step that adds the notes of what the checkpoint sink delivered on SQLite
+/// (`sink_notes`); on Postgres it does nothing.
+pub(crate) const SINK_NOTES_STEP: u32 = 27;
+
+/// The keys one chain gets from [`AuditChainsIn::chains_give_keys`].
+#[derive(Debug)]
+pub struct GiveKeys {
+    /// The chain's tenant, not the default one.
+    pub tenant: TenantId,
+    /// The key that signs it and the keys it trusts; `None`: it has none from now on.
+    pub keys: Option<(attenuo_token::DetachedSigner, crate::CheckpointTrust)>,
+    /// The chain has this signer object already, when the signer in force has its `kid`: that
+    /// signer stays and only the trust is put in force again. A chain refused its keys is left
+    /// as it is then, and its caller closes it.
+    pub kept: bool,
 }
 
 /// The chains of the tenants other than the default (see the module docs). Every method but
@@ -220,11 +241,11 @@ pub trait AuditChainsIn: Send + Sync {
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
 
     /// What the log holds of each chain of `tenants` that the checkpoint sink may not have, in
-    /// their order, the default tenant's chain among them when it is named. On Postgres a
-    /// checkpoint or anchor recorded as delivered to the store's sink is left out, and one
-    /// whose delivery cannot be told is not. SQLite records the deliveries of anchors only, so
-    /// there the newest checkpoint is always answered, and the caller knows what its own
-    /// process delivered.
+    /// their order, the default tenant's chain among them when it is named. A checkpoint or
+    /// anchor recorded as delivered to the store's sink is left out, and one whose delivery
+    /// cannot be told is not. On Postgres a signed row says so. On SQLite it is a note
+    /// ([`chain_note_delivered`](Self::chain_note_delivered)), which proves nothing and counts
+    /// only when it names a checkpoint the chain holds.
     ///
     /// Only what verifies under the chain's own trust is answered, and of a tenant's chain only
     /// what names the tenant: never a checkpoint or an anchor of an imported section, whose
@@ -240,6 +261,26 @@ pub trait AuditChainsIn: Send + Sync {
         tenants: &[TenantId],
         store_keys: &CheckpointKeys,
     ) -> Result<Vec<Result<ChainOwed, AuditError>>, AuditError>;
+
+    /// Note that the store's checkpoint sink delivered the checkpoint at `seq`, which signs
+    /// `head_hash`, of the chain of `tenant`, the default tenant's chain among them. On SQLite
+    /// one row for each chain and sink keeps the newest. A store that records deliveries in
+    /// another way, as Postgres does, or that has no sink, does nothing.
+    ///
+    /// # Errors
+    ///
+    /// A store fault: the delivery is then not known after a restart, and the checkpoint is
+    /// sent once more.
+    fn chain_note_delivered(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+        head_hash: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        let _ = (tenant, seq, head_hash, at);
+        Ok(())
+    }
 
     /// Audit retention of the chain of `tenant` (plan PR 5, part 5c): a view of that chain
     /// that answers every method of [`AuditRetention`] for it alone, as the store answers them
@@ -333,6 +374,16 @@ pub trait AuditChainsIn: Send + Sync {
         tenant: &TenantId,
         plan: crate::CheckpointTrust,
     ) -> Result<(), AuditError>;
+
+    /// Give each chain of `chains` its keys, one after another in that order, and answer for
+    /// each: what [`chain_set_signer`](Self::chain_set_signer) and then
+    /// [`chain_apply_trust`](Self::chain_apply_trust) do for it; on SQLite and on Postgres as
+    /// one change of the chains' keys. A chain refused its keys is closed at once (no signer, no
+    /// trusted key), before the next one is given its own, unless [`GiveKeys::kept`] is set. On
+    /// Postgres what these steps read of the store is read for many chains together.
+    ///
+    /// One answer for each of `chains`, in their order: the errors of the two calls.
+    fn chains_give_keys(&self, chains: Vec<GiveKeys>) -> Vec<Result<(), AuditError>>;
 
     /// What the chain of `tenant` trusts now: its own trust, the store's for a chain never
     /// given keys (own keys not required), nothing for a chain with no keys.
@@ -998,6 +1049,42 @@ pub(crate) fn issuance_of(entries: Vec<AuditEntry>, wanted: &[&LeaseId]) -> Vec<
         }
     }
     found.into_values().collect()
+}
+
+/// [`AuditChainsIn::chains_give_keys`] for a store: each of `chains` in turn, with the store's
+/// two steps. `signer_kid` answers which key signs a chain now.
+pub(crate) fn give_each(
+    chains: Vec<GiveKeys>,
+    signer_kid: impl Fn(&TenantId) -> Option<String>,
+    set_signer: impl Fn(&TenantId, Option<attenuo_token::DetachedSigner>) -> Result<(), AuditError>,
+    apply_trust: impl Fn(&TenantId, crate::CheckpointTrust) -> Result<(), AuditError>,
+) -> Vec<Result<(), AuditError>> {
+    let close = |tenant: &TenantId| {
+        let unset = set_signer(tenant, None);
+        unset.and(apply_trust(tenant, crate::CheckpointTrust::default()))
+    };
+    let give = |of: GiveKeys| {
+        let GiveKeys { tenant, keys, kept } = of;
+        let Some((signer, trust)) = keys else {
+            return close(&tenant);
+        };
+        // The signer first: a chain first given keys trusts its signer from the start, so it
+        // never has an entry with no signer (which would read as a chain with no key).
+        let signs = kept && signer_kid(&tenant).as_deref() == Some(&signer.kid());
+        let set = if signs {
+            Ok(())
+        } else {
+            set_signer(&tenant, Some(signer))
+        };
+        let given = set.and_then(|()| apply_trust(&tenant, trust));
+        if given.is_err() && !kept {
+            if let Err(e) = close(&tenant) {
+                tracing::error!(tenant = %tenant, error = %e, "the tenant's chain keys were not taken away");
+            }
+        }
+        given
+    };
+    chains.into_iter().map(give).collect()
 }
 
 /// The last seq a store can hold.

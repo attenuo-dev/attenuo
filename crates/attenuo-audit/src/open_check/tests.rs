@@ -12,7 +12,9 @@ use super::*;
 use crate::export::ExportHeader;
 use crate::key_rows::KeyRowState;
 use crate::seal::SealingDek;
-use crate::sealed_log::{header_only_denial, key_record, INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS};
+use crate::sealed_log::{
+    header_only_denial, key_record, INDEX_KEY_CREATED_TOOL, KEY_STATE_TOOLS, REWRAP_TOOL,
+};
 
 const LONG: Duration = Duration::from_secs(60);
 const AT: OffsetDateTime = datetime!(2026-12-23 09:00 UTC);
@@ -39,7 +41,9 @@ impl KeyUnwrap for Kek {
             return Err(e.clone());
         }
         let name = (tenant.as_str().to_owned(), row.id.clone(), row.purpose);
-        let key = self.keys.get(&name).ok_or(KeyRefusal::NotUnwrapped)?;
+        let key = self.keys.get(&name).ok_or(KeyRefusal::NotUnwrapped {
+            cause: "unwrap_refused",
+        })?;
         Ok(KeyMaterial::from_bytes(Zeroizing::new(*key)))
     }
 }
@@ -514,9 +518,10 @@ fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
     replace(&mut fx, of_index);
     fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
 
-    // The records about an outage name a key with all that its own record says. The index key's
+    // The records about an outage, or that the keys were wrapped again, name a key with all that
+    // its own record says. The index key's
     // own record is gone, so nothing opens, and no seq is told as that of its record.
-    for tool in KEY_STATE_TOOLS {
+    for tool in KEY_STATE_TOOLS.into_iter().chain([REWRAP_TOOL]) {
         let mut fx = Fx::new();
         let recorded = fx.rows[0].commitment.clone();
         let chain = ChainRef::of(&acme());
@@ -536,11 +541,12 @@ fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
     }
 }
 
-/// What a record about an outage says of a key is for the signer to compare. Here it takes
+/// What a record about an outage, or that the keys were wrapped again, says of a key is for the
+/// signer to compare. Here it takes
 /// nothing from the entries of the key, whose own record is in the files.
 #[test]
-fn a_record_about_an_outage_is_not_held_against_the_key() {
-    for tool in KEY_STATE_TOOLS {
+fn a_record_that_vouches_for_no_key_is_not_held_against_it() {
+    for tool in KEY_STATE_TOOLS.into_iter().chain([REWRAP_TOOL]) {
         let mut fx = Fx::new();
         for id in ["ix-1", "dek-2"] {
             fx.clear(1, tool, id, &"0".repeat(64));
@@ -620,16 +626,24 @@ fn a_row_of_the_other_purpose_and_records_that_disagree() {
 #[test]
 fn a_kek_that_refuses_is_not_one_that_is_away() {
     let other_kek = KeyRefusal::OtherKek {
+        row_backend: "file".into(),
+        row_reference: "y".into(),
         backend: "vault".into(),
         reference: "x".into(),
+        cause: "other_backend",
     };
-    for refusal in [KeyRefusal::NotUnwrapped, other_kek] {
+    for refusal in [
+        KeyRefusal::NotUnwrapped {
+            cause: "unwrap_refused",
+        },
+        other_kek,
+    ] {
         let mut fx = Fx::new();
         fx.kek.refuse.insert("dek-2".into(), refusal);
         fx.second_file_fails(NotOpened::KekRefused, "dek-2", &ALL);
     }
     let mut fx = Fx::new();
-    let away = KeyRefusal::Unavailable;
+    let away = KeyRefusal::Unavailable { cause: "timeout" };
     fx.kek.refuse.insert("dek-2".into(), away.clone());
     fx.second_file_fails(NotOpened::KeyServiceAway, "dek-2", &ALL);
 
@@ -642,7 +656,9 @@ fn a_kek_that_refuses_is_not_one_that_is_away() {
     assert_eq!(r.not_opened.len(), 1);
     assert_eq!(r.not_opened[0].class, NotOpened::KeyServiceAway);
     let mut fx = Fx::new();
-    let refused = KeyRefusal::NotUnwrapped;
+    let refused = KeyRefusal::NotUnwrapped {
+        cause: "unwrap_refused",
+    };
     fx.kek.refuse.insert("dek-1".into(), refused);
     let r = fx.open();
     assert_eq!((r.opened, r.keys_asked), (2, 3), "{r:?}");
@@ -704,7 +720,12 @@ fn an_entry_that_does_not_hold_what_its_header_says() {
 fn the_lowest_seq_of_a_class_is_named() {
     let mut fx = Fx::new();
     for id in ["dek-1", "dek-2"] {
-        fx.kek.refuse.insert(id.into(), KeyRefusal::NotUnwrapped);
+        fx.kek.refuse.insert(
+            id.into(),
+            KeyRefusal::NotUnwrapped {
+                cause: "unwrap_refused",
+            },
+        );
     }
     fx.files.reverse();
     let want = NotOpenedEntries {
@@ -722,9 +743,12 @@ fn the_lowest_seq_of_a_class_is_named() {
 #[test]
 fn the_classes_are_counted_apart() {
     let mut fx = Fx::new();
-    fx.kek
-        .refuse
-        .insert("dek-1".into(), KeyRefusal::NotUnwrapped);
+    fx.kek.refuse.insert(
+        "dek-1".into(),
+        KeyRefusal::NotUnwrapped {
+            cause: "unwrap_refused",
+        },
+    );
     fx.rows.retain(|r| r.id != "dek-2");
     for turned in [false, true] {
         if turned {

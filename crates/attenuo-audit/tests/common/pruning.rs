@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use attenuo_audit::record_seal::testing::unavailable;
 use attenuo_audit::record_seal::ChainKeyRecords;
-use attenuo_audit::sealed_log::KEY_RECORD_TOOLS;
+use attenuo_audit::sealed_log::{
+    clear_after_sealed, key_record, KEY_RECORD_TOOLS, KEY_STATE_TOOLS, REWRAP_TOOL,
+};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, PruneLimits, PruneOutcome,
     PRUNE_TOOL,
@@ -168,6 +170,116 @@ where
         let kept = s.entries(&t);
         assert_eq!(seqs(&kept), [5, 6, 7, 8, 9], "{t}");
         assert_eq!(kept.iter().filter(|e| !e.is_sealed()).count(), 2, "{t}");
+        s.verifies(&t);
+    }
+}
+
+/// The records of an outage name a key, and vouch for none: one that names a key with no record
+/// of its own does not make it known, they are read apart, and a prune writes none of them
+/// again.
+pub fn the_records_of_an_outage_vouch_for_no_key<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    for t in encrypted() {
+        s.append_all(&t, 0..2);
+        let keys = s.known_keys(&t);
+        assert!(s.log.key_states(&t).unwrap().is_empty(), "{t}");
+        let mut unknown = keys[0].clone();
+        unknown.key_id = "dek-of-no-record".into();
+        unknown.commitment = "cd".repeat(32);
+        let mut written = Vec::new();
+        for (i, tool) in KEY_STATE_TOOLS.into_iter().enumerate() {
+            for (j, named) in [&keys[0], &unknown].into_iter().enumerate() {
+                let r = record(20 + 2 * i + j);
+                let by = "urn:attenuo:admin:key-ring";
+                let r = key_record(tool, named.clone(), by, r.id, r.at);
+                written.push(s.log.append_key_state(&t, r).unwrap().record);
+            }
+        }
+        assert_eq!(s.log.key_states(&t).unwrap(), written, "{t}: in order");
+        assert_eq!(s.known_keys(&t), keys, "{t}");
+        s.verifies(&t);
+        let through = s.checkpoint(&t).unwrap().seq;
+        s.prune(&t, through).unwrap();
+        s.finish(&t);
+        assert_eq!(s.known_keys(&t), keys, "{t}");
+        assert!(s.log.key_states(&t).unwrap().is_empty(), "{t}");
+        let kept = s.entries(&t);
+        let clear = kept.iter().filter(|e| !e.is_sealed());
+        assert_eq!(clear.count(), KEY_RECORD_TOOLS.len(), "{t}");
+        s.verifies(&t);
+    }
+}
+
+/// The record that the keys were wrapped again names the newest data key with a newer version of
+/// the KEK. It is written while no key can be had, read apart from the keys' own records, and
+/// changes nothing of what they say; the chain is signed over it; a prune does not write it again.
+pub fn the_record_of_a_rewrap_vouches_for_no_key<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let by = "urn:attenuo:admin:ops";
+    // Refused for what it is, and not since no key can be had.
+    let not_taken = |r: Result<AuditEntry, AuditError>| {
+        assert!(matches!(r, Err(AuditError::Storage(_))), "{r:?}");
+    };
+    for t in encrypted() {
+        s.append_all(&t, 0..2);
+        let keys = s.known_keys(&t);
+        assert!(s.log.rewraps(&t).unwrap().is_empty(), "{t}");
+        let sealer = s.sealing.sealer(&t);
+        sealer.go_down(Some(attenuo_audit::SealingFault::Unavailable));
+        let mut written = Vec::new();
+        for n in 1..=2 {
+            let mut named = keys[0].clone();
+            named.kek_version += n;
+            let r = record(20 + n as usize);
+            let r = key_record(REWRAP_TOOL, named, by, r.id, r.at);
+            // It is of no other kind, and with any other member it is none.
+            not_taken(s.log.append_key_record(&t, r.clone()));
+            not_taken(s.log.append_key_state(&t, r.clone()));
+            let mut more = r.clone();
+            more.session_id = Some("s".into());
+            not_taken(s.log.append_rewrap(&t, more));
+            // Nor is one written that the signer would not sign over.
+            let others: [fn(&mut EncryptionInfo); 4] = [
+                |i| i.kek_ref = "keys/moved".into(),
+                |i| i.kek_backend = "vault".into(),
+                |i| i.commitment = "cd".repeat(32),
+                |i| i.key_id = "no-record".into(),
+            ];
+            for edit in others {
+                let mut other = r.encryption.clone().unwrap();
+                edit(&mut other);
+                let other = key_record(REWRAP_TOOL, other, by, r.id, r.at);
+                assert!(clear_after_sealed(&other), "the form is right");
+                not_taken(s.log.append_rewrap(&t, other));
+            }
+            let e = s.log.append_rewrap(&t, r).unwrap();
+            assert!(!e.is_sealed() && !e.is_header_only(), "{t}");
+            written.push(e.record);
+        }
+        let of_an_outage = key_record(
+            KEY_STATE_TOOLS[0],
+            keys[0].clone(),
+            by,
+            record(30).id,
+            record(30).at,
+        );
+        not_taken(s.log.append_rewrap(&t, of_an_outage));
+        sealer.go_down(None);
+        s.append_all(&t, 2..3);
+        assert_eq!(s.log.rewraps(&t).unwrap(), written, "{t}: in order");
+        assert!(s.log.key_states(&t).unwrap().is_empty(), "{t}");
+        assert_eq!(s.known_keys(&t), keys, "{t}");
+        s.verifies(&t);
+        let through = s.checkpoint(&t).unwrap().seq;
+        assert_eq!(through, s.entries(&t).last().unwrap().seq, "{t}: signed");
+        s.prune(&t, through).unwrap();
+        s.finish(&t);
+        assert_eq!(s.known_keys(&t), keys, "{t}");
+        assert!(s.log.rewraps(&t).unwrap().is_empty(), "{t}");
         s.verifies(&t);
     }
 }

@@ -1154,6 +1154,44 @@ pub(super) fn tenant_newest_signed_seq(
     Ok(0)
 }
 
+/// The checkpoint each chain of `chains` has at the seq named beside it, verified or not, in one
+/// statement for them all; a chain with none there, or with one that does not decode, is not in
+/// the answer. Each is read as a version 2 checkpoint of its chain.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenants_checkpoints_at(
+    tx: &mut Tx<'_>,
+    chains: &[(TenantId, u64)],
+) -> Result<BTreeMap<TenantId, Checkpoint>, AuditError> {
+    if chains.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (mut names, mut seqs) = (Vec::new(), Vec::new());
+    for (tenant, seq) in chains {
+        names.push(tenant.as_str());
+        seqs.push(big(*seq, "seq")?);
+    }
+    let asked = by_name(chains.iter().map(|(t, _)| t));
+    let mut out = BTreeMap::new();
+    for row in &tx.query(
+        concat!(
+            "SELECT k.* FROM unnest($1::text[], $2::bigint[]) AS r(t, s) CROSS JOIN LATERAL \
+             (SELECT ",
+            checkpoint_columns!(),
+            ", tenant FROM tenant_checkpoints WHERE tenant = r.t AND seq = r.s LIMIT 1) k"
+        ),
+        &[&names, &seqs],
+    )? {
+        let tenant = named(&asked, row, 5)?;
+        if let Ok(cp) = tenant_checkpoint_of(&ChainRef::of(tenant), row) {
+            out.insert(tenant.clone(), cp);
+        }
+    }
+    Ok(out)
+}
+
 /// The `kid`s named by the checkpoint and anchor rows of the imported section of the tenant
 /// chain `chain` (named with its stored form: below its `v2_from_seq`); empty for a chain that
 /// is not imported. Only a member of the schema owner's role writes those rows. The keys of a
@@ -1178,6 +1216,41 @@ pub(super) fn tenant_imported_kids(
         &[&t, &v2_from],
     )?;
     rows.iter().map(|row| get::<String>(row, 0)).collect()
+}
+
+/// [`tenant_imported_kids`] of each chain of `chains`, by tenant, in one statement for them all:
+/// a chain that is not imported, or that no key signed there, is not in the answer.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenants_imported_kids(
+    tx: &mut Tx<'_>,
+    chains: &BTreeMap<TenantId, ChainRef>,
+) -> Result<BTreeMap<TenantId, BTreeSet<String>>, AuditError> {
+    let imported = chains.iter().filter(|(_, c)| c.meta().is_imported());
+    let (mut names, mut v2_from) = (Vec::new(), Vec::new());
+    for (tenant, chain) in imported {
+        names.push(tenant.as_str());
+        v2_from.push(big(chain.meta().v2_from_seq(), "seq")?);
+    }
+    let mut out: BTreeMap<TenantId, BTreeSet<String>> = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let asked = by_name(chains.keys());
+    for row in &tx.query(
+        "SELECT i.t, k.kid FROM unnest($1::text[], $2::bigint[]) AS i(t, v2_from) \
+         CROSS JOIN LATERAL \
+         (SELECT kid FROM tenant_checkpoints WHERE tenant = i.t AND seq < i.v2_from \
+          UNION SELECT kid FROM tenant_audit_anchors \
+          WHERE tenant = i.t AND through_seq < i.v2_from) k",
+        &[&names, &v2_from],
+    )? {
+        let tenant = named(&asked, row, 0)?.clone();
+        out.entry(tenant).or_default().insert(get(row, 1)?);
+    }
+    Ok(out)
 }
 
 /// Every `kid` that signed a checkpoint or an anchor of any chain the schema holds (the
@@ -2281,6 +2354,99 @@ pub(super) fn tenant_newest_anchors(
     .collect()
 }
 
+/// By `(kid, ceiling)`, whether a chain used the key at or below the ceiling.
+pub(super) type Used = BTreeMap<(String, u64), bool>;
+
+/// [`tenant_signed_at_or_below`] for many keys of many chains, in one statement for the
+/// checkpoints and one for the anchors: the newest row of each that names the key. A chain used
+/// the key when such a row verifies, and did not when neither table has one. A key with rows of
+/// which none of these two verifies is not in the answer: older ones may, so it is to be asked
+/// on its own. So is a key with one that does not decode.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenants_signed_at_or_below(
+    tx: &mut Tx<'_>,
+    asked: &[super::chain_key_reads::Asked<'_>],
+) -> Result<BTreeMap<TenantId, Used>, AuditError> {
+    let mut out: BTreeMap<TenantId, Used> = BTreeMap::new();
+    if asked.is_empty() {
+        return Ok(out);
+    }
+    let (mut names, mut kids, mut tops) = (Vec::new(), Vec::new(), Vec::new());
+    for (chain, kid, _, ceiling) in asked {
+        names.push(tenant_of(chain)?);
+        kids.push(kid.as_str());
+        tops.push(i64::try_from(*ceiling).unwrap_or(i64::MAX));
+    }
+    let checkpoints = tx.query(
+        concat!(
+            "SELECT k.*, r.n FROM unnest($1::text[], $2::text[], $3::bigint[]) \
+             WITH ORDINALITY AS r(t, kid, top, n) CROSS JOIN LATERAL (SELECT ",
+            checkpoint_columns!(),
+            " FROM tenant_checkpoints WHERE tenant = r.t AND kid = r.kid \
+             AND seq <= r.top ORDER BY seq DESC LIMIT 1) k"
+        ),
+        &[&names, &kids, &tops],
+    )?;
+    let anchors = tx.query(
+        concat!(
+            "SELECT a.*, r.n FROM unnest($1::text[], $2::text[], $3::bigint[]) \
+             WITH ORDINALITY AS r(t, kid, top, n) CROSS JOIN LATERAL (SELECT ",
+            anchor_columns!(),
+            " FROM tenant_audit_anchors WHERE tenant = r.t AND kid = r.kid \
+             AND prune_seq <= r.top ORDER BY through_seq DESC LIMIT 1) a"
+        ),
+        &[&names, &kids, &tops],
+    )?;
+    // For each of `asked`, of each row found: whether it verifies, `None` when it does not
+    // decode.
+    let mut found: Vec<Vec<Option<bool>>> = vec![Vec::new(); asked.len()];
+    let place = |row: &Row, at: usize| -> Result<usize, AuditError> {
+        let n: i64 = get(row, at)?;
+        usize::try_from(n - 1)
+            .ok()
+            .filter(|i| *i < asked.len())
+            .ok_or_else(|| AuditError::Storage("a row of a key that was not asked for".into()))
+    };
+    let only = |i: usize| {
+        let (chain, kid, key, _) = &asked[i];
+        let keys = CheckpointTrust::default()
+            .with_key(kid.clone(), key.clone())
+            .uncapped_keys();
+        (*chain, keys)
+    };
+    for row in &checkpoints {
+        let i = place(row, 5)?;
+        let (chain, keys) = only(i);
+        let read = tenant_checkpoint_of(chain, row).ok();
+        found[i].push(read.map(|cp| cp.tenant.is_some() && keys.verify_in(chain, &cp).is_ok()));
+    }
+    for row in &anchors {
+        let i = place(row, 11)?;
+        let (chain, keys) = only(i);
+        let read = tenant_anchor_of(chain, row).ok();
+        found[i].push(
+            read.map(|a| {
+                a.anchor.tenant.is_some() && keys.verify_anchor_in(chain, &a.anchor).is_ok()
+            }),
+        );
+    }
+    for ((chain, kid, _, ceiling), rows) in asked.iter().zip(found) {
+        let used = rows.contains(&Some(true));
+        // Not settled here: that chain's own read finds an older row, or answers the error.
+        if rows.contains(&None) || (!used && !rows.is_empty()) {
+            continue;
+        }
+        if let Some(tenant) = chain.tenant() {
+            let of = out.entry(tenant.clone()).or_default();
+            of.insert((kid.clone(), *ceiling), used);
+        }
+    }
+    Ok(out)
+}
+
 /// `tenants` by their names.
 fn by_name<'a>(tenants: impl Iterator<Item = &'a TenantId>) -> BTreeMap<&'a str, &'a TenantId> {
     tenants.map(|t| (t.as_str(), t)).collect()
@@ -2499,6 +2665,14 @@ mod tests {
     /// and messages. A new one fails the test until it is added here, after a look at whether
     /// it reads a row.
     const ALLOWED: &[(&str, &str)] = &[
+        // `attenuo store enable-encryption` counts the anchors, to refuse its first write when a
+        // prune wrote one after the checks. It reads nothing of them.
+        (
+            "postgres/enable_encryption.rs",
+            "SELECT (SELECT epoch FROM cluster_epoch WHERE id = 1), h.seq, h.entry_hash, \
+             (SELECT min(seq) FROM audit), (SELECT count(*) FROM audit_anchors) \
+             FROM audit_head h WHERE h.id = 1",
+        ),
         // The start-up privilege check: the table grants of the migration, by name, compared
         // with the privileges the catalogue reports. It reads no row of either table.
         ("postgres/privileges.rs", "checkpoints"),

@@ -47,8 +47,10 @@ attenuo-token = { workspace = true }
 attenuo-policy = { workspace = true }
 attenuo-audit = { workspace = true }
 # The key wrapper and key cache of customer-held encryption keys (ADR-0040): the key ring
-# (`src/encryption/`) and the `[encryption]` cache bounds.
+# (`src/encryption/`).
 attenuo-kms = { workspace = true }
+# The `[encryption]` section and the key it names, shared with the offline commands.
+attenuo-encryption = { workspace = true }
 attenuo-proxy = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -80,7 +82,8 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
-tower = { workspace = true, features = ["util"] }
+# `limit` bounds the connections the sink's lanes open at once (`src/sink.rs`).
+tower = { workspace = true, features = ["limit", "util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

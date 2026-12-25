@@ -29,6 +29,7 @@ use crate::budget::{
     DISTINCT_VALUE_KIND, USAGE_KINDS,
 };
 use crate::error::AuditError;
+use crate::hmac_keys;
 use crate::lease::{run_state_prunable, LeasePrune, RunStatePrune, SessionPrune};
 use crate::store::{RunLimitsIn, StoreRetention};
 use crate::window::{plan_windows, WindowKey, WindowPrune};
@@ -580,14 +581,8 @@ impl PostgresLeaseStore {
                 used_after: Vec::new(),
             });
         }
-        let keys = charges
-            .iter()
-            .map(|c| self.value_key.counter(c))
-            .collect::<Result<Vec<_>, _>>()?;
-        let window_keys = windows
-            .iter()
-            .map(|w| self.user_key.key_in(tenant, w))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = hmac_keys::counters(charges, || w.hmac_keys())?;
+        let window_keys = hmac_keys::users(tenant, windows, || w.hmac_keys())?;
         let at = fmt_time(at)?;
         let t = tenant.as_str();
         w.run_with(tenant, |tx| {
@@ -608,10 +603,7 @@ impl PostgresLeaseStore {
 impl RunLimitsIn for PostgresLeaseStore {
     fn budget_used(&self, tenant: &TenantId, charges: &[Charge]) -> Result<Vec<u64>, AuditError> {
         let t = tenant.as_str();
-        let keys = charges
-            .iter()
-            .map(|c| self.value_key.counter(c))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = hmac_keys::counters(charges, || self.hmac_keys())?;
         // One snapshot, so every counter is read at the same moment.
         self.tenant_fenced_snapshot(tenant, |tx| {
             keys.iter().map(|k| counter_in(tx, t, k)).collect()
@@ -656,10 +648,7 @@ impl RunLimitsIn for PostgresLeaseStore {
         windows: &[WindowCharge],
     ) -> Result<Vec<u64>, AuditError> {
         let t = tenant.as_str();
-        let keys = windows
-            .iter()
-            .map(|w| self.user_key.key_in(tenant, w))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = hmac_keys::users(tenant, windows, || self.hmac_keys())?;
         self.tenant_fenced_snapshot(tenant, |tx| {
             keys.iter().map(|k| window_in(tx, t, k)).collect()
         })

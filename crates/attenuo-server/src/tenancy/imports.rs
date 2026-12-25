@@ -104,7 +104,8 @@ pub(crate) struct SourceKeys {
 /// names and its chain, its marker and its records agree; `None` for a tenant that was not
 /// imported. An import that lacks only its two records has its keys: its chain holds nothing of its
 /// own to sign. `keys` are the tenant's own, as its chain is about to be given them: a prune
-/// anchor over the import record counts only when it verifies under them.
+/// anchor over the import record counts only when it verifies under them. `facts` are the store's
+/// tenancy facts when the caller has read them, read here otherwise.
 ///
 /// # Errors
 ///
@@ -113,6 +114,7 @@ pub(crate) struct SourceKeys {
 /// only past the tries of [`key_step`]. The chain then gets no keys.
 pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
     audit: &A,
+    facts: Option<&TenancyFacts>,
     pins: &ImportPins,
     tenant: &TenantId,
     keys: &CheckpointKeys,
@@ -121,7 +123,10 @@ pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
         return Ok(None);
     }
     let own = CheckpointTrust::of_keys(keys);
-    let progress = key_step(|| import_progress(audit, pins, tenant, Some(&own)))?;
+    let progress = key_step(|| match facts {
+        Some(facts) => progress_in(audit, facts, pins, tenant, Some(&own)),
+        None => import_progress(audit, pins, tenant, Some(&own)),
+    })?;
     let Some(marker) = progress.marker() else {
         return Ok(None);
     };

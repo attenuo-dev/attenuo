@@ -174,7 +174,7 @@ fn seq_of(v: Option<i64>) -> Option<u64> {
 }
 
 /// The `audit_meta` value of `key`.
-fn meta(conn: &Connection, key: &str) -> Result<Option<String>, AuditError> {
+pub(super) fn meta(conn: &Connection, key: &str) -> Result<Option<String>, AuditError> {
     Ok(conn
         .query_row("SELECT value FROM audit_meta WHERE key = ?1", [key], |r| {
             r.get(0)
@@ -403,6 +403,39 @@ fn enable_probed(
     on: Option<super::filesystem::Filesystem>,
     ask: &EnableCommand,
 ) -> Result<EnableReport, EnableCommandError> {
+    let _fence = fenced(path, on)?;
+    if let Some(report) = checks(path)? {
+        return Ok(report);
+    }
+    if ask.dry_run {
+        return Ok(EnableReport::DryRun);
+    }
+    let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
+    let mut conn = read_write(path)?;
+    let gate = super::connection::WriteGate::for_file(Some(path));
+    let _turn = gate.hold();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(AuditError::from)?;
+    // Again inside the write transaction: what the checks read is what is written over.
+    schema_current(&tx, attenuo_core::RECORD_FORMAT_TENANCY)?;
+    if let Some(report) = already(&facts_of(&tx)?)? {
+        return Ok(report);
+    }
+    not_latched(&tx)?;
+    mark_in(&tx, &mut marker)?;
+    // A commit that fails on a disk error may still be found in the file at the next open.
+    tx.commit()
+        .map_err(|e| EnableCommandError::NotConfirmed(AuditError::from(e).to_string()))?;
+    Ok(EnableReport::Marked(marker))
+}
+
+/// The writer fence of the file at the resolved `path`, on the filesystem `on`: taken before
+/// anything is read, and held while a command runs.
+pub(super) fn fenced(
+    path: &Path,
+    on: Option<super::filesystem::Filesystem>,
+) -> Result<super::WriterFence, EnableCommandError> {
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => {}
         Ok(_) => {
@@ -430,63 +463,44 @@ fn enable_probed(
             ),
         ));
     }
-    let _fence =
-        match super::WriterFence::acquire(path) {
-            Ok(f) => f,
-            Err(AuditError::Fenced { .. }) => return Err(EnableCommandError::refused(
-                REFUSED_IN_USE,
-                "a server runs on this file (its writer fence is held): stop every server first",
-            )),
-            Err(e) => return Err(e.into()),
-        };
-    if let Some(report) = checks(path)? {
-        return Ok(report);
+    match super::WriterFence::acquire(path) {
+        Ok(fence) => Ok(fence),
+        Err(AuditError::Fenced { .. }) => Err(EnableCommandError::refused(
+            REFUSED_IN_USE,
+            "a server runs on this file (its writer fence is held): stop every server first",
+        )),
+        Err(e) => Err(e.into()),
     }
-    if ask.dry_run {
-        return Ok(EnableReport::DryRun);
-    }
-    let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
-    let mut conn = Connection::open_with_flags(
+}
+
+/// A connection that reads the file at `path` and never writes it.
+pub(super) fn read_only(path: &Path) -> Result<Connection, AuditError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.busy_timeout(super::connection::BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+/// A connection that writes the file at `path`, with `synchronous=FULL`.
+pub(super) fn read_write(path: &Path) -> Result<Connection, AuditError> {
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(AuditError::from)?;
-    conn.busy_timeout(super::connection::BUSY_TIMEOUT)
-        .map_err(AuditError::from)?;
-    conn.pragma_update(None, "synchronous", "FULL")
-        .map_err(AuditError::from)?;
-    let gate = super::connection::WriteGate::for_file(Some(path));
-    let _turn = gate.hold();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(AuditError::from)?;
-    // Again inside the write transaction: what the checks read is what is written over.
-    schema_current(&tx)?;
-    if let Some(report) = already(&facts_of(&tx)?)? {
-        return Ok(report);
-    }
-    not_latched(&tx)?;
-    mark_in(&tx, &mut marker)?;
-    // A commit that fails on a disk error may still be found in the file at the next open.
-    tx.commit()
-        .map_err(|e| EnableCommandError::NotConfirmed(AuditError::from(e).to_string()))?;
-    Ok(EnableReport::Marked(marker))
+    )?;
+    conn.busy_timeout(super::connection::BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    Ok(conn)
 }
 
 /// Every check of the command, on a read-only connection in one read transaction: `Some`
 /// for a store already pending or enabled.
 fn checks(path: &Path) -> Result<Option<EnableReport>, EnableCommandError> {
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(AuditError::from)?;
-    conn.pragma_update(None, "query_only", true)
-        .map_err(AuditError::from)?;
-    conn.busy_timeout(super::connection::BUSY_TIMEOUT)
-        .map_err(AuditError::from)?;
+    let mut conn = read_only(path)?;
     let tx = conn.transaction().map_err(AuditError::from)?;
-    schema_current(&tx)?;
+    schema_current(&tx, attenuo_core::RECORD_FORMAT_TENANCY)?;
     let facts = facts_of(&tx)?;
     if let Some(report) = already(&facts)? {
         return Ok(Some(report));
@@ -515,8 +529,8 @@ fn checks(path: &Path) -> Result<Option<EnableReport>, EnableCommandError> {
 }
 
 /// Refuse a file that is not at this build's schema, or whose `min_reader_version` is above
-/// what a build that reads the tenancy records reads.
-fn schema_current(conn: &Connection) -> Result<(), EnableCommandError> {
+/// what a build that reads records of the format `reader` reads.
+pub(super) fn schema_current(conn: &Connection, reader: u32) -> Result<(), EnableCommandError> {
     let version: u32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(AuditError::from)?;
@@ -531,13 +545,13 @@ fn schema_current(conn: &Connection) -> Result<(), EnableCommandError> {
             ),
         ));
     }
-    super::migrations::check_reader_version(conn, attenuo_core::RECORD_FORMAT_TENANCY)
+    super::migrations::check_reader_version(conn, reader)
         .map_err(|e| EnableCommandError::refused(REFUSED_SCHEMA_NOT_CURRENT, e.to_string()))
 }
 
 /// Refuse a file whose single-writer latch closed and whose acknowledgement the next server
 /// has not written into the log yet.
-fn not_latched(conn: &Connection) -> Result<(), EnableCommandError> {
+pub(super) fn not_latched(conn: &Connection) -> Result<(), EnableCommandError> {
     for key in [
         super::SINGLE_WRITER_MARKER_KEY,
         super::SINGLE_WRITER_ACK_KEY,
@@ -556,7 +570,7 @@ fn not_latched(conn: &Connection) -> Result<(), EnableCommandError> {
 
 /// Refuse a default chain that does not verify by hash from its newest anchor (or its
 /// genesis). No keys: the signed verify is the server's.
-fn default_chain_verifies(conn: &Connection) -> Result<(), EnableCommandError> {
+pub(super) fn default_chain_verifies(conn: &Connection) -> Result<(), EnableCommandError> {
     const PAGE: i64 = 1000;
     let anchor = super::retention::newest_anchor(conn)?;
     let first = anchor.as_ref().map_or_else(

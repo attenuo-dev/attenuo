@@ -41,6 +41,7 @@ use super::log::{entry_from_row, query_entries, SqliteAudit, SqliteTx, ENTRY_COL
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{self, ChainTx, CheckpointTx, ImportedBy};
+use crate::chain_keys::KeyHolders;
 use crate::chains::{
     check_import, issuance_of, own_entries, refuse_imported_head, signed_floor, stamped,
     tenant_chain, AuditChainsIn, ChainImport,
@@ -1093,6 +1094,7 @@ impl SqliteAudit {
             own = self.chain_trust(tenant).uncapped_keys();
             (&own, stored_chain(&*self.read_conn()?, tenant)?)
         };
+        let delivered = self.noted_delivery(&chain, keys)?;
         // The row of an imported section names no tenant: it is not the tenant's to ship.
         let names = |of: &Option<String>| of.is_some() != chain.is_default();
         let mut before = u64::MAX;
@@ -1126,8 +1128,111 @@ impl SqliteAudit {
         });
         Ok(crate::ChainOwed {
             anchors,
-            checkpoint,
+            checkpoint: checkpoint.filter(|cp| delivered.is_none_or(|d| d < cp.seq)),
+            delivered,
         })
+    }
+}
+
+impl SqliteAudit {
+    /// Which chains hold each key now.
+    fn holders(&self) -> KeyHolders {
+        self.inner.chain_keys.holders(Clone::clone)
+    }
+
+    /// [`AuditChainsIn::chain_check_kids`], by `holders`.
+    fn check_kids_in(
+        &self,
+        holders: &KeyHolders,
+        tenant: &TenantId,
+        kids: &[String],
+    ) -> Result<(), AuditError> {
+        if !self.inner.chain_keys.own_required() {
+            return Ok(());
+        }
+        // The store's own keys matter only to a tenant's chain; for the store's own chain they
+        // are not read (a prepared swap of its signer holds the signer's lock while its trust
+        // is planned).
+        let mut store = std::collections::BTreeSet::new();
+        if !tenant.is_default() {
+            store.extend(
+                crate::AuditLog::checkpoint_trust(self)
+                    .kids()
+                    .map(str::to_owned),
+            );
+            store.extend(crate::AuditLog::checkpoint_signer_kid(self));
+        }
+        holders.check_kids(tenant, kids, &store, true)
+    }
+
+    /// Put what the chain of `tenant` holds now into `holders`, after a change of its keys.
+    /// Nothing to do for a chain with no entry among the chains' keys: no step of a change
+    /// removes one, so such a chain held no key before the change either.
+    fn renew(&self, holders: &mut KeyHolders, tenant: &TenantId) {
+        let keys = &self.inner.chain_keys;
+        if let Some(trust) = keys.given_trust(tenant) {
+            holders.renew(tenant, &trust, keys.own_kid(tenant));
+        }
+    }
+
+    /// [`AuditChainsIn::chain_set_signer`] in a change of the chains' keys, whose lock the
+    /// caller holds ([`ChainKeys::changing`](crate::chain_keys::ChainKeys::changing)).
+    fn set_signer_in(
+        &self,
+        holders: &mut KeyHolders,
+        tenant: &TenantId,
+        signer: Option<attenuo_token::DetachedSigner>,
+    ) -> Result<Option<String>, AuditError> {
+        tenant_chain(tenant)?;
+        if let Some(s) = &signer {
+            self.check_kids_in(holders, tenant, &[s.kid()])?;
+            let imported = crate::chain_share::key_step(|| {
+                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
+            })?;
+            let trust = self
+                .inner
+                .chain_keys
+                .given_trust(tenant)
+                .map(|t| (*t).clone())
+                .unwrap_or_default();
+            crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
+        }
+        // The store's set of known keys excuses a missing row of the default chain only, so a
+        // tenant's key never joins it: a tenant key must not vouch for the default chain.
+        let before = self.inner.chain_keys.set_signer_plain(tenant, signer);
+        self.renew(holders, tenant);
+        Ok(before)
+    }
+
+    /// [`AuditChainsIn::chain_apply_trust`], as [`set_signer_in`](Self::set_signer_in).
+    fn apply_trust_in(
+        &self,
+        holders: &mut KeyHolders,
+        tenant: &TenantId,
+        plan: crate::CheckpointTrust,
+    ) -> Result<(), AuditError> {
+        if tenant.is_default() {
+            return Ok(());
+        }
+        let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
+        self.check_kids_in(holders, tenant, &kids)?;
+        let signer = self.chain_signer_kid(tenant);
+        // A chain whose keys are taken away holds none a source store could have signed with:
+        // nothing is read, so a store fault never leaves it trusting the keys it had.
+        if signer.is_some() || !kids.is_empty() {
+            let imported = crate::chain_share::key_step(|| {
+                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
+            })?;
+            crate::chains::refuse_source_key_promoted(
+                tenant,
+                &imported,
+                &plan.clone().without_ceilings(),
+                signer.as_deref(),
+            )?;
+        }
+        self.inner.chain_keys.put_trust(tenant, plan);
+        self.renew(holders, tenant);
+        Ok(())
     }
 }
 
@@ -1436,6 +1541,16 @@ impl AuditChainsIn for SqliteAudit {
             .collect())
     }
 
+    fn chain_note_delivered(
+        &self,
+        tenant: &TenantId,
+        seq: u64,
+        head_hash: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), AuditError> {
+        self.note_delivered(&ChainRef::of(tenant), seq, head_hash, at)
+    }
+
     fn chain_retention<'a>(
         &'a self,
         tenant: &TenantId,
@@ -1465,24 +1580,8 @@ impl AuditChainsIn for SqliteAudit {
         tenant: &TenantId,
         signer: Option<attenuo_token::DetachedSigner>,
     ) -> Result<Option<String>, AuditError> {
-        tenant_chain(tenant)?;
         let _changing = self.inner.chain_keys.changing();
-        if let Some(s) = &signer {
-            self.chain_check_kids(tenant, &[s.kid()])?;
-            let imported = crate::chain_share::key_step(|| {
-                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
-            })?;
-            let trust = self
-                .inner
-                .chain_keys
-                .given_trust(tenant)
-                .map(|t| (*t).clone())
-                .unwrap_or_default();
-            crate::chains::refuse_source_key_promoted(tenant, &imported, &trust, Some(&s.kid()))?;
-        }
-        // The store's set of known keys excuses a missing row of the default chain only, so a
-        // tenant's key never joins it: a tenant key must not vouch for the default chain.
-        Ok(self.inner.chain_keys.set_signer_plain(tenant, signer))
+        self.set_signer_in(&mut self.holders(), tenant, signer)
     }
 
     fn chain_signer_kid(&self, tenant: &TenantId) -> Option<String> {
@@ -1501,28 +1600,22 @@ impl AuditChainsIn for SqliteAudit {
         tenant: &TenantId,
         plan: crate::CheckpointTrust,
     ) -> Result<(), AuditError> {
-        if tenant.is_default() {
-            return Ok(());
-        }
         let _changing = self.inner.chain_keys.changing();
-        let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
-        self.chain_check_kids(tenant, &kids)?;
-        let signer = self.chain_signer_kid(tenant);
-        // A chain whose keys are taken away holds none a source store could have signed with:
-        // nothing is read, so a store fault never leaves it trusting the keys it had.
-        if signer.is_some() || !kids.is_empty() {
-            let imported = crate::chain_share::key_step(|| {
-                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
-            })?;
-            crate::chains::refuse_source_key_promoted(
-                tenant,
-                &imported,
-                &plan.clone().without_ceilings(),
-                signer.as_deref(),
-            )?;
-        }
-        self.inner.chain_keys.put_trust(tenant, plan);
-        Ok(())
+        self.apply_trust_in(&mut self.holders(), tenant, plan)
+    }
+
+    fn chains_give_keys(&self, chains: Vec<crate::GiveKeys>) -> Vec<Result<(), AuditError>> {
+        let _changing = self.inner.chain_keys.changing();
+        let holders = std::cell::RefCell::new(self.holders());
+        crate::chains::give_each(
+            chains,
+            |t| self.chain_signer_kid(t),
+            |t, signer| {
+                self.set_signer_in(&mut holders.borrow_mut(), t, signer)
+                    .map(drop)
+            },
+            |t, trust| self.apply_trust_in(&mut holders.borrow_mut(), t, trust),
+        )
     }
 
     fn chain_trust(&self, tenant: &TenantId) -> crate::CheckpointTrust {
@@ -1546,26 +1639,7 @@ impl AuditChainsIn for SqliteAudit {
     }
 
     fn chain_check_kids(&self, tenant: &TenantId, kids: &[String]) -> Result<(), AuditError> {
-        if !self.inner.chain_keys.own_required() {
-            return Ok(());
-        }
-        // The store's own keys matter only to a tenant's chain; for the store's own chain they
-        // are not read (a prepared swap of its signer holds the signer's lock while its trust
-        // is planned).
-        let mut store = std::collections::BTreeSet::new();
-        if !tenant.is_default() {
-            store.extend(
-                crate::AuditLog::checkpoint_trust(self)
-                    .kids()
-                    .map(str::to_owned),
-            );
-            store.extend(crate::AuditLog::checkpoint_signer_kid(self));
-        }
-        let chains = self
-            .inner
-            .chain_keys
-            .kids_by_chain(|t| self.chain_trust(t).kids().map(str::to_owned).collect());
-        crate::chain_keys::check_kids(tenant, kids, &store, &chains)
+        self.check_kids_in(&self.holders(), tenant, kids)
     }
 
     fn chains_own_keys_required(&self) -> bool {

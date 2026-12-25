@@ -53,6 +53,7 @@ use super::{fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx, Write
 use crate::approval::LeaseCnf;
 use crate::budget::USAGE_KINDS;
 use crate::error::AuditError;
+use crate::hmac_keys;
 use crate::lease::{
     ancestors_of, breadth_first, classify, prune_pass, revoked_ancestor, session_prunable,
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
@@ -62,9 +63,7 @@ use crate::sealed_rows::{
     open_rows, open_subjects, revoke_until_stable, wanted, with_user, Ready, Reason, StoredLease,
     StoredReason, StoredReasons, UserWrite, Wanted,
 };
-use crate::spans::{
-    distinct_hashes, evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
-};
+use crate::spans::{evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
 use crate::sqlite::SpanCountMismatch;
 use crate::store::{LeaseRegistryIn, LeaseTreeIn, RunStateIn};
 use crate::value_seal::{LeaseUser, LeaseUserCells, ValueWriter};
@@ -1105,23 +1104,27 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         let t = tenant.as_str();
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
         // Behind the fence: the lease check of a node that is no longer the leader must fail
-        // (ADR-0037 section 11).
+        // (ADR-0037 section 11). Each lease with its binding, one statement and one snapshot.
         let rows = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(
-                "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
-                 WHERE id = ANY($1) AND tenant = $2",
+                "SELECT l.id, l.parent, l.expires_at, l.revoked_at, l.revoke_reason, b.binding \
+                 FROM leases l LEFT JOIN lease_bindings b \
+                 ON b.id = l.id AND b.tenant = l.tenant \
+                 WHERE l.id = ANY($1) AND l.tenant = $2",
                 &[&wanted, &t],
             )?
             .iter()
-            .map(|r| lease_row(r, 0))
-            .collect::<Result<Vec<_>, _>>()
+            .map(|r| {
+                let (id, row) = lease_row(r, 0)?;
+                Ok((id, row, get::<Option<String>>(r, 5)?))
+            })
+            .collect::<Result<Vec<_>, AuditError>>()
         })?;
-        classify(leases, now, |id| {
-            Ok(rows
-                .iter()
-                .find(|(r, _)| r == id)
-                .map(|(_, row)| row.clone()))
-        })
+        Ok(classify(leases, now, |id| {
+            rows.iter()
+                .find(|(r, ..)| r == id)
+                .map(|(_, row, binding)| (row.clone(), binding.clone()))
+        }))
     }
 }
 
@@ -1172,7 +1175,7 @@ impl PostgresLeaseStore {
         let t = tenant.as_str();
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let mut hashes = distinct_hashes(&self.span_key, spans);
+        let mut hashes = hmac_keys::spans(spans, || w.hmac_keys())?;
         hashes.truncate(MAX_SPANS_PER_RUN);
         let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
         w.run(tenant, |tx| {
@@ -1282,7 +1285,7 @@ impl PostgresLeaseStore {
         let t = tenant.as_str();
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let hashes = distinct_hashes(&self.span_key, spans);
+        let hashes = hmac_keys::spans(spans, || w.hmac_keys())?;
         w.run(tenant, |tx| {
             // The run's root row, as every write to the run takes it.
             if tx
@@ -1765,10 +1768,8 @@ impl RunStateIn for PostgresLeaseStore {
         probes: &[Fingerprint],
     ) -> Result<Vec<SpanHit>, AuditError> {
         let t = tenant.as_str();
-        let hashes: Vec<Vec<u8>> = probes
-            .iter()
-            .map(|f| self.span_key.hash(f).to_vec())
-            .collect();
+        let hashes = hmac_keys::probes(probes, || self.hmac_keys())?;
+        let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
         let per = limit(MAX_SEQS_PER_PROBE);
         self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(

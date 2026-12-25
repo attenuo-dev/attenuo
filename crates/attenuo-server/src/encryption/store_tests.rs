@@ -2,7 +2,8 @@
 //! key service and a chain of key records that is a map (`ring_tests.rs`): a gated call, its
 //! grant and its retry, the approval token, a revocation by user, the lease tree, both
 //! notifiers across a restart, an outage of the key service, and a server that gets its keys at
-//! a restart. No config reaches this: `[encryption]` is refused at start.
+//! a restart. No config reaches this: `[encryption]` is refused at start. `server_tests` starts
+//! the server as a release that accepts the section will, with a key file.
 //!
 //! The ring keeps its keys in the store that uses it, so the two would hold each other and the
 //! database would never close: the ring's side is a [`Weak`] here ([`KeysOf`]).
@@ -33,6 +34,10 @@ use crate::config::{LeaseNotifySection, NotifySection};
 use crate::{AppState, Config};
 
 mod outage_tests;
+pub(crate) mod reader_tests;
+mod running_tests;
+pub(crate) mod server_tests;
+pub(crate) mod vault_tests;
 
 const POLICY: &str = r#"
 @id("allow")
@@ -166,8 +171,15 @@ pub(crate) struct Deployment {
     kek: Arc<Kek>,
     chain: Arc<Chain>,
     /// The key ring's clock, not the server's.
-    clock: Arc<attenuo_kms::testing::ManualClock>,
+    pub(crate) clock: Arc<attenuo_kms::testing::ManualClock>,
     values: Values,
+    /// `[encryption]`, for a server that starts with it.
+    pub(crate) section: Option<crate::config::EncryptionSection>,
+    /// The key service of that server, for the one the section names.
+    pub(crate) service: Option<Arc<dyn attenuo_kms::KeyWrapper>>,
+    /// The Postgres schema of that server and its node, for a database file.
+    #[cfg(feature = "postgres")]
+    pub(crate) schema: Option<(attenuo_audit::PostgresConfig, attenuo_audit::LeaderConfig)>,
 }
 
 impl Deployment {
@@ -215,9 +227,53 @@ impl Deployment {
     }
 }
 
-struct Server {
+impl Deployment {
+    fn storage(&self) -> crate::state::Storage {
+        #[cfg(feature = "postgres")]
+        if let Some((config, leader)) = &self.schema {
+            return crate::state::Storage::Postgres {
+                config: Box::new(config.clone()),
+                leader: leader.clone(),
+                checks: None,
+            };
+        }
+        crate::state::Storage::Sqlite(None)
+    }
+
+    /// The server of `cfg`: with `[encryption]` through the start that accepts it, else with
+    /// the values of its store sealed as `values` says.
+    fn build(
+        &self,
+        cfg: &Config,
+        clock: Arc<ManualClock>,
+    ) -> anyhow::Result<(axum::Router, Arc<AppState>)> {
+        let Some(section) = &self.section else {
+            self.seal_the_next_store();
+            let built = crate::build_with_clock(cfg, clock);
+            assert!(crate::state::SHARE_FOR_TESTS.take().is_none());
+            return built;
+        };
+        let mut cfg = cfg.clone();
+        cfg.encryption = Some(section.clone());
+        let keys = crate::encryption::of_server::TestKeys {
+            clock: Some(self.clock.clone()),
+            wrapper: self.service.clone(),
+        };
+        let state = Arc::new(AppState::from_config_accepting_encryption_for_tests(
+            &cfg,
+            clock,
+            self.storage(),
+            keys,
+        )?);
+        crate::takeover::install(&state);
+        let router = crate::router(state.clone(), cfg.upstreams.clone(), &cfg);
+        Ok((router, state))
+    }
+}
+
+pub(crate) struct Server {
     http: Spawned,
-    state: Arc<AppState>,
+    pub(crate) state: Arc<AppState>,
     clock: Arc<ManualClock>,
     client: reqwest::Client,
     upstream: FakeMcpServer,
@@ -246,11 +302,15 @@ async fn receiver() -> (Arc<Mutex<Vec<Value>>>, Spawned) {
 }
 
 impl Server {
-    async fn start(d: &Deployment, dir: tempfile::TempDir, notify: Option<&str>) -> Self {
+    pub(crate) async fn start(
+        d: &Deployment,
+        dir: tempfile::TempDir,
+        notify: Option<&str>,
+    ) -> Self {
         Self::start_with(d, dir, notify, |_| {}).await
     }
 
-    async fn start_with(
+    pub(crate) async fn start_with(
         d: &Deployment,
         dir: tempfile::TempDir,
         notify: Option<&str>,
@@ -294,10 +354,17 @@ impl Server {
             cfg.approvals.notify = Some(approvals);
         }
         change(&mut cfg);
-        d.seal_the_next_store();
         let clock = ManualClock::new();
-        let (router, state) = crate::build_with_clock(&cfg, clock.clone()).unwrap();
-        assert!(crate::state::SHARE_FOR_TESTS.take().is_none());
+        let (router, state) = if d.section.is_some() {
+            // What the start asks of a key service or a database is not for the runtime's threads.
+            let (d, clock) = (d.clone(), clock.clone());
+            tokio::task::spawn_blocking(move || d.build(&cfg, clock))
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            d.build(&cfg, clock.clone()).unwrap()
+        };
         Self {
             http: spawn_router(router).await.unwrap(),
             state,
@@ -316,7 +383,7 @@ impl Server {
     }
 
     /// Stop with no grace for the notifiers, and wait until the database is closed.
-    async fn stop(self) -> tempfile::TempDir {
+    pub(crate) async fn stop(self) -> tempfile::TempDir {
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
             let t = state.tenants().default_tenant();
@@ -344,7 +411,7 @@ impl Server {
         dir
     }
 
-    async fn admin(&self, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    pub(crate) async fn admin(&self, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let url = self.http.url(path);
         let req = match body {
             Some(b) => self.client.post(url).json(&b),
@@ -366,14 +433,14 @@ impl Server {
     }
 
     /// A new run of `subject`: its token and its lease.
-    async fn root(&self, subject: &str) -> (String, String) {
+    pub(crate) async fn root(&self, subject: &str) -> (String, String) {
         let (status, v) = self.mint(subject).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let text = |k: &str| v[k].as_str().unwrap().to_owned();
         (text("access_token"), text("lease"))
     }
 
-    async fn call(&self, token: &str, params: Value) -> Value {
+    pub(crate) async fn call(&self, token: &str, params: Value) -> Value {
         let resp = self
             .client
             .post(self.http.url("/mcp/github"))
@@ -395,7 +462,7 @@ impl Server {
     }
 
     /// The approval a call of `repo` asks for.
-    async fn gated(&self, token: &str, repo: &str) -> String {
+    pub(crate) async fn gated(&self, token: &str, repo: &str) -> String {
         let v = self.delete(token, repo).await;
         assert_eq!(v["error"]["code"], -32008, "{v}");
         let id = &v["error"]["data"]["approval_id"];

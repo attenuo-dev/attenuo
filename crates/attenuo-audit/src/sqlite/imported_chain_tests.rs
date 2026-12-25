@@ -1597,3 +1597,38 @@ fn an_imported_anchor_signed_by_an_ordinary_key_fails() {
         "{report:?}"
     );
 }
+
+/// A note that names a checkpoint of the imported section counts for nothing, though the chain
+/// holds it and trusts the key that signed it: the sink was sent none of that section.
+#[test]
+fn a_note_of_the_imported_section_counts_for_nothing() {
+    let (source, import) = source(false);
+    let head = import.checkpoints.last().unwrap().clone();
+    let own = issuer();
+    let a = t("chain-a");
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_delivery_sink("one");
+    log.chain_import(&a, &import, &checkpoint_keys(&[&source]))
+        .unwrap();
+    log.chain_apply_trust(
+        &a,
+        crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&own]))
+            .with_source_keys(&checkpoint_keys(&[&source])),
+    )
+    .unwrap();
+    let delivered = || {
+        let mut owed = log
+            .chains_owed(std::slice::from_ref(&a), &checkpoint_keys(&[&own]))
+            .unwrap();
+        let owed = owed.remove(0).unwrap();
+        assert!(owed.checkpoint.is_none(), "{owed:?}");
+        owed.delivered
+    };
+    assert_eq!(delivered(), None);
+    let now = time::OffsetDateTime::now_utc();
+    log.chain_note_delivered(&a, head.seq, &head.head_hash, now)
+        .unwrap();
+    assert_eq!(one(&log, "SELECT tenant FROM sink_notes"), "chain-a");
+    assert_eq!(delivered(), None);
+}
