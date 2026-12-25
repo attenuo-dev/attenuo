@@ -4550,52 +4550,108 @@ mod tests {
         }
     }
 
-    /// A lane retired in a new term, with a request of the old one still in flight, goes on to
-    /// deliver what was queued in the new one.
-    #[test]
-    fn a_retired_lane_delivers_what_its_term_queued_after_a_request_of_an_earlier_one() {
-        /// Fails its first delivery, once `go` is set.
-        struct FirstFails(Arc<Fake>, tokio::sync::watch::Receiver<bool>);
-        #[async_trait]
-        impl Deliver for FirstFails {
-            async fn deliver(&self, s: &Shipped) -> Result<(), String> {
-                if self.0.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    self.1.clone().wait_for(|go| *go).await.unwrap();
+    /// Its first delivery waits for `go`, and then fails if `fails`.
+    struct FirstWaits {
+        fake: Arc<Fake>,
+        go: tokio::sync::watch::Receiver<bool>,
+        fails: bool,
+    }
+
+    #[async_trait]
+    impl Deliver for FirstWaits {
+        async fn deliver(&self, s: &Shipped) -> Result<(), String> {
+            if self.fake.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.go.clone().wait_for(|go| *go).await.unwrap();
+                if self.fails {
                     return Err("down".into());
                 }
-                FakeRef(self.0.clone()).deliver(s).await
             }
+            FakeRef(self.fake.clone()).deliver(s).await
         }
+    }
+
+    /// A request is in flight when the term changes. A lane retired in the new term goes on
+    /// after it, and delivers what was queued in that term. A lane retired in the old one ends
+    /// after it, and what was queued in the old term counts as dropped, though the node serves
+    /// again.
+    #[test]
+    fn a_retired_lane_delivers_in_the_term_it_was_retired_in_only() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
-        rt.block_on(l.ensure_ready());
+        for retired_in_the_new_term in [true, false] {
+            let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+            rt.block_on(l.ensure_ready());
+            let fake = Arc::new(Fake::default());
+            let (go, wait) = tokio::sync::watch::channel(false);
+            let of = fake.clone();
+            let sink = CheckpointSink::with_lanes(
+                Box::new(FakeRef(fake.clone())),
+                Arc::new(move || {
+                    Ok(Box::new(FirstWaits {
+                        fake: of.clone(),
+                        go: wait.clone(),
+                        fails: retired_in_the_new_term,
+                    }) as Box<dyn Deliver>)
+                }),
+                limits(16, Duration::from_secs(60)),
+                None,
+                Metrics::new(),
+            )
+            .unwrap();
+            sink.gate(crate::cluster::Workers::of(&l));
+            a_lane_that_holds(&sink, 1..=1);
+            wait_until(|| fake.attempts.load(Ordering::SeqCst) == 1);
+            let next_term = || {
+                l.set_serving(Some(2));
+                rt.block_on(l.ensure_ready());
+            };
+            if retired_in_the_new_term {
+                next_term();
+                a_lane_that_holds(&sink, 2..=3);
+                sink.retire_lanes_except(|_| false);
+            } else {
+                a_lane_that_holds(&sink, 2..=3);
+                sink.retire_lanes_except(|_| false);
+                next_term();
+            }
+            go.send(true).unwrap();
+            wait_until(|| sink.lanes.retired() == 0);
+            if retired_in_the_new_term {
+                assert_eq!(fake.of("acme"), [2, 3]);
+                assert_eq!(dropped(&sink), 0);
+            } else {
+                assert_eq!(fake.of("acme"), [1]);
+                assert_eq!(dropped(&sink), 2);
+            }
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// A retired lane whose thread has done its last work is not taken back, though the thread
+    /// is not gone yet: the tenant's next item starts a new lane.
+    #[test]
+    fn a_retired_lane_whose_thread_is_ending_is_not_taken_back() {
         let fake = Arc::new(Fake::default());
-        let (go, wait) = tokio::sync::watch::channel(false);
-        let of = fake.clone();
-        let sink = CheckpointSink::with_lanes(
+        fake.fail.store(true, Ordering::SeqCst);
+        let sink = CheckpointSink::with_deliver(
             Box::new(FakeRef(fake.clone())),
-            Arc::new(
-                move || Ok(Box::new(FirstFails(of.clone(), wait.clone())) as Box<dyn Deliver>),
-            ),
             limits(16, Duration::from_secs(60)),
             None,
             Metrics::new(),
         )
         .unwrap();
-        sink.gate(crate::cluster::Workers::of(&l));
         a_lane_that_holds(&sink, 1..=1);
-        wait_until(|| fake.attempts.load(Ordering::SeqCst) == 1);
-        l.set_serving(Some(2));
-        rt.block_on(l.ensure_ready());
-        a_lane_that_holds(&sink, 2..=3);
         sink.retire_lanes_except(|_| false);
-        go.send(true).unwrap();
-        wait_until(|| sink.lanes.retired() == 0);
-        assert_eq!(fake.of("acme"), [2, 3]);
-        assert_eq!(dropped(&sink), 0);
+        {
+            let set = sink.lanes.lock();
+            let shared = &set.retired[0].handle.shared;
+            shared.state.lock().unwrap().running = false;
+        }
+        a_lane_that_holds(&sink, 2..=2);
+        assert_eq!(sink.lanes.retired(), 1);
+        assert_eq!(sink.lanes.running(), ["acme"]);
         sink.shutdown(Duration::from_secs(1));
     }
 
