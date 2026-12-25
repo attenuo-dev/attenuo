@@ -5,7 +5,8 @@
 //! (`encryption_state`). The wrapped bytes and commitments here are made at run time; they
 //! are no real key's.
 
-use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState};
+use attenuo_audit::value_seal::testing::TestSealer;
+use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState, Rewrapped};
 use attenuo_core::TenantId;
 use time::macros::datetime;
 use time::OffsetDateTime;
@@ -270,6 +271,118 @@ pub fn a_spare_only_retire_leaves_other_rows(f: &dyn Factory) {
         "{name}"
     );
     assert_eq!(state(&other, "dek-s").state, KeyRowState::Spare, "{name}");
+}
+
+/// The wrapped key of a row is replaced, with the name and version of its KEK, only over the
+/// bytes that were read and never by an older version of the same KEK, in every state of the
+/// row. Nothing else of the row changes, and no other row.
+pub fn a_wrapped_key_is_replaced_over_the_bytes_that_were_read(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let t = db.tenant.clone();
+    let keys = &db.raw;
+    let at = datetime!(2026-12-02 00:00:00 UTC);
+    let now = |version: u32, seed: u8| Rewrapped {
+        kek_backend: "file".into(),
+        kek_ref: "/etc/attenuo/kek.b64".into(),
+        kek_version: version,
+        wrapped: wrapped(seed),
+    };
+    let other = if t.is_default() {
+        tenant("tenant-x")
+    } else {
+        TenantId::default_tenant()
+    };
+    let states = [
+        ("dek-a", KeyRowState::Active),
+        ("dek-s", KeyRowState::Spare),
+        ("dek-r", KeyRowState::Active),
+    ];
+    for (id, state) in states {
+        for of in [&t, &other] {
+            assert!(keys.insert_key_row(of, &row(id, 1, state)).unwrap());
+        }
+    }
+    assert!(keys.retire_key_row(&t, "dek-r", at).unwrap(), "{name}");
+    let theirs = keys.key_rows(&other).unwrap();
+    let replace = |id: &str, before: u8, now: &Rewrapped| {
+        let out = keys.replace_wrapped_key(&t, id, &wrapped(before), now);
+        out.unwrap_or_else(|e| panic!("{name}: {id}: {e}"))
+    };
+    for (id, _) in states {
+        let before = keys.key_row(&t, id).unwrap().unwrap();
+        assert!(!replace(id, 2, &now(3, 3)), "{name}: {id}: other bytes");
+        assert_eq!(keys.key_row(&t, id).unwrap(), Some(before.clone()));
+        assert!(replace(id, 1, &now(3, 3)), "{name}: {id}");
+        let want = KeyRow {
+            kek_version: 3,
+            wrapped: wrapped(3),
+            ..before
+        };
+        assert_eq!(keys.key_row(&t, id).unwrap(), Some(want.clone()), "{name}");
+        // The one that read the row before finds other bytes.
+        assert!(!replace(id, 1, &now(3, 4)), "{name}: {id}: a second run");
+        assert!(
+            !replace(id, 3, &now(2, 4)),
+            "{name}: {id}: an older version"
+        );
+        assert_eq!(keys.key_row(&t, id).unwrap(), Some(want.clone()), "{name}");
+        assert!(replace(id, 3, &now(3, 5)), "{name}: {id}: the same version");
+        // The versions of two KEKs have no order.
+        let moved = Rewrapped {
+            kek_backend: "vault".into(),
+            kek_ref: "transit/attenuo".into(),
+            ..now(1, 6)
+        };
+        assert!(replace(id, 5, &moved), "{name}: {id}: another KEK");
+        let want = KeyRow {
+            kek_backend: moved.kek_backend,
+            kek_ref: moved.kek_ref,
+            kek_version: 1,
+            wrapped: moved.wrapped,
+            ..want
+        };
+        assert_eq!(keys.key_row(&t, id).unwrap(), Some(want), "{name}: {id}");
+    }
+    assert!(!replace("dek-none", 1, &now(3, 3)), "{name}");
+    assert_eq!(keys.key_rows(&other).unwrap(), theirs, "{name}");
+
+    type Edit = fn(&mut Rewrapped);
+    let bad: [(&str, Edit); 5] = [
+        ("KEK backend", |r| r.kek_backend = "File".into()),
+        ("KEK reference", |r| r.kek_ref = String::new()),
+        ("KEK version", |r| r.kek_version = 0),
+        ("wrapped key", |r| r.wrapped = Vec::new()),
+        ("wrapped key", |r| r.wrapped = vec![1; 8193]),
+    ];
+    let held = keys.key_rows(&t).unwrap();
+    for (what, edit) in bad {
+        let mut new = now(9, 9);
+        edit(&mut new);
+        let e = keys.replace_wrapped_key(&t, "dek-a", &wrapped(6), &new);
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains(what), "{name}: {what}: {e}");
+    }
+    assert_eq!(keys.key_rows(&t).unwrap(), held, "{name}");
+}
+
+/// Run-limit keys in the clear are not sealed by a rewrap, and are replaced by nothing. Sealed
+/// ones are the texts of the store, replaced only over themselves (`sealing/hmac.rs` has the
+/// rest).
+pub fn run_limit_keys_are_sealed_again_only_when_sealed(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let sealer = TestSealer::new("default");
+    let envelopes =
+        ["value_key", "span_key", "user_key"].map(|key| sealer.hmac_key(key, &"ab".repeat(32)));
+    let replaced = db.raw.replace_run_limit_keys(&envelopes, &envelopes);
+    assert!(!replaced.unwrap(), "{name}");
+    if let Some(held) = db.raw.sealed_run_limit_keys().unwrap() {
+        assert_ne!(held, envelopes, "{name}");
+        return;
+    }
+    assert!(!db.raw.reseal_run_limit_keys(&sealer).unwrap(), "{name}");
+    assert_eq!(db.raw.sealed_run_limit_keys().unwrap(), None, "{name}");
 }
 
 /// Every method keeps to the tenant it names: two tenants (the case's own, another, the

@@ -1192,6 +1192,22 @@ impl Leadership {
         }
     }
 
+    /// Give up the lead of the term this node serves, for `why`: another node takes over. This one
+    /// tries again when it next takes the lease, and its takeover holds it to the same rule.
+    /// Nothing on a node that does not serve, or without a lease.
+    pub(crate) fn give_up(&self, why: &str) {
+        let Some(pair) = self.serving().filter(|_| !self.is_single()) else {
+            return;
+        };
+        tracing::error!(
+            term = pair.0,
+            epoch = pair.1,
+            error = why,
+            "this node gives up its lead"
+        );
+        self.step_down(pair);
+    }
+
     /// Stop the lease thread and give the lease up, at a server's stop: a tick in flight ends
     /// first, then the thread steps down and ends, and this returns once it has. From then on
     /// the node never renews the lease, even while a request or a task still holds the state
@@ -3854,7 +3870,7 @@ mod tests {
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
-            ("limits.rs", 18, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
+            ("limits.rs", 20, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share, places kept for its revokes, count of revokes that wait for its state and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, how many each ever gave (cfg(test)), the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
             ("metrics.rs", 156, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange and the counts of sealed records a sink sent unopened among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),

@@ -64,6 +64,7 @@ mod privileges;
 mod proxy_faults;
 mod quotas;
 mod recorded;
+mod replaced_keys;
 mod replication;
 mod row_security;
 mod sealed_opening;

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use attenuo_audit::value_seal::testing::{TestSealer, TestSealing};
+use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AuditLog, AuditRetention, AuditSink, ClusterStore, EncryptionState, PostgresAudit,
     PostgresLeaseStore, PruneLimits,
@@ -140,39 +140,66 @@ fn enable_encryption_sealed_keys_need_a_sealing() {
     );
 }
 
-/// The stores of one node must have read the same keys. Sealed ones are compared as they are
-/// stored, so no key service is asked: the same rows agree, and other ones do not, also when
-/// they hold the same keys sealed again.
+/// The stores of one node must charge under the keys that stand in the store. The check asks no
+/// key service, so it takes sealed ones up as they are: a node that has not opened its keys goes
+/// on with them, and one that has opens the new ones first and holds them to its own. Once they
+/// were found to be others, the check refuses the node until its own are back.
 #[test]
-fn enable_encryption_a_node_compares_sealed_keys_as_they_are_stored() {
+fn enable_encryption_a_node_with_other_run_limit_keys_is_refused() {
     on_schema(
-        "enable_encryption_a_node_compares_sealed_keys_as_they_are_stored",
+        "enable_encryption_a_node_with_other_run_limit_keys_is_refused",
         |schema, s, _| {
             let (config, fence) = (&schema.config, &schema.fence);
             attenuo_audit::read_as_sealed_build_for_tests(&config.schema);
             let clear = (s.budget_meta)();
             s.record();
             s.keys();
-            s.seal(&TestSealer::new("default"));
             let sealing = Arc::new(TestSealing::default());
-            sealing.on_call(|_, _| panic!("a key was asked for"));
-            let leases = PostgresLeaseStore::open_sealed(config, fence, sealing).unwrap();
+            let sealer = sealing.sealer("default");
+            s.seal(&sealer);
+            let leases = PostgresLeaseStore::open_sealed(config, fence, sealing.clone()).unwrap();
             let log = Arc::new(signed(schema, &issuer(), 1));
             let cluster = ClusterStore::open(config, fence, "node-1")
                 .unwrap()
                 .with_lease_store(&leases)
                 .with_records(log);
-            cluster.check_versions().unwrap();
+            let keys = leases.run_limit_keys();
+            let check = || {
+                sealing.on_call(|_, _| panic!("a key was asked for"));
+                let checked = cluster.check_versions();
+                sealing.no_hook();
+                checked.map_err(|e| e.to_string())
+            };
+            let put = |name: &str, key: &str| s.set(name, &sealer.hmac_key(name, key));
+            check().unwrap();
             for name in crate::common::enabling::HMAC_KEYS {
-                let before = (s.budget_meta)()[name].clone();
-                s.set(
-                    name,
-                    &TestSealer::new("default").hmac_key(name, &clear[name]),
-                );
-                let e = cluster.check_versions().unwrap_err().to_string();
-                assert!(e.contains("are not the ones this node read"), "{e}");
-                s.set(name, &before);
-                cluster.check_versions().unwrap();
+                put(name, &clear[name]);
+                check().unwrap();
+            }
+            keys.open(sealing.clone()).unwrap();
+            for name in crate::common::enabling::HMAC_KEYS {
+                // The same key, sealed again.
+                put(name, &clear[name]);
+                assert!(keys.are_open());
+                check().unwrap();
+                assert!(!keys.are_open() && !keys.were_replaced());
+                keys.open(sealing.clone()).unwrap();
+                assert!(keys.are_open());
+                // Another key.
+                let own = (s.budget_meta)()[name].clone();
+                put(name, &"cd".repeat(32));
+                check().unwrap();
+                let e = keys.open(sealing.clone()).unwrap_err().to_string();
+                let others = "are not the ones this node read";
+                assert!(e.contains(others), "{e}");
+                assert!(keys.were_replaced());
+                for _ in 0..2 {
+                    let e = check().unwrap_err();
+                    assert!(e.contains(others), "{e}");
+                }
+                s.set(name, &own);
+                check().unwrap();
+                keys.open(sealing.clone()).unwrap();
             }
         },
     );

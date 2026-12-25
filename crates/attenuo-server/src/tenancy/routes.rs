@@ -41,7 +41,7 @@
 //! route does not serve is `405` from the router, before [`dispatch`]: the same answer for every
 //! segment.
 //!
-//! **Building a tenant's state.** [`resolve`] builds it in a task of its own, holding the
+//! **Building a tenant's state.** [`resolve_for`] builds it in a task of its own, holding the
 //! tenant's build lock, which the requests wait on: a requester that goes away neither cancels
 //! nor repeats the build. A build that fails or panics is kept as failed: the tenant answers
 //! `tenant_unknown` until its wait has run out (5 s, doubling to 60 s, on the server's clock)
@@ -256,8 +256,14 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
     let Ok(id) = TenantId::parse(segment) else {
         return tenant_unknown().into_response();
     };
-    let Some(tenant) = resolve(&state, &id).await else {
-        return tenant_unknown().into_response();
+    let revoke = crate::limits::is_tenant_revoke(&req);
+    let tenant = match resolve_for(&state, &id, revoke).await {
+        Ok(tenant) => tenant,
+        Err(NoState::Unknown) => return tenant_unknown().into_response(),
+        Err(NoState::Busy) => {
+            let why = "as many of the tenant's revokes as may wait for its state to be built";
+            return state.limits.refuse_of(id.as_str(), why, &req);
+        }
     };
     if catch_all {
         return StatusCode::NOT_FOUND.into_response();
@@ -312,14 +318,37 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
 /// guard reload landed during its build) is built once more; if that one is stale too, the
 /// request answers `tenant_unknown` (fail closed), and no failure is kept, so the next request
 /// builds without a wait (plan PR 9).
-pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+///
+/// A `revoke` ([`crate::limits::is_tenant_revoke`]) holds none of its tenant's places yet, so
+/// while it waits here it takes one of a small count of the tenant's own
+/// ([`Limits::revoke_waits`](crate::limits::Limits::revoke_waits)).
+async fn resolve_for(
+    state: &Arc<AppState>,
+    id: &TenantId,
+    revoke: bool,
+) -> Result<Arc<TenantState>, NoState> {
     for _ in 0..2 {
-        let built = resolve_once(state, id).await?;
+        let built = resolve_once(state, id, revoke).await?;
         if crate::tenant::same_guard(&built.pipeline.policy_snapshot(), &state.tenants().guard()) {
-            return Some(built);
+            return Ok(built);
         }
     }
-    None
+    Err(NoState::Unknown)
+}
+
+/// Why [`resolve_for`] found no state for a request.
+#[derive(Debug)]
+enum NoState {
+    /// The tenant has no routes, or its state cannot be built now.
+    Unknown,
+    /// The state is being built, and as many of the tenant's revokes as may wait for it do.
+    Busy,
+}
+
+/// Tests: [`resolve_for`] a request that is no revoke.
+#[cfg(test)]
+pub(crate) async fn resolve(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+    resolve_for(state, id, false).await.ok()
 }
 
 /// Build the state of the tenant of `spec`: its files read within the limit of a tenant's read
@@ -368,21 +397,34 @@ async fn build(
     .await
 }
 
-/// One try of [`resolve`].
-async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<TenantState>> {
+/// One try of [`resolve_for`].
+async fn resolve_once(
+    state: &Arc<AppState>,
+    id: &TenantId,
+    revoke: bool,
+) -> Result<Arc<TenantState>, NoState> {
     let registry = state.tenants();
-    let (spec, keys) = registry.routable(id)?;
+    let (spec, keys) = registry.routable(id).ok_or(NoState::Unknown)?;
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
-        return built;
+        return built.ok_or(NoState::Unknown);
     }
+    // Held until the state is there or this request goes away.
+    let _waiting = if revoke {
+        state
+            .limits
+            .revoke_waits(id.as_str())
+            .map_err(|()| NoState::Busy)?
+    } else {
+        None
+    };
     let building = registry.build_lock(id.as_str()).lock_owned().await;
     // The reloads as the build begins: a failure is stamped with this count, so a reload
     // made while it runs is not hidden behind its wait.
     let reloads = registry.reloads_now();
     // Built by the request that held the lock, or changed meanwhile.
-    let (spec, keys) = registry.routable(id)?;
+    let (spec, keys) = registry.routable(id).ok_or(NoState::Unknown)?;
     if let Some(built) = registry.built(id.as_str(), &spec, &keys, state.now()) {
-        return built;
+        return built.ok_or(NoState::Unknown);
     }
     let app = Arc::clone(state);
     let name = id.clone();
@@ -421,7 +463,7 @@ async fn resolve_once(state: &Arc<AppState>, id: &TenantId) -> Option<Arc<Tenant
         }),
         span,
     ));
-    task.await.ok().flatten()
+    task.await.ok().flatten().ok_or(NoState::Unknown)
 }
 
 #[cfg(test)]

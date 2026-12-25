@@ -870,7 +870,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
 pub fn admin_router(state: Arc<AppState>) -> Router {
     let mut admin = admin_routes(&state);
     // The tenants' admin routes, under `/t/{tenant}/admin/`: only with tenancy on. Each takes a
-    // place of its tenant's admin share; no other route here has a cap.
+    // place of its tenant's admin share (a revoke one of its kept places first, after the gate);
+    // no other route here has a cap.
     if state.tenancy().is_some() {
         admin = admin.merge(tenancy::admin_routes::routes(&state, Some(&state.limits)));
     }
@@ -1476,6 +1477,12 @@ async fn key_ticks(
             ran = run => if ran.is_err() {
                 tracing::error!("a run of the timer of [encryption] panicked; it goes on");
             },
+        }
+        if keys.has_other_run_limit_keys() {
+            leadership.give_up(
+                "the keys of the run limits in the store are not the ones this node opened (an \
+                 import replaced them since, for example): restart the node",
+            );
         }
     }
 }
