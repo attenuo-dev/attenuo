@@ -114,6 +114,17 @@ macro_rules! upstream_accessor {
 upstream_accessor!(CallArgs, ToolsArgs, EvaluateArgs);
 
 impl Cli {
+    /// The command, when it takes a token as its argument and one is given there, not `-`
+    /// (standard input).
+    pub(crate) fn token_argument(&self) -> Option<&'static str> {
+        let (command, token) = match &self.command {
+            Command::Token(TokenCmd::Inspect(a)) => ("token inspect", &a.jwt),
+            Command::Approval(ApprovalCmd::Verify(a)) => ("approval verify", &a.token),
+            _ => return None,
+        };
+        (token != "-").then_some(command)
+    }
+
     /// Apply the deprecated `--server` spelling of a subcommand's `--upstream`, which clap
     /// keeps apart so that its use can be warned about. Returns one warning line per use, for
     /// stderr.
@@ -1229,7 +1240,8 @@ pub(crate) struct ExchangeArgs {
     /// RFC 8693 actor token authenticating `--actor`: a workload-identity JWT (for example a
     /// SPIFFE JWT-SVID) from an `[[actor_trust]]` issuer, or `-` to read it from stdin. Sent as
     /// `actor_token` with `actor_token_type` `urn:ietf:params:oauth:token-type:jwt`. Each
-    /// token authenticates one exchange.
+    /// token authenticates one exchange. Prefer `-` or `--actor-token-file`: an argument is
+    /// visible to other local users in `ps`.
     #[arg(long, conflicts_with = "actor_token_file")]
     pub actor_token: Option<String>,
     /// Read the actor token from this file (for example the JWT-SVID a SPIFFE helper writes).
@@ -1381,7 +1393,8 @@ pub(crate) struct SignOffArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct InspectArgs {
-    /// The JWT, or `-` to read it from stdin.
+    /// The JWT, or `-` to read it from stdin. Prefer `-`: an argument is visible to other local
+    /// users in `ps`.
     pub jwt: String,
     /// Fetch the server's JWKS and verify signature, issuer, audience and chain.
     #[arg(long)]
@@ -1575,7 +1588,8 @@ pub(crate) enum ApprovalCmd {
 
 #[derive(Debug, Args)]
 pub(crate) struct ApprovalVerifyArgs {
-    /// The approval token, or `-` to read it from stdin.
+    /// The approval token, or `-` to read it from stdin. Prefer `-`: an argument is visible to
+    /// other local users in `ps`.
     pub token: String,
     /// The issuer's JWKS: an `http(s)://` URL or a file. Default:
     /// `<server>/.well-known/jwks.json`.

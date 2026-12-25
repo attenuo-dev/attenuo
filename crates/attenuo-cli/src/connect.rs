@@ -656,24 +656,6 @@ pub(crate) fn attenuo_says_revoked(v: &Value, origin: Origin<'_>) -> bool {
     stream_end || proven
 }
 
-/// `--server` is `http://` to a host that is not loopback: the bearer travels in cleartext.
-pub(crate) fn cleartext_to_remote(base: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(base) else {
-        return false;
-    };
-    if url.scheme() != "http" {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => !ip.is_loopback(),
-        Err(_) => host != "localhost" && !host.ends_with(".localhost"),
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The current token
 // ---------------------------------------------------------------------------------------------
@@ -2430,7 +2412,7 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
     attenuo_core::names::check_server_name(&args.upstream)
         .map_err(|e| anyhow!("--upstream is not a valid upstream name: {e}"))?;
     let mut source = Source::from_args(&args)?;
-    if cleartext_to_remote(&base) {
+    if crate::client::cleartext_to_remote(&base) {
         errln!(
             "attenuo connect: warning: --server is http:// to a host that is not loopback, so \
              the delegation token travels in cleartext for as long as this runs; use https://"
@@ -2730,28 +2712,6 @@ mod tests {
         }
         for no in ["attenuo", "=x", "9A=1", "a-b=1", "/bin/x=y", "--cap=x", ""] {
             assert!(!is_env_assignment(no), "{no}");
-        }
-    }
-
-    #[test]
-    fn cleartext_to_a_remote_host_is_noticed() {
-        for remote in [
-            "http://attenuo.example",
-            "http://10.0.0.5:8080",
-            "http://[2001:db8::1]:8080",
-        ] {
-            assert!(cleartext_to_remote(remote), "{remote}");
-        }
-        for fine in [
-            "https://attenuo.example",
-            "http://127.0.0.1:8080",
-            "http://127.1.2.3",
-            "http://[::1]:8080",
-            "http://localhost:8080",
-            "http://LOCALHOST",
-            "http://a.localhost",
-        ] {
-            assert!(!cleartext_to_remote(fine), "{fine}");
         }
     }
 
