@@ -91,7 +91,7 @@ Waiting does not end this, and no command makes new keys for the run limits. The
 
 - **The key service refuses an old version of the key** (`key_disabled`). Nothing in the store is damaged. This key was wrapped with the version that was the newest when you turned encryption on. With Vault, somebody raised `min_decryption_version` above it: lower it again, and keep it there for as long as the store is used. The server goes on by itself.
 - **The key's row is damaged.** Only the row from a backup ends it: [put it back](#put-the-row-back-from-a-backup). The command made the key, so the backup from before the step does not have it. Each backup made after the step does.
-- **A row of `budget_meta` is damaged.** The key opens, and one of the three sealed keys does not. Put the rows `value_key`, `span_key` and `user_key` of `budget_meta` back from a backup made after the step, and restart the server: it reads them only when it starts.
+- **A row of `budget_meta` is damaged.** The key opens, and one of the three sealed keys does not. Put the rows `value_key`, `span_key` and `user_key` of `budget_meta` back from a backup made after the step, and restart the server: it reads them when it starts, and on Postgres also when it takes the lead.
 
 When not only the wrapped key is damaged but the whole row is gone, no server starts on the store any more: the start is refused with `the data key its HMAC keys are sealed under is gone`. On Postgres no node takes the lead. Then do not stop the server that still runs before the row is back.
 

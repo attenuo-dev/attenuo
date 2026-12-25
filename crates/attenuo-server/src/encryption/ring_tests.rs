@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::seal::{Cell, KeyPart, RecordEnvelope, SealError, TagField};
-use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, MemoryLeaseStore};
+use attenuo_audit::{
+    AuditError, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, MemoryLeaseStore, Rewrapped,
+};
 use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
@@ -289,6 +291,17 @@ impl KeyRowsIn for Rows {
     ) -> Result<bool, AuditError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.retire_spare_row(tenant, id, at)
+    }
+
+    fn replace_wrapped_key(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        before: &[u8],
+        now: &Rewrapped,
+    ) -> Result<bool, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.replace_wrapped_key(tenant, id, before, now)
     }
 
     fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
