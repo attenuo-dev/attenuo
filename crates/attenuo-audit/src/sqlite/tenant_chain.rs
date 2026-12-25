@@ -1164,6 +1164,8 @@ impl SqliteAudit {
     }
 
     /// Put what the chain of `tenant` holds now into `holders`, after a change of its keys.
+    /// Nothing to do for a chain with no entry among the chains' keys: no step of a change
+    /// removes one, so such a chain held no key before the change either.
     fn renew(&self, holders: &mut KeyHolders, tenant: &TenantId) {
         let keys = &self.inner.chain_keys;
         if let Some(trust) = keys.given_trust(tenant) {
