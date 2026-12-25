@@ -255,10 +255,7 @@ pub(crate) async fn handle(
             if let Err(refused) = early {
                 // A used client assertion is answered as a replay and not counted; an unused
                 // one is not recorded, and the request is counted.
-                let key = client
-                    .as_ref()
-                    .and_then(Authenticated::replay_key)
-                    .map(str::to_owned);
+                let key = client.as_ref().and_then(|c| c.replay_key(tenant.id()));
                 let (agent, mark) = (agent.clone(), mark.cloned());
                 let tenant_id = tenant.id().clone();
                 return Err(state
@@ -744,7 +741,7 @@ async fn handle_wag(
     }
     // Whether the DPoP proof was checked before anything was used up: with a client assertion,
     // `check_before_commit` does it before the assertion is recorded.
-    let proof_checked = client.as_ref().is_some_and(|c| c.replay_key().is_some());
+    let proof_checked = client.as_ref().is_some_and(Authenticated::has_assertion);
     let agent_auth = client
         .as_ref()
         .map_or(super::wag::CREDENTIAL, |c| c.method().as_str());
@@ -1072,7 +1069,7 @@ async fn refuse_platform(
     let Some(client) = client else {
         return refused;
     };
-    let key = client.replay_key().map(str::to_owned);
+    let key = client.replay_key(tenant.id());
     let (platform, mark) = (client.id().to_owned(), mark.cloned());
     let tenant_id = tenant.id().clone();
     state
@@ -1100,7 +1097,7 @@ async fn replay_first(
     now: OffsetDateTime,
     refused: ApiError,
 ) -> ApiError {
-    let Some(key) = client.replay_key().map(str::to_owned) else {
+    let Some(key) = client.replay_key(tenant.id()) else {
         return refused;
     };
     let tenant_id = tenant.id().clone();
