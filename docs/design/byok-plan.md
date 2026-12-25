@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built. Of PR 7 what is recorded while the keys are out, the audit list of a log with sealed entries, the keys of a running server, the key held to the store, the command that turns it on, the operator's docs and the start of the rule on clear entries are built. Of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the opened copy, the admin reads, the key bundle with its bounds, `attenuo audit verify --open`, the import of an encrypted SQLite store into Postgres and the verifiers' rule for an imported chain are built. Of PR 10 the form of the record of a rewrap is built. No server uses any of it yet: `[encryption]` is refused at every start, and the command answers `not_available`. Nothing else is built. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built. Of PR 7 what is recorded while the keys are out, the audit list of a log with sealed entries, the keys of a running server, the key held to the store, the command that turns it on, the operator's docs and the start of the rule on clear entries are built. Of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the opened copy, the admin reads, the key bundle with its bounds, `attenuo audit verify --open`, the import of an encrypted SQLite store into Postgres and the verifiers' rule for an imported chain are built. Of PR 10 the form of the record of a rewrap, what the stores do in one and the run itself are built. No server uses any of it yet: `[encryption]` is refused at every start, and the command answers `not_available`. Nothing else is built. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -1457,6 +1457,59 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | the timer does not give up the lead | `a_node_with_other_run_limit_keys_never_leads` |
   | a takeover goes on with keys that do not open for another reason than an outage | `a_node_with_other_run_limit_keys_never_leads` |
 
+- **As built, the third part.** How a run goes, what it leaves undone and what a running server does with a key that was wrapped again is in the [ADR-0040 amendment on the run](../decisions/0040-customer-held-encryption-keys.md#amendment-2026-12-25-the-run-of-a-rewrap). In the code: `Encryption::rewrap` (`crates/attenuo-server/src/encryption/rewrap.rs`), with its bounds and its answer; `KeyRing::wrapped_again` in `ring.rs`; `rewrap_record` in the audit crate (`record_seal.rs`), which makes the record from the newest data key's own. `ServerStore` asks for `RunLimitKeysIn` too. Nothing calls `Encryption::rewrap` outside the tests.
+
+  The fake key service of the tests has versions now: it wraps with the newest, and refuses a wrapped key whose version was disabled. A test shows that a disabled version without a rewrap takes the keys (`without_a_rewrap_a_disabled_version_takes_the_keys`), so the others show something.
+
+  Mutations made by hand, one at a time, each reverted:
+
+  | Mutation | Failed |
+  |---|---|
+  | the record names the oldest data key in place of the newest | `after_a_rewrap_no_node_needs_the_old_version` |
+  | a new key is held to the cache's wrapped key and not to the row of now | `a_key_made_after_a_rewrap_elsewhere_is_held_to_the_row_of_now`, `a_refused_row_after_a_rewrap_takes_no_key_in_use` |
+  | the ring keeps the wrapped key it had | `a_spare_that_was_wrapped_again_is_taken_into_use`, `an_older_row_does_not_take_the_place_of_a_newer_wrapped_key` |
+  | the ring does not read a row again | `a_damaged_row_of_a_key_in_use_withdraws_nothing`, `a_key_made_after_a_rewrap_elsewhere_is_held_to_the_row_of_now`, `a_key_that_was_made_late_with_the_old_version_is_done_by_the_next_run` and 9 more |
+  | the ring's own key goes by the wrapped key of before | `a_key_made_after_a_rewrap_elsewhere_is_held_to_the_row_of_now` |
+  | a row that gives another key is taken | `a_row_with_another_key_takes_no_key_in_use` |
+  | a page of records asks with the row it read first | `a_page_reads_the_row_of_a_key_that_was_wrapped_again` |
+  | a refused new wrapped key is taken for a withdrawal while the old one opens | `a_damaged_row_of_a_key_in_use_withdraws_nothing` |
+  | a row with an older version takes the place of a newer one | `an_older_row_does_not_take_the_place_of_a_newer_wrapped_key` |
+  | a node that does not lead begins a run | `a_node_that_does_not_lead_does_not_begin` |
+  | an answer that is not valid ends the run | `an_answer_that_is_not_valid_leaves_one_row` |
+  | the cache of the node is not told | `a_term_that_begins_in_an_outage_after_a_rewrap_reads_on` |
+  | a row that another run did is counted as this one's | `of_two_runs_at_once_each_row_takes_one_wrapped_key` |
+  | the rows are not read again when all were tried | `of_two_runs_at_once_each_row_takes_one_wrapped_key` |
+  | a run with a bound begins at the first row each time | `runs_within_bounds_go_through_all_the_rows` goes on without an end |
+  | the newest version is not checked before the first row | `without_a_rewrap_a_disabled_version_takes_the_keys` |
+  | a key that is being made is not waited for | `a_run_waits_for_a_key_that_is_being_made` |
+  | the new wrapped key is not compared with the row | `a_row_is_replaced_only_by_the_key_its_record_names` |
+  | the keys of the run limits are not sealed again | `a_key_that_the_run_makes_itself_is_seen_before_the_record`, `a_key_that_was_made_late_with_the_old_version_is_done_by_the_next_run`, `a_run_cut_off_before_its_record_is_finished_by_the_next` and 3 more |
+  | a lost answer of the store is not looked up | `a_run_that_is_cut_off_is_gone_on_with` |
+  | a run may try no row at all | `a_run_begins_no_row_after_its_time`, `runs_within_bounds_go_through_all_the_rows` |
+  | the newest version is the probe's, whatever the chain says | `an_older_version_than_the_newest_is_not_stored` |
+  | the bound of rows does nothing | `a_change_of_state_during_a_rewrap_stands`, `an_older_version_than_the_newest_is_not_stored`, `runs_within_bounds_go_through_all_the_rows` |
+  | the bound of time does nothing | `a_run_begins_no_row_after_its_time` |
+  | a run that finds every row done writes no record when there is none yet | `a_run_cut_off_before_its_record_is_finished_by_the_next` |
+  | a key is not held to the commitment of its record | `a_row_is_replaced_only_by_the_key_its_record_names` |
+  | retired keys are left out | `a_key_made_after_a_rewrap_elsewhere_is_held_to_the_row_of_now`, `a_key_that_the_run_makes_itself_is_seen_before_the_record`, `a_key_that_was_made_late_with_the_old_version_is_done_by_the_next_run` and 19 more |
+  | spare keys are left out | `a_change_of_state_during_a_rewrap_stands`, `a_key_made_after_a_rewrap_elsewhere_is_held_to_the_row_of_now`, `a_key_that_the_run_makes_itself_is_seen_before_the_record` and 18 more |
+  | a second run that did a late row writes no record | `a_key_that_was_made_late_with_the_old_version_is_done_by_the_next_run` |
+  | an outage counts against one row | `an_outage_in_the_middle_ends_the_run_and_nothing_else` |
+  | the rows are not read again after the run-limit keys were sealed | `a_key_that_the_run_makes_itself_is_seen_before_the_record` |
+  | a run with nothing to do writes a record | `after_a_rewrap_no_node_needs_the_old_version` |
+  | a KEK with one version gets a record | `a_kek_with_one_version_has_no_rewrap` |
+  | the record is written with rows left | `a_key_that_the_run_makes_itself_is_seen_before_the_record`, `a_row_is_replaced_only_by_the_key_its_record_names`, `a_run_waits_for_a_key_that_is_being_made` and 3 more |
+  | a refused row ends the run | `runs_within_bounds_go_through_all_the_rows` |
+  | an older version than the newest is stored | `an_older_version_than_the_newest_is_not_stored` |
+  | no record is written | `a_key_that_the_run_makes_itself_is_seen_before_the_record`, `a_key_that_was_made_late_with_the_old_version_is_done_by_the_next_run`, `a_run_cut_off_before_its_record_is_finished_by_the_next` and 3 more |
+  | a spare is not read again when it is taken into use | `a_spare_taken_into_use_soon_after_a_rewrap_names_the_version_of_its_row` |
+  | a newer version that was recorded during the run is not seen | `a_rotation_during_a_run_leaves_rows_and_not_a_fault` |
+  | the cache gives a key that is due as an answer that needs no call | `an_answer_that_needs_no_call_is_given_and_no_other` |
+  | the cache gives no answer in a pause | `an_answer_that_needs_no_call_is_given_and_no_other` |
+  | the pause answers for a key whose call is under way | `a_call_under_way_for_the_key_is_no_answer` |
+
+  That the ring asks the cache in one step whether a call is needed, and not in two, has no test of its own: only a race shows it.
+
 ### PR 11. One key per tenant. Security review.
 
 - **Scope.** `[tenancy.encryption]` (platform only; a `tenant.toml` naming a key is refused). Per-tenant key rings and index keys through `TenantCtx`; the platform chain and console sessions on the top-level key. A tenant created with encryption on gets its own run-limit, span and window HMAC keys, made in process and wrapped by its KEK; an existing tenant keeps the platform keys (ADR-0040 section 7). Sinks of a tenant made after enabling store their blind key wrapped by the tenant's KEK. `enable-encryption --tenant`. `tenant` label on metrics when tenancy is on.
@@ -1511,7 +1564,7 @@ PR 10 rotates to a newer version of the same KEK. That is all a Vault key needs.
   ```
 
   `[encryption.previous]` takes the keys that say where a KEK is (`backend`, `key_path`, `[encryption.previous.vault]`) and none of the others: the times and bounds are those of `[encryption]`. New keys are wrapped under the first KEK. A row's `kek_backend` and `kek_ref` say which KEK is asked first, and decide nothing: the key ring does not hold a row to that name today, so a server goes on after its key file was moved, and its rows then carry both paths. A row that names neither KEK is tried with each of its backend. The unwrap and the commitment decide. The rewrap of PR 10 then also takes every row of the previous KEK: it unwraps with that one, wraps with the new one, compares, and replaces the row. Once `encryption.rewrap` names the new KEK, the section is removed at the next restart.
-- **Nothing of today has to change for it.** The section is optional and new, so a config without it means what it meant. A key row already names its backend, reference and version. The store's method and the Postgres function of PR 10 replace a row's backend and reference together with its version and its bytes, so this step needs no schema change. The signer's comparison of `encryption.rewrap` with the key's own record (PR 10) then has to allow another backend and reference, and compare the versions only when both are the same: versions of two KEKs have no order, and a key file always has version 1. The offline verifiers do not compare them. A node of the release before would not sign over such a record, so a move starts only once every node runs the new release.
+- **Nothing of today has to change for it.** The section is optional and new, so a config without it means what it meant. A key row already names its backend, reference and version. The store's method and the Postgres function of PR 10 replace a row's backend and reference together with its version and its bytes, so this step needs no schema change. The signer's comparison of `encryption.rewrap` with the key's own record (PR 10) then has to allow another backend and reference, and compare the versions only when both are the same: versions of two KEKs have no order, and a key file always has version 1. The run of PR 10 compares a row's version alone, both for whether it is due and for whether the chain has a record of it, and a ring does not take a row whose version is lower than the one it holds: all three have to look at the backend and the reference first. The offline verifiers do not compare them. A node of the release before would not sign over such a record, so a move starts only once every node runs the new release.
 - **To decide in it.** A `file` KEK is named by its path. So the new key goes to a new path and the old file stays where it is: with the new key put in the old one's place, its rows and the old ones would have the same name. The name of a Vault KEK has no server address, so two Vault servers can give one name; whether the name gets one, or the start tells the two apart in another way, is open. A start has to refuse two sections that are the same KEK. The key cache pauses its calls after a failure per tenant; with two KEKs an outage of the previous one must not hold back calls to the new one. The start check that holds the KEK to the store has to take a store whose newest keys are the previous KEK's, and tell it from a wrong key. What a cluster does whose nodes have different sections for a while. Whether a server that finds no row of the previous KEK says that the section can go.
 - **Tests.** File to file, file to Vault, Vault to file. Killed at each step, then run again. Without `[encryption.previous]` a store with rows that the one KEK does not open refuses to start and names the KEK that is missing. A key file that was moved, with rows under both paths and no `[encryption.previous]`: the server starts and works, as today. The previous KEK destroyed after the move: everything opens.
 - **Mutations.** Wrap a new key under the previous KEK: the last test fails. Take a row by its version alone: the test of two KEKs with the same version fails.

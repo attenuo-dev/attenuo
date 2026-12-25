@@ -80,7 +80,8 @@ pub(crate) fn enabled_store(d: &Deployment) -> tempfile::TempDir {
     drop(SqliteLeaseStore::open(&path).unwrap());
     attenuo_audit::read_as_sealed_build_for_tests(&path);
     let section = d.section.as_ref().unwrap();
-    let kek = build_wrapper(section).unwrap();
+    let of_section = || build_wrapper(section).unwrap();
+    let kek = d.service.clone().unwrap_or_else(of_section);
     let step = SqliteEncryptionStep::begin(path.as_ref()).unwrap();
     step.passed().unwrap();
     let (id, now) = (uuid::Uuid::new_v4(), OffsetDateTime::now_utc());

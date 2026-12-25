@@ -117,11 +117,13 @@ impl KeyWrapper for OldRows {
 /// Entries under `n` old data keys and one that is in use. The token of a run.
 async fn under_old_keys(s: &Server, d: &Deployment, rows: &OldRows, n: usize) -> String {
     let (token, _) = s.root("alice-0001").await;
+    // The key of the step that encrypted the store may be an old one too, with no entry under it.
+    let before = rows.old();
     for _ in 0..n {
         d.clock.advance(DAY);
         works(s, &token).await;
     }
-    assert_eq!(rows.old(), n);
+    assert_eq!(rows.old(), before + n);
     token
 }
 

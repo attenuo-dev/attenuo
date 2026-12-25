@@ -216,6 +216,34 @@ fn a_marked_key_is_asked_for_at_its_next_use() {
     assert!(f.get(&k).is_err());
 }
 
+/// What the cache answers with no call, it answers in one step: a key that is not due, and during a
+/// pause what the pause leaves. For the rest it says that a call is needed, and makes none.
+#[test]
+fn an_answer_that_needs_no_call_is_given_and_no_other() {
+    let f = Fixture::new();
+    let (k, never) = (f.key("acme", "dek-1"), f.key("acme", "dek-2"));
+    let answer = |k: &Key| f.cache.answer_without_a_call(&f.kms, &k.wrapped, &k.ctx);
+    assert!(answer(&k).is_none(), "a tenant that was never asked for");
+    let held = f.ok(&k);
+    assert!(answer(&never).is_none());
+    assert!(f.cache.is_current(&answer(&k).unwrap().unwrap()));
+    f.clock.advance(CACHE);
+    assert!(answer(&k).is_none(), "it is due");
+    assert_eq!(f.kms.unwraps(), 1);
+
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&k);
+    assert!(f.get(&never).is_err());
+    let calls = f.kms.unwraps();
+    assert!(f.cache.is_current(&answer(&k).unwrap().unwrap()));
+    let failed = answer(&never).unwrap().unwrap_err();
+    assert_eq!(failed.kind(), WrapErrorKind::Unavailable);
+    f.clock.advance(RETRY_PAUSE);
+    assert!([&k, &never].map(answer).iter().all(Option::is_none));
+    assert_eq!(f.kms.unwraps(), calls);
+    assert!(f.cache.is_current(&held));
+}
+
 /// A caller that knows the service is out gets what the cache holds within the bound, with no call:
 /// for this wrapped key only, and nothing after a withdrawal.
 #[test]
@@ -746,6 +774,45 @@ fn a_call_that_started_before_a_withdrawal_does_not_put_its_key_back() {
         Some(WrapErrorKind::KeyDenied),
         "and the withdrawal still shows"
     );
+}
+
+/// While the one call that a pause lets through is under way, a use of the same key waits for it:
+/// that is no answer without a call. A use of another key is answered by the pause.
+#[test]
+fn a_call_under_way_for_the_key_is_no_answer() {
+    let clock = Arc::new(ManualClock::default());
+    let cache = KeyCache::new(CacheConfig::default(), clock.clone());
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (go_tx, go_rx) = mpsc::channel();
+    let gate = Gate {
+        inner: FakeWrapper::default(),
+        started: started_tx,
+        go: std::sync::Mutex::new(go_rx),
+    };
+    let [one, other] = ["dek-1", "dek-2"].map(|id| {
+        let ctx = WrapContext::new("acme", id, KeyPurpose::Dek).unwrap();
+        let wrapped = gate.wrap(&random_key(), &ctx, soon()).unwrap();
+        (ctx, wrapped)
+    });
+    let answer = |k: &(WrapContext, Wrapped)| cache.answer_without_a_call(&gate, &k.1, &k.0);
+    gate.inner.fail_all(Some(WrapErrorKind::Unavailable));
+    go_tx.send(()).unwrap();
+    assert!(cache.unwrap(&gate, &one.1, &one.0, soon()).is_err());
+    started_rx.recv().unwrap();
+    assert!(answer(&one).unwrap().is_err(), "the pause holds");
+    clock.advance(RETRY_PAUSE);
+    gate.inner.fail_all(None);
+
+    std::thread::scope(|s| {
+        let t = s.spawn(|| cache.unwrap(&gate, &one.1, &one.0, soon()));
+        started_rx.recv().unwrap();
+        let (same, another) = (answer(&one), answer(&other));
+        go_tx.send(()).unwrap();
+        t.join().unwrap().unwrap();
+        assert!(same.is_none(), "it would wait for the call");
+        assert!(another.unwrap().is_err());
+    });
+    assert!(answer(&one).unwrap().is_ok());
 }
 
 #[test]
