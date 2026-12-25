@@ -77,7 +77,7 @@ when {
 EOF
 ```
 
-The last condition matters. Without it, a path such as `public/../private/salaries.txt` would match too.
+The last condition matters. Without it, a path such as `public/../private/salaries.txt` would match too. The rule tests only the text of the path. If a link inside `public` points somewhere else, it is up to your MCP server to refuse it, not this rule.
 
 For your own server, pick one useful tool. `policy.cedar` has a commented-out rule for each tool, and `attenuo.toml` lists the arguments a rule can test. More in [Writing and testing policies](writing-policies.md).
 
