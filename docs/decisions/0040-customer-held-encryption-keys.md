@@ -146,7 +146,7 @@ In a chain that was not imported this rule needs no stored "sealed from" positio
 
 Amended on 2026-12-24: an imported chain does have a stored position, its `v2_from_seq`, where the rule starts again. The entries tie it down: the entries below it name no tenant, those from it on name the chain's, and the entry at it is the `tenant.import` record ([amendment](#amendment-2026-12-24-clear-entries-in-an-imported-chain)).
 
-Amended on 2026-12-24: the rule starts at the record `encryption.enable`, at the record of a key taken into use (`encryption.dek_created`, `encryption.index_key_created`) or at a sealed entry, whichever a verifier meets first, and `encryption.enable` itself is not among the exceptions, so a second one is a break. `encryption.rewrap` and `encryption.forget` are a break too, until the steps that write them are built. In a tenant's chain that was imported the rule starts again at its `tenant.import` record ([amendment](#amendment-2026-12-24-clear-entries-in-an-imported-chain)).
+Amended on 2026-12-24: the rule starts at the record `encryption.enable`, at the record of a key taken into use (`encryption.dek_created`, `encryption.index_key_created`) or at a sealed entry, whichever a verifier meets first, and `encryption.enable` itself is not among the exceptions, so a second one is a break. `encryption.forget` is a break too, until the step that writes it is built; `encryption.rewrap` was one until its form was fixed ([amendment](#amendment-2026-12-25-the-record-of-a-rewrap)). In a tenant's chain that was imported the rule starts again at its `tenant.import` record ([amendment](#amendment-2026-12-24-clear-entries-in-an-imported-chain)).
 
 **The configuration decides, not the store.** With `[encryption]` present the server never writes a clear entry except the two kinds above. With `[encryption]` absent, a store that has a sealed entry or a row in `encryption_keys` refuses to start, naming the tenant. So a lost config section cannot downgrade the log silently.
 
@@ -584,7 +584,7 @@ The SIEM sinks (plan PR 8) fixed these details of section 7.
 4. **Why an entry did not open is one of seven causes**: no row in the bundle, no record in the files that counts for it, the KEK refuses, the key service is away, the time for all calls is used up, the key does not match, the entry does not open. An outage is never told as a refusal. After the first unanswered call no other is made.
 5. **The answer says whether, not what.** Counts, seqs and key ids; no opened record is printed, written or kept.
 6. **The auditor's KEK is not held to the key's reference** in the row, only to its backend: a copy of a key file has another path, and another client may reach a key service under another name. The unwrap, bound to tenant, id and purpose, and the commitment say whether it is the right one.
-7. **The CLI depends on `attenuo-kms` and on `attenuo-server`** (owner decision 5 named only the first): the `[encryption]` section and the code that builds a key wrapper from it are the server's, and there is one copy of them ([ADR-0004](0004-rust-workspace-layout.md)).
+7. **The CLI depends on `attenuo-kms` and on `attenuo-server`** (owner decision 5 named only the first): the `[encryption]` section and the code that builds a key wrapper from it were the server's, and there is one copy of them. Since 2026-12-25 they are in a crate of their own, `attenuo-encryption`, and opening a log needs nothing of the server ([ADR-0004](0004-rust-workspace-layout.md)).
 
 ### Amendment (2026-12-24): what a key bundle leaves behind, and which records count
 
@@ -615,6 +615,16 @@ A tenant's chain that was brought in with `attenuo tenant import` is two logs in
    - A signer that has no keys for a chain opens nothing, and takes the end of the imported section from the stored form as it is. This did not change.
 
    On Postgres only the schema's owner can write that row, and the store refuses to change it. The signer has the same checks there.
+
+### Amendment (2026-12-25): the record of a rewrap
+
+The first part of plan PR 10 fixed the form and the meaning of `encryption.rewrap` (sections 2 and 3). Nothing writes one yet.
+
+1. **It has the form of a key record** (section 2, item 1), like the records about an outage: an allowed admin record of the server with the reason `admin_action`, and the member `encryption`. That names the newest data key the chain vouches for, with one difference from the key's own record: `kek_version` is the version of the KEK that every key of the tenant is wrapped under now. It has no counts and no other member. How many keys were wrapped again is in the command's answer and in the server's log.
+2. **One record for a rewrap that is finished.** It says that no key row of the tenant needs an older version of the KEK any more. A rewrap that stopped, or that left a key it could not open, writes none, and the older versions have to stay enabled. The next run goes on with what is left and writes the record. Who asked for a rewrap is in an ordinary admin record, which is sealed and is written before the first key is touched.
+3. **It vouches for no key** and does not start the rule on clear entries. Whoever reads commitments, restates the records of keys before a prune or looks for the last record of a key does not read it. A prune takes it and does not write it again.
+4. **The signer holds it to the key's own record**, as it does the records about an outage, with one exception: its `kek_version` may be newer, never older. A store does not write one that the signer would refuse, nor one of a key without a record in the chain. The offline verifiers do not compare it, as they do not compare those.
+5. **The same in the three verifiers**, Rust, Python and TypeScript: after a sealed entry it may stand in the clear, member for member. A verifier of before this change reports it as a break, so a log is verified with a release at least as new as the server that wrote it.
 
 ### 10. Out of scope
 

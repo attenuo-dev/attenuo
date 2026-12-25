@@ -21,19 +21,19 @@ use attenuo_audit::open_check::KeyUnwrap as _;
 use attenuo_audit::seal::{Cell, KeyPart, SealingDek};
 use attenuo_audit::{AuditError, KeyRefusal, KeyRow, KeyRowPurpose, KeyRowState, MemoryLeaseStore};
 use attenuo_core::{DecisionRecord, TenantId};
+use attenuo_encryption::{build_wrapper, OpeningWrapper};
+use attenuo_encryption::{key_check, KekCheck};
 use attenuo_kms::testing::ManualClock;
 use attenuo_kms::vault::{VaultCheckError, VaultConnection, VaultSettings, VaultWrapper};
 use attenuo_kms::{
     CacheConfig, KeyCache, KeyWrapper, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
     RETRY_PAUSE,
 };
-use attenuo_server::encryption::import_check::{key_check, KekCheck};
 use attenuo_server::encryption::offline::{open_key, opens_rows, RowsNotOpened};
 use attenuo_server::encryption::ring::{
     ChainCommitments, ChainKey, CommittedKeys, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError,
     RingParts, SealedRecord, MAKE_BACKOFF,
 };
-use attenuo_server::encryption::wrapper::{build_wrapper, OpeningWrapper};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use fake_vault::wrap::{Fault, Op};

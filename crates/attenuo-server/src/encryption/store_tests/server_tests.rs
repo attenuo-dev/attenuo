@@ -23,7 +23,7 @@ use crate::encryption::outage::{KeyFault, KeyState, SETTLED};
 use crate::encryption::ring::{MAKE_BACKOFF, REFUSED_FOR};
 use crate::encryption::ring_tests::lines_at;
 use crate::encryption::service::Encryption;
-use crate::encryption::wrapper::build_wrapper;
+use attenuo_encryption::build_wrapper;
 
 /// The directory of a key file, apart from the database's.
 pub(crate) struct KeyFile {

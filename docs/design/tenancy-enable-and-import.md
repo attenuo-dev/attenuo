@@ -1842,11 +1842,10 @@ A chain is owed its newest checkpoint, when no delivery of it or of a later one 
 - **A tenant turned off while its page is read** may be given its lane again by the push. The job looks at the tenants in force before the push and after it, and stops that lane then. What the lane got in between may still go out in the 60 seconds a stopped lane has for what it holds.
 - **A panic** ends one page and not the job.
 - **The default chain** still gets what it is owed first thing in a new term, from its own queue. That path also sends an anchor of a prune that is done and whose key was dropped since; the job sends only what verifies. The job covers a failure of that path.
-- **SQLite** keeps no record of the checkpoints delivered. The job knows what this process delivered, so each start sends the newest checkpoint of each chain once more, and so does a tenant that is turned off and on again.
+- **SQLite** keeps a note of the newest checkpoint delivered of each chain (4.19).
 
 Limits:
 
-- On SQLite the first run after a start gives a lane, and so a thread, to each tenant chain that has a checkpoint, also an idle one.
 - A tenant that is turned off, or held with no keys, with a checkpoint that was not delivered: the sink does not get it until the tenant is served with keys again. Until then the rollback check has no proof from the sink for the end of that chain.
 - A checkpoint signed by a key of the tenant that has a ceiling is shipped, while the rollback check judges what the sink holds under keys with no ceiling. No server stores a ceiling for a tenant's key today; one that does must settle this first.
 - Someone with the runtime login can add rows to a chain that do not verify. Many of them make the read of that chain long, up to its deadline of 10 seconds, for each such chain. A very large one can fail the read of a page, and then no chain of that page is sent what it is owed; the first page holds the default chain too. Both are logged at each run.
@@ -1922,6 +1921,43 @@ Tests: `a_ceiling_is_stored_beside_a_zero_of_the_default_chain_only` and `migrat
 
 That a 0 of another chain has no room beside it is held by the index: to leave that condition out of the writer changes nothing.
 
+### 4.19 As built: the notes of deliveries on SQLite (schema 27)
+
+SQLite kept no record of the checkpoints delivered. Each start sent the newest checkpoint of every chain once more, and started a lane with a thread for each, also for an idle chain. Code: `sqlite/sink_notes.rs` in `attenuo-audit`, `note_deliveries` in the server's `state.rs`, and the job of 4.17.
+
+- **The table** `sink_notes` has one row for each chain and sink: the chain's name (`default` for the log itself, `platform`, or the tenant's), the id of the sink (the hash of its kind and destination, as in `checkpoint_deliveries`), the seq and the hash of the checkpoint, and the time. A sink with another destination finds no row and gets the newest checkpoint of each chain.
+- **Written** by the hook that runs after a checkpoint was delivered, for the default chain and every other. The write is one statement, and that statement holds the rule: a row moves to a higher seq only. The one exception is a row that was read and counted for nothing: the next delivery takes its place, whatever its seq, so a wrong one does not stay. The exception is for that row as it was read: another row is not moved back, and neither is one that was read again and counts, as after a reload of the keys. A write that failed is made again at the next run of the job, and nothing is sent for it.
+- **What counts.** A note is no proof: nobody signs it, and whoever can write the file can write it. It counts only when the chain holds a checkpoint with that seq and that hash, which names the chain's own tenant and verifies under the keys the chain is judged by. Another one, or a row that does not read, counts for nothing and never stops a start or holds up the chain: the newest checkpoint is sent again, and one line of the log says so. A note whose checkpoint a prune took is passed over with no line.
+- **What it is used for.** `chains_owed` leaves the newest checkpoint out when the note is of it or of a later one. The job also raises the server's count of what the sink has to the note's seq, on the chain it is of. The prune guard reads that count, so an idle log can be pruned after a restart, as it could when each start sent a copy.
+- **A restore of an older copy** takes the note back with the log. What a reader of the sink sees then, on both stores, is in one place: [Shipping checkpoints off the host](../concepts/audit-log.md#shipping-checkpoints-off-the-host).
+- **Copies.** `audit backup` and `audit compact` carry the table. `store import` leaves it out and says so in its report: on Postgres a delivery is a signed row, so the first leader sends the newest checkpoint again. A verify and an export do not read it.
+- **Postgres.** Only the version moves. The number of the step is one constant, `SINK_NOTES_STEP`.
+
+Limits:
+
+- Someone who can write the file can make a note of a checkpoint that was not delivered. The sink then gets the next one, and a prune up to that checkpoint is not held back. They can also change `shipped_at` of an anchor, and could before.
+- Rows of tenants and sinks that are gone stay, one small row each.
+- Each delivery of a checkpoint is one more commit in the file.
+
+Tests: six in `crates/attenuo-audit/tests/shipped.rs`, one in `tests/compact.rs`, `the_step_of_the_sink_notes_adds_an_empty_table` in `tests/migrations.rs`, `chains_a_delivery_told_to_a_store_without_a_sink_changes_nothing` in the conformance suite of both stores, one in `src/sqlite/imported_chain_tests.rs`, `a_pruned_store_round_trips` in `tests/postgres/import.rs`, and two in `sink/owed.rs` of the server. Each of these mutations fails a test:
+
+| Mutation | Fails |
+|---|---|
+| A note moves back, or is read for another sink or another chain | `a_noted_delivery_outlives_the_process_and_only_moves_forward` |
+| A wrong note is not replaced by a delivery of a lower seq, or what replaced it can move back | `a_note_that_fits_no_checkpoint_counts_for_nothing` |
+| A note that does not read is an error | the same |
+| A note with another hash counts, or one of a checkpoint that does not verify | the same |
+| A wrong note is said at each read, or never | the same |
+| A note that counts again can move back | `a_note_that_counts_again_does_not_move_back` |
+| Any note of a chain can move back once one counted for nothing | `only_the_note_that_counted_for_nothing_is_replaced` |
+| A note of a checkpoint that does not read is an error | `a_note_of_a_checkpoint_that_does_not_read_holds_up_no_chain` |
+| A note of a checkpoint of an imported section counts | `a_note_of_the_imported_section_counts_for_nothing` |
+| A note below a prune is said to be wrong | `a_note_below_a_prune_is_passed_over_in_silence` |
+| A prune anchor that does not read is an error | the same |
+| The checkpoint of the note is still owed, a newer one is not owed, or the seq of the note is not answered | `a_noted_delivery_outlives_the_process_and_only_moves_forward` |
+| The import refuses the table, or its report does not name it | `a_pruned_store_round_trips` |
+| The server notes no delivery, or those of the default chain only; the store is given no sink, or one id for all sinks; the count of what the sink has is not raised, or not on the chain of the note | `a_start_ships_what_no_delivery_is_noted_of_and_the_next_one_nothing` |
+
 ## 5. Schema numbers and order
 
 Main is at 17. Only one schema-changing pull request is in flight at a time; a number is taken when its pull request starts and is merged in this order. If other work takes a number first, these move up by one each, in the same order.
@@ -1932,6 +1968,7 @@ Main is at 17. Only one schema-changing pull request is in flight at a time; a n
 | 19 | 13c-1 | `chain_meta.base_seq` and checks; the tenant chain guards and triggers for version 1 chains |
 | 20 | 13c-7 | Postgres: `audit_key_ceilings.chain`; SQLite: version step only |
 | 26 | 4.18 | Postgres: a second key ceiling beside a 0 of the default chain; SQLite: version step only |
+| 27 | 4.19 | SQLite: `sink_notes`, the notes of deliveries; Postgres: version step only |
 
 Each migration is tested on a store at the version before it with rows in every table it touches, rewrites no row (`pg_relation_filenode` checks on Postgres), and is added to the schema table of [the server design](server.md#schema-versions-and-migrations).
 

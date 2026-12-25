@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::{KeyBundle, KeyRow, KeyRowPurpose, KeyRowState};
 use attenuo_core::TenantId;
+use attenuo_encryption::build_wrapper;
 use attenuo_kms::{FileWrapper, KeyPurpose, KeyWrapper, WrapContext};
-use attenuo_server::encryption::wrapper::build_wrapper;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use common::{attenuo, sha256_hex};
@@ -764,4 +764,12 @@ fn the_options_go_together() {
     let (code, e) = run(&["--open", "--keys", "k", "--kms", "k"]);
     assert_eq!(code, Some(1), "{e}");
     assert!(e.contains("give the files with --file"), "{e}");
+}
+
+/// The command opens a log with `attenuo-encryption` and uses nothing of the server.
+#[test]
+fn the_command_uses_nothing_of_the_server() {
+    let code = include_str!("../src/open_cmd.rs");
+    assert!(code.contains("attenuo_encryption::"));
+    assert!(!code.contains("attenuo_server"));
 }

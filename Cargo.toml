@@ -7,6 +7,7 @@ members = [
     "crates/attenuo-policy",
     "crates/attenuo-audit",
     "crates/attenuo-kms",
+    "crates/attenuo-encryption",
     "crates/attenuo-proxy",
     "crates/attenuo-server",
     "crates/attenuo-cli",
@@ -31,6 +32,7 @@ attenuo-token = { version = "0.6.0", path = "crates/attenuo-token" }
 attenuo-policy = { version = "0.6.0", path = "crates/attenuo-policy" }
 attenuo-audit = { version = "0.6.0", path = "crates/attenuo-audit" }
 attenuo-kms = { version = "0.6.0", path = "crates/attenuo-kms" }
+attenuo-encryption = { version = "0.6.0", path = "crates/attenuo-encryption" }
 attenuo-proxy = { version = "0.6.0", path = "crates/attenuo-proxy" }
 # Without its default feature (`otel`): attenuo-cli reads a server's config with it and runs no
 # server. A build of the server and the CLI in one call has the server's features in both.

@@ -227,6 +227,7 @@ dependencies = [
  "anyhow",
  "attenuo-audit",
  "attenuo-core",
+ "attenuo-encryption",
  "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",
@@ -272,6 +273,24 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "attenuo-encryption"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "attenuo-audit",
+ "attenuo-core",
+ "attenuo-kms",
+ "base64 0.23.1",
+ "serde",
+ "tempfile",
+ "time",
+ "toml",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -356,6 +375,7 @@ dependencies = [
  "async-trait",
  "attenuo-audit",
  "attenuo-core",
+ "attenuo-encryption",
  "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",

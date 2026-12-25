@@ -11,10 +11,10 @@ use crate::error::AuditError;
 use crate::log::AuditEntry;
 use crate::pending::ChainOptions;
 use crate::record_seal::{
-    check_key_record, check_key_state, check_key_tool, key_records_of, key_states_of,
-    ChainKeyRecords, HeaderOnlyCounts,
+    check_key_record, check_key_state, check_key_tool, check_rewrap, key_records_of, key_states_of,
+    rewraps_of, ChainKeyRecords, HeaderOnlyCounts,
 };
-use crate::sealed_log::KEY_STATE_TOOLS;
+use crate::sealed_log::{KEY_STATE_TOOLS, REWRAP_TOOL};
 
 impl PostgresAudit {
     /// The records this log wrote with their header only.
@@ -84,6 +84,22 @@ impl ChainKeyRecords for PostgresAudit {
         self.chain_append(tenant, record, opts)
     }
 
+    fn append_rewrap(
+        &self,
+        tenant: &TenantId,
+        record: DecisionRecord,
+    ) -> Result<AuditEntry, AuditError> {
+        check_rewrap(self, tenant, &record)?;
+        if tenant.is_default() {
+            return self.append_with(stamped(&ChainRef::default_chain(), record)?, false);
+        }
+        let opts = ChainOptions {
+            synced: true,
+            slack: false,
+        };
+        self.chain_append(tenant, record, opts)
+    }
+
     fn key_records(
         &self,
         tenant: &TenantId,
@@ -95,5 +111,9 @@ impl ChainKeyRecords for PostgresAudit {
 
     fn key_states(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
         key_states_of(tenant, self.entries_of_tools(tenant, &KEY_STATE_TOOLS)?)
+    }
+
+    fn rewraps(&self, tenant: &TenantId) -> Result<Vec<DecisionRecord>, AuditError> {
+        rewraps_of(tenant, self.entries_of_tools(tenant, &[REWRAP_TOOL])?)
     }
 }

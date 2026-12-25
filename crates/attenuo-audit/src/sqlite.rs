@@ -65,6 +65,7 @@ mod signer_tests;
 mod single_writer;
 #[cfg(test)]
 mod single_writer_tests;
+mod sink_notes;
 mod span_counts;
 mod tenant_chain;
 mod tenant_import;

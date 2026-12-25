@@ -1556,3 +1556,37 @@ fn a_compaction_and_a_backup_carry_the_delegated_token_keys() {
     compact(&path, options()).unwrap();
     assert_eq!(rows(&path), before, "the compacted file");
 }
+
+/// The note of what the checkpoint sink took is in a compacted file and in a backup, so a server
+/// on either goes on from it.
+#[test]
+fn a_compaction_and_a_backup_carry_the_notes_of_deliveries() {
+    use attenuo_audit::AuditChainsIn;
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = issuer();
+    let path = small_file(dir.path(), &issuer);
+    let default = [attenuo_core::TenantId::default_tenant()];
+    let open = |path: &Path| {
+        let log = SqliteAudit::open(path).unwrap();
+        log.with_delivery_sink("a-sink")
+    };
+    let newest = {
+        let log = open(&path);
+        let cp = log.checkpoints_before(u64::MAX, 1).unwrap().remove(0);
+        log.chain_note_delivered(&default[0], cp.seq, &cp.head_hash, now())
+            .unwrap();
+        cp.seq
+    };
+    let noted = |path: &Path| {
+        let mut owed = open(path).chains_owed(&default, &keys(&issuer)).unwrap();
+        let owed = owed.remove(0).unwrap();
+        assert!(owed.checkpoint.is_none(), "{owed:?}");
+        owed.delivered
+    };
+    assert_eq!(noted(&path), Some(newest));
+    let copy = dir.path().join("copy.sqlite");
+    attenuo_audit::sqlite::backup(&path, &copy).unwrap();
+    assert_eq!(noted(&copy), Some(newest), "the backup");
+    compact(&path, options()).unwrap();
+    assert_eq!(noted(&path), Some(newest), "the compacted file");
+}
