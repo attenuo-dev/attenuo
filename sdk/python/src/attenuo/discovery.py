@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ._http import AsyncHttpClient, HttpClient
 from .errors import AttenuoError
 
 #: Most bytes read from a metadata document by default.
@@ -597,7 +598,7 @@ def discover_resource(
     :func:`metadata_url` for what the URL must be.
 
     The document is fetched on the transport of ``client`` (its TLS settings, proxies and
-    mounts; default: a new ``httpx.Client``), with only ``Accept`` and ``Accept-Encoding:
+    mounts; default: a new client), with only ``Accept`` and ``Accept-Encoding:
     identity`` sent: none of the client's headers, cookies, params or auth, and its cookie jar
     is not changed. No redirect is followed, a compressed body is refused, at most
     ``max_bytes`` are read, and the whole request, answer included, takes at most ``timeout``
@@ -613,7 +614,7 @@ def discover_resource(
         allow_http=allow_http,
     )
     own = client is None
-    http = httpx.Client() if client is None else client
+    http = HttpClient() if client is None else client
     try:
         body = _within(timeout, url, lambda: _fetch(http, url, timeout, max_bytes))
     finally:
@@ -668,7 +669,7 @@ async def discover_resource_async(
         allow_http=allow_http,
     )
     own = client is None
-    http = httpx.AsyncClient() if client is None else client
+    http = AsyncHttpClient() if client is None else client
     try:
         body = await asyncio.wait_for(_fetch_async(http, url, timeout, max_bytes), timeout)
     except asyncio.TimeoutError:

@@ -127,6 +127,7 @@ jwks_ttl_seconds = 31
 clock_skew_seconds = 32
 tenant = "corp"
 credentials = ["id-jag"]
+id_token_required_claims = ["nonce"]
 user_key_claim = "oid"
 [idps.client_ids]
 app = "agent-a"
@@ -386,6 +387,7 @@ const FULL_CANONICAL: &str = r#"
         "resources": {"https://attenuo.example": ["files"]},
         "scopes": {"read": ["files:read_file"]}
       },
+      "id_token_required_claims": ["nonce"],
       "issuer": "https://idp.example",
       "jwks_ttl_seconds": 31,
       "jwks_url": "https://idp.example/keys",
@@ -584,7 +586,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "a0bd90c3e4d416b69d3fb0d6d339625144ef3ad53924a6f8655f3a9dea9cd51a";
+const FULL_DIGEST: &str = "4650d1a2ff336209c79a39d8b90eb0c854aeffce7ee523149eca6c5b6c3abafc";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is

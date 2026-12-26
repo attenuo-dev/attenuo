@@ -110,6 +110,19 @@ impl FakeIdp {
     fn id_token(&self, sub: &str) -> String {
         self.id_token_for(sub, CLIENT_AUD)
     }
+
+    /// As [`id_token`](Self::id_token), with the members of `more` in the payload.
+    fn id_token_with(&self, sub: &str, more: Value) -> String {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut claims = json!({
+            "iss": self.issuer, "aud": CLIENT_AUD, "sub": sub,
+            "iat": now, "exp": now + 300, "jti": uuid::Uuid::new_v4().to_string(),
+        });
+        for (name, value) in more.as_object().unwrap() {
+            claims[name] = value.clone();
+        }
+        self.key.sign(Some("JWT"), &claims)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -195,6 +208,7 @@ impl Harness {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: [("planner".to_string(), CLIENT_AUD.to_string())].into(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         tweak(&mut cfg);
@@ -669,6 +683,44 @@ async fn only_the_originating_users_fresh_id_token_approves() {
         .user_decide(&g2.approval_id, &h.idp.id_token("alice"), "maybe")
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The ID token of an approval is held to the rules of an ID token at `POST /token`: a payload
+/// that names another kind is refused, and so is one without a claim that the issuer's entry
+/// requires. A refused token decides nothing.
+#[tokio::test]
+async fn an_approval_id_token_follows_the_id_token_rules() {
+    let h = Harness::start_with(|cfg| {
+        cfg.idps[0].id_token_required_claims = vec!["nonce".into()];
+    })
+    .await;
+    let token = h.root().await;
+    h.taint(&token).await;
+    let g = h.gated(&token, "alice/site").await;
+    let signed = |more: Value| h.idp.id_token_with("alice", more);
+    for (more, code) in [
+        (json!({"nonce": "n1", "events": {}}), "typ_mismatch"),
+        (json!({"nonce": "n1", "typ": "Bearer"}), "typ_mismatch"),
+        (
+            json!({"nonce": "n1", "token_use": "access"}),
+            "typ_mismatch",
+        ),
+        (json!({}), "missing_claim"),
+        (json!({"nonce": null}), "missing_claim"),
+    ] {
+        let id_token = signed(more.clone());
+        let (status, v) = h.user_decide(&g.approval_id, &id_token, "grant").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{more}: {v}");
+        assert_eq!(v["error"], "invalid_token", "{more}: {v}");
+        assert_eq!(v["error_description"], code, "{more}: {v}");
+    }
+    let shown = h
+        .admin_get(&format!("/admin/approvals/{}", g.approval_id))
+        .await;
+    assert_eq!(shown["state"], "pending");
+    let id_token = signed(json!({"nonce": "n1", "typ": "ID"}));
+    let (status, v) = h.user_decide(&g.approval_id, &id_token, "grant").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
 }
 
 /// An approval token or a delegation token of a second issuer is not the user's ID token, nor

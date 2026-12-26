@@ -1308,6 +1308,7 @@ impl AppState {
         #[cfg(feature = "postgres")]
         if let Some(check) = self.leadership.full_check() {
             check.follow_registry(self.tenants.registered_check());
+            check.resting_by(self.tenants.at_rest_check());
         }
         // Each served tenant's shares of the limits (plan PR 11), before any request.
         crate::tenancy::forget_unserved(&self);
@@ -1322,6 +1323,17 @@ impl AppState {
     /// `[tenancy]` with tenancy on, `None` otherwise.
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
+    }
+
+    /// Where a credential of a request to `tenant` is used up, for its single-use markers.
+    pub(crate) fn used_at<'a>(
+        &self,
+        tenant: &'a attenuo_core::TenantId,
+    ) -> crate::replay::UsedAt<'a> {
+        crate::replay::UsedAt {
+            tenant,
+            tenancy: self.tenancy.is_some(),
+        }
     }
 
     /// The store's key for what is shown of the tenants' files ([`crate::tenancy::digests`]):
@@ -3046,9 +3058,15 @@ fn log_engine(tenant: &str, engine: &PolicyEngine, sha256: Option<&str>) {
     for w in engine.validation_warnings() {
         tracing::warn!(tenant, warning = %w, "policy validation warning");
     }
+    if let Some(warning) = engine.policy_cost_warning() {
+        tracing::warn!(tenant, %warning, "policy cost warning");
+    }
+    let heaviest = engine.heaviest_policy();
     tracing::info!(
         tenant,
         policies = ?engine.policy_ids(),
+        heaviest_policy = heaviest.as_ref().map(|h| h.policy_id.as_str()),
+        heaviest_units_per_byte = heaviest.as_ref().map(|h| h.units_per_byte),
         sha256 = ?sha256,
         run_usage = ?engine.usage_tracking_reasons(),
         "policies loaded"
@@ -4177,6 +4195,15 @@ fn open_postgres(
     .holding(at_start.is_some())
     // The platform chain too: never held, never passed unjudged.
     .judging_platform(rules.is_some_and(|r| r.tenancy_on));
+    if let Some(t) = at_start {
+        let tenants = t.tenants.lock();
+        let tenants = tenants
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        start_check.resting_by(Arc::new(move |t| {
+            crate::tenancy::at_rest(&tenants, t.as_str())
+        }));
+    }
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => {
             tracing::info!(

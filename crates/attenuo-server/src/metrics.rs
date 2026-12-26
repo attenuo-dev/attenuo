@@ -2727,13 +2727,27 @@ impl Metrics {
             "Tenant chains a full rollback check could not judge against the sink, counted once \
              per chain and run (Postgres): the sink holds a checkpoint of the chain and this \
              node holds no key of it (whether or not the database holds the chain), or, at a \
-             start or a takeover, the checkpoint does not verify under the tenant's keys. The \
+             takeover or a reconnect, the checkpoint does not verify under the tenant's keys. The \
              tenant is held with no keys, and its chain is judged under its keys before they go \
-             in force. A required reference changes nothing here. Always 0 on SQLite.",
+             in force. A required reference changes nothing here. A tenant that this node knows \
+             as disabled, removed or retired counts in cluster_rollback_unserved_total when the \
+             database holds its chain up to that checkpoint. Always 0 on SQLite.",
             "counter",
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_unjudged_total {n}");
+        header_lines(
+            out,
+            "cluster_rollback_unserved_total",
+            "Chains of tenants that this node knows as disabled, removed or retired, which a full \
+             rollback check did not compare with the sink, counted once per chain and run \
+             (Postgres): the sink holds a checkpoint of the chain, the database holds the chain up \
+             to it, and this node has no keys of a tenant that is not served. The chain is judged under its keys before the tenant \
+             is served again. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.rollback_unserved.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_rollback_unserved_total {n}");
         header_lines(
             out,
             "cluster_rollback_late_total",
@@ -3845,8 +3859,9 @@ impl Metrics {
         header_lines(
             out,
             "proxy_upstream_messages_withheld_total",
-            "Requests and notifications an upstream sent on its own that the proxy withheld \
-             because the run's budget of recorded messages for that upstream was used up for \
+            "Requests and notifications an upstream sent on its own, and errors it sent with a \
+             null or missing id or in answer to a request that got no decision, that the proxy \
+             withheld because the run's budget of recorded messages for that upstream was used up for \
              the minute ([limits] upstream_messages_per_minute). Neither recorded nor relayed.",
             "counter",
         );

@@ -507,6 +507,7 @@ fn idp_table(entry: &IdpConfig) -> Table {
         tenant,
         id_jag_ceiling,
         credentials,
+        id_token_required_claims,
         user_key_claim,
     } = entry;
     let mut t = Table::default();
@@ -541,6 +542,11 @@ fn idp_table(entry: &IdpConfig) -> Table {
         "credentials",
         credentials,
         &super::default_idp_credentials(),
+    );
+    t.put(
+        "id_token_required_claims",
+        id_token_required_claims,
+        &Vec::new(),
     );
     t.opt("user_key_claim", user_key_claim.as_ref());
     t
