@@ -3170,26 +3170,31 @@ fn read_lanes_anchors(sink: &crate::sink::CheckpointSink, audit: &Arc<dyn AuditS
         };
         // The keys of the default chain, which is not asked about.
         let none = attenuo_audit::CheckpointKeys::default();
-        let chains: Result<Vec<_>, String> = tenants
+        // A name that is no chain's fails for its own lane only: the others are read without it.
+        let named: Vec<Result<_, String>> = tenants
             .iter()
             .map(|t| attenuo_audit::stored_chain_tenant(t).map_err(|e| e.to_string()))
             .collect();
-        let read = chains.and_then(|chains| {
-            attenuo_audit::BackgroundJob::Delivery
-                .run(|| audit.chains_owed(&chains, &none))
-                .map_err(|e| e.to_string())
-        });
-        match read {
-            Ok(owed) => owed
-                .into_iter()
-                .map(|of| match of {
-                    Ok(owed) => Ok(owed.anchors.into_iter().map(|a| a.anchor).collect()),
-                    Err(e) => Err(e.to_string()),
-                })
-                .collect(),
-            // None of them was read: each lane asks again.
-            Err(e) => tenants.iter().map(|_| Err(e.clone())).collect(),
-        }
+        let chains: Vec<_> = named.iter().filter_map(|n| n.clone().ok()).collect();
+        let read = attenuo_audit::BackgroundJob::Delivery
+            .run(|| audit.chains_owed(&chains, &none))
+            .map_err(|e| e.to_string());
+        let mut owed = read.map(Vec::into_iter);
+        named
+            .into_iter()
+            .map(|n| {
+                n?;
+                match &mut owed {
+                    Ok(owed) => match owed.next() {
+                        Some(Ok(of)) => Ok(of.anchors.into_iter().map(|a| a.anchor).collect()),
+                        Some(Err(e)) => Err(e.to_string()),
+                        None => Err("the read gave no answer for this chain".into()),
+                    },
+                    // None of them was read: each lane asks again.
+                    Err(e) => Err(e.clone()),
+                }
+            })
+            .collect()
     });
 }
 
