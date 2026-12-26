@@ -1639,7 +1639,7 @@ async fn on_loopback_a_reload_takes_a_published_client_secret_with_a_warning() {
         json!([
             "[[agents]] `coder`, [[peps]] `gw2`: secret_sha256 is the digest of a published \
              example secret; accepted because the server only listens on loopback. Give each \
-             agent a random secret before binding another address."
+             agent a random secret before the server is reached from another host."
         ]),
         "{v}"
     );

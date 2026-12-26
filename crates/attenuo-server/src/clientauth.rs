@@ -2856,12 +2856,12 @@ pub(crate) struct ClientRules {
     /// start, and its `platform_client`, which must stay an `[[agents]]` id (ADR-0042). Empty
     /// without the feature.
     wag: Vec<WagRule>,
-    /// The first listener off loopback, with its key (`Config::listener_off_loopback`), or
-    /// `None` when the server listens on loopback only: an entry holding a published example
+    /// What says that the server is reached from another host (`Config::exposed`), or `None`
+    /// when it is reached on loopback only: an entry holding a published example
     /// secret is refused when it is `Some`, and only warned about otherwise
     /// ([`crate::config::check_client_secrets`]). Listeners are not reloaded, so the value
     /// taken at startup is the one in force.
-    off_loopback: Option<(&'static str, std::net::SocketAddr)>,
+    exposure: Option<crate::config::Exposure>,
     /// Whether [`check`](Self::check) logs nothing of the SPIFFE bundle sources it makes.
     quiet: bool,
 }
@@ -2960,7 +2960,7 @@ impl ClientRules {
                         && config.token.tls_client_certificate_bound_access_tokens,
                 })
                 .collect(),
-            off_loopback: config.listener_off_loopback(),
+            exposure: config.exposed(),
             quiet: false,
         }
     }
@@ -3051,7 +3051,7 @@ impl ClientRules {
         crate::config::check_reserved_client_ids(agents, peps)?;
         check_endpoint_ids(&[("[[agents]]", agents), ("[[peps]]", peps)])?;
         self.check_wag(agents)?;
-        let published = crate::config::check_client_secrets(agents, peps, self.off_loopback)?;
+        let published = crate::config::check_client_secrets(agents, peps, self.exposure.as_ref())?;
         // One read of each CA file and each CRL file for both lists.
         let mut ca_files = Vec::new();
         let mut crls = crate::client_crl::Loading::new(now);

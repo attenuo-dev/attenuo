@@ -1314,12 +1314,17 @@ fn with_a_published_secret(section: &str) -> String {
 }
 
 /// A tenant's `[[agents]]` or `[[peps]]` entry with a published example secret is refused
-/// while the server listens off loopback, as the platform's own entries are. On loopback it is
-/// taken, with a warning that names the tenant.
+/// while the server is reachable from another host, as the platform's own entries are. On
+/// loopback it is taken, with a warning that names the tenant.
 #[test]
 fn a_tenants_published_example_secret_is_refused_off_loopback() {
     for section in ["agents", "peps"] {
         let mut f = Fixture::new();
+        let public_url = f
+            .config
+            .server
+            .public_url
+            .replace("http://localhost:8080".into());
         f.write("acme", &with_a_published_secret(section));
         let (loaded, text) =
             crate::tenancy::platform::platform_tests::logged(|| f.load("acme").map(drop));
@@ -1344,6 +1349,11 @@ fn a_tenants_published_example_secret_is_refused_off_loopback() {
         f.config.admin.listen = Some("0.0.0.0:0".parse().unwrap());
         let why = f.refused("acme");
         assert!(why.contains("[admin] listen"), "{why}");
+        // So does a public URL there.
+        f.config.admin.listen = None;
+        f.config.server.public_url = public_url;
+        let why = f.refused("acme");
+        assert!(why.contains("[server] public_url"), "{why}");
     }
 }
 

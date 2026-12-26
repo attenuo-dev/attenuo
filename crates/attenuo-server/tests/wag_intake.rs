@@ -36,7 +36,7 @@ use time::OffsetDateTime;
 
 use common::sha256_hex;
 
-const ADMIN: &str = "wag-test-admin";
+const ADMIN: &str = "wag-intake-test-admin-0123456789abcdef";
 const BASE: &str = "https://attenuo.example";
 const TICKETS: &str = "https://attenuo.example/mcp/tickets";
 const LOGS: &str = "https://attenuo.example/mcp/logs";

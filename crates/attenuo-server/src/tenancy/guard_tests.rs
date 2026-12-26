@@ -62,7 +62,8 @@ fn sections(tenant: &str, policy_path: &str, declare: bool) -> String {
         ""
     };
     format!(
-        "[policy]\npolicies_path = \"{policy_path}\"\nunknown_tools = \"allow\"\n{catalog}\
+        "[approvals]\nclient_id = \"approval-page\"\n\
+         [policy]\npolicies_path = \"{policy_path}\"\nunknown_tools = \"allow\"\n{catalog}\
          [[agents]]\nid = \"coder\"\nsecret_sha256 = \"{}\"\n\
          [[upstreams]]\nname = \"github\"\nurl = \"https://mcp.example.com/github\"\n",
         sha256_hex(&format!("{tenant}-coder-pass")),
@@ -1128,6 +1129,100 @@ async fn a_tenants_reload_refuses_a_tenant_the_guard_does_not_fit() {
         answer["context"]["policy_ids"],
         json!(["platform:no-delete"])
     );
+}
+
+/// A tenant whose policies ask for approvals names the client whose ID tokens decide them, or
+/// accepts the agent's own, when clients reach the server from another host: at start, at a
+/// tenants reload and at its own policy reload. Without it the tenant is refused, and what was
+/// in force stays. A server that only its own host reaches warns.
+#[tokio::test]
+async fn a_tenant_that_asks_for_approvals_names_the_client_that_decides() {
+    const SET: &str = "[approvals]\nclient_id = \"approval-page\"\n";
+    const ACCEPTED: &str = "[approvals]\nallow_unset_client_id = true\n";
+    const PLAIN: &str = "@id(\"own\")\npermit (principal, action, resource);\n";
+    let edit = |f: &Fixture, from: &str, to: &str| {
+        let text = std::fs::read_to_string(f.tenant_file("alpha")).unwrap();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(f.tenant_file("alpha"), text.replacen(from, to, 1)).unwrap();
+    };
+    let reason = |answer: &Value| {
+        let refused = answer["changes"]["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 1, "{answer}");
+        assert_eq!(refused[0]["name"], "alpha", "{answer}");
+        assert_eq!(refused[0]["kept_previous"], true, "{answer}");
+        refused[0]["reason"].as_str().unwrap().to_owned()
+    };
+    let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let warned = |from: usize| said(&logged, from, &["SR-64"])[0];
+    let end = || logged.lines("").len();
+
+    // At start: only that tenant is refused.
+    let f = Fixture::new(None);
+    edit(&f, SET, "");
+    let (_, state) = f.server();
+    assert!(state.tenants().others().entries["alpha"].spec.is_none());
+    assert!(built(&state, "alpha").await.is_none());
+    assert!(built(&state, "beta").await.is_some());
+
+    // At a tenants reload, also when its policies are the ones that were known to build.
+    let f = Fixture::new(None);
+    let from = end();
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    edit(&f, SET, "");
+    let why = reason(&reload_tenants(&state).await);
+    assert!(why.contains("[approvals] client_id"), "{why}");
+    assert!(why.contains("allow_unset_client_id = true"), "{why}");
+    assert!(!why.contains("attenuo.example"), "{why}");
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+    // Accepted in its file: it loads, with the warning.
+    let before = end();
+    edit(&f, "[policy]\n", &format!("{ACCEPTED}[policy]\n"));
+    let answer = reload_tenants(&state).await;
+    assert_eq!(refused(&answer), Vec::<String>::new(), "{answer}");
+    assert_eq!(warned(before), 1);
+
+    // At its own policy reload: the file without such a policy loads, the one with it does not.
+    std::fs::write(f.policy_file("alpha"), PLAIN).unwrap();
+    edit(&f, ACCEPTED, "");
+    let answer = reload_tenants(&state).await;
+    assert_eq!(refused(&answer), Vec::<String>::new(), "{answer}");
+    let alpha = tenant(&state, "alpha").await;
+    std::fs::write(f.policy_file("alpha"), policy("alpha")).unwrap();
+    for _ in 0..2 {
+        let err = reload_tenant(&state, "alpha").await.unwrap_err();
+        assert_eq!(err.stable_code(), "policy_invalid");
+        assert!(
+            err.detail.contains("[approvals] client_id"),
+            "{}",
+            err.detail
+        );
+        assert!(!err.detail.contains("attenuo.example"), "{}", err.detail);
+    }
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+    assert_eq!(warned(before), 1, "a refused reload logs none");
+    assert_eq!(warned(from), 1 + 1, "the refused tenants reload names it");
+
+    // Accepted, its own reload of such policies logs the warning once.
+    edit(&f, "[policy]\n", &format!("{ACCEPTED}[policy]\n"));
+    std::fs::write(f.policy_file("alpha"), PLAIN).unwrap();
+    reload_tenants(&state).await;
+    std::fs::write(f.policy_file("alpha"), policy("alpha")).unwrap();
+    let before = end();
+    let answer = reload_tenant(&state, "alpha").await.unwrap();
+    assert_eq!(answer["changed"], true, "{answer}");
+    assert_eq!(warned(before), 1);
+
+    // Clients reach it from its own host only: a warning, also with an admin listener elsewhere.
+    let mut f = Fixture::new(None);
+    f.config.server.public_url = Some("https://localhost:8443".into());
+    f.config.admin.listen = Some("0.0.0.0:0".parse().unwrap());
+    edit(&f, SET, "");
+    let before = end();
+    let (_, state) = f.server();
+    assert!(built(&state, "alpha").await.is_some());
+    assert_eq!(warned(before), 1);
 }
 
 /// No engine is built in the server's code but by `state::build_engine_for`, and only
@@ -2294,8 +2389,8 @@ fn display_name(state: &AppState, tenant: &str) -> Option<String> {
 fn rename(f: &Fixture, tenant: &str, to: &str) {
     let text = std::fs::read_to_string(f.tenant_file(tenant)).unwrap();
     let sections = text
-        .split_once("[policy]")
-        .map(|(_, rest)| format!("[policy]{rest}"))
+        .split_once("[approvals]")
+        .map(|(_, rest)| format!("[approvals]{rest}"))
         .unwrap();
     std::fs::write(
         f.tenant_file(tenant),

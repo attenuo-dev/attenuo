@@ -1415,10 +1415,15 @@ fn check_sections(
             id.as_str(),
             &crate::state::PolicyBounds::of_caps(caps, cx.guard.clone()),
         )?;
-        if quiet_warnings {
-            cx.policies.check_quietly(policies)?;
+        let asks = if quiet_warnings {
+            cx.policies.check_quietly(policies)?
         } else {
-            cx.policies.check(policies)?;
+            cx.policies.check(policies)?
+        };
+        // `c` has the platform's own `[server]`: the tenant's approval route is on its listeners.
+        let exposed = c.clients_exposed().is_some();
+        if c.approvals.tenant_audience_check(asks, exposed)? && !quiet_warnings {
+            tracing::warn!(tenant = %id, "{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
         }
         crate::config::check_idp_skews(&c.idps)?;
         let idps = crate::idp::IdpRegistry::load(&c.idps, &c.issuer.issuer, quiet_warnings)?;

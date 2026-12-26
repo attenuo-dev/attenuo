@@ -106,6 +106,7 @@ egress_allow = ["idp.example.com", "*.mcp.example.com", "10.20.0.0/16"]
 - **Operators:** give every `[[admin.operators]]` entry a `scope` or a `tenant`. An entry with neither stops the start.
 - **The guard, if you want one:** `guard_policies` names one file of `forbid` policies that holds for every tenant, `default` included ([the platform guard](writing-policies.md#the-platform-guard-tenancy)). It must be outside `directory`.
 - **Console sign-in, if you use it:** give every `[[admin_ui.oidc.roles]]` entry a `scope = "platform"` or a `tenant = "default"`. An entry with neither gives nobody a role.
+- **A public address asks for real credentials.** With the `public_url` above the server refuses to start with a weak `[admin] token`, with a published example secret, or with policies that ask for approvals and no `[approvals] client_id` ([the rule](../reference/config.md#what-counts-as-reachable-from-another-host)). A tenant whose own policies ask for approvals needs `[approvals] client_id` in its `tenant.toml`, or it is refused.
 - On Postgres, `[store] pool_size` must be at least 2. Take 17 or more, so that background work keeps a connection of its own.
 
 No key of `[tenancy]` can be set from an environment variable. All keys are in the [config reference](../reference/config.md#tenancy).
