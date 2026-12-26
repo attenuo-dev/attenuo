@@ -363,7 +363,7 @@ enum Auth {
     Bearer,
     /// `Authorization: Bearer` and a `DPoP` header (a well-formed proof by a fresh key).
     BearerAndProof,
-    /// `Authorization: DPoP`, without a proof.
+    /// `Authorization: DPoP`, without a proof of its own (`extra` may hold one).
     DpopScheme,
 }
 
@@ -3100,6 +3100,15 @@ struct Hop<'a> {
 }
 
 impl Hop<'_> {
+    /// The scheme its token goes with.
+    fn auth(&self) -> Auth {
+        if self.dpop.is_some() {
+            Auth::DpopScheme
+        } else {
+            Auth::Bearer
+        }
+    }
+
     /// The headers a request to `/mcp/github` needs: a fresh DPoP proof for a DPoP hop.
     fn headers(&self) -> Vec<(&'static str, String)> {
         self.dpop
@@ -3137,7 +3146,7 @@ impl Harness {
             hop.via,
             Method::POST,
             "/mcp/github",
-            Some((&hop.token, Auth::Bearer)),
+            Some((&hop.token, hop.auth())),
             Some(&delete_call(approval_token)),
             &hop.headers(),
         )
@@ -3878,7 +3887,7 @@ async fn twin_approvals_of_one_call_show_their_holders() {
             hop.via,
             Method::GET,
             &path,
-            Some((&hop.token, Auth::Bearer)),
+            Some((&hop.token, hop.auth())),
             None,
             &[("DPoP", proof)],
         )

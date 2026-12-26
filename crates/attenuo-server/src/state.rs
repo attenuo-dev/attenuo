@@ -3933,6 +3933,20 @@ fn open_storage(
     );
     // Before the server serves: it says at once when they do not open.
     encryption.watch_run_limits(vec![leases.run_limit_keys()])?;
+    // Before the server serves, and once the log takes records: a restored backup brings back
+    // access that was ended after it was taken (`crate::restored`).
+    let now = OffsetDateTime::now_utc();
+    if let Some(start) = leases
+        .end_restored_access(now)
+        .with_context(|| format!("ending the access in the restored backup {path}"))?
+    {
+        let platform = at_start
+            .is_some_and(|t| t.platform.is_enabled())
+            .then(TenantId::platform);
+        crate::restored::record_at_start(path, &*audit, &start, platform.as_ref(), now, || {
+            leases.forget_backup_mark()
+        });
+    }
     let leases = server_store(leases);
     #[cfg(test)]
     if let Some(see) = AUDIT_FOR_TESTS.take() {
@@ -5136,6 +5150,63 @@ mod tests {
         assert_eq!(version, newer, "the refused file is left as it was");
         // The failed start released the fence.
         drop(attenuo_audit::WriterFence::acquire(&db).unwrap());
+    }
+
+    /// A start that cannot end the access of a restored backup is refused, and changes nothing:
+    /// its last write fails here, so what it had ended by then is back, and the mark is still
+    /// there for the next start.
+    #[test]
+    fn a_start_that_cannot_end_the_restored_access_is_refused() {
+        use attenuo_audit::BackupMarkAsk::{EndAccess, Show};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.sqlite");
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = db.to_string_lossy().into_owned();
+        drop(crate::build(&cfg).unwrap());
+        let sql = |text: &str| {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(text).unwrap();
+        };
+        sql("INSERT INTO leases (tenant, id, expires_at) \
+               VALUES ('default', 'l', '2100-01-01T00:00:00Z'); \
+             INSERT INTO run_spans (chain_id, hash, seq, tenant) \
+               VALUES ('l', x'01', 1, 'default'); \
+             INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
+             INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
+               csrf_sha256, created_at, last_seen, expires_at) \
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
+        let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
+        // The new mark is the last write of the ending.
+        sql(
+            "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
+             BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
+        );
+        // The live leases, the spans and the sessions.
+        let left = || -> [i64; 3] {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            [
+                "leases WHERE revoked_at IS NULL",
+                "run_spans",
+                "console_sessions",
+            ]
+            .map(|t| {
+                let count = format!("SELECT count(*) FROM {t}");
+                c.query_row(&count, [], |r| r.get(0)).unwrap()
+            })
+        };
+
+        let err = crate::build(&cfg).err().expect("the start is refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("ending the access"), "{text}");
+        assert!(text.contains("no new mark"), "{text}");
+        assert_eq!(left(), [1, 1, 1]);
+        let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
+        assert!(mark.is_some() && mark == marked, "{mark:?}");
+
+        sql("DROP TRIGGER kept");
+        drop(crate::build(&cfg).unwrap());
+        assert_eq!(left(), [0, 0, 0]);
+        assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 
     /// The stores of a file outlive the state when something else holds them: a router's

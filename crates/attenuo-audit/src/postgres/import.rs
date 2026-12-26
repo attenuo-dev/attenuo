@@ -18,7 +18,10 @@
 //!    source with customer-held encryption keys are checked here too, against its chains and
 //!    the KEK of the target's config, with the source's fence and snapshot held and nothing of
 //!    the target (`import/keys.rs`). A build that does not read sealed
-//!    records, as every shipped one today, refuses such a source instead.
+//!    records, as every shipped one today, refuses such a source instead. Before the
+//!    source is verified, one with the mark of a backup is refused, unless its access was kept:
+//!    nothing ends the access in the target. A dry run takes a copy as `audit backup` made it,
+//!    and refuses the other marks as a real import does.
 //! 2. The target: the schema is at this build's version exactly, its triggers are all there
 //!    and enabled, its record format is this build's, and it is empty: no row in any table but
 //!    those the migration made, no leader ever (epoch 0), the generated budget keys. A table
@@ -253,7 +256,9 @@ impl ImportOptions {
     }
 
     /// Do every step and every check, then roll the copy back: the target is not changed
-    /// (no marker either), and the report's time is how long the copy took.
+    /// (no marker either), and the report's time is how long the copy took. One refusal of a real
+    /// import is only reported ([`ImportReport::real_import_is_refused`]): a copy as
+    /// `audit backup` made it is taken, so that a move can be rehearsed with one.
     pub fn dry_run(mut self, on: bool) -> Self {
         self.dry_run = on;
         self
@@ -397,6 +402,13 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    /// Whether this was a dry run of a file that a real import refuses (`restored`): a copy
+    /// made by `audit backup` whose access no server ended and no operator had kept.
+    #[must_use]
+    pub fn real_import_is_refused(&self) -> bool {
+        self.not_copied.contains(&BACKUP_REHEARSED)
+    }
+
     /// What the output ends with for a store with imported tenants: the exact config lines that
     /// pin their markers, after a line that says what they are for. Nothing for a store with
     /// none. The markers are copied byte for byte, so the lines are the ones the config has.
@@ -432,6 +444,32 @@ const NOT_COPIED: &[&str] = &[
      operators sign in to the console again after the import",
 ];
 
+/// For a backup whose access an operator had kept: no server ends it in the target.
+const BACKUP_KEPT: &str = "the mark of a backup: an operator had its access kept (`attenuo \
+     audit restore-mark --keep-access`), so its leases were copied as they are. A lease revoked \
+     after the backup was taken is live in the target";
+
+/// For a dry run on any other backup: what a real import answers.
+const BACKUP_REHEARSED: &str = "the mark of a backup: only a dry run takes this file. Without \
+     --dry-run it is refused (`restored`) until a SQLite server ended the old access in it, or \
+     `attenuo audit restore-mark --keep-access` said that nothing was written after the backup";
+
+/// Refuse a real import of a backup whose access is still to be ended. The file cannot say what
+/// was revoked after it was taken, and nothing ends the access in the target.
+fn refuse_backup(source: &Source, options: &ImportOptions) -> Result<(), ImportError> {
+    let ends = |m: &crate::BackupMark| m.ends_access();
+    if options.dry_run || !source.backup_mark.as_ref().is_some_and(ends) {
+        return Ok(());
+    }
+    Err(refuse(
+        "restored",
+        "the file is a copy made by `attenuo audit backup`: it cannot say what was revoked after \
+         it was taken, and an import ends no access. Start a SQLite server on it once, so that \
+         it revokes the leases, stop it, then import. Or, when nothing was written after the \
+         backup, say so with `attenuo audit restore-mark --db <file> --keep-access`, then import",
+    ))
+}
+
 /// What a store without key rows leaves open when the target's config has
 /// `[encryption]`: the copy is as clear as the source, which the section does not change.
 const NOT_SEALED: &str = "encryption: the source holds no encryption keys, so everything was \
@@ -442,8 +480,18 @@ fn not_copied(source: &Source, options: &ImportOptions) -> Result<Vec<&'static s
     // Key rows are asked for, and not a row of any of the three tables: a sealing time or a
     // forget marker seals nothing.
     let clear = options.key_check.is_some() && keys::count(source)? == 0;
-    let more = clear.then_some(NOT_SEALED);
-    Ok(NOT_COPIED.iter().copied().chain(more).collect())
+    let more = [
+        source.backup_mark.as_ref().map(|m| match m.ends_access() {
+            true => BACKUP_REHEARSED,
+            false => BACKUP_KEPT,
+        }),
+        clear.then_some(NOT_SEALED),
+    ];
+    Ok(NOT_COPIED
+        .iter()
+        .copied()
+        .chain(more.into_iter().flatten())
+        .collect())
 }
 
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.
@@ -820,6 +868,7 @@ pub fn import_sqlite(
     mut options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let source = Source::open_with_keys(source, options.reader())?;
+    refuse_backup(&source, &options)?;
     let report = source.verify(keys)?;
     if !report.ok {
         let mut why = Vec::new();

@@ -787,6 +787,7 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ReplayStore", "live_markers_of_each", Read),
         ("ConsoleSessionStore", "console_put_login", Write),
         ("ConsoleSessionStore", "console_take_login", Write),
+        ("ConsoleSessionStore", "console_drop_taken_login", Write),
         ("ConsoleSessionStore", "console_create_session", Write),
         ("ConsoleSessionStore", "console_finish_sign_in", Write),
         ("ConsoleSessionStore", "console_touch_session", Write),
@@ -1325,7 +1326,10 @@ fn call(
             unit(s.console_put_login(&console_login(), &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_take_login") => {
-            unit(s.console_take_login(&[1; 32], &CONSOLE_LIMITS, 1))
+            unit(s.console_take_login(&[1; 32], &[2; 32], &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_drop_taken_login") => {
+            unit(s.console_drop_taken_login(&[1; 32]))
         }
         ("ConsoleSessionStore", "console_create_session") => {
             unit(s.console_create_session(&console_session(), &CONSOLE_LIMITS, 1))

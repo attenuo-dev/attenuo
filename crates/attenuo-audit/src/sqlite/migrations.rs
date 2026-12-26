@@ -390,6 +390,9 @@ fn run(conn: &mut Connection, migrations: &[Migration]) -> Result<SchemaState, A
     })
 }
 
+/// The migration that gave `audit_meta` its `min_reader_version` ([`v18_tenancy_gate`]).
+pub(super) const READER_GATE_VERSION: u32 = 18;
+
 /// The file's `PRAGMA user_version`.
 pub(super) fn user_version(conn: &Connection) -> Result<u32, AuditError> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
