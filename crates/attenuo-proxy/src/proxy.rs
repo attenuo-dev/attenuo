@@ -729,7 +729,8 @@ pub async fn serve(config: ProxyConfig, authorizer: Arc<dyn Authorizer>) -> anyh
 // ---------------------------------------------------------------------------------------------
 
 /// The token of `Authorization: Bearer <token>` or `Authorization: DPoP <token>` (RFC 9449
-/// §7.1). Whether a proof is needed depends on the token, not on the scheme. The parsing is
+/// §7.1). Whether a proof is needed depends on the token, not on the scheme; whether the scheme
+/// fits the token is for the authorizer, which gets it with the token. The parsing is
 /// [`attenuo_core::authorization::token_of`], shared with the server.
 fn bearer_of(headers: &HeaderMap) -> Result<&str, AuthError> {
     let raw = headers

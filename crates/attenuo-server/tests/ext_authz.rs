@@ -743,6 +743,40 @@ async fn dpop_proofs_are_checked_against_the_gateway_url() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_eq!(b["error"]["data"]["code"], "dpop_required");
 
+    // With `Bearer`, a bound token is refused with a good proof too, as the proxy refuses it:
+    // the same status, code and challenge. The proof is not used up.
+    let mut answers = Vec::new();
+    for (path, url) in [
+        (ADAPTER, GATEWAY_URL.to_string()),
+        ("/mcp/github", h.url("/mcp/github")),
+    ] {
+        let p = key.proof("POST", &url, Some(&token), now());
+        let send = |scheme: &str| {
+            let req = AgentReq::call(&token, "read_file", "acme/api");
+            h.client
+                .post(h.url(path))
+                .header("authorization", format!("{scheme} {token}"))
+                .header("dpop", &p)
+                .header("x-attenuo-gateway-secret", GATEWAY_SECRET)
+                .header("x-envoy-auth-partial-body", "false")
+                .header("content-type", "application/json")
+                .body(req.body.unwrap())
+                .send()
+        };
+        let resp = send("Bearer").await.unwrap();
+        let challenge = resp.headers()["www-authenticate"].clone();
+        let (s, b) = read(resp).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(b["error"]["data"]["code"], "dpop_required", "{path}");
+        answers.push((challenge, b["error"].clone()));
+        assert_eq!(
+            send("DPoP").await.unwrap().status(),
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    assert_eq!(answers[0], answers[1]);
+
     // An entry without `dpop_url` takes no proof at all.
     let p = key.proof("POST", GATEWAY_URL, Some(&token), now());
     let (s, b, _) = h
