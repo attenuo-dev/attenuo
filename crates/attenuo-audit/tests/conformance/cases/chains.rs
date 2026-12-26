@@ -1550,3 +1550,66 @@ pub fn a_delivery_told_to_a_store_without_a_sink_changes_nothing(f: &dyn Factory
     }
     assert_eq!(owed(), before, "{name}");
 }
+
+/// A start asks for the newest checkpoint of a chain and whether it verifies under the keys it
+/// read. SQLite answers for the default chain, a tenant's and the platform's, each as a
+/// checkpoint of its own chain; an unknown key is a refusal that names the key, not an error.
+/// Postgres gives no answer: there the keys are compared by the digests in force.
+pub fn the_newest_checkpoint_is_told_with_whether_it_verifies(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let name = f.name();
+    let (a, empty, platform) = (tenant("chain-a"), tenant("chain-b"), TenantId::platform());
+    let default = TenantId::default_tenant();
+    let (_own_switch, own) = switched_issuer();
+    let (_platform_switch, of_platform) = switched_issuer();
+    for (t, key) in [(&a, &own), (&empty, &own), (&platform, &of_platform)] {
+        if *t != empty {
+            log.chain_set_signer(t, Some(key.detached_signer()))
+                .unwrap();
+        }
+    }
+    let newest = |t: &TenantId, i| log.chain_newest_checkpoint(t, &keys(i)).unwrap();
+    for t in [&default, &a, &platform, &empty] {
+        assert_eq!(newest(t, &issuer), None, "{name}: {t} has no checkpoint");
+    }
+
+    for i in 0..4 {
+        log.append(record(20 + i)).unwrap();
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        // Settled each time: a signer that runs behind the appends signs the newest boundary only.
+        log.settle_checkpoints().unwrap();
+        log.chain_settle_checkpoints(&a).unwrap();
+    }
+    log.chain_append(&platform, record(1), PLAIN).unwrap();
+    log.chain_checkpoint_if_new(&platform, now())
+        .unwrap()
+        .unwrap();
+    let chains = [
+        (&default, &issuer, 4),
+        (&a, &own, 4),
+        (&platform, &of_platform, 1),
+    ];
+    for (t, key, seq) in chains {
+        for asked in [&issuer, &own, &of_platform] {
+            let answer = newest(t, asked);
+            if name == "postgres" {
+                assert_eq!(answer, None, "{name}: {t}");
+                continue;
+            }
+            let answer = answer.unwrap();
+            assert_eq!(
+                (answer.seq, answer.kid.clone()),
+                (seq, key.key_id()),
+                "{name}: {t}"
+            );
+            let verifies = asked.key_id() == key.key_id();
+            assert_eq!(
+                answer.refused.is_none(),
+                verifies,
+                "{name}: {t}: {answer:?}"
+            );
+        }
+    }
+    assert_eq!(newest(&empty, &own), None, "{name}: a chain with no record");
+}
