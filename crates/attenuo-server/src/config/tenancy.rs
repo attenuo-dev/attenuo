@@ -1151,7 +1151,7 @@ pub(crate) fn check_idp_skews(idps: &[super::IdpConfig]) -> anyhow::Result<()> {
         None => Ok(()),
         Some(idp) => anyhow::bail!(
             "[[idps]] `{}`: clock_skew_seconds must be at most {most} when tenancy is on, not {}",
-            idp.issuer,
+            crate::idp::jwks::url_for_log(&idp.issuer),
             idp.clock_skew_seconds
         ),
     }
@@ -1231,6 +1231,15 @@ mod tests {
             );
             assert_eq!(e, says);
         }
+        // The message shows no password of an issuer that is a URL with user info.
+        let entry = "issuer = \"https://u:s3cret@idp.example\"\nclock_skew_seconds = 601\n";
+        let e = check_idp_skews(&[toml::from_str(entry).unwrap()]).unwrap_err();
+        let e = e.to_string();
+        assert!(
+            e.contains("@idp.example") && e.contains("at most 600"),
+            "{e}"
+        );
+        assert!(!e.contains("s3cret"), "{e}");
     }
 
     #[test]

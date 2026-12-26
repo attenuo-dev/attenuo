@@ -454,7 +454,10 @@ impl IdpRegistry {
                 );
             }
             check_required_claims(&cfg.id_token_required_claims).map_err(|e| {
-                anyhow::anyhow!("[[idps]] `{}`: id_token_required_claims {e}", cfg.issuer)
+                anyhow::anyhow!(
+                    "[[idps]] `{}`: id_token_required_claims {e}",
+                    jwks::url_for_log(&cfg.issuer)
+                )
             })?;
             if cfg.jwks_ttl_seconds == 0 {
                 anyhow::bail!(
@@ -1293,14 +1296,17 @@ mod tests {
     /// `id_token_required_claims` is a short list of claim names, each once.
     #[test]
     fn the_required_claims_of_an_entry_are_checked_at_start() {
-        let load = |names: Vec<String>| {
-            let mut cfg: IdpConfig = toml::from_str("issuer = \"https://idp.example\"\n").unwrap();
+        let load_as = |issuer: &str, names: Vec<String>| {
+            let keys = "https://idp.example/jwks";
+            let entry = format!("issuer = \"{issuer}\"\njwks_url = \"{keys}\"\n");
+            let mut cfg: IdpConfig = toml::from_str(&entry).unwrap();
             assert!(cfg.id_token_required_claims.is_empty());
             cfg.id_token_required_claims = names;
             IdpRegistry::from_config(&[cfg], "https://attenuo.example")
                 .map(drop)
                 .map_err(|e| e.to_string())
         };
+        let load = |names| load_as("https://idp.example", names);
         let many = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
         load(vec!["nonce".into(), "at hash".into()]).unwrap();
         load(many(16)).unwrap();
@@ -1320,6 +1326,13 @@ mod tests {
                 "{e}"
             );
         }
+        // The message shows no password of an issuer that is a URL with user info.
+        let e = load_as("https://u:s3cret@idp.example", many(17)).unwrap_err();
+        assert!(
+            e.contains("@idp.example") && e.contains("at most 16"),
+            "{e}"
+        );
+        assert!(!e.contains("s3cret"), "{e}");
     }
 
     /// A bad `[idps.id_jag_ceiling]` refuses to start, naming the entry.
