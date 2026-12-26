@@ -760,6 +760,21 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | The refusal of a file that cannot be read does not name one of the list | `a_key_file_that_cannot_be_read_in_time_ends_the_reload` |
       | The answer or the record does not name the keys for the log only; a key that verifies tokens again is not told (3) | `a_key_that_moves_back_to_the_token_keys_is_named` |
 
+- **PR 4c-cli, as built.** The CLI, the Python SDK (sync and async) and the TypeScript SDK ask `/.well-known/attenuo-audit-keys.json` for the keys of the audit log. The console and the CLI show `audit_only_kids` and the warnings of a keys reload. Choices:
+  1. **The JWKS only on a 404**, which is the answer of a server from before the document. Any other failure is an error. The plan had the SDKs without this way back; they have it too, so that all three clients follow one rule. A `404` `tenant_unknown` goes to the JWKS as well, which answers the same. A proxy's `404` in front of a newer server leads there too: the CLI says on stderr that it took the JWKS, and the answer of the SDKs then has no `format`. The JWKS has no key that is for the audit log only, so the steps that add such keys have to look at this way back again.
+  2. **`keys` only.** `authorities` is never read as keys of checkpoints.
+  3. **The platform chain** keeps `GET /admin/platform/audit/keys`.
+  4. **A saved document** is what `--jwks`, `--jwks-dir` and `--source-jwks` take as well as a saved JWKS.
+  5. **No test per kind of signer:** no client depends on it.
+  6. Each mutation was applied, the tests run, and the source restored:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | A client falls back to the JWKS on any error | `the_jwks_is_taken_on_a_404_only` (CLI); in `test_audit_keys.py` and `audit-keys.test.ts`, the cases that expect an error and no request for the JWKS |
+      | `authorities` is read as keys of checkpoints | `the_jwks_is_taken_on_a_404_only`; `test_authorities_verify_no_checkpoint` (sync and async); "takes no authority for a key of checkpoints" |
+      | No client falls back on a 404 | `the_jwks_is_taken_on_a_404_only`; `test_a_server_from_before_the_document_gives_its_jwks` and two more; "asks the JWKS of a server from before the document" and two more |
+      | `format` is not checked | `the_jwks_is_taken_on_a_404_only`; the Python and TypeScript cases of another format and of none |
+
 ### PR 5. AWS: shared SigV4 and credentials. Security review.
 
 - **Scope.** SigV4 moved to `cloud/aws/sigv4.rs` (the S3 sink's requests unchanged). `cloud/aws/creds.rs`: `web_identity` (`POST` to a configured `sts_endpoint`, token file re-read each refresh, strict XML extractor), `container` (configured URL and token file), `static` (files, with a warning). One provider per connection, single-flight background refresh, `checks.signer_credentials`. `cloud/http.rs` with the client rules. Start refused when `[tenancy] egress_allow` covers a credential endpoint.

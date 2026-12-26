@@ -321,6 +321,8 @@ function keysResult(r) {
       ['Signing key', mono(r.signing_kid)],
       ['Previous signing key', mono(r.previous_signing_kid)],
       ['Verifying keys', ids(r.verifying_kids)],
+      // Sent only when a key is or was for the audit log only. Those verify no token.
+      ...(r.audit_only_kids ? [['For the audit log only', ids(r.audit_only_kids)]] : []),
       ['Added', ids(r.added)],
       ['Removed', ids(r.removed)],
       ['Audit signing key', r.audit_signing_kid ? mono(r.audit_signing_kid) : h('span', { class: 'muted' }, 'none')],
