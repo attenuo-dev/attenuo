@@ -1325,6 +1325,10 @@ mod tests {
         // route (`POST /admin/tenants/{tenant}/retire`) for a tenant that is disabled or has
         // no directory, so has no `TenantState`.
         "tenancy/names.rs",
+        // The last checkpoints of the tenants that a tenants reload takes out: the reload, a
+        // platform route, calls it for tenants whose routes are gone, never for the tenant of a
+        // request.
+        "tenancy/last_checkpoints.rs",
         // The imports of the store: the last step of a takeover takes the keys of a tenant whose
         // import does not agree with its marker out of the keyring. No handler calls it for the
         // tenant of a request.
@@ -1448,6 +1452,9 @@ mod tests {
         // store's import markers and writes a tenant's import records, before the tenant has
         // keys or a `TenantState`.
         "tenancy/admin.rs",
+        // The last checkpoints of the tenants a tenants reload takes out: asked of the store for
+        // chains whose tenants are not served any more, so have no `TenantState`.
+        "tenancy/last_checkpoints.rs",
         // The imports of the store: read and finished by a start, a takeover and the reloads,
         // for tenants that have no keys yet.
         "tenancy/imports.rs",
