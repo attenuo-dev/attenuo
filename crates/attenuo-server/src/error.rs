@@ -354,7 +354,7 @@ impl IntoResponse for ApiError {
 }
 
 /// The store is too busy for this call, and nothing was written: the answer of the in-flight cap.
-fn overloaded() -> ApiError {
+pub(crate) fn overloaded() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "temporarily_unavailable",

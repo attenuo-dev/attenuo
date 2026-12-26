@@ -406,6 +406,16 @@ describe.skipIf(!enabled)("GitHub leak scenario against the real server", () => 
     const renewRecord = byId.get(renewal.decisionId!)?.record;
     expect([renewRecord?.tool, renewRecord?.reason]).toEqual(["lease.renew", "lease_revoked"]);
     expect((await admin.auditCheckpoint()).seq).toBeGreaterThanOrEqual(report.entries);
+    // The published keys of the audit log, as the server serves them, verify its export.
+    const auditKeys = await ob.auditKeys();
+    expect(auditKeys.format).toBe("attenuo-audit-keys-v1");
+    const exported: string[] = [];
+    for await (const l of admin.auditExport()) exported.push(JSON.stringify(l));
+    const published = await verifyExport(exported.join("\n") + "\n", {
+      checkpointPublicKeys: auditKeys,
+      allowUnsignedTail: true,
+    });
+    expect([published.ok, published.badCheckpoints]).toEqual([true, []]);
 
     // 14. Only the intended reads (one for the coder, one for the tester) reached upstream.
     expect(upstreamCalls()).toHaveLength(2);

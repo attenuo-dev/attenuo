@@ -908,6 +908,13 @@ impl TenancySection {
     ///
     /// The first rule broken; the message names the key.
     pub fn check_enabled(&self, platform: &super::Config) -> anyhow::Result<PathBuf> {
+        // A tenant's files are reached through open directories (`crate::tenancy::beneath`).
+        if cfg!(not(unix)) {
+            anyhow::bail!(
+                "[tenancy] enabled = true needs a Unix system (Linux or macOS): elsewhere the \
+                 server cannot hold a tenant's files to the tenant's own directory"
+            );
+        }
         let dir = self
             .directory
             .as_deref()

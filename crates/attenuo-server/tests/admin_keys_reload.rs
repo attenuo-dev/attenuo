@@ -1548,7 +1548,11 @@ async fn a_key_for_the_audit_log_only_verifies_the_log_and_no_token() {
     assert_eq!(v["code"], "keys_reload_drops_audit_key", "{v}");
     let detail = v["detail"].as_str().unwrap();
     assert!(
-        detail.contains(&k.k1) && detail.contains("previous_audit_key_paths"),
+        detail.contains(&k.k1)
+            && detail.contains(
+                "in [issuer] previous_audit_key_paths (previous_key_paths only if the tokens it \
+                 signed must go on verifying)"
+            ),
         "{detail}"
     );
     assert_eq!(kids_of(&h.get(AUDIT_KEYS).await), kids_of(&document));

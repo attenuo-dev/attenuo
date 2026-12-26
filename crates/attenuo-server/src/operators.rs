@@ -227,7 +227,8 @@ pub struct SsoOperator {
     /// The ID token's `sub`.
     pub sub: String,
     /// A name to show: `name`, `preferred_username` or `email` of the ID token, else `sub`,
-    /// without control characters and cut to [`MAX_OPERATOR_NAME`] characters.
+    /// without control characters and characters that do not show, and cut to
+    /// [`MAX_OPERATOR_NAME`] characters.
     pub display: String,
 }
 

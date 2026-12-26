@@ -32,7 +32,7 @@ fn tenant_files(name: &str, console_roles: &str) -> String {
 /// `admin`; the platform lets tenants map `team` and `groups`. `alpha` also has an operator
 /// token. `off` (disabled) and `nokey` (no signing key) map `groups` = `staff` to `admin`, which
 /// gives nobody a role: they serve no route.
-async fn start(alpha_token: &str) -> H {
+pub(super) async fn start(alpha_token: &str) -> H {
     start_with(alpha_token, None).await
 }
 
@@ -603,6 +603,56 @@ async fn whoami_takes_its_role_and_scope_from_one_place() {
         json!({"platform": false, "tenant": "alpha"}),
         "{who}"
     );
+}
+
+/// A session made with another issuer or client id than the configured one reaches no tenant,
+/// whatever its claims map to there. One with no client id stored does.
+#[tokio::test]
+async fn a_session_of_another_issuer_or_client_id_reaches_no_tenant() {
+    let h = start(&format!(
+        "alpha-op-{}",
+        hex::encode(super::super::random32())
+    ))
+    .await;
+    h.idp.claims(|c| {
+        c.insert("team".into(), json!(["alpha-ops"]));
+    });
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    let audit = || async {
+        let r = h
+            .session_req(reqwest::Method::GET, "/t/alpha/admin/audit", &session)
+            .header(super::super::CSRF_HEADER, &csrf)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let (st, v) = audit().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let set = |issuer: &str, client: Option<&str>| {
+        rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+            .unwrap()
+            .execute(
+                "UPDATE console_sessions SET issuer = ?1, client_id = ?2",
+                rusqlite::params![issuer, client],
+            )
+            .unwrap();
+    };
+    let oidc = h.cfg.admin_ui.oidc.as_ref().unwrap();
+    for (issuer, client) in [
+        (oidc.issuer.as_str(), Some("another")),
+        ("https://other.example", Some(oidc.client_id.as_str())),
+        ("https://other.example", None),
+    ] {
+        set(issuer, client);
+        let (st, v) = audit().await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{issuer} {client:?}: {v}");
+        assert_eq!(v["code"], "tenant_unknown", "{issuer} {client:?}: {v}");
+    }
+    set(&oidc.issuer, None);
+    let (st, v) = audit().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }
 
 /// Under the prefix of a tenant other than the default, a cookie of no session, or a session

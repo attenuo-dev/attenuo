@@ -785,7 +785,11 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ConsoleSessionStore", "console_drop_taken_login", Write),
         ("ConsoleSessionStore", "console_create_session", Write),
         ("ConsoleSessionStore", "console_finish_sign_in", Write),
-        ("ConsoleSessionStore", "console_touch_session", Write),
+        (
+            "ConsoleSessionStore",
+            "console_touch_session",
+            Either("reads the row in a fenced snapshot first"),
+        ),
         ("ConsoleSessionStore", "console_peek_session", Read),
         ("ConsoleSessionStore", "console_delete_session", Write),
         ("ConsoleSessionStore", "console_step_up_session", Write),
