@@ -567,14 +567,16 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/deliveries.rs",
         "platform_snapshot",
-        3,
+        4,
         "what the full rollback check reads of up to 256 tenant chains at once, with no fence \
          because a standby and a node taking over run it: the newest delivery of each, and in \
          one snapshot each chain's head, row and checkpoint at its reference, newest anchor \
          and newest delivery. Each row is put with its chain by the tenant it names, a \
          signature is checked for that chain, and no row is written. And the names of the \
          chains whose newest deliveries the plan of a keys reload reads, to find the keys that \
-         signed them",
+         signed them. And the hash of one entry of each of up to 256 chains that the node has \
+         no key of, from its row or its newest anchor, found by the tenant it names: it is \
+         compared with the checkpoint the sink holds of that chain",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",

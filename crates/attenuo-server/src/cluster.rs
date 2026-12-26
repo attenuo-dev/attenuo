@@ -240,7 +240,8 @@ pub struct ClusterCounters {
     /// record than the database holds, or no checkpoint to go by.
     pub rollback_unjudged: AtomicU64,
     /// Chains a full rollback check did not judge because their tenant is disabled, removed or
-    /// retired, and so has no keys; the database holds the record the sink's checkpoint is of.
+    /// retired, and so has no keys; the database holds the record the sink's checkpoint is of, or
+    /// a prune anchor that names it.
     pub rollback_unserved: AtomicU64,
     /// Chains of a full rollback check that the sink did not answer for in the time the run has
     /// for it.

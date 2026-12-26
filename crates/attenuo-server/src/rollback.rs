@@ -295,7 +295,7 @@ struct Seen {
     /// holds no such chain.
     view: Option<Result<RollbackView, String>>,
     /// Of a chain with no key: whether the database holds the record that `newest` is a
-    /// checkpoint of ([`FullCheck::holds_records`]).
+    /// checkpoint of, or a prune anchor that names it ([`FullCheck::holds_records`]).
     record: bool,
 }
 
@@ -351,7 +351,7 @@ enum Judged {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InSink {
     /// Its newest checkpoint is at `seq`. `held`: the database holds the record that this
-    /// checkpoint is of. Where it does not, the database lost records or holds another history,
+    /// checkpoint is of, or a prune anchor that names it. Where it does not, the database lost records or holds another history,
     /// or the checkpoint is a planted one: without a key nobody can tell which.
     Checkpoint { seq: u64, held: bool },
     /// Nothing to compare the chain with, and why: the sink's answer could not be read, or it is
@@ -1422,9 +1422,10 @@ impl FullCheck {
             .collect())
     }
 
-    /// Whether the database holds the record that a checkpoint of the sink is of: for each tenant
-    /// of `asked`, the seq and the head hash of that checkpoint. This needs no key, and says
-    /// nothing of who signed the checkpoint. In the order of `asked`.
+    /// Whether the database holds the record that a checkpoint of the sink is of, or, where that
+    /// record was pruned, the chain's newest prune anchor ends at it and names its hash: for each
+    /// tenant of `asked`, the seq and the head hash of that checkpoint. This needs no key, so it
+    /// says nothing of who signed the checkpoint or the anchor. In the order of `asked`.
     fn holds_records(
         &self,
         rows: &RollbackReads,
@@ -1749,7 +1750,7 @@ impl FullCheck {
     ///
     /// A chain of a tenant that is not meant to be served ([`FullCheck::resting_by`]) has no key
     /// by design, and its last checkpoint is in the sink. When the database holds the record that
-    /// this checkpoint is of, nothing is amiss: all of these are one line of the log, and counted
+    /// this checkpoint is of, or a prune anchor that names it, nothing is amiss: all of these are one line of the log, and counted
     /// by themselves (`cluster_rollback_unserved_total`). Any other one is an error, counted in
     /// `cluster_rollback_unjudged_total`: a tenant that should be served and has no keys, a name
     /// that this node does not know, a chain whose record in the database is not the one the
@@ -1781,7 +1782,8 @@ impl FullCheck {
                         in_database = held,
                         "the full rollback check could not judge a tenant's chain: this node \
                          holds no key of it, so its checkpoint in the sink (at `seq`; \
-                         `in_database` says whether the database holds the record it is of) \
+                         `in_database` says whether the database holds the record it is of, or a \
+                         prune anchor that names that record) \
                          cannot be told from a planted object. The tenant has no keys and fails \
                          closed; its chain is judged under its keys before they go in force"
                     );
@@ -1807,8 +1809,9 @@ impl FullCheck {
                 tenants = %crate::cluster_status::shown(&quiet),
                 "the full rollback check did not judge the chains of tenants that this node \
                  knows as disabled, removed or retired: it has no keys of them. The database \
-                 holds the record that the newest checkpoint in the sink is of. Each chain is \
-                 judged under its keys before it is served again"
+                 holds the record that the newest checkpoint in the sink is of, or a prune anchor \
+                 that names it. No signature was checked. Each chain is judged under its keys \
+                 before it is served again"
             );
             self.facts
                 .1

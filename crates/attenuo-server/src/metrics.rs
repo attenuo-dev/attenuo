@@ -2724,7 +2724,8 @@ impl Metrics {
              tenant is held with no keys, and its chain is judged under its keys before they go \
              in force. A required reference changes nothing here. A tenant that this node knows \
              as disabled, removed or retired counts in cluster_rollback_unserved_total when the \
-             database holds the record that this checkpoint is of. A chain with no key also counts \
+             database holds the record that this checkpoint is of, or a prune anchor that names \
+             it. A chain with no key also counts \
              here while the sink shows no checkpoint to go by: its answer cannot be read, or is \
              older than a recorded delivery, or empty while there is one. Always 0 on SQLite.",
             "counter",
@@ -2736,8 +2737,9 @@ impl Metrics {
             "cluster_rollback_unserved_total",
             "Chains of tenants that this node knows as disabled, removed or retired, which a full \
              rollback check did not judge, counted once per chain and run (Postgres): the sink \
-             holds a checkpoint of the chain, the database holds the record it is of, and this node \
-             has no keys of a tenant that is not served. The chain is judged under its keys before \
+             holds a checkpoint of the chain, the database holds the record it is of (or a prune \
+             anchor that names that record), and this node has no keys of a tenant that is not \
+             served. The chain is judged under its keys before \
              the tenant is served again. Always 0 on SQLite.",
             "counter",
         );
