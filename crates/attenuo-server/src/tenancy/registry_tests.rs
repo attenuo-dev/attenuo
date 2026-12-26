@@ -1152,6 +1152,66 @@ fn the_sections_are_checked_as_the_platform_checks_its_own() {
     assert!(f.refused("acme").contains("display_name"));
 }
 
+/// `at_rest`: which tenants with no keys are expected to have none, for what the full rollback
+/// check logs and counts. A mistake that answers yes for more of them hides a tenant that should
+/// be served.
+#[cfg(feature = "postgres")]
+#[test]
+fn only_a_tenant_that_is_not_to_be_served_is_at_rest() {
+    use attenuo_audit::NameState::{Retired, Served};
+    let f = Fixture::new();
+    f.write("off", "enabled = false\n");
+    f.write("on", "");
+    f.write("taken", "enabled = false\n");
+    f.write("unread", "[server]\n");
+    let now = time::OffsetDateTime::now_utc();
+    let named = |names: &[(&str, attenuo_audit::NameState)]| {
+        let names = names.iter().map(|(n, s)| ((*n).to_owned(), *s));
+        Arc::new(names.collect::<std::collections::BTreeMap<_, _>>())
+    };
+    let names = [
+        ("gone", Served),
+        ("off", Served),
+        ("on", Served),
+        ("retired", Retired),
+        ("taken", Retired),
+        ("unread", Served),
+    ];
+    let every = ["gone", "new", "off", "on", "retired", "taken", "unread"];
+    let at_rest = |tenants: &Tenants| {
+        let mut every = every.to_vec();
+        every.retain(|n| crate::tenancy::at_rest(tenants, n));
+        every.join(" ")
+    };
+    let (mut first, _) = merge(&Tenants::default(), f.compared(), now);
+    // As the name guard leaves a directory whose name is retired.
+    let taken = first.entries.get_mut("taken").unwrap();
+    taken.spec = None;
+    taken.last_error = Some("retired".to_owned());
+    assert_eq!(at_rest(&first), "off", "no name of the store is known");
+    first.names = named(&names);
+    assert_eq!(at_rest(&first), "gone off retired taken");
+
+    // A disabled tenant enabled again by files that are refused keeps its old spec, and is not
+    // at rest: it may be meant to be served. The names stay.
+    f.write("off", "enabled = true\n[server]\n");
+    f.write("on", "enabled = false\n");
+    let (second, _) = merge(&first, f.compared(), now);
+    let off = &second.entries["off"];
+    assert!(off.spec.as_ref().is_some_and(|s| !s.enabled));
+    assert!(!crate::tenancy::at_rest(&second, "off"));
+    assert!(crate::tenancy::at_rest(&second, "on"));
+    assert!(crate::tenancy::at_rest(&second, "gone"));
+
+    // A retire whose outcome is not known took a tenant that was not served.
+    let mut third = second.clone();
+    let off = third.entries.get_mut("off").unwrap();
+    off.spec = None;
+    let had_directory = true;
+    off.retire_unknown = Some(crate::tenancy::RetireUnknown { had_directory });
+    assert!(crate::tenancy::at_rest(&third, "off"));
+}
+
 /// `merge`: a tenant whose files are refused keeps its old spec; the others load; a removed
 /// directory removes the tenant; `enabled = false` is recorded.
 #[test]

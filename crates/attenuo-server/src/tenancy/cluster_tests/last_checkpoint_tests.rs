@@ -242,3 +242,146 @@ async fn a_chain_nothing_signed_is_retired_only_on_the_operators_word() {
     let why = last_error_on(&a, "acme").expect("retired");
     assert!(why.contains("tenant_name_retired"), "{why}");
 }
+
+/// The chains with no key that `node` counted: those that should be served or that nobody knows,
+/// and those of tenants at rest.
+fn keyless_counted(node: &Node) -> (u64, u64) {
+    let text = node.state().metrics.render();
+    let of = |series: &str| {
+        let line = format!("attenuo_cluster_rollback_{series}_total ");
+        let value = text.lines().find_map(|l| l.strip_prefix(&line));
+        value.unwrap().parse().unwrap()
+    };
+    (of("unjudged"), of("unserved"))
+}
+
+/// A takeover tells the chains with no key by the files it has just read, not by those the node
+/// started with. Since that start `gamma` was added, and gets its keys; `acme`, whose key could
+/// not be read, was disabled; `beta` was enabled, and its key cannot be read. A takeover that
+/// ends before it has read the tenants tells them by what the node knew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_tells_keyless_chains_by_the_files_it_reads() {
+    let test = "a_takeover_tells_keyless_chains_by_the_files_it_reads";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let policy = db.dir.path().join("policies.cedar");
+    let rules = "permit(principal, action, resource);";
+    std::fs::write(&policy, rules).unwrap();
+    let config = db.dir.path().join("attenuo.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let path = policy.display().to_string();
+    let text = format!("{text}\n[policy]\npolicies_path = {path:?}\n");
+    std::fs::write(&config, text).unwrap();
+    db.write_tenant("beta", "");
+    db.write_key("beta", &new_key());
+    let a = leader(&db, &url).await;
+    db.write_tenant("beta", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    reference.took("beta", 0).await;
+    db.spoil_key("acme");
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(chain_signer(&b, "acme"), None);
+    db.write_tenant("acme", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    reference.took("acme", 0).await;
+    db.write_tenant("gamma", "");
+    db.write_key("gamma", &new_key());
+    reload_tenants_on(&a).await.unwrap();
+    db.write_tenant("gamma", "enabled = false\n");
+    reload_tenants_on(&a).await.unwrap();
+    reference.took("gamma", 0).await;
+    db.write_tenant("gamma", "");
+    reload_tenants_on(&a).await.unwrap();
+    db.write_tenant("beta", "");
+    db.spoil_key("beta");
+    reload_tenants_on(&a).await.unwrap();
+    drop(a);
+    assert_eq!(keyless_counted(&b), (0, 0));
+
+    // The policies are reloaded before the tenants.
+    std::fs::write(&policy, "permit(").unwrap();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None);
+    b.refused_to_lead_for("policies");
+    let before = (2, 1);
+    assert_eq!(keyless_counted(&b), before, "acme and gamma, then beta");
+
+    // Every attempt that failed told them, the last one by the files.
+    std::fs::write(&policy, rules).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.ready().await.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            b.state().leadership.takeover_failures()
+        );
+        b.tick().await;
+    }
+    let reloads = &b.state().leadership.counters().takeover_reloads[1];
+    let failed = reloads.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(chain_signer(&b, "gamma").is_some());
+    let tried = (before.0 * failed, before.1 * failed);
+    let after = (tried.0 + 1, tried.1 + 1);
+    assert_eq!(keyless_counted(&b), after, "beta, then acme");
+}
+
+/// The chains of a disabled, a removed and a retired tenant are the ones at rest: counted by a
+/// check of the leader as soon as the reload or the retire is done, and one line of the log at the
+/// start of another node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_a_removed_and_a_retired_tenant_are_at_rest() {
+    let test = "a_disabled_a_removed_and_a_retired_tenant_are_at_rest";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let a = leader(&db, &url).await;
+    for name in ["beta", "gamma"] {
+        db.write_tenant(name, "");
+        db.write_key(name, &new_key());
+    }
+    reload_tenants_on(&a).await.unwrap();
+    for name in ["acme", "beta", "gamma"] {
+        db.write_tenant(name, "enabled = false\n");
+    }
+    reload_tenants_on(&a).await.unwrap();
+    for name in ["acme", "beta", "gamma"] {
+        reference.took(name, 0).await;
+    }
+    std::fs::remove_dir_all(db.tenants().join("beta")).unwrap();
+    reload_tenants_on(&a).await.unwrap();
+    retire_on(&a, "gamma").await.unwrap();
+    let check = Arc::clone(a.state().leadership.full_check().unwrap());
+    let before = keyless_counted(&a);
+    let ran = tokio::task::spawn_blocking(move || check.run(crate::rollback::When::Reconnect));
+    ran.await.unwrap().unwrap();
+    assert_eq!(keyless_counted(&a), (before.0, before.1 + 3));
+
+    // A reload keeps the state of a retired name also when nothing else is left of it.
+    std::fs::rename(db.tenants().join("gamma"), db.dir.path().join("gamma")).unwrap();
+    reload_tenants_on(&a).await.unwrap();
+    let names = Arc::clone(&a.state().tenants().others().names);
+    let retired = attenuo_audit::NameState::Retired;
+    assert_eq!(names.get("gamma"), Some(&retired));
+    std::fs::rename(db.dir.path().join("gamma"), db.tenants().join("gamma")).unwrap();
+
+    let cfg = db.config_of("b", &url, false);
+    let text = tokio::task::spawn_blocking(move || {
+        let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+        let state =
+            tracing::subscriber::with_default(logged.subscriber(), || AppState::from_config(&cfg));
+        drop(state.unwrap());
+        logged.lines("rollback check")
+    })
+    .await
+    .unwrap();
+    let of = |what: &str| text.iter().filter(|l| l.contains(what)).count();
+    let line = "tenants=acme, beta, gamma";
+    assert_eq!(of("did not compare the chains"), 1, "{text:?}");
+    assert_eq!(of(line), 1, "{text:?}");
+    assert_eq!(of("could not judge a tenant's chain"), 0, "{text:?}");
+}

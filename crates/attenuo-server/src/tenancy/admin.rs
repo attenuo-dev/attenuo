@@ -331,6 +331,7 @@ pub(crate) async fn reload_tenants(
     }
     // A tenant refused for its retired name keeps nothing it had.
     let dropped = crate::tenancy::names::drop_refused(&mut next, &mut changes, &verdict);
+    next.names = Arc::new(verdict.names);
     // Every retired name, with a directory or not: none of them holds a tenant to its last
     // keys, also when the retire's commit gave no answer.
     let mut retired = verdict.retired;

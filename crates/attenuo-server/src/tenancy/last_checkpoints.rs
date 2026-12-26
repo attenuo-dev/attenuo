@@ -15,8 +15,9 @@
 //! ([`crate::tenancy::names::retire`]).
 //!
 //! **Only under keys in force.** The chain's own signer signs, which the store holds only while the
-//! tenant's keys are in force and its chain was judged under them. A tenant that was held, or whose
-//! chain was not judged, has none: it is named, never signed.
+//! tenant's keys are in force. On Postgres they go in force only once the chain was judged under them;
+//! SQLite judges no tenant's chain. A tenant that was held, or whose chain was not judged, has none:
+//! it is named, never signed.
 //!
 //! **An empty chain too.** It is signed at seq 0, its genesis hash, so that the name of a tenant that
 //! was never used can be served again after a retire, like any other.
