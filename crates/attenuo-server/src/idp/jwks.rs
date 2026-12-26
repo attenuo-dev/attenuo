@@ -694,19 +694,20 @@ struct StartFetch<K> {
 }
 
 impl<K: Send + Sync + 'static> StartFetch<K> {
-    /// Run the fetch in a task of its own. The state lock must not be held: if the runtime is
+    /// Run the fetch in a task of its own, with the place of the request that starts it
+    /// ([`crate::place`]): it goes on when that is gone. The state lock must not be held: if the runtime is
     /// shutting down, the task is dropped here, and its guard takes the lock.
     fn spawn(self) {
         let Self { discovered, guard } = self;
         #[cfg(test)]
         let inner = guard.0.as_ref().map(|(inner, _)| Arc::clone(inner));
-        let _task = tokio::spawn(async move {
+        let _task = tokio::spawn(crate::place::along(async move {
             let Some((inner, _)) = guard.0.as_ref() else {
                 return;
             };
             let outcome = inner.fetch(discovered).await;
             guard.finish(outcome);
-        });
+        }));
         #[cfg(test)]
         if let Some(inner) = inner {
             inner.lock().task = Some(_task.abort_handle());
@@ -2046,6 +2047,34 @@ mod tests {
         steps.send(keys(&["a"])).unwrap();
         assert_eq!(lookup(&cache, "a").await, Ok("a"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A fetch keeps the place of the request that started it until it ends, also when that
+    /// request is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_fetch_keeps_the_place_of_the_request_that_started_it() {
+        let (cache, calls, steps) = scripted(Duration::from_secs(300), FailurePolicy::default());
+        let cache = Arc::new(cache);
+        steps.send(Step::Hang).unwrap();
+        let place = Arc::new(());
+        let request = {
+            let (cache, place) = (Arc::clone(&cache), Arc::clone(&place));
+            tokio::spawn(crate::place::holding(place, async move {
+                lookup(&cache, "a").await
+            }))
+        };
+        calls_reach(&calls, 1).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&place), 2);
+        fetch_task(&cache).await.abort();
+        async {
+            while Arc::strong_count(&place) > 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        .bounded()
+        .await;
     }
 
     /// A fetch started while the runtime shuts down: tokio drops the new task where it is
