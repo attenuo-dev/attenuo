@@ -39,6 +39,9 @@ private_key_pem_path = "DIR/keys/issuer.pem"
 [audit]
 sqlite_path = "DIR/audit.sqlite"
 
+[admin]
+token = "broker-test-admin-0123456789abcdef"
+
 [dev]
 allow_root_mint = false
 

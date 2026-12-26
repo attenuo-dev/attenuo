@@ -1,4 +1,4 @@
-//! `cloud::http` over plain `http://`, or to a loopback address, never goes through a proxy named
+//! `cloud::http` over plain `http://`, or to a loopback host, never goes through a proxy named
 //! by the environment: the proxy would read the bearer token, or reach another host's
 //! loopback. A test binary of its own, with one test, since it sets
 //! the process's environment.
@@ -76,9 +76,11 @@ fn requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy() {
     };
     send(format!("https://127.0.0.1:{port}"));
     assert_eq!(count(), (1, 2));
-    // The environment is in effect for `https://` too: a name goes through the proxy.
     send(format!("https://localhost:{port}"));
-    assert_eq!(count(), (2, 2));
+    assert_eq!(count(), (1, 3));
+    // The environment is in effect for `https://` too: another host goes through the proxy.
+    send("https://kms.test".into());
+    assert_eq!(count(), (2, 3));
 
     // The access token of Google Cloud, over plain `http://`. The fake's empty answer holds
     // none; it is the metadata server that was asked.
@@ -91,5 +93,5 @@ fn requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy() {
         e.to_string().contains("the metadata server answered"),
         "{e}"
     );
-    assert_eq!(count(), (2, 3));
+    assert_eq!(count(), (2, 4));
 }

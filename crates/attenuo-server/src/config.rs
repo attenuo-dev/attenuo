@@ -74,11 +74,11 @@ pub const CONFIG_ENV: &str = "ATTENUO_CONFIG";
 /// the file). The CLI reads the same variable.
 pub const ADMIN_TOKEN_ENV: &str = "ATTENUO_ADMIN_TOKEN";
 
-/// Minimum length of `[admin] token` outside loopback.
+/// Minimum length of `[admin] token` of a server that another host can reach.
 pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 
-/// Admin tokens that have appeared in examples and docs. Refused outside loopback whatever
-/// their length.
+/// Admin tokens that have appeared in examples and docs. Refused when another host can reach the
+/// server, whatever their length.
 pub const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
     "dev-admin-token-change-me",
     "demo-admin-token",
@@ -92,7 +92,7 @@ pub const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
 
 /// Client secrets that shipped configs, examples and docs use for `[[agents]]` entries. An
 /// `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the SHA-256 of one of them is
-/// refused outside loopback, as [`PLACEHOLDER_ADMIN_TOKENS`] are.
+/// refused when another host can reach the server, as [`PLACEHOLDER_ADMIN_TOKENS`] are.
 ///
 /// The shipped configs that listen off loopback inside a container (the docker-compose demo,
 /// the compose high-availability demo and the Helm chart's CI config) hold a placeholder where
@@ -137,20 +137,19 @@ pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) 
 }
 
 /// Refuse an `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the digest of a
-/// published example secret ([`PLACEHOLDER_CLIENT_SECRETS`]) when `off_loopback` names a
-/// listener that is not loopback (the one `Config::listener_off_loopback` finds, so the
-/// listeners the admin token check looks at). On loopback only, such an entry is accepted and
-/// the warning to log is returned. Run at start and by `POST /admin/agents/reload`, both
-/// through `ClientRules::check`.
+/// published example secret ([`PLACEHOLDER_CLIENT_SECRETS`]) when the server is reached from
+/// another host (`exposure`, what [`Config::exposed`] finds, as for the admin token check). On
+/// loopback only, such an entry is accepted and the warning to log is returned. Run at start and
+/// by `POST /admin/agents/reload`, both through `ClientRules::check`.
 ///
 /// # Errors
 ///
-/// When such an entry exists and `off_loopback` is `Some`. The message names the entries,
-/// never a digest.
+/// When such an entry exists and `exposure` is `Some`. The message names the entries, never a
+/// digest.
 pub(crate) fn check_client_secrets(
     agents: &[AgentConfig],
     peps: &[AgentConfig],
-    off_loopback: Option<(&str, SocketAddr)>,
+    exposure: Option<&Exposure>,
 ) -> anyhow::Result<Option<String>> {
     let found = placeholder_client_secrets(agents, peps);
     if found.is_empty() {
@@ -160,17 +159,38 @@ pub(crate) fn check_client_secrets(
         "{}: secret_sha256 is the digest of a published example secret",
         found.join(", ")
     );
-    let Some((key, addr)) = off_loopback else {
+    let Some(exposure) = exposure else {
         return Ok(Some(format!(
             "{problem}; accepted because the server only listens on loopback. Give each \
-             agent a random secret before binding another address."
+             agent a random secret before the server is reached from another host."
         )));
     };
     anyhow::bail!(
-        "{problem}, and {key} = {addr} is not loopback. Give each such entry a random \
+        "{problem}, and {exposure} is not loopback. Give each such entry a random \
          secret (`openssl rand -hex 32`) and set secret_sha256 to its digest \
          (`printf %s \"$SECRET\" | sha256sum`)."
     )
+}
+
+/// The key of the admin API's own listener, as an [`Exposure`] names it.
+const ADMIN_LISTEN: &str = "[admin] listen";
+/// The key of the console listener, as an [`Exposure`] names it.
+const ADMIN_UI_LISTEN: &str = "[admin_ui] listen";
+/// The key of the console's address in a browser, as an [`Exposure`] names it.
+const ADMIN_UI_REDIRECT: &str = "[admin_ui.oidc] redirect_uri";
+
+/// A setting that says the server is reached from another host, for the message of a check that
+/// refuses it. Written `[server] listen = 0.0.0.0:8080`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Exposure {
+    key: &'static str,
+    value: String,
+}
+
+impl std::fmt::Display for Exposure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} = {}", self.key, self.value)
+    }
 }
 
 /// The whole configuration file.
@@ -1018,6 +1038,8 @@ pub fn is_loopback_host(host: &str) -> bool {
     };
     port_ok && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]")
 }
+
+pub(crate) use attenuo_kms::net::direct_to_loopback;
 
 /// Does an absolute URL name a loopback host: `localhost`, an address in `127.0.0.0/8` or
 /// `[::1]`?
@@ -2067,7 +2089,7 @@ pub struct ApprovalsSection {
     /// approve its calls.
     #[serde(default)]
     pub client_id: Option<String>,
-    /// Start a server whose public listener is not loopback although a loaded policy asks for
+    /// Start a server that clients reach from another host although a loaded policy asks for
     /// approvals and `client_id` is unset (SR-64). Default `false`: such a server refuses to
     /// start, because the root agent's own OAuth client could then obtain ID tokens that
     /// approve its gated calls. Set it only where the agent cannot obtain ID tokens for the
@@ -2425,7 +2447,7 @@ pub const TENANT_NOTIFY_BOUNDS: TenantNotifyBounds = TenantNotifyBounds {
 };
 
 /// What the server logs when a loaded policy asks for approvals and `[approvals] client_id`
-/// is unset (SR-64), at startup and after a policy reload.
+/// is unset (SR-64), at startup, after a policy reload and at a load of a tenant.
 pub const UNSET_APPROVAL_CLIENT_ID: &str = "a loaded policy carries @obligation(\"approval\") \
      and [approvals] client_id is unset: POST /approvals/{id} accepts ID tokens whose audience \
      is the root agent's own OAuth client, so an agent that can get ID tokens for its user \
@@ -2498,21 +2520,54 @@ impl ApprovalsSection {
     ///
     /// # Errors
     ///
-    /// When `asks` is true, `client_id` is unset, `listen` is not a loopback address and
-    /// `allow_unset_client_id` is not set.
-    pub fn audience_check(&self, asks: bool, listen: std::net::SocketAddr) -> anyhow::Result<bool> {
-        if !asks || self.client_id.is_some() {
+    /// When `asks` is true, `client_id` is unset, clients reach the server from another host
+    /// (`exposure`, what [`Config::clients_exposed`] finds) and `allow_unset_client_id` is not
+    /// set.
+    pub(crate) fn audience_check(
+        &self,
+        asks: bool,
+        exposure: Option<&Exposure>,
+    ) -> anyhow::Result<bool> {
+        if !self.client_id_missing(asks) {
             return Ok(false);
         }
-        if !listen.ip().is_loopback() && !self.allow_unset_client_id {
+        if let Some(exposure) = exposure.filter(|_| !self.allow_unset_client_id) {
             anyhow::bail!(
-                "{UNSET_APPROVAL_CLIENT_ID}. [server] listen = {listen} is not a loopback \
-                 address, so the server refuses to start: set [approvals] client_id, or \
-                 [approvals] allow_unset_client_id = true if the agent cannot obtain ID tokens \
-                 for the user"
+                "{UNSET_APPROVAL_CLIENT_ID}. {exposure} is not loopback, so the server refuses \
+                 to start: set [approvals] client_id, or [approvals] allow_unset_client_id = \
+                 true if the agent cannot obtain ID tokens for the user"
             );
         }
         Ok(true)
+    }
+
+    /// [`audience_check`](Self::audience_check) for a tenant's `tenant.toml`, at every load of
+    /// it: at start, at a tenants reload and at the tenant's own policy reload. The message says
+    /// that clients reach the server from another host (`exposed`) and not at which address:
+    /// the tenant's admins read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`audience_check`](Self::audience_check).
+    pub(crate) fn tenant_audience_check(&self, asks: bool, exposed: bool) -> anyhow::Result<bool> {
+        if !self.client_id_missing(asks) {
+            return Ok(false);
+        }
+        if exposed && !self.allow_unset_client_id {
+            anyhow::bail!(
+                "{UNSET_APPROVAL_CLIENT_ID}. The server is reachable from another host, so the \
+                 tenant is refused: set [approvals] client_id in its tenant.toml, or [approvals] \
+                 allow_unset_client_id = true there if the agent cannot obtain ID tokens for \
+                 the user"
+            );
+        }
+        Ok(true)
+    }
+
+    /// Whether loaded policies ask for approvals (`asks`) and no `client_id` says whose ID
+    /// tokens decide them.
+    pub(crate) fn client_id_missing(&self, asks: bool) -> bool {
+        asks && self.client_id.is_none()
     }
 
     /// `ttl_seconds` as a duration.
@@ -2775,9 +2830,10 @@ pub struct AdminSection {
     /// `urn:attenuo:admin` (ADR-0016). With neither this nor [`operators`](Self::operators),
     /// every admin endpoint answers 403.
     ///
-    /// Outside a loopback `listen` address the server refuses to start when no admin
-    /// credential is configured, or when this is set and shorter than [`MIN_ADMIN_TOKEN_LEN`]
-    /// bytes or a known placeholder; on loopback it only warns. Generate one with `openssl rand -hex 32`, or set [`ADMIN_TOKEN_ENV`].
+    /// When it is reachable from another host ([`Config::check_admin_token`]), the server
+    /// refuses to start with no admin credential, or when this is set and shorter than
+    /// [`MIN_ADMIN_TOKEN_LEN`] bytes or a known placeholder; otherwise it only warns. Generate
+    /// one with `openssl rand -hex 32`, or set [`ADMIN_TOKEN_ENV`].
     #[serde(default)]
     pub token: Option<String>,
     /// Serve the admin API (`/admin/*`) on a listener of its own at this address, and not on
@@ -5049,51 +5105,97 @@ impl Config {
         None
     }
 
-    /// Refuse a weak or missing admin token unless the server listens on loopback only, where
-    /// it is a warning (SR-15). An enabled `[admin_ui]` listener and an `[admin] listen`
-    /// listener count as listeners here, since they serve the admin API too.
+    /// Refuse a weak or missing admin token unless the server is reached on loopback only, where
+    /// it is a warning (SR-15).
     ///
     /// # Errors
     ///
     /// When [`admin_token_problem`](Self::admin_token_problem) finds a problem (no admin
     /// credential at all, or an `[admin] token` that is a published placeholder or shorter than
-    /// `MIN_ADMIN_TOKEN_LEN` bytes) and `[server] listen`, `[admin]
-    /// listen` or an enabled `[admin_ui] listen` is not a loopback address. On loopback only the
-    /// problem is a warning.
+    /// `MIN_ADMIN_TOKEN_LEN` bytes) and `[server] listen`, `[admin] listen`, an enabled
+    /// `[admin_ui] listen` or `[server.forwarded_client_cert] listen` is not a loopback address,
+    /// or the host of `[server] public_url` or, with the console enabled, of `[admin_ui.oidc]
+    /// redirect_uri` is not. On loopback only the problem is a warning.
     pub fn check_admin_token(&self) -> anyhow::Result<()> {
         let Some(problem) = self.admin_token_problem() else {
             return Ok(());
         };
-        let Some((key, addr)) = self.listener_off_loopback() else {
+        let Some(exposure) = self.exposed() else {
             tracing::warn!(
                 listen = %self.server.listen,
                 "{problem}; accepted because the server only listens on loopback. Generate a \
-                 real one with `openssl rand -hex 32` before binding another address."
+                 real one with `openssl rand -hex 32` before the server is reached from another host."
             );
             return Ok(());
         };
         anyhow::bail!(
-            "{problem}, and {key} = {addr} is not loopback. Set a random token of at \
+            "{problem}, and {exposure} is not loopback. Set a random token of at \
              least {MIN_ADMIN_TOKEN_LEN} bytes (`openssl rand -hex 32`) in [admin] token or \
              {ADMIN_TOKEN_ENV}, or add [[admin.operators]] (`attenuo admin operator new`)."
         )
     }
 
-    /// The first of `[server] listen`, `[admin] listen` and an enabled `[admin_ui] listen`
-    /// that is not a loopback address, with its key, or `None` when all are loopback.
-    pub(crate) fn listener_off_loopback(&self) -> Option<(&'static str, SocketAddr)> {
+    /// The first setting that says the server is reached from another host, or `None` when none
+    /// does. Every check that is a refusal off loopback and a warning on it asks here.
+    pub(crate) fn exposed(&self) -> Option<Exposure> {
+        self.exposures().next()
+    }
+
+    /// [`exposed`](Self::exposed) without the admin listeners and the console's address, where
+    /// neither `/token` nor the approval route (`POST /approvals/{id}`) is served.
+    pub(crate) fn clients_exposed(&self) -> Option<Exposure> {
+        self.exposures()
+            .find(|e| !matches!(e.key, ADMIN_LISTEN | ADMIN_UI_LISTEN | ADMIN_UI_REDIRECT))
+    }
+
+    /// Every setting that says the server is reached from another host: a listener of the API, of
+    /// the admin API or of the console whose address is not loopback, and a `public_url` or a
+    /// console `redirect_uri` whose host is not loopback, which names a proxy or a tunnel in
+    /// front of a listener that is.
+    fn exposures(&self) -> impl Iterator<Item = Exposure> + '_ {
         // The console listener serves the admin API too, so it counts as exposure.
         let console = self
             .admin_ui
             .enabled
-            .then_some(("[admin_ui] listen", self.admin_ui.listen));
+            .then_some((ADMIN_UI_LISTEN, self.admin_ui.listen));
         // So does an admin API listener of its own. `[server] listen` keeps counting when the
         // admin API is not on it: a weak token is refused on any server reachable off loopback.
-        let admin = self.admin.listen.map(|addr| ("[admin] listen", addr));
+        let admin = self.admin.listen.map(|addr| (ADMIN_LISTEN, addr));
+        // It serves what `[server] listen` serves but the admin API, to the callers behind its
+        // proxy.
+        let forwarded = self
+            .server
+            .forwarded_client_cert
+            .as_ref()
+            .map(|f| ("[server.forwarded_client_cert] listen", f.listen));
+        let public_url = self.server.public_url.as_deref();
+        let sign_in = self
+            .admin_ui
+            .oidc
+            .as_ref()
+            .filter(|_| self.admin_ui.enabled);
+        let urls = [
+            ("[server] public_url", public_url),
+            (ADMIN_UI_REDIRECT, sign_in.map(|o| o.redirect_uri.as_str())),
+        ];
         std::iter::once(("[server] listen", self.server.listen))
             .chain(admin)
             .chain(console)
-            .find(|(_, addr)| !addr.ip().is_loopback())
+            .chain(forwarded)
+            .filter(|(_, addr)| !addr.ip().is_loopback())
+            .map(|(key, addr)| Exposure {
+                key,
+                value: addr.to_string(),
+            })
+            .chain(
+                urls.into_iter()
+                    .filter_map(|(key, url)| Some((key, url?)))
+                    .filter(|(_, url)| !url_host_is_loopback(url))
+                    .map(|(key, url)| Exposure {
+                        key,
+                        value: format!("{url:?}"),
+                    }),
+            )
     }
 
     /// Check `[[admin.operators]]` (ADR-0016): every name passes
@@ -6834,6 +6936,183 @@ mod tests {
         assert!(err.contains("[admin_ui] listen = 0.0.0.0:9103"), "{err}");
     }
 
+    /// The forwarding listener serves clients too: off loopback it refuses a published client
+    /// secret, and a weak admin token, even when every other listener is loopback.
+    #[test]
+    fn published_client_secrets_are_refused_with_a_forwarding_listener_off_loopback() {
+        let digest = client_digest(PLACEHOLDER_CLIENT_SECRETS[0]);
+        let other = client_digest(&format!("not-{}", PLACEHOLDER_CLIENT_SECRETS[0]));
+        for (agent, pep, entry) in [
+            (&digest, &other, "[[agents]] `a`"),
+            (&other, &digest, "[[peps]] `p`"),
+        ] {
+            let mut cfg = with_client_secrets("127.0.0.1:8080", agent, pep);
+            let forward = |cfg: &mut Config, listen: &str| {
+                cfg.server.forwarded_client_cert = Some(ForwardedClientCertSection {
+                    listen: listen.parse().unwrap(),
+                    trusted_peers: vec!["10.0.3.0/24".into()],
+                });
+            };
+            forward(&mut cfg, "10.0.0.5:8444");
+            let err = secrets_check(&cfg).unwrap_err().to_string();
+            assert!(err.contains(entry), "{err}");
+            assert!(
+                err.contains("[server.forwarded_client_cert] listen = 10.0.0.5:8444"),
+                "{err}"
+            );
+            cfg.admin.token = Some("short".into());
+            let err = cfg.check_admin_token().unwrap_err().to_string();
+            assert!(
+                err.contains("[server.forwarded_client_cert] listen = 10.0.0.5:8444"),
+                "{err}"
+            );
+            forward(&mut cfg, "127.0.0.1:8444");
+            assert!(warns_published(&secrets_check(&cfg).unwrap()));
+            cfg.check_admin_token().unwrap();
+        }
+        let mut cfg = with_client_secrets("127.0.0.1:8080", &other, &other);
+        cfg.server.forwarded_client_cert = Some(ForwardedClientCertSection {
+            listen: "10.0.0.5:8444".parse().unwrap(),
+            trusted_peers: vec!["10.0.3.0/24".into()],
+        });
+        secrets_check(&cfg).unwrap();
+    }
+
+    /// A `public_url` whose host is not loopback says that the server is reached from outside
+    /// through a proxy or a tunnel: with every listener on loopback it refuses a published
+    /// client secret and a weak or missing admin token, and names the key.
+    #[test]
+    fn a_public_url_off_loopback_counts_as_a_listener_there() {
+        let digest = client_digest(PLACEHOLDER_CLIENT_SECRETS[0]);
+        let other = client_digest(&format!("not-{}", PLACEHOLDER_CLIENT_SECRETS[0]));
+        for (agent, pep, entry) in [
+            (&digest, &other, "[[agents]] `a`"),
+            (&other, &digest, "[[peps]] `p`"),
+        ] {
+            let mut cfg = with_client_secrets("127.0.0.1:8080", agent, pep);
+            for url in [
+                "https://attenuo.example.com",
+                "https://10.0.0.5:8443/base",
+                "https://localhost.example.com",
+            ] {
+                cfg.server.public_url = Some(url.into());
+                let named = format!("[server] public_url = \"{url}\" is not loopback");
+                let err = secrets_check(&cfg).unwrap_err().to_string();
+                assert!(err.contains(entry) && err.contains(&named), "{err}");
+                for token in [None, Some("short"), Some("change-me")] {
+                    cfg.admin.token = token.map(Into::into);
+                    let err = cfg.check_admin_token().unwrap_err().to_string();
+                    assert!(err.contains(&named), "{token:?}: {err}");
+                }
+            }
+            for url in [
+                None,
+                Some("http://127.0.0.1:8080"),
+                Some("https://localhost:8443"),
+                Some("https://[::1]"),
+            ] {
+                cfg.server.public_url = url.map(Into::into);
+                assert!(warns_published(&secrets_check(&cfg).unwrap()), "{url:?}");
+                cfg.check_admin_token().unwrap();
+            }
+        }
+        // With secrets of its own a server behind a proxy starts.
+        let mut cfg = with_client_secrets("127.0.0.1:8080", &other, &other);
+        cfg.server.public_url = Some("https://attenuo.example.com".into());
+        cfg.admin.token = Some("k".repeat(MIN_ADMIN_TOKEN_LEN));
+        secrets_check(&cfg).unwrap();
+        cfg.check_admin_token().unwrap();
+        // A listener is named before the URL.
+        cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+        assert_eq!(
+            cfg.exposed().unwrap().to_string(),
+            "[server] listen = 0.0.0.0:8080"
+        );
+    }
+
+    /// What counts as reachable from another host, key by key, and what of it counts for the
+    /// approvals check: not the admin and the console listener, which do not serve the approval
+    /// route.
+    #[test]
+    fn each_exposure_counts_and_the_admin_listeners_not_for_clients() {
+        let far: SocketAddr = "10.0.0.5:9".parse().unwrap();
+        type Set = fn(&mut Config, SocketAddr);
+        let cases: [(&str, bool, Set); 6] = [
+            ("[server] listen = 10.0.0.5:9", true, |c, a| {
+                c.server.listen = a;
+            }),
+            ("[admin] listen = 10.0.0.5:9", false, |c, a| {
+                c.admin.listen = Some(a);
+            }),
+            ("[admin_ui] listen = 10.0.0.5:9", false, |c, a| {
+                c.admin_ui.enabled = true;
+                c.admin_ui.listen = a;
+            }),
+            (
+                "[server.forwarded_client_cert] listen = 10.0.0.5:9",
+                true,
+                |c, a| {
+                    c.server.forwarded_client_cert = Some(ForwardedClientCertSection {
+                        listen: a,
+                        trusted_peers: vec!["10.0.3.0/24".into()],
+                    });
+                },
+            ),
+            (
+                "[server] public_url = \"https://10.0.0.5:9\"",
+                true,
+                |c, a| {
+                    c.server.public_url = Some(format!("https://{a}"));
+                },
+            ),
+            (
+                "[admin_ui.oidc] redirect_uri = \"https://10.0.0.5:9/admin/ui/callback\"",
+                false,
+                |c, a| {
+                    let ui = Config::from_toml(&format!(
+                        "[admin_ui]\nenabled = true\n[admin_ui.oidc]\n\
+                         issuer = \"https://idp.example\"\nclient_id = \"console\"\n\
+                         redirect_uri = \"https://{a}/admin/ui/callback\"\n"
+                    ));
+                    c.admin_ui = ui.unwrap().admin_ui;
+                    let mut off = c.clone();
+                    off.admin_ui.enabled = false;
+                    assert_eq!(off.exposed(), None);
+                },
+            ),
+        ];
+        let shown = |e: Option<Exposure>| e.map(|e| e.to_string());
+        let published = client_digest(PLACEHOLDER_CLIENT_SECRETS[0]);
+        let audience = |c: &Config| {
+            let exposure = c.clients_exposed();
+            c.approvals.audience_check(true, exposure.as_ref())
+        };
+        for (named, clients, set) in cases {
+            let mut cfg = Config::default();
+            assert_eq!(cfg.exposed(), None);
+            set(&mut cfg, far);
+            assert_eq!(shown(cfg.exposed()).as_deref(), Some(named));
+            let for_clients = shown(cfg.clients_exposed());
+            assert_eq!(for_clients.as_deref(), clients.then_some(named), "{named}");
+            // The checks refuse with it, and name it.
+            cfg.agents = with_client_secrets("127.0.0.1:8080", &published, &published).agents;
+            for refused in [cfg.check_admin_token().err(), secrets_check(&cfg).err()] {
+                let refused = refused.expect(named).to_string();
+                assert!(refused.contains(named), "{refused}");
+            }
+            assert_eq!(audience(&cfg).is_err(), clients, "{named}");
+            set(&mut cfg, "127.0.0.1:9".parse().unwrap());
+            assert_eq!(cfg.exposed(), None, "{named}");
+            // An admin listener off loopback does not hide a later one that clients reach.
+            cfg.admin.listen = Some(far);
+            cfg.server.public_url = Some("https://a.example".into());
+            assert_eq!(
+                shown(cfg.clients_exposed()).as_deref(),
+                Some("[server] public_url = \"https://a.example\"")
+            );
+        }
+    }
+
     /// The shipped configs: the example config and the loopback demos start as they are (the
     /// published secrets only warn there) and would be refused off loopback.
     #[test]
@@ -6945,7 +7224,7 @@ mod tests {
             .ok()
             .and_then(|t| t.get("server")?.get("listen").cloned())
             .is_some();
-        !sets_listen || cfg.listener_off_loopback().is_some()
+        !sets_listen || cfg.exposed().is_some()
     }
 
     /// No TOML file under deploy/ or examples/ that listens off loopback (or leaves `[server]

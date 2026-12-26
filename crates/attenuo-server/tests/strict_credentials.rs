@@ -34,7 +34,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-const ADMIN: &str = "strict-credentials-admin";
+const ADMIN: &str = "strict-credentials-admin-0123456789abcdef";
 const BASE: &str = "https://attenuo.example";
 const IDP: &str = "https://idp.example";
 const WIP: &str = "https://wip.example";

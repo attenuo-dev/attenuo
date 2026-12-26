@@ -1605,7 +1605,7 @@ async fn a_refused_reload_leaves_the_tokens_in_force() {
         .admin_credentials
         .snapshot()
         .named_digests()
-        .all(|(n, _)| n == ADMIN));
+        .all(|(n, _)| n == "admin"));
 }
 
 /// A file without the section leaves the tokens in force and says that a restart is needed; a

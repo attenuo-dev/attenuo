@@ -319,14 +319,16 @@ impl ReadReference for WebhookReference {
         _hint: u64,
     ) -> Result<Option<ShippedCheckpoint>, String> {
         block(async {
-            let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
+            let client =
+                sink_client(&self.url, self.timeout, &self.roots).map_err(request_failed)?;
             self.read(&client, tenant).await
         })
     }
 
     fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
         block_all(asks.len(), async {
-            let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
+            let client =
+                sink_client(&self.url, self.timeout, &self.roots).map_err(request_failed)?;
             let reads: Vec<_> = asks.iter().map(|a| self.read(&client, a.tenant)).collect();
             Ok(all_by(reads, until).await)
         })
@@ -499,14 +501,16 @@ impl ReadReference for S3Reference {
         hint: u64,
     ) -> Result<Option<ShippedCheckpoint>, String> {
         block(async {
-            let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
+            let client =
+                sink_client(&self.endpoint, self.timeout, &self.roots).map_err(request_failed)?;
             self.read(&client, tenant, hint).await
         })
     }
 
     fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
         block_all(asks.len(), async {
-            let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
+            let client =
+                sink_client(&self.endpoint, self.timeout, &self.roots).map_err(request_failed)?;
             let reads: Vec<_> = asks
                 .iter()
                 .map(|a| self.read(&client, a.tenant, a.hint))

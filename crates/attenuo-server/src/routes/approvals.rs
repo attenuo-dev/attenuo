@@ -1022,6 +1022,8 @@ mod tests {
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n",
         )
         .unwrap();
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        cfg.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         cfg.tenancy = Some(crate::config::TenancySection {
             enabled: true,
             directory: Some(tenants),

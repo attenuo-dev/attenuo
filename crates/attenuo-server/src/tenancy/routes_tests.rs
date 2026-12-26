@@ -48,10 +48,13 @@ fn secret(tenant: &str, id: &str) -> String {
     format!("{tenant}-{id}-pass")
 }
 
-/// The sections every tenant and the default share but for their secrets and policy text.
+/// The sections every tenant and the default share but for their secrets and policy text. The
+/// policies ask for approvals, and the tests decide them with ID tokens for the agent's own
+/// client.
 fn sections(tenant: &str, policy_path: &str) -> String {
     format!(
-        "[policy]\npolicies_path = \"{policy_path}\"\nunknown_tools = \"allow\"\n\
+        "[approvals]\nallow_unset_client_id = true\n\
+         [policy]\npolicies_path = \"{policy_path}\"\nunknown_tools = \"allow\"\n\
          [[agents]]\nid = \"coder\"\nsecret_sha256 = \"{}\"\n\
          [[agents]]\nid = \"signer\"\njwks = '{}'\n\
          [[peps]]\nid = \"gate\"\nsecret_sha256 = \"{}\"\n\
@@ -101,6 +104,8 @@ impl Fixture {
             sections("default", &default_policy.display().to_string())
         ))
         .unwrap();
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),
