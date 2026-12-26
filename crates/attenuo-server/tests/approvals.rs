@@ -12,7 +12,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use attenuo_core::{ManualClock, ToolCall};
+use attenuo_core::{Clock, ManualClock, ToolCall};
 use attenuo_policy::ToolAttrs;
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::UpstreamConfig;
@@ -2198,10 +2198,15 @@ async fn a_declined_call_is_not_asked_for_again_inside_the_window_adr0029() {
     let other = h.gated(&token, "alice/other").await;
     assert_ne!(other.approval_id, first);
 
-    // One second before the end, still blocked; at the end, gated again.
-    h.clock.advance(std::time::Duration::from_secs(BLOCK - 1));
+    // Shortly before the end, still blocked; at the end, gated again. The server's clock is the
+    // system's plus what the test adds, so it also moves while the test runs: each step is what
+    // is left on that clock when it is taken, not a number of seconds counted from the decline.
+    let until = decided_at + time::Duration::seconds(BLOCK as i64);
+    let left = || std::time::Duration::try_from(until - h.clock.now_utc()).unwrap_or_default();
+    h.clock
+        .advance(left().saturating_sub(std::time::Duration::from_secs(5)));
     expect_declined(&h.delete(&token, "alice/site").await, &first);
-    h.clock.advance(std::time::Duration::from_secs(1));
+    h.clock.advance(left());
     let after = h.gated(&token, "alice/site").await;
     assert_ne!(after.approval_id, first);
     // A grant of the new approval lets the call through once.

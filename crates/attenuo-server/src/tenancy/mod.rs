@@ -39,6 +39,7 @@ mod held;
 pub(crate) mod imports;
 pub mod key_reload;
 pub mod keys;
+pub(crate) mod last_checkpoints;
 pub(crate) mod names;
 pub mod paths;
 pub(crate) mod platform;
@@ -108,6 +109,10 @@ pub struct Tenancy {
     /// record's tool.
     #[cfg(test)]
     pub(crate) before_keyring_lock: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run by a tenants reload with the name of each tenant it takes out, right before it
+    /// asks for their last checkpoints ([`last_checkpoints::sign`]).
+    #[cfg(test)]
+    pub(crate) before_last_checkpoints: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run by a tenant's keys reload each time it asks whether the tenant's import takes
     /// the new keys, with [`imports::ASKS_NEW`] before that question and
     /// [`imports::ASKS_IN_FORCE`] before the one about the keys in force that may follow, so a
@@ -279,6 +284,8 @@ impl Tenancy {
             open_retires: std::sync::Mutex::default(),
             #[cfg(test)]
             before_keyring_lock: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_last_checkpoints: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_import_read: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -847,7 +854,9 @@ pub(crate) fn hold_one(s: &crate::state::AppState, name: &str, why: keys::KeyLoa
 ///
 /// 1. `next` goes in force with every tenant that gets keys held
 ///    ([`keys::KeyLoadError::being_given`]); a tenant that keeps its entry stays served, and
-///    its chain keeps its signer;
+///    its chain keeps its signer. Then `before_chains` runs: the tenants that `next` leaves out are
+///    not routable any more, and their chains still have their keys
+///    ([`last_checkpoints`]);
 /// 2. the chains get their keys ([`crate::state::install_chain_keys`]);
 /// 3. a tenant that keeps its entry and whose chain refused its keys is held, then its chain
 ///    closed; so is a tenant that gets keys judged before the last run of the full rollback
@@ -869,6 +878,7 @@ pub(crate) fn put_keyring_in_force(
     before: &keys::Keyring,
     mut next: keys::Keyring,
     with: impl FnOnce(&crate::in_force::Changing<'_>),
+    before_chains: impl FnOnce(),
 ) -> Result<(), crate::error::ApiError> {
     let mut shown = next.clone();
     let mut fresh = Vec::new();
@@ -890,6 +900,7 @@ pub(crate) fn put_keyring_in_force(
         with(c);
         s.tenants().replace_keyring(c, Arc::new(shown));
     })?;
+    before_chains();
     // The comparison below comes after this step. A run of the check that begins before a chain
     // has its keys is seen by it, and a later run judges the chain under them.
     let refused = {

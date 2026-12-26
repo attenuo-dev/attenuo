@@ -27,6 +27,7 @@ use crate::read_limits_tests::{ends, hold};
 use crate::tenancy::meeting_for_tests::Meeting;
 use crate::AppState;
 
+mod last_checkpoint_tests;
 mod sink_owed_tests;
 
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
@@ -6167,7 +6168,7 @@ async fn the_last_keys_of_a_name_retired_with_no_answer_go_later() {
         turn_off(&db, how);
         reload_tenants_on(&a).await.unwrap();
         let last = kept_on(&a)["beta"].clone();
-        retire_on(&a, "beta").await.unwrap();
+        retire_unsigned_on(&a, "beta").await.unwrap();
         // As a retire of unknown outcome leaves it: the name retired, the digest kept in
         // memory and in the record that the next change writes.
         a.state()
@@ -7380,11 +7381,15 @@ async fn a_retire_that_did_not_commit_keeps_the_kept_keys_digest_of_the_name() {
 
     use attenuo_audit::postgres::CommitFault::LostBeforeCommit;
     unit_log(&b).fail_next_commit(LostBeforeCommit, true);
-    let e = retire_on(&b, "beta").await.expect_err("not committed");
+    let e = retire_unsigned_on(&b, "beta")
+        .await
+        .expect_err("not committed");
     assert_eq!(e.stable_code(), "admin_action_not_audited");
     assert_eq!(kept_now(), Some(kept));
     assert_eq!(in_force_on(&db).await, in_force);
-    retire_on(&b, "beta").await.expect("the next one is made");
+    retire_unsigned_on(&b, "beta")
+        .await
+        .expect("the next one is made");
     assert_eq!(kept_now(), None);
 }
 
@@ -7435,7 +7440,7 @@ async fn a_retire_drops_the_kept_keys_digest_of_the_name() {
     let refusal = crate::cluster_status::kept_refusal(b.state(), "beta", &other);
     assert_eq!(refusal.map(|e| e.code()), Some("tenant_keys_not_in_force"));
     // Retired: the kept digest goes, with the tenant's digests in force.
-    retire_on(&b, "beta").await.unwrap();
+    retire_unsigned_on(&b, "beta").await.unwrap();
     assert!(kept_on(&b).is_empty(), "{:?}", kept_on(&b));
     let in_force = in_force_on(&db).await;
     assert_eq!(in_force["tenant-keys:beta"], Value::Null, "{in_force}");
@@ -8232,6 +8237,20 @@ async fn every_record_of_the_digests_in_force_is_signed_with_the_platform_key() 
 /// `POST /admin/tenants/{tenant}/retire` on the leader `node`, as a request of the term it
 /// serves, by the operator of the tests.
 async fn retire_on(node: &Node, tenant: &str) -> Result<Value, crate::error::ApiError> {
+    retire_with(node, tenant, br#"{"reason": "the contract ended"}"#).await
+}
+
+/// [`retire_on`] of a tenant whose chain nothing signed, as the operator accepts.
+async fn retire_unsigned_on(node: &Node, tenant: &str) -> Result<Value, crate::error::ApiError> {
+    let body = br#"{"reason": "the contract ended", "accept_unsigned": true}"#;
+    retire_with(node, tenant, body).await
+}
+
+async fn retire_with(
+    node: &Node,
+    tenant: &str,
+    body: &'static [u8],
+) -> Result<Value, crate::error::ApiError> {
     let state = Arc::clone(node.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
     let tenant = tenant.to_owned();
@@ -8242,9 +8261,7 @@ async fn retire_on(node: &Node, tenant: &str) -> Result<Value, crate::error::Api
                 axum::extract::State(state),
                 axum::extract::Path(tenant),
                 axum::Extension(crate::operators::AdminIdentity::legacy()),
-                crate::routes::extract::Body(axum::body::Bytes::from_static(
-                    br#"{"reason": "the contract ended"}"#,
-                )),
+                crate::routes::extract::Body(axum::body::Bytes::from_static(body)),
             )
             .await
             .map(|j| j.0)
@@ -8276,7 +8293,7 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
             .contains("tenant:acme")
     };
     assert!(named(&a), "a disabled tenant has its digest in force");
-    retire_on(&a, "acme").await.unwrap();
+    retire_unsigned_on(&a, "acme").await.unwrap();
     // The leader's registry no longer has the tenant, with no reload.
     assert!(!named(&a));
     let why = last_error_on(&a, "acme").expect("retired");
@@ -8300,24 +8317,16 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
         .is_some());
 }
 
-/// The leader of a new store with `checkpoint_every = 1` and the disabled tenant `acme`, whose
-/// chain holds three entries. All are signed, but with no keys the chain trusts no checkpoint, so
-/// each counts as unsigned and nothing shortens the tail.
-async fn leader_with_a_disabled_tenant_past_the_bound(db: &Db) -> Node {
-    db.set_in_config("audit", "checkpoint_every", 1);
-    db.write_tenant("acme", "");
-    db.write_key("acme", &new_key());
-    let a = db.start_with("a", "", false).await.expect("a starts");
-    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
-    assert!(a.eventually_serving().await.is_some());
-    let state = Arc::clone(a.state());
+/// Append `n` records to the chain of `tenant` on the leader `node`, as its requests would.
+async fn activity_on(node: &Node, tenant: &str, n: usize) {
+    let tenant = attenuo_core::TenantId::parse(tenant).unwrap();
+    let state = Arc::clone(node.state());
     let (term, epoch) = state.leadership.serving().expect("the node serves");
     crate::cluster::scoped(
         Some(crate::cluster::Scope::Term { term, epoch }),
-        state.blocking(|s| {
-            let acme = attenuo_core::TenantId::parse("acme").unwrap();
-            let chain = s.stores_of(acme).audit;
-            for i in 0..3 {
+        state.blocking(move |s| {
+            let chain = s.stores_of(tenant).audit;
+            for i in 0..n {
                 let record = crate::routes::admin_record(
                     &crate::takeover::who(),
                     "admin.test.activity",
@@ -8332,6 +8341,19 @@ async fn leader_with_a_disabled_tenant_past_the_bound(db: &Db) -> Node {
         }),
     )
     .await;
+}
+
+/// The leader of a new store with `checkpoint_every = 1` and the disabled tenant `acme`, whose
+/// chain holds three entries. All are signed, but with no keys the chain trusts no checkpoint, so
+/// each counts as unsigned and nothing shortens the tail.
+async fn leader_with_a_disabled_tenant_past_the_bound(db: &Db) -> Node {
+    db.set_in_config("audit", "checkpoint_every", 1);
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    activity_on(&a, "acme", 3).await;
     db.write_tenant("acme", "enabled = false\n");
     reload_tenants_on(&a).await.unwrap();
     assert_eq!(chain_signer(&a, "acme"), None);
@@ -8514,7 +8536,7 @@ async fn retire_with_a_failed_commit(
     let before = newest_in_force(&db).await;
     let release = held.then(|| hold_the_name_after_the_commit(&db, &a, "acme"));
     unit_log(&a).fail_next_commit(fault, lookup_answers);
-    let answer = retire_on(&a, "acme").await;
+    let answer = retire_unsigned_on(&a, "acme").await;
     drop(release);
 
     let rows = |decision: &str, chain: &str| {
@@ -8583,7 +8605,7 @@ async fn retire_with_a_failed_commit(
     } else {
         assert_eq!(last_error_on(&b, "acme"), None, "{case}");
         // A second request does it.
-        retire_on(&b, "acme").await.expect(&case);
+        retire_unsigned_on(&b, "acme").await.expect(&case);
     }
 }
 
@@ -8754,7 +8776,7 @@ async fn leader_with_an_open_retire(db: &mut Db, url: &str) -> (Node, HeldCommit
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert!(a.eventually_serving().await.is_some());
     let held = HeldCommit::of_the_next_retire(db);
-    let e = retire_on(&a, "acme").await.expect_err("no answer");
+    let e = retire_unsigned_on(&a, "acme").await.expect_err("no answer");
     assert_eq!(e.stable_code(), "admin_action_not_audited");
     assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
     assert!(e.detail.contains("before any other reload"), "{}", e.detail);
@@ -8821,7 +8843,9 @@ async fn a_reload_waits_for_an_open_retire_that_then_commits() {
     assert!(open_names_on(&a).is_empty());
     let named = has_in_force(&db, "tenant:acme").await;
     assert!(!named, "the digests in force leave it out");
-    let e = retire_on(&a, "acme").await.expect_err("it is made");
+    let e = retire_unsigned_on(&a, "acme")
+        .await
+        .expect_err("it is made");
     assert_eq!(e.stable_code(), "tenant_name_retired");
 }
 
@@ -8842,7 +8866,9 @@ async fn a_reload_waits_for_an_open_retire_that_is_then_rolled_back() {
     assert!(open_names_on(&a).is_empty());
     let named = has_in_force(&db, "tenant:acme").await;
     assert!(named, "the digests in force have it");
-    retire_on(&a, "acme").await.expect("a second request");
+    retire_unsigned_on(&a, "acme")
+        .await
+        .expect("a second request");
     let why = last_error_on(&a, "acme").expect("retired");
     assert!(why.contains("tenant_name_retired"), "{why}");
     assert!(open_names_on(&a).is_empty());
@@ -8889,7 +8915,7 @@ async fn leader_with_unreplicated_retires(db: &Db, url: &str, names: &[&str]) ->
     for name in names {
         let fault = attenuo_audit::postgres::CommitFault::NotReplicated;
         unit_log(&a).fail_next_commit(fault, true);
-        let e = retire_on(&a, name).await.expect_err(name);
+        let e = retire_unsigned_on(&a, name).await.expect_err(name);
         assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
     }
     assert_eq!(open_names_on(&a), names);
@@ -8915,14 +8941,18 @@ async fn a_second_retire_before_the_reload_answers_as_open_whatever_the_row_says
         attenuo_audit::TOOL_TENANT_RETIRED
     );
     let before = (db.count(&records), newest_in_force(&db).await.seq);
-    let e = retire_on(&a, "acme").await.expect_err("it is open");
+    let e = retire_unsigned_on(&a, "acme")
+        .await
+        .expect_err("it is open");
     assert_eq!(e.stable_code(), "tenant_retire_unknown");
     assert!(e.detail.contains("run a tenants reload"), "{}", e.detail);
     let after = (db.count(&records), newest_in_force(&db).await.seq);
     assert_eq!(before, after, "nothing is written");
     shows_an_open_retire(&a).await;
     reload_tenants_on(&a).await.expect("the tenants reload");
-    let e = retire_on(&a, "acme").await.expect_err("it is made");
+    let e = retire_unsigned_on(&a, "acme")
+        .await
+        .expect_err("it is made");
     assert_eq!(e.stable_code(), "tenant_name_retired");
     assert_eq!(db.count(&records), before.0);
 }
@@ -8951,7 +8981,7 @@ async fn an_open_retire_keeps_the_last_keys_until_the_row_is_read_as_retired() {
 
     let fault = attenuo_audit::postgres::CommitFault::NotReplicated;
     unit_log(&a).fail_next_commit(fault, true);
-    retire_on(&a, "acme").await.expect_err("not known");
+    retire_unsigned_on(&a, "acme").await.expect_err("not known");
     assert_eq!(open_names_on(&a), ["acme"]);
     assert_eq!(kept(), Some(last.clone()), "after the retire");
     let release = hold_the_name(&db, "acme");
@@ -8997,7 +9027,7 @@ async fn a_retire_whose_row_was_not_written_keeps_the_last_keys() {
         )
         .unwrap();
     let before = in_force_on(&db).await;
-    let e = retire_on(&a, "acme").await.expect_err("no row");
+    let e = retire_unsigned_on(&a, "acme").await.expect_err("no row");
     assert_eq!(e.stable_code(), "admin_action_not_audited", "{e:?}");
     assert_eq!(db.count(row), 0);
     assert!(open_names_on(&a).is_empty(), "it is known not to be made");
@@ -9008,7 +9038,9 @@ async fn a_retire_whose_row_was_not_written_keeps_the_last_keys() {
     assert_eq!(db.count(row), 0, "the name is still served");
     assert_eq!(kept(), Some(last));
     assert_eq!(in_force_on(&db).await, before);
-    retire_on(&a, "acme").await.expect("the next one is made");
+    retire_unsigned_on(&a, "acme")
+        .await
+        .expect("the next one is made");
     assert_eq!(db.count(row), 1);
     assert_eq!(kept(), None);
     let in_force = in_force_on(&db).await.to_string();
@@ -9090,7 +9122,7 @@ async fn a_keys_reload_that_ends_after_its_name_was_retired_names_no_new_keys() 
                     )
                     .unwrap(),
             }
-            let answer = retire_on(&a, "acme").await;
+            let answer = retire_unsigned_on(&a, "acme").await;
             drop(held);
             assert_eq!(answer.is_ok(), ends == RetireEnds::Made, "{ends:?}");
             let open = matches!(ends, RetireEnds::Unknown { .. });
@@ -9250,13 +9282,15 @@ async fn a_reload_settles_two_open_retires_each_by_its_own_row() {
     for (name, fault) in [("acme", ErrorAfterCommit), ("beta", LostBeforeCommit)] {
         let release = hold_the_name_after_the_commit(&db, &a, name);
         unit_log(&a).fail_next_commit(fault, false);
-        let e = retire_on(&a, name).await.expect_err(name);
+        let e = retire_unsigned_on(&a, name).await.expect_err(name);
         drop(release);
         assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
     }
     assert_eq!(open_names_on(&a), ["acme", "beta"]);
     // The second is still open, so it is not retired again before a reload has read it.
-    let e = retire_on(&a, "beta").await.expect_err("it is open");
+    let e = retire_unsigned_on(&a, "beta")
+        .await
+        .expect_err("it is open");
     assert_eq!(e.stable_code(), "tenant_retire_unknown");
     let body = reload_tenants_on(&a).await.expect("the tenants reload");
     let refused = body["changes"]["refused"].as_array().unwrap();
@@ -9290,7 +9324,7 @@ async fn a_takeover_settles_the_open_retires_of_the_nodes_earlier_term_first() {
     let release = hold_the_name_after_the_commit(&db, &a, "acme");
     let fault = attenuo_audit::postgres::CommitFault::ErrorAfterCommit;
     unit_log(&a).fail_next_commit(fault, false);
-    retire_on(&a, "acme").await.expect_err("no answer");
+    retire_unsigned_on(&a, "acme").await.expect_err("no answer");
     assert_eq!(open_names_on(&a), ["acme"]);
     // Another node leads for a moment, and this one then leads again.
     let b = db.start_with("b", &url, false).await.expect("b starts");
@@ -9379,7 +9413,9 @@ async fn a_row_with_another_retires_record_does_not_settle_this_one() {
         attenuo_audit::postgres::CommitFault::LostBeforeCommit,
         false,
     );
-    let e = retire_on(&a, "acme").await.expect_err("not this one's");
+    let e = retire_unsigned_on(&a, "acme")
+        .await
+        .expect_err("not this one's");
     assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
     shows_an_open_retire(&a).await;
     reload_tenants_on(&a).await.expect("the tenants reload");
@@ -9430,7 +9466,7 @@ async fn a_takeover_after_an_open_retire_and_another_reload_fails_closed() {
         assert!(a.eventually_serving().await.is_some());
         let release = hold_the_name_after_the_commit(&db, &a, "acme");
         unit_log(&a).fail_next_commit(fault, false);
-        let e = retire_on(&a, "acme").await.expect_err(&case);
+        let e = retire_unsigned_on(&a, "acme").await.expect_err(&case);
         drop(release);
         assert!(e.detail.contains("before any other reload"), "{case}");
         if tenants_first {
@@ -9580,7 +9616,9 @@ async fn a_retire_its_tenants_chain_refuses_records_no_digests() {
     let before = newest_in_force(&db).await;
     for fault in [ServerRefused, LostBeforeCommit] {
         unit_log(&a).fail_next_tenant_commit(fault);
-        let e = retire_on(&a, "acme").await.expect_err("not written");
+        let e = retire_unsigned_on(&a, "acme")
+            .await
+            .expect_err("not written");
         assert_eq!(e.stable_code(), "admin_action_not_audited", "{fault:?}");
         let after = newest_in_force(&db).await;
         assert_eq!(
@@ -9590,7 +9628,9 @@ async fn a_retire_its_tenants_chain_refuses_records_no_digests() {
         );
         assert!(a.state().tenants().others().entries["acme"].spec.is_some());
     }
-    retire_on(&a, "acme").await.expect("the next one is made");
+    retire_unsigned_on(&a, "acme")
+        .await
+        .expect("the next one is made");
 }
 
 /// On Postgres the leader writes the names (a node that does not lead only reads them), a
@@ -9639,9 +9679,9 @@ async fn a_retire_on_postgres_commits_its_record_and_its_row_together() {
         )
         .unwrap();
 
-    let err = retire_on(&a, "beta").await.unwrap_err();
+    let err = retire_unsigned_on(&a, "beta").await.unwrap_err();
     assert_eq!(err.stable_code(), "tenant_not_disabled");
-    let body = retire_on(&a, "acme").await.unwrap();
+    let body = retire_unsigned_on(&a, "acme").await.unwrap();
     let id = body["audit_id"].as_str().unwrap().to_owned();
     assert_eq!(
         db.count(&format!(
@@ -9679,7 +9719,7 @@ async fn a_retire_on_postgres_commits_its_record_and_its_row_together() {
             "{tenant}"
         );
     }
-    let err = retire_on(&a, "acme").await.unwrap_err();
+    let err = retire_unsigned_on(&a, "acme").await.unwrap_err();
     assert_eq!(err.stable_code(), "tenant_name_retired");
 
     // A new party's directory under the name: the leader's reload refuses it, and so does
@@ -12148,7 +12188,7 @@ async fn a_reload_whose_digests_do_not_fit_the_record_is_refused_whole() {
     assert!(recorded().await == off);
 
     // Its name retired, there is room for another.
-    retire_on(&a, &name(1)).await.unwrap();
+    retire_unsigned_on(&a, &name(1)).await.unwrap();
     std::fs::remove_dir_all(db.tenants().join(name(1))).unwrap();
     reload_tenants_on(&a).await.unwrap();
     assert!(served(fit));
