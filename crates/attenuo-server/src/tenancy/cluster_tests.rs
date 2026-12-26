@@ -8300,7 +8300,7 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
     assert!(a.eventually_serving().await.is_some());
     let b = db.start_with("b", &url, false).await.expect("b starts");
     assert_eq!(b.tick().await, Role::Standby);
-    retire_on(&a, "acme").await.unwrap();
+    retire_unsigned_on(&a, "acme").await.unwrap();
     assert!(db.tenants().join("acme").join("tenant.toml").exists());
     let c = db.start_with("c", &url, false).await.expect("c starts");
     assert_eq!(c.tick().await, Role::Standby);
