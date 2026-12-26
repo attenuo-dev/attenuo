@@ -731,7 +731,9 @@ def rpc_request(method: str, params: dict[str, Any], request_id: int) -> dict[st
 
 def answers(msg: dict[str, Any], request_id: int | None, null_error: bool = True) -> bool:
     """Is ``msg`` a response to request ``request_id``? With ``null_error``, an error may also
-    carry a null id; a stream passes ``False``, as a null-id error there does not end the call.
+    carry a null id, or none: a refusal of the proxy's, or an error of the upstream's, which the
+    proxy records before it relays it, as any other text of the upstream's. A stream passes
+    ``False``, as a null-id error there does not end the call.
 
     An upstream can answer under another id; the proxy records no tool result for such a
     message, so taking it as the call's answer would hand over text that was never labelled.

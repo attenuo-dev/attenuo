@@ -82,6 +82,8 @@ enum PassError {
     Signer(attenuo_token::SignerError),
     /// The store failed or refused (a key swapped meanwhile), as text.
     Store(String),
+    /// What the store holds cannot be read as what it writes ([`AuditError::is_damage`]), as text.
+    Damaged(String),
     /// The row at `seq` does not hold together ([`fault`]: the fixed text of what is wrong).
     Refused { seq: u64, fault: &'static str },
     /// The row at `seq` is not the one this handle committed there: the signer is latched.
@@ -102,7 +104,7 @@ impl std::fmt::Display for PassError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Signer(s) => write!(f, "{s}"),
-            Self::Store(s) => f.write_str(s),
+            Self::Store(s) | Self::Damaged(s) => f.write_str(s),
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
             Self::NoKey => write!(f, "{}", AuditError::NoCheckpointSigner),
@@ -125,6 +127,13 @@ impl PassError {
         }
     }
 
+    /// Whether the signer can get past this failure once what it asks for answers again. It cannot
+    /// for a row that changed, does not hold together or cannot be read: that says something of the
+    /// log itself.
+    fn may_pass(&self) -> bool {
+        matches!(self, Self::Signer(_) | Self::Store(_) | Self::Sealing(..))
+    }
+
     /// Never a row's content: a [`AuditError::Corrupt`] keeps only its fault's fixed text.
     fn of(e: AuditError) -> Self {
         match e {
@@ -141,6 +150,7 @@ impl PassError {
             },
             AuditError::NoCheckpointSigner => Self::NoKey,
             AuditError::Sealing { kind, detail } => Self::Sealing(kind, detail),
+            damage if damage.is_damage() => Self::Damaged(damage.to_string()),
             other => Self::Store(other.to_string()),
         }
     }
@@ -272,6 +282,38 @@ impl Drop for HooksHeld<'_> {
 }
 
 impl SignerState {
+    /// The chains that have no key now, by `keyless`, at the start of pass `pass`: the callers
+    /// who wait on those of `waited` are told so. It is no failure of the signer, and it takes the
+    /// place of one the signer could have got past. A chain that was stopped for a row that changed,
+    /// or that the fence refused, keeps that answer.
+    ///
+    /// The callers are woken when the pass ends.
+    fn chains_without_key(
+        &self,
+        pass: u64,
+        waited: Vec<TenantId>,
+        keyless: impl Fn(&TenantId) -> bool,
+    ) {
+        // `keyless` takes a lock of its own: not under that of the flags.
+        let kept = |e: &PassError| !e.may_pass() && !matches!(e, PassError::NoKey);
+        let kept = self.flags().chains.failed(kept);
+        let mut passed = self.flags().chains.failed(PassError::may_pass);
+        passed.retain(keyless);
+        let mut f = self.flags();
+        f.chains.lost_their_keys(&passed, &PassError::NoKey);
+        for t in &waited {
+            if kept.contains(t) {
+                f.chains.turn_away(pass, t, PassError::NoKey);
+            } else {
+                f.chains.served(pass, t, None, Err(PassError::NoKey));
+            }
+        }
+        drop(f);
+        for t in &waited {
+            self.waits.answered(&ChainRef::of(t), Answer::Failed);
+        }
+    }
+
     fn flags(&self) -> MutexGuard<'_, Flags> {
         self.flags.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -306,14 +348,15 @@ impl SignerState {
         HooksHeld { state: self, held }
     }
 
-    /// The checkpoint of `chain` at `seq` is about to go to the hook: wait while a prune of that
-    /// chain holds it back ([`Self::hold_hooks`]). A pass calls this with no lock held but
-    /// `pass`, which no prune takes while it has a hold. A prune calls it for its "before"
-    /// checkpoint with no lock held.
+    /// Wait while a prune of `chain` holds back what is at `seq` ([`Self::hold_hooks`]). A pass
+    /// calls this for a checkpoint that is about to go to the hook, with no lock held but
+    /// `pass`, which no prune takes while it has a hold. A prune calls it with the head it
+    /// began from before it calls its own hooks, with no lock held, so that the hooks of an
+    /// earlier prune of the chain go first.
     ///
-    /// There is no cycle: a prune's own hold is at its record, one past its "before"
-    /// checkpoint, so it waits only for prunes of its chain whose records are at lower seqs,
-    /// and no prune waits for a pass while it has a hold.
+    /// There is no cycle: a prune's own hold is at its record, one past the head it began
+    /// from, so it waits only for prunes of its chain whose records are at lower seqs, and
+    /// no prune waits for a pass while it has a hold.
     pub(super) fn wait_for_prune_hooks(&self, chain: &ChainRef, seq: u64) {
         let holds = |h: &(Option<TenantId>, u64)| h.0.as_ref() == chain.tenant() && h.1 <= seq;
         let mut f = self.flags();
@@ -474,21 +517,21 @@ impl SignerState {
         }
         f.wake = true;
         self.changed.notify_all();
-        loop {
+        let answer = loop {
             let answers: Option<Vec<Result<(), PassError>>> =
                 tenants.iter().map(|t| f.chains.answer(t, want)).collect();
             if let Some(answers) = answers {
-                return answers
+                break answers
                     .into_iter()
                     .collect::<Result<(), PassError>>()
                     .map_err(|e| e.to_audit());
             }
             if f.stop {
-                return Err(timeout(backend, "the audit log is stopping"));
+                break Err(timeout(backend, "the audit log is stopping"));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(timeout(
+                break Err(timeout(
                     backend,
                     "no checkpoint was signed within the signing budget",
                 ));
@@ -498,7 +541,9 @@ impl SignerState {
                 .wait_timeout(f, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-        }
+        };
+        f.chains.leave(tenants, want);
+        answer
     }
 
     /// An append's check, under the head's lock: the head it locked is the head this handle
@@ -884,7 +929,9 @@ fn signer_loop(inner: &Inner) {
             break;
         }
         // While a chain waits for its keys too, so that the log names it in time.
-        failing = pass(None).is_err() || inner.signer.waits.any();
+        // And for a chain that failed in an earlier pass and was left out of the last one.
+        failing =
+            pass(None).is_err() || inner.signer.waits.any() || inner.a_failed_chain_wants_a_pass();
     }
 }
 
@@ -1183,7 +1230,8 @@ impl Inner {
             // Also when the list of the chains could not be read: the next pass no longer knows
             // that the signer was failing.
             (_, true) if recovered => tracing::warn!(
-                "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed"
+                "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed, \
+                 except those of a tenant whose chain has no key now"
             ),
             _ => {}
         }
@@ -1545,6 +1593,30 @@ struct ChainsDone {
 }
 
 impl Inner {
+    /// Whether a chain's last pass failed and the next one can change that: the signer looks again
+    /// after its pause, also when the pass that ended last left that chain out. A failure that can
+    /// pass counts without a key too: the key may have gone after that pass began, and the next one
+    /// takes the failure away. A chain that keeps its failure without a key asks for nothing.
+    fn a_failed_chain_wants_a_pass(&self) -> bool {
+        let failed = |e: &PassError| !matches!(e, PassError::NoKey);
+        let (failed, may_pass) = {
+            let f = self.signer.flags();
+            (
+                f.chains.failed(failed),
+                f.chains.failed(PassError::may_pass),
+            )
+        };
+        !may_pass.is_empty() || failed.iter().any(|t| !self.keyless(t))
+    }
+
+    /// Whether nothing signs the chain of `tenant`: it has no key (plan PR 7).
+    fn keyless(&self, tenant: &TenantId) -> bool {
+        matches!(
+            self.chain_keys.signer_for(tenant),
+            crate::chain_keys::ChainSigner::None
+        )
+    }
+
     /// The tenants' chains in one pass (ADR-0039 section 6, point 7), after the default
     /// chain's steps, in the same steps, each chain in transactions of its own tenant:
     ///
@@ -1617,25 +1689,15 @@ impl Inner {
         }
         // A chain with no key (plan PR 7) is not served: its waiters are told so, and it does
         // not count as a failure of the signer, which the other chains share.
-        let keyless = |t: &TenantId| {
-            matches!(
-                self.chain_keys.signer_for(t),
-                crate::chain_keys::ChainSigner::None
-            )
-        };
+        let keyless = |t: &TenantId| self.keyless(t);
         let (ask, dropped) = ask.without(keyless);
+        state.chains_without_key(pass, dropped, keyless);
         // Nor is a chain whose entries are being opened, beside the passes: its waiters wait on.
         let opening = state.waits.running();
         state.flags().chains.wait_on(pass, &opening);
         let mut owed: BTreeSet<TenantId> = ask.wanted.iter().cloned().collect();
         let (ask, _) = ask.without(|t| opening.contains(t));
         let ask = &ask;
-        answer(
-            dropped
-                .into_iter()
-                .map(|t| (t, None, Err(PassError::of(AuditError::NoCheckpointSigner))))
-                .collect(),
-        );
         let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
         let heads = match super::tenant_chain::list_chain_heads(&self.store) {
             Ok(h) => h,
@@ -1658,6 +1720,10 @@ impl Inner {
             .into_iter()
             .filter(|(t, head)| ask.may_owe(t, *head) && !keyless(t))
             .collect();
+        // One that failed and has no record is not in the list.
+        for t in &ask.failed {
+            may_owe.entry(t.clone()).or_insert(0);
+        }
         owed.extend(may_owe.keys().cloned());
         state.waits.owed(&owed);
         may_owe.retain(|t, _| !opening.contains(t));
@@ -1922,5 +1988,77 @@ mod tests {
             drop(on_a);
             assert_eq!(rx.recv_timeout(long), Ok((&a, 3)));
         });
+    }
+
+    /// A caller of tenants' chains leaves nothing behind, with an answer or without one in time.
+    #[test]
+    fn a_caller_of_chains_leaves_nothing_behind() {
+        let state = SignerState::default();
+        let both = ["a", "b"].map(|n| TenantId::parse(n).unwrap());
+        let late = state.request_and_wait_chains(&both, Instant::now(), None, "test");
+        assert!(matches!(late, Err(AuditError::Signer(_))), "{late:?}");
+        assert!(!state.flags().chains.has_callers());
+        let by = Instant::now() + Duration::from_secs(30);
+        let answered = std::thread::scope(|s| {
+            let caller = s.spawn(|| state.request_and_wait_chains(&both, by, None, "test"));
+            while !state.flags().chains.has_callers() {
+                std::thread::yield_now();
+            }
+            for tenant in &both {
+                state.flags().chains.served(1, tenant, None, Ok(()));
+            }
+            state.changed.notify_all();
+            caller.join().unwrap()
+        });
+        answered.unwrap();
+        assert!(!state.flags().chains.has_callers());
+    }
+
+    /// A chain whose last pass failed has no key any more. That ends a failure the signer could
+    /// have got past; what a pass found wrong with the log, and a refusal of the fence,
+    /// stay, whoever asks, and the caller who waits is told of the key all the same.
+    #[test]
+    fn a_lost_key_hides_nothing_that_is_wrong_with_the_log() {
+        let down = attenuo_token::SignerErrorKind::Unavailable;
+        let passing = [
+            PassError::Signer(attenuo_token::SignerError::new("test", down, "down")),
+            PassError::Store("no connection".into()),
+            PassError::Sealing(SealingFault::Unavailable, "down".into()),
+        ];
+        let kept = [
+            PassError::Refused {
+                seq: 3,
+                fault: fault::HASH,
+            },
+            PassError::Latched { seq: 3 },
+            PassError::Damaged("a column of another type".into()),
+            PassError::Fenced {
+                write: true,
+                epoch: Some(1),
+            },
+        ];
+        let kept = kept.map(|e| (e, true));
+        for (error, stays) in passing.map(|e| (e, false)).into_iter().chain(kept) {
+            let state = SignerState::default();
+            let [asked, quiet, keyed] = ["asked", "quiet", "keyed"].map(|n| {
+                let tenant = TenantId::parse(n).unwrap();
+                let failed = Err(error.clone());
+                state.flags().chains.served(1, &tenant, None, failed);
+                tenant
+            });
+            state.flags().chains.ask(&asked, 2, None);
+            state.chains_without_key(2, vec![asked.clone()], |t| *t != keyed);
+            let f = state.flags();
+            let failed = f.chains.failed(|e| !matches!(e, PassError::NoKey));
+            let expected = [&asked, &keyed, &quiet];
+            let expected = if stays {
+                &expected[..]
+            } else {
+                &expected[1..2]
+            };
+            assert_eq!(failed.iter().collect::<Vec<_>>(), expected, "{error}");
+            let told = f.chains.answer(&asked, 2);
+            assert!(matches!(told, Some(Err(PassError::NoKey))), "{error}");
+        }
     }
 }
