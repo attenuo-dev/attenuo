@@ -3641,8 +3641,8 @@ fn note_each_slice(
 }
 
 /// A caller that waits for the connection when a slice of the listing ends has it before the
-/// next slice begins, in every gap of the walk. The lock is not fair, so releasing it between
-/// slices would leave that to the machine.
+/// next slice begins, in every gap of the walk, when it is the only one that waits. The lock is
+/// not fair, so releasing it between slices would leave that to the machine.
 #[test]
 fn a_caller_that_waits_has_the_connection_before_the_next_slice() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};

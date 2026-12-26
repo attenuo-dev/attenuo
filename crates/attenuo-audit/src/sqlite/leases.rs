@@ -115,7 +115,7 @@ pub struct SqliteLeaseStore {
     after_approval_read: AfterRead,
     /// Tests: run once by `approvals` after a slice of its walk, with no lock of the store
     /// held.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     between_listing_slices: AfterRead,
     /// Tests: run once by `approvals` at the start of a slice of its walk, with the
     /// connection's lock held.
@@ -378,7 +378,7 @@ impl SqliteLeaseStore {
             probe: None,
             #[cfg(any(test, feature = "testing"))]
             after_approval_read: AfterRead::default(),
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(test)]
             between_listing_slices: AfterRead::default(),
             #[cfg(test)]
             in_listing_slice: AfterRead::default(),
@@ -2373,12 +2373,12 @@ impl SqliteLeaseStore {
     /// The listing of a tenant's approvals, of the run `chain_id` and in `state` when given, with
     /// no index: the table's b-tree from `before` down, `slice` rows at a time, whoever's they
     /// are, until `limit` are found or the table ends. Each slice takes the connection's lock on
-    /// its own, and a caller that waits for the lock when a slice ends has it before the next
-    /// slice begins ([`ConnLock::let_a_waiter_in`]): the lock is not fair, so releasing it would
-    /// not do. So other work on the store runs between slices, however many rows of other
-    /// tenants the walk passes. An approval created meanwhile is positioned above everything
-    /// still to be read, so it is not listed; one removed meanwhile moves no other. Each row is
-    /// in the state it had when its slice was read.
+    /// its own, and when callers wait for the lock as a slice ends, others have it as often as
+    /// there are of them before the next slice begins ([`ConnLock::let_waiters_in`]): the lock
+    /// is not fair, so releasing it would not do. So other work on the store runs between
+    /// slices, however many rows of other tenants the walk passes. An approval created meanwhile
+    /// is positioned above everything still to be read, so it is not listed; one removed
+    /// meanwhile moves no other. Each row is in the state it had when its slice was read.
     pub(super) fn list_in_slices(
         &self,
         tenant: &TenantId,
@@ -2405,10 +2405,10 @@ impl SqliteLeaseStore {
                 before = floor;
                 self.conn.taken()
             };
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(test)]
             self.run_between_listing_slices()?;
             if out.len() < limit {
-                self.conn.let_a_waiter_in(held);
+                self.conn.let_waiters_in(held);
             }
         }
         Ok(out)
@@ -3207,9 +3207,9 @@ impl SqliteLeaseStore {
 
     /// Run `f` once, in the next [`approvals`](ApprovalStore::approvals) that walks the table,
     /// after its first slice, with no lock of this store held (`f` may set the hook again, for
-    /// the slice after it). For tests.
-    #[doc(hidden)]
-    pub fn after_next_listing_slice(&self, f: impl FnOnce() + Send + 'static) {
+    /// the slice after it).
+    #[cfg(test)]
+    pub(super) fn after_next_listing_slice(&self, f: impl FnOnce() + Send + 'static) {
         *self
             .between_listing_slices
             .0
@@ -3333,6 +3333,7 @@ impl SqliteLeaseStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn run_between_listing_slices(&self) -> Result<(), AuditError> {
         let hook = self.between_listing_slices.0.lock()?.take();
         if let Some(f) = hook {

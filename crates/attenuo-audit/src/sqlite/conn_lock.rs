@@ -5,7 +5,7 @@
 //! in between makes that sure on a busy machine. A walk that holds the connection slice by slice
 //! would so keep every other caller out until its end. This lock counts the callers that wait and
 //! the times it was taken, so that such a walk can wait between two holds, with the lock
-//! released, until a waiting caller has it ([`ConnLock::let_a_waiter_in`]).
+//! released, until as many callers have had it as waited for it ([`ConnLock::let_waiters_in`]).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{LockResult, Mutex, MutexGuard};
@@ -17,7 +17,8 @@ use rusqlite::Connection;
 #[derive(Debug)]
 pub(super) struct ConnLock {
     conn: Mutex<Connection>,
-    /// The callers inside [`Self::lock`] that do not have the lock yet.
+    /// The callers inside [`Self::lock`] that do not have the lock yet, or have only just got it
+    /// and are counted in `taken` already.
     waiting: AtomicUsize,
     /// How often the lock was taken. Changed only with the lock held.
     taken: AtomicU64,
@@ -44,7 +45,7 @@ impl ConnLock {
     }
 
     /// How often the lock was taken: for a holder to read while it holds the lock, and to give
-    /// to [`Self::let_a_waiter_in`] once it has released it.
+    /// to [`Self::let_waiters_in`] once it has released it.
     pub(super) fn taken(&self) -> u64 {
         self.taken.load(SeqCst)
     }
@@ -56,17 +57,25 @@ impl ConnLock {
     }
 
     /// For a caller that held the lock, read `seen` ([`Self::taken`]) under it and has released
-    /// it: while a caller waits for the lock, wait until one has taken it. Returns at once when
-    /// nobody waits. So a caller that waited when the hold ended has the connection before this
-    /// one takes it again; one that comes later waits for the next hold to end.
+    /// it: wait until the lock was taken as often as callers waited for it when the hold ended,
+    /// or until nobody waits. Returns at once when nobody waits.
+    ///
+    /// So this caller does not take the lock again before others have had it as often as there
+    /// were callers waiting. The lock is still not fair among those others: one that comes
+    /// during the wait can take the turn of one that waited, as on any use of the lock. A
+    /// caller that comes after the wait is over waits for the next hold to end.
     ///
     /// It ends: a caller that waits takes the free lock as soon as it runs, and this caller
     /// holds nothing meanwhile. There is no clock in the rule, only in how this thread waits.
-    pub(super) fn let_a_waiter_in(&self, seen: u64) {
+    pub(super) fn let_waiters_in(&self, seen: u64) {
+        // The waiters first, then the takes: a caller that gets the lock between the two reads
+        // is then counted twice, which waits for one take more, and never once too few.
+        let waited = u64::try_from(self.waiting.load(SeqCst)).unwrap_or(u64::MAX);
+        let enough = self.taken.load(SeqCst).max(seen).saturating_add(waited);
         let mut rounds = 0_u32;
-        while self.waiting.load(SeqCst) > 0 && self.taken.load(SeqCst) == seen {
-            // The waiter was woken when the lock was released: give it the processor first, and
-            // stop spinning when the machine does not run it soon.
+        while self.waiting.load(SeqCst) > 0 && self.taken.load(SeqCst) < enough {
+            // The waiters are woken as the lock is released: give them the processor first, and
+            // stop spinning when the machine does not run them soon.
             if rounds < 64 {
                 std::thread::yield_now();
             } else {
@@ -87,41 +96,47 @@ mod tests {
         ConnLock::new(Connection::open_in_memory().unwrap())
     }
 
-    /// Wait, with the lock held, until another caller waits for it.
-    fn until_one_waits(lock: &ConnLock) {
+    /// Wait, with the lock held, until `callers` others wait for it.
+    fn until_they_wait(lock: &ConnLock, callers: usize) {
         let by = Instant::now() + Duration::from_secs(30);
-        while lock.waiting() == 0 {
-            assert!(Instant::now() < by, "no caller came for the lock");
+        while lock.waiting() < callers {
+            assert!(Instant::now() < by, "too few callers came for the lock");
             std::thread::yield_now();
         }
     }
 
-    /// A caller that waits when a hold ends has the lock before the holder takes it again, each
-    /// time, however often the holder comes back.
+    /// The callers that wait when a hold ends have the lock, as often as there are of them,
+    /// before the holder takes it again: each time, however often the holder comes back, with
+    /// one caller and with three.
     #[test]
-    fn a_caller_that_waits_has_the_lock_before_the_holder_takes_it_again() {
-        let (lock, over, got) = (lock(), AtomicBool::new(false), AtomicUsize::new(0));
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                while !over.load(SeqCst) {
-                    {
-                        let _conn = lock.lock().unwrap();
-                        got.fetch_add(1, SeqCst);
-                    }
-                    std::thread::yield_now();
+    fn callers_that_wait_have_the_lock_before_the_holder_takes_it_again() {
+        for callers in [1, 3] {
+            let (lock, over, got) = (lock(), AtomicBool::new(false), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..callers {
+                    s.spawn(|| {
+                        while !over.load(SeqCst) {
+                            {
+                                let _conn = lock.lock().unwrap();
+                                got.fetch_add(1, SeqCst);
+                            }
+                            std::thread::yield_now();
+                        }
+                    });
                 }
+                for _ in 0..300 {
+                    let conn = lock.lock().unwrap();
+                    until_they_wait(&lock, callers);
+                    let (before, seen) = (got.load(SeqCst), lock.taken());
+                    drop(conn);
+                    lock.let_waiters_in(seen);
+                    let _conn = lock.lock().unwrap();
+                    let served = got.load(SeqCst) - before;
+                    assert!(served >= callers, "{served} of {callers} before the holder");
+                }
+                over.store(true, SeqCst);
             });
-            for _ in 0..500 {
-                let conn = lock.lock().unwrap();
-                until_one_waits(&lock);
-                let (before, seen) = (got.load(SeqCst), lock.taken());
-                drop(conn);
-                lock.let_a_waiter_in(seen);
-                let _conn = lock.lock().unwrap();
-                assert!(got.load(SeqCst) > before, "the holder came back first");
-            }
-            over.store(true, SeqCst);
-        });
+        }
     }
 
     /// With nobody waiting there is nothing to wait for, and a poisoned lock counts like any.
@@ -133,7 +148,7 @@ mod tests {
             lock.taken()
         };
         assert_eq!((seen, lock.waiting()), (1, 0));
-        lock.let_a_waiter_in(seen);
+        lock.let_waiters_in(seen);
         let poisoned = std::thread::scope(|s| {
             s.spawn(|| {
                 let _conn = lock.lock().unwrap();
