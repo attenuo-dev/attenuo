@@ -258,13 +258,6 @@ async fn a_step_up_found_on_its_session_leaves_no_sign_in() {
     let h = H::start().await;
     let session = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
-    // Both step-ups give the same `auth_time`. A provider that stamps each with its clock gives
-    // the second one a later time when a second begins between them, and the session does not
-    // hold that one. An `auth_time` may be up to a minute ahead of the server's clock.
-    let auth_time = h.now() + 50;
-    h.idp.claims(move |c| {
-        c.insert("auth_time".into(), json!(auth_time));
-    });
     assert_eq!(h.step_up(&session).await.status(), StatusCode::SEE_OTHER);
     add_trigger(
         &h,
