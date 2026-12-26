@@ -729,7 +729,8 @@ pub async fn serve(config: ProxyConfig, authorizer: Arc<dyn Authorizer>) -> anyh
 // ---------------------------------------------------------------------------------------------
 
 /// The token of `Authorization: Bearer <token>` or `Authorization: DPoP <token>` (RFC 9449
-/// §7.1). Whether a proof is needed depends on the token, not on the scheme. The parsing is
+/// §7.1). Whether a proof is needed depends on the token, not on the scheme; whether the scheme
+/// fits the token is for the authorizer, which gets it with the token. The parsing is
 /// [`attenuo_core::authorization::token_of`], shared with the server.
 fn bearer_of(headers: &HeaderMap) -> Result<&str, AuthError> {
     let raw = headers
@@ -3426,7 +3427,8 @@ fn micros(d: Duration) -> u64 {
 /// - `tools/call`, `resources/read`, `resources/subscribe`, `prompts/get`,
 ///   `completion/complete` and every unrecognised non-notification method get an
 ///   authorization decision; only an allow is forwarded.
-/// - Allowlisted methods and `notifications/*` are forwarded, after a lease check.
+/// - Allowlisted methods and `notifications/*` are forwarded, after a lease check. (A
+///   `notifications/*` message with an `id` was refused before, as malformed.)
 async fn screen_message(
     state: &AppState,
     who: &Authenticated,

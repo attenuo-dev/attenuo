@@ -887,7 +887,7 @@ impl Clients {
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
         // One HTTP client for every entry with `jwks_url` and no `ca_pem_path`, made only
         // when there is one.
-        let mut shared_client: Option<reqwest::Client> = None;
+        let mut shared_client: Option<crate::idp::jwks::FetchClient> = None;
         let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
         let mut cert_index: HashMap<[u8; 32], usize> = HashMap::new();
         // The `jwks_url` of each entry with `tls_client_cert_from_jwks`, normalised.
@@ -2550,7 +2550,7 @@ fn client_spiffe_settings(
 fn remote_keys(
     section: &str,
     a: &AgentConfig,
-    shared: &mut Option<reqwest::Client>,
+    shared: &mut Option<crate::idp::jwks::FetchClient>,
 ) -> anyhow::Result<Option<(JwksCache<ClientKey>, Option<String>)>> {
     let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
     let Some(url) = &a.jwks_url else {
@@ -2568,7 +2568,12 @@ fn remote_keys(
                 .into(),
         ));
     }
-    crate::idp::jwks::check_fetch_url(url).map_err(|e| fail(format!("jwks_url {url:?}: {e}")))?;
+    crate::idp::jwks::check_fetch_url(url).map_err(|e| {
+        fail(format!(
+            "jwks_url {:?}: {e}",
+            crate::idp::jwks::url_for_log(url)
+        ))
+    })?;
     let ttl = a
         .jwks_ttl_seconds
         .unwrap_or(DEFAULT_CLIENT_JWKS_TTL_SECONDS);
@@ -2721,6 +2726,13 @@ impl ClientSets {
             .filter(|s| s.inner.endpoint.as_ref().is_some_and(|e| e.is_stale()))
             .cloned()
             .collect()
+    }
+
+    /// The bundle source of the agent `id`.
+    #[cfg(test)]
+    pub(crate) fn bundle_source_for_tests(&self, id: &str) -> crate::client_spiffe::BundleSource {
+        let client = self.agents.find(id).unwrap();
+        client.spiffe.as_ref().unwrap().source.clone()
     }
 
     /// The CRLs of every entry of both lists.
@@ -3106,7 +3118,7 @@ impl ClientRules {
                     "[[idps]] `{}`: client_ids has no entry for the agent `{1}`: its ID \
                      tokens must carry aud = `{1}` (the agent id). Set client_ids.{1} = \
                      \"<client id at the IdP>\" to bind ID tokens to the agent explicitly (SR-37)",
-                    shown(issuer),
+                    shown(&crate::idp::jwks::url_for_log(issuer)),
                     shown(&agent.id)
                 ));
             }
@@ -4499,6 +4511,12 @@ mod tests {
             "{e}"
         );
         assert!(refused(url("ftp://keys.example/jwks")).contains("must be https://"));
+        // No user info, and the message does not show it.
+        assert!(
+            refused(url("https://u:s3cret@keys.example/jwks")).starts_with(
+                "[[agents]] `coder`: jwks_url \"https://***@keys.example/jwks\": carries user info"
+            )
+        );
         let both = AgentConfig {
             jwks: Some(jwks(&[public(&ed_key(), None)])),
             ..url("https://keys.example/jwks")
@@ -5119,6 +5137,32 @@ mod tests {
             warnings.iter().any(|w| w.contains("tls_client_cert_sha256")
                 && w.contains("actor_auth = \"actor_token\"")),
             "{warnings:?}"
+        );
+    }
+
+    /// The warning about an agent with no client id at an identity provider names the provider's
+    /// issuer without the user info of a URL.
+    #[test]
+    fn the_client_id_warning_shows_no_user_info() {
+        let idp = serde_json::json!({
+            "issuer": "https://u:s3cret@idp.example",
+            "jwks_url": "https://idp.example/jwks",
+        });
+        let config = crate::config::Config {
+            idps: vec![serde_json::from_value(idp).unwrap()],
+            ..Default::default()
+        };
+        let agent = [AgentConfig::with_secret_sha256("coder", sha("c"))];
+        let (_, warnings) = ClientRules::from_config(&config)
+            .check(&agent, &[], OffsetDateTime::now_utc())
+            .unwrap();
+        let w = warnings
+            .iter()
+            .find(|w| w.contains("client_ids has no entry"))
+            .unwrap();
+        assert!(
+            w.contains("`https://***@idp.example/`") && !w.contains("s3cret"),
+            "{w}"
         );
     }
 

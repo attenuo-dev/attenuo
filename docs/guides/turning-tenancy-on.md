@@ -28,6 +28,7 @@ Have these ready:
 
 - **A maintenance window.** The store serves nothing from step 2 to step 6. `store enable-tenancy` reads the whole audit log since its last prune, once for the dry run and once for the real run. The dry run shows how long that takes on your store.
 - **`[server] public_url`.** Each tenant's issuer URL is `<public_url>/t/<tenant>`. Choose a URL that stays: tokens carry it. `[issuer] issuer` must not be `<public_url>/t` or lie under it; the start is refused then. If you have to change it for that, the `iss` of the default tenant's tokens changes with it, and so does the `aud` its clients put in their assertions.
+- **A clock skew of 600 seconds at most.** `clock_skew_seconds` of every `[[idps]]` entry; a longer one refuses the start.
 - **Two directories**, neither inside the other: one for the tenants' files and one for their keys. Or, in place of the second, keys in Vault ([below](#keys-in-vault)).
 - **A scope for each operator.** Every `[[admin.operators]]` entry needs `scope = "platform"` or `tenant = "default"` ([reference](../reference/config.md#with-tenancy-on)).
 - **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) or `[issuer.pkcs11]` (an HSM) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
@@ -238,7 +239,7 @@ Check on each of them that `drift` in `GET /admin/cluster` is empty. It does not
 
    `attenuo admin operator new` prints an entry for the server's own config. Take only its `token_sha256`, and keep the token.
 
-   Paths are relative to the tenant's directory. What the file may hold is in the [reference](../reference/config.md#the-tenant-file-tenanttoml).
+   Paths are relative to the tenant's directory, and lead to files inside it. What the file may hold is in the [reference](../reference/config.md#the-tenant-file-tenanttoml).
 
 2. **The key.** On SQLite the server makes the tenant's key when it first loads the tenant. On Postgres every node must have the same key. With a shared keys directory the leader makes it. Without one, make it yourself and copy it to every node before you go on:
 
@@ -329,7 +330,7 @@ Two things about tenants do stop the start: a `[tenancy.imports.<tenant>]` secti
 Restoring the backup of step 3 gives you the store from before tenancy, for a server without `[tenancy]`. Everything written since is gone: records, revocations, spent budgets, every tenant's data ([what a restore means](backup-restore.md#what-a-restore-of-an-older-backup-means)).
 
 - **Postgres with a sink that can be read back:** the start is refused, because the sink holds checkpoints that the database no longer has. Follow [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected).
-- **SQLite:** a server on SQLite does not ask the sink at its start, with tenancy on or off. **It does not tell you that the file is older than what the sink holds.** With tenancy still on in the config, the start is refused, because the older file is not marked (`tenancy_store_not_enabled`). Without tenancy it starts, and says nothing. So after every restore of a SQLite file compare it with the shipped checkpoints yourself ([Checking a restore](backup-restore.md#checking-a-restore)).
+- **SQLite:** a server on SQLite does not ask the sink at its start, with tenancy on or off. **It does not tell you that the file is older than what the sink holds.** With tenancy still on in the config, the start is refused, because the older file is not enabled for tenancy (`tenancy_store_not_enabled`). Without tenancy it starts. A copy made with `attenuo audit backup` has [a mark](backup-restore.md#the-mark-of-a-backup): the server says that it is a restored backup and revokes every lease in it, unless somebody ran `attenuo audit restore-mark --keep-access` on the copy. For any other copy it says nothing. So after every restore of a SQLite file compare it with the shipped checkpoints yourself ([Checking a restore](backup-restore.md#checking-a-restore)).
 
 ## How long a start takes
 

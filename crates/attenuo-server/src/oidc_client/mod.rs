@@ -63,7 +63,7 @@ pub(crate) struct OidcClient {
     client_secret: Zeroizing<String>,
     redirect_uri: String,
     scopes: Vec<String>,
-    http: reqwest::Client,
+    http: jwks::FetchClient,
     /// The discovery document as last fetched, `None` before the first sign-in.
     discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
 }
@@ -76,7 +76,7 @@ impl OidcClient {
         log: &'static LogLimit,
         registration: Registration,
         client_secret: Zeroizing<String>,
-        http: reqwest::Client,
+        http: jwks::FetchClient,
     ) -> Self {
         let Registration {
             issuer,
@@ -218,8 +218,9 @@ impl OidcClient {
                 resp.status()
             )));
         }
-        let ok = resp.status().is_success();
+        // RFC 6749 section 5.1: a successful answer has the status 200, and no other one.
         let status = resp.status();
+        let ok = status == reqwest::StatusCode::OK;
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()

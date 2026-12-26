@@ -299,9 +299,9 @@ Accept this only when every place above has been searched. Then decide with the 
 Do this while the old server runs. On Postgres this is the last chance, since no node leads after a restart.
 
 1. Revoke what must not go on, by chain or lease.
-2. Save the public keys: `curl -s $ATTENUO/.well-known/jwks.json > old-jwks.json`.
+2. Save the public keys of the audit log: `curl -fsS $ATTENUO/.well-known/attenuo-audit-keys.json > old-audit-keys.json`. Note their `kid`s somewhere the server cannot change them.
 3. Export the log: `attenuo audit export --out old-audit.jsonl`.
-4. Verify the export: `attenuo audit verify --file old-audit.jsonl --jwks old-jwks.json --allow-unsigned-tail`. The flag is needed because the last entries have no signed checkpoint: the server does not sign what it could not open. The command names how many.
+4. Verify the export: `attenuo audit verify --file old-audit.jsonl --jwks old-audit-keys.json --allow-unsigned-tail`. The flag is needed because the last entries have no signed checkpoint: the server does not sign what it could not open. The command names how many.
 5. Keep the export, the public keys, the checkpoints of your `[audit.sink]`, the archives and the last database backup, for as long as your rules ask.
 
 ### Start with a new store
@@ -312,7 +312,7 @@ Do this while the old server runs. On Postgres this is the last chance, since no
 4. Give `[audit.sink]` a new place **before the first start**: another `prefix`, or another file. The numbers of the new log start at 1, and the old checkpoints would contradict it. Give each `[[audit.export]]` sink another `name`: the receiver tells the two logs apart by it (`stream.sink`).
 5. Make a new, empty store. On SQLite, set `[audit] sqlite_path` to a new file, start this build once without `[encryption]` and with no traffic, and stop it. On Postgres, make a new database with `roles.sql` and `attenuo store migrate`, as for [a new setup](high-availability.md#set-it-up-step-by-step).
 6. Encrypt the new store ([Turn it on](encrypting-stored-data.md#turn-it-on)) before you let traffic in.
-7. **Replace the issuer key, or wait.** The new store does not know which credentials the old one used up, nor what was spent. Do what [Backup and restore](backup-restore.md#what-to-do-about-it) says for a restore of an older backup: wait until all old tokens and logins have expired, or put in a new issuer key.
+7. **Replace the issuer key, or wait.** The new store does not know which credentials the old one used up, nor what was spent. Do what [Backup and restore](backup-restore.md#when-the-server-does-not-end-the-old-access) says for a restore of an older backup: wait until all old tokens and logins have expired, or put in a new issuer key.
 8. Start one server, then the others. Let traffic in.
 
 What your users see: every old token is refused (`lease_unknown`), so agents log in again and runs start over. Approvals that waited have to be asked for again. Run limits and per-user windows begin at zero.

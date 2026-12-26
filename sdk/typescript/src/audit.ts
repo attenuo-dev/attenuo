@@ -2,10 +2,10 @@
  * Offline verification of an audit export.
  *
  * `verifyExport` re-checks a file written by `attenuo audit export` (or
- * `AdminClient.auditExport`) with nothing but the issuer's public keys: the SHA-256 hash chain
- * over RFC 8785 canonical JSON, the range the header declares, and the Ed25519 checkpoint
- * signatures. It follows the Rust `verify_export_with` (`attenuo audit verify --file`) rule
- * for rule, so a file gets the same verdict, and the same `firstBadSeq`, in both.
+ * `AdminClient.auditExport`) with nothing but the public keys of the audit log: the SHA-256
+ * hash chain over RFC 8785 canonical JSON, the range the header declares, and the Ed25519
+ * checkpoint signatures. It follows the Rust `verify_export_with` (`attenuo audit verify
+ * --file`) rule for rule, so a file gets the same verdict, and the same `firstBadSeq`, in both.
  *
  * `crossCheck` adds the SR-21 comparison with checkpoints the server shipped off the host
  * (`[audit.sink]`), the Rust `cross_check` (`attenuo audit verify --file --checkpoints`) rule for
@@ -230,6 +230,11 @@ export interface ExportReport {
   /** Failed only because of an unsigned tail that `allowUnsignedTail` did not accept. */
   unsignedTailRejected: boolean;
   /**
+   * Failed because the file holds no entry and `allowEmpty` did not accept that. A file whose
+   * header names entries it does not hold is `truncated` instead, with or without it.
+   */
+  emptyRejected: boolean;
+  /**
    * The header carries a prune anchor whose signature verifies, and the file starts right after
    * it (its first entry is `through_seq + 1` with `prev_hash` equal to `through_hash`): the
    * entries before were pruned through the server.
@@ -347,8 +352,8 @@ export interface CrossCheckReport {
   /** Of those, the ones the export agrees with. */
   matched: number;
   /**
-   * Shipped checkpoints past the export's range: not checked. If the export was taken up to the
-   * head of the log, these say the log is shorter than what was shipped.
+   * Shipped checkpoints past the export's range: counted, and not checked unless `expectHead`
+   * says that the export is to run to the head of the log; each is a mismatch then.
    */
   beyondRange: number;
   /** Highest seq in the shipped file. */
@@ -376,10 +381,23 @@ export type ExportSource =
   /** A file to read (Node.js). */
   | { path: string };
 
+/** The options of `crossCheck`. */
+export interface CrossCheckOptions extends Pick<VerifyExportOptions, "checkpointPublicKeys"> {
+  /**
+   * The export is to run to the head of the log, so a shipped item that shows a longer log is a
+   * mismatch, and so is a shipped file with no checkpoint of an entry. An export that starts after
+   * the newest shipped checkpoint has to follow it. Collect the shipped copies first and export
+   * after that: a checkpoint signed in between is past the export's end too. Default false.
+   */
+  expectHead?: boolean;
+}
+
 export interface VerifyExportOptions {
   /**
-   * The issuer's JWKS (`{ keys: [...] }`, as served at `/.well-known/jwks.json`), or a map of
-   * `kid` to the raw 32-byte Ed25519 public key or its base64url `x`.
+   * A JWK Set (`{ keys: [...] }`) or a map of `kid` to the raw 32-byte Ed25519 public key or its
+   * base64url `x`. The JWK Set to pass is the server's `/.well-known/attenuo-audit-keys.json`, as
+   * `AttenuoClient.auditKeys()` returns it or saved to a file: the JWKS lacks the keys that are
+   * kept for the audit log only.
    */
   checkpointPublicKeys: { keys: unknown[] } | Record<string, Uint8Array | string>;
   /**
@@ -387,6 +405,12 @@ export interface VerifyExportOptions {
    * taken while the log was ahead of its newest checkpoint). Default false.
    */
   allowUnsignedTail?: boolean;
+  /**
+   * Accept an export with no entry (of a log that has none yet, or of a range past its head).
+   * Without it such a file fails: it holds no entry, so it shows nothing of what the log
+   * holds. Default false.
+   */
+  allowEmpty?: boolean;
   /**
    * The tenant whose chain the file must be of. With neither this nor `platform`, the file must be
    * of the default chain. A file whose header names another chain throws `ExportError`.
@@ -462,7 +486,8 @@ export function entryHash(seq: number, prevHash: string, record: unknown): Promi
 /**
  * Verify an audit export offline. Strict like `attenuo audit verify --file`: the header is
  * required, entries outside its `from..=to` fail, a file short of that range fails, and so do
- * entries after the last valid checkpoint unless `allowUnsignedTail` is set.
+ * entries after the last valid checkpoint unless `allowUnsignedTail` is set. A file with no entry
+ * fails unless `allowEmpty` is set.
  */
 export async function verifyExport(
   source: ExportSource,
@@ -472,7 +497,10 @@ export async function verifyExport(
   const keys = await trust(opts, name);
   const parsed = parse(await readText(source));
   const chain = chainOf(parsed.header, name, keys);
-  return verifyParsed(parsed, chain, keys, opts.allowUnsignedTail === true);
+  return verifyParsed(parsed, chain, keys, {
+    allowUnsignedTail: opts.allowUnsignedTail === true,
+    allowEmpty: opts.allowEmpty === true,
+  });
 }
 
 /**
@@ -517,12 +545,10 @@ export async function verifyExports(
   const files: ExportReport[] = [];
   for (const [i, p] of parsed.entries()) {
     files.push(
-      await verifyParsed(
-        p,
-        chains[i] as Chain,
-        keys,
-        opts.allowUnsignedTail === true && i === parsed.length - 1,
-      ),
+      await verifyParsed(p, chains[i] as Chain, keys, {
+        allowUnsignedTail: opts.allowUnsignedTail === true && i === parsed.length - 1,
+        allowEmpty: opts.allowEmpty === true,
+      }),
     );
   }
   const links = await linkProblems(parsed, chains);
@@ -704,7 +730,7 @@ async function verifyParsed(
   parsed: Parsed,
   chain: Chain,
   keys: Keys,
-  allowUnsignedTail: boolean,
+  accept: { allowUnsignedTail: boolean; allowEmpty: boolean },
 ): Promise<ExportReport> {
   const { header, entries, checkpoints: cps } = parsed;
   const from = header.from as number;
@@ -849,14 +875,17 @@ async function verifyParsed(
       ? firstSeq !== from || lastSeq < to
       : to >= from && to > 0;
   const outsideRange = entries.filter((e) => e.seq < from || e.seq > to).length;
-  const unsignedTailRejected = unsignedTail > 0 && !allowUnsignedTail;
+  const unsignedTailRejected = unsignedTail > 0 && !accept.allowUnsignedTail;
+  // With no entry the file shows nothing of what the log holds.
+  const emptyRejected = entries.length === 0 && !truncated && !accept.allowEmpty;
   const ok =
     chainOk &&
     bad.length === 0 &&
     badAnchors.length === 0 &&
     !truncated &&
     outsideRange === 0 &&
-    !unsignedTailRejected;
+    !unsignedTailRejected &&
+    !emptyRejected;
   const report: ExportReport = {
     ok,
     entries: count,
@@ -871,6 +900,7 @@ async function verifyParsed(
     truncated,
     outsideRange,
     unsignedTailRejected,
+    emptyRejected,
     fromAnchor,
     prunedThrough: startAnchor?.through_seq,
     anchors: anchor === undefined ? 0 : 1,
@@ -1082,6 +1112,16 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
  * `kid`, `signature` or `checkpoint_sha256` disagrees with its checkpoint. This does not
  * replace `verifyExport`: run both.
  *
+ * The shipped prune anchors of the same file are checked too, into `anchors`. The export's entry at
+ * the seq of a prune's record, when it holds one, must hash to the anchor's `prune_entry_hash`.
+ *
+ * With `expectHead` a shipped checkpoint past the export's end is a mismatch (it must verify too),
+ * and so is a prune anchor whose prune record is past it. So is a shipped file with no checkpoint
+ * of an entry, since nothing in it shows how far the log ran. An export with no entry ends at seq
+ * 0, whatever range its header names, so every shipped checkpoint of an entry is past its end. An
+ * export that starts after the newest shipped checkpoint has to follow it: its header holds the
+ * anchor of the prune before it, or its first entry links to the one that checkpoint signs.
+ *
  * The check takes the default chain only. An export of a tenant's chain or of the platform chain
  * throws `ExportError`. A checkpoint or an anchor that names a tenant, in either file, is a
  * mismatch.
@@ -1089,8 +1129,9 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
 export async function crossCheck(
   exportSource: ExportSource,
   shippedSource: ExportSource,
-  opts: Pick<VerifyExportOptions, "checkpointPublicKeys">,
+  opts: CrossCheckOptions,
 ): Promise<CrossCheckReport> {
+  const expectHead = opts.expectHead === true;
   const keys: Keys = { own: await loadKeys(opts.checkpointPublicKeys), source: new Map() };
   const { header, entries, checkpoints } = parse(await readText(exportSource));
   if (header.chain !== undefined && header.chain !== null) {
@@ -1099,18 +1140,33 @@ export async function crossCheck(
   const ofATenant = exportOfATenant(header, checkpoints);
   const shippedText = await readText(shippedSource);
   const shipped = await shippedLines(shippedText);
-  const anchors = await checkAnchors(header, entries, shippedAnchors(shippedText), keys);
+  const anchors = await checkAnchors(
+    header,
+    entries,
+    shippedAnchors(shippedText),
+    keys,
+    expectHead,
+  );
   if (ofATenant !== undefined) {
     anchors.mismatches.unshift(ofATenant);
     anchors.ok = false;
   }
-  const from = header.from as number;
-  const to = header.to as number;
+  const { from, to } = rangeOf(header, entries, expectHead);
   const headerAnchor = (header.anchor ?? undefined) as Anchor | undefined;
   const exported = new Map(checkpoints.map((c) => [c.seq, checkpointFields(c)]));
   const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
   const firstBySeq = new Map<number, ShippedLine>();
   const mismatches: ShippedMismatch[] = ofATenant === undefined ? [] : [ofATenant];
+  // One at seq 0 is of the empty log: it shows no entry.
+  if (expectHead && shipped.every((s) => s.checkpoint.seq === 0)) {
+    mismatches.push({
+      seq: to,
+      line: 0,
+      reason:
+        "the shipped file holds no checkpoint of an entry, so nothing shows that the export runs " +
+        "to the head of the log",
+    });
+  }
   let inRange = 0;
   let matched = 0;
   let beyond = 0;
@@ -1141,6 +1197,17 @@ export async function crossCheck(
     } // else: a retried delivery, same content
     if (cp.seq > to) {
       beyond++;
+      // Once for a checkpoint that was delivered twice.
+      if (expectHead && prev === undefined) {
+        const why = await verifyCheckpoint(cp, keys);
+        fail(
+          why !== undefined
+            ? `shipped checkpoint does not verify: ${why}`
+            : `it is past the export's end at seq ${to}, and the export is to run to the head of ` +
+                "the log: the export is cut short or older than this checkpoint, or the log is " +
+                "shorter than what was shipped",
+        );
+      }
       continue;
     }
     if (cp.seq < from && !(cp.seq === 0 && from <= 1)) {
@@ -1189,6 +1256,17 @@ export async function crossCheck(
     if (problems.length === 0) matched++;
     else fail(problems.join("; "));
   }
+  const first = entries[0];
+  let newest: ShippedLine | undefined;
+  for (const s of firstBySeq.values()) {
+    if (newest === undefined || s.checkpoint.seq > newest.checkpoint.seq) newest = s;
+  }
+  if (expectHead && first !== undefined && newest !== undefined) {
+    const reason = await newestBefore(header, first, newest.checkpoint, keys);
+    if (reason !== undefined) {
+      mismatches.push({ seq: newest.checkpoint.seq, line: newest.line, reason });
+    }
+  }
   return {
     shipped: shipped.length,
     inRange,
@@ -1202,6 +1280,44 @@ export async function crossCheck(
   };
 }
 
+/**
+ * Why an export that starts with the entry `first` and is to run to the head of the log does not go
+ * on from `cp`, the newest shipped checkpoint. `undefined` when that is not before the export's
+ * start (it is compared there) or is at seq 0 (it is of no entry), or when something ties the start
+ * to the log it is of: the header's own anchor, which has to be among the shipped ones, or a first
+ * entry that links to the one the checkpoint signs.
+ */
+async function newestBefore(
+  header: Obj,
+  first: Entry,
+  cp: CheckpointFields,
+  keys: Keys,
+): Promise<string | undefined> {
+  const from = header.from as number;
+  if (cp.seq >= from || cp.seq === 0) return undefined;
+  const anchor = (header.anchor ?? undefined) as Anchor | undefined;
+  if (anchor !== undefined && anchor.through_seq + 1 === from) return undefined;
+  if (cp.seq + 1 === from && first.prev_hash === cp.head_hash) {
+    const why = await verifyCheckpoint(cp, keys);
+    return why === undefined ? undefined : `shipped checkpoint does not verify: ${why}`;
+  }
+  return (
+    `it is the newest one shipped, the export starts after it, at seq ${from}, and nothing ties ` +
+    "that start to it: an export that is to run to the head of the log holds the newest shipped " +
+    "checkpoint, or its first entry follows the one that checkpoint signs"
+  );
+}
+
+/**
+ * The first and the last seq of an export, as its header names them. One that is to run to the head
+ * of the log and holds no entry ends at seq 0: its header is not signed, and nothing in the file
+ * bears out the range it names.
+ */
+function rangeOf(header: Obj, entries: Entry[], expectHead: boolean): { from: number; to: number } {
+  const to = expectHead && entries.length === 0 ? 0 : (header.to as number);
+  return { from: header.from as number, to };
+}
+
 /** A mismatch at line 0 when a checkpoint or the header anchor of the export names a tenant. */
 function exportOfATenant(header: Obj, checkpoints: Checkpoint[]): ShippedMismatch | undefined {
   const signed = checkpoints.map((c) => ({ seq: c.seq, ...tenantMember(c) }));
@@ -1213,15 +1329,15 @@ function exportOfATenant(header: Obj, checkpoints: Checkpoint[]): ShippedMismatc
   return { seq: named.seq, line: 0, reason };
 }
 
-/** The Rust `cross_check_anchors`, rule for rule. */
+/** The Rust `cross_check_anchors_with`, rule for rule. */
 async function checkAnchors(
   header: Obj,
   entries: Entry[],
   shipped: ShippedAnchor[],
   keys: Keys,
+  expectHead: boolean,
 ): Promise<AnchorCheckReport> {
-  const from = header.from as number;
-  const to = header.to as number;
+  const { from, to } = rangeOf(header, entries, expectHead);
   const lastEntry = entries[entries.length - 1];
   const last = lastEntry === undefined ? to : Math.max(lastEntry.seq, to);
   const end = lastEntry?.seq;
@@ -1231,6 +1347,7 @@ async function checkAnchors(
   let checked = 0;
   let matched = 0;
   let beyond = 0;
+  const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
   const firstByThrough = new Map<number, ShippedAnchor>();
   let headerSeen = false;
   for (const s of shipped) {
@@ -1274,7 +1391,12 @@ async function checkAnchors(
     // The boundary right before the export's start: its header's anchor, wherever the export
     // ends.
     const atStart = through + 1 === from;
-    if (a.prune_seq > last && !atStart) {
+    const pastEnd = a.prune_seq > last;
+    const pastTheHead =
+      `the record of this prune is at seq ${a.prune_seq}, past the export's end at seq ${last}, ` +
+      "and the export is to run to the head of the log: the export is cut short or older than " +
+      "this prune, or the log is shorter than what was shipped";
+    if (pastEnd && !atStart) {
       // An archive ends at its prune's boundary; a boundary strictly inside the export says the
       // export holds entries that a later prune removed.
       if (through >= from && through <= last && through !== end) {
@@ -1288,11 +1410,19 @@ async function checkAnchors(
         continue;
       }
       beyond++;
+      if (expectHead) fail(pastTheHead);
       continue;
     }
     checked++;
+    // The export holds the record of this prune: it is the one the anchor signs.
+    const held = entryHashes.get(a.prune_seq);
+    const anotherRecord = held !== undefined && held !== a.prune_entry_hash;
+    const notThatRecord =
+      `the export's entry at seq ${a.prune_seq} is not the record of this prune that the shipped ` +
+      "anchor signs (history rewritten after shipping)";
     if (through + 1 < from) {
-      matched++;
+      if (anotherRecord) fail(notThatRecord);
+      else matched++;
     } else if (atStart) {
       headerSeen = true;
       if (headerAnchor === undefined) {
@@ -1301,7 +1431,9 @@ async function checkAnchors(
             "carries no anchor",
         );
       } else if (sameAnchor(headerAnchor, a)) {
-        matched++;
+        if (pastEnd && expectHead) fail(pastTheHead);
+        else if (anotherRecord) fail(notThatRecord);
+        else matched++;
       } else {
         fail("the export's header carries another anchor for this boundary than the one shipped");
       }

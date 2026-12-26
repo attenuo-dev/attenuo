@@ -436,12 +436,25 @@ async fn a_real_servers_store_is_imported() {
     fill_accounts(&db);
     let was = bytes(&db);
 
+    // A backup is for a rehearsal: a dry run takes it and says so, a real import refuses it.
+    let copy = dir.path().join("rehearsal.sqlite");
+    attenuo_audit::backup(&db, &copy).unwrap();
+    let mut rehearsal = args;
+    rehearsal[1] = copy.to_str().unwrap();
+    let dry = [&rehearsal[..], &["--dry-run"]].concat();
+    let warning = "warning: a real import refuses this file (`restored`)";
+    let t = assert_exit(&store(&pg, false, "import", &dry).await, 0);
+    assert!(t.contains(warning), "{t}");
+    let t = assert_exit(&store(&pg, false, "import", &rehearsal).await, 2);
+    assert!(t.contains("import refused: restored: "), "{t}");
+
     // A dry run, then the import.
     let t = assert_exit(
         &store(&pg, false, "import", &[&args[..], &["--dry-run"]].concat()).await,
         0,
     );
     assert!(t.contains("dry run: every step and check passed"), "{t}");
+    assert!(!t.contains(warning), "{t}");
     let out = store(&pg, true, "import", &args).await;
     assert_exit(&out, 0);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -794,11 +807,31 @@ async fn a_keys_directory_with_a_private_key_is_refused() {
         "--jwks-dir",
         dir_arg.as_str(),
     ];
+    // The keys twice in the `--jwks` file: a reader that takes the last ones finds nothing wrong.
+    let twice = std::fs::read_to_string(&jwks).unwrap();
+    let twice = twice.replacen('{', r#"{"keys":[],"#, 1);
+    let twice_path = dir.path().join("twice.json");
+    std::fs::write(&twice_path, twice).unwrap();
+    let mut twice_args = args;
+    twice_args[3] = twice_path.to_str().unwrap();
+    let out = store(&pg, false, "import", &twice_args).await;
+    let t = assert_exit(&out, 1);
+    assert!(t.contains("duplicate member"), "{t}");
     let out = store(&pg, true, "import", &args).await;
     let t = assert_exit(&out, 2);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["refused"]["code"], "jwks_private", "{t}");
     assert!(!t.contains(&"x".repeat(43)), "{t}");
+    // The keys twice, a private one first: a reader that takes the last ones finds nothing wrong.
+    let first = format!(r#"{{"keys":{},"#, private["keys"]);
+    let public = std::fs::read_to_string(&jwks).unwrap();
+    let twice = public.replacen('{', &first, 1);
+    std::fs::write(keys_dir.join("acme.json"), twice).unwrap();
+    let out = store(&pg, true, "import", &args).await;
+    let t = assert_exit(&out, 2);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["refused"]["code"], "jwks_invalid", "{t}");
+    assert!(t.contains("a member twice"), "{t}");
     // A key file's name is printed in the refusal escaped, in text and with `--json`: an
     // escape sequence and a bidirectional override reach no terminal.
     std::fs::remove_file(keys_dir.join("acme.json")).unwrap();

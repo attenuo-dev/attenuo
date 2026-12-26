@@ -467,11 +467,11 @@ async fn resolve_once(state: &Arc<AppState>, id: &TenantId, revoke: bool) -> Res
     }
     let app = Arc::clone(state);
     let name = id.clone();
-    // The task acts as this request was admitted to (`crate::cluster::Scope`), and logs in
-    // its span.
+    // The task acts as this request was admitted to (`crate::cluster::Scope`), logs in its span
+    // and holds its place (`crate::place`).
     let scope = crate::cluster::Scope::current();
     let span = tracing::Span::current();
-    let task = tokio::spawn(tracing::Instrument::instrument(
+    let task = tokio::spawn(crate::place::along(tracing::Instrument::instrument(
         crate::cluster::scoped(scope, async move {
             let built = match build(&app, &spec, &keys).await {
                 Ok(Ok(t)) => Ok(t),
@@ -503,7 +503,7 @@ async fn resolve_once(state: &Arc<AppState>, id: &TenantId, revoke: bool) -> Res
             kept
         }),
         span,
-    ));
+    )));
     Ok(task.await.unwrap_or(Kept::Yes(None)))
 }
 

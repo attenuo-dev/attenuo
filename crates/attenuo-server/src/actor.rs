@@ -30,7 +30,7 @@
 //! 5. `sub` is mapped to an agent id by `subject_to_agent`.
 //!
 //! The caller then checks that the agent equals the request's `actor`, uses the token once
-//! ([`VerifiedActor::replay_key`]) and caps the new token's expiry at the actor token's `exp`.
+//! ([`VerifiedActor::markers`]) and caps the new token's expiry at the actor token's `exp`.
 //!
 //! Every rejection is `400 invalid_request` (RFC 8693 §2.2.2) with a stable `error_description`
 //! sub-code starting `actor_token_`, except `jwks_unavailable` (`503 temporarily_unavailable`).
@@ -50,6 +50,7 @@ use crate::config::{ActorTrustConfig, SubjectToAgent};
 use crate::error::ApiError;
 use crate::idp::jwks::{JwksCache, JwksError};
 use crate::idp::{numeric_date, optional_numeric_date, NotANumericDate};
+use crate::replay::{KeyDigest, Marker, UsedAt};
 
 /// RFC 8693 §3 token type the `actor_token_type` must name.
 pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
@@ -204,32 +205,25 @@ pub struct VerifiedActor {
     pub clock_skew_seconds: u64,
     /// `jti`, when present and non-empty.
     pub jti: Option<String>,
+    /// The key that verified the signature.
+    pub(crate) key: KeyDigest,
 }
 
 impl VerifiedActor {
-    /// The key under which the token is used once: (entry, `jti`), or, without a `jti`, the
-    /// SHA-256 of the JWS signing input (not of the signature, which may be malleable, SR-29).
-    pub fn replay_key(&self, token: &str) -> String {
-        use sha2::{Digest, Sha256};
-        match &self.jti {
-            Some(jti) => format!("actor\n{}\n{jti}", self.trust),
-            None => {
-                let input = token
-                    .trim()
-                    .rsplit_once('.')
-                    .map_or(token, |(input, _sig)| input);
-                format!(
-                    "actor-sha256\n{}",
-                    hex::encode(Sha256::digest(input.as_bytes()))
-                )
-            }
-        }
-    }
-
-    /// Until when the replay entry must live: `exp` plus the skew.
-    pub fn replay_until(&self) -> i64 {
-        self.expires_at
-            .saturating_add(i64::try_from(self.clock_skew_seconds).unwrap_or(i64::MAX))
+    /// The markers with which the token is used once at `at`, all recorded together
+    /// (`crate::replay`): it may be valid at two tenants, so it has a second one with tenancy
+    /// on.
+    pub(crate) fn markers(&self, token: &str, at: UsedAt<'_>) -> Vec<Marker> {
+        let used = crate::replay::Credential {
+            kind: "actor",
+            issuer: &self.trust,
+            jti: self.jti.as_deref(),
+            jws: token,
+            key: self.key,
+            expires_at: self.expires_at,
+            clock_skew_seconds: self.clock_skew_seconds,
+        };
+        used.markers_at(at)
     }
 }
 
@@ -297,13 +291,14 @@ impl ActorTrustRegistry {
         let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
         for cfg in entries {
             let entry = build_entry(cfg, &client)?;
+            let shown = crate::idp::jwks::url_for_log(&entry.label);
             if out.iter().any(|e| {
                 e.config.issuer == entry.config.issuer && e.trust_domain == entry.trust_domain
             }) {
-                anyhow::bail!("[[actor_trust]] `{}` is listed twice", entry.label);
+                anyhow::bail!("[[actor_trust]] `{shown}` is listed twice");
             }
             if !quiet {
-                tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
+                tracing::info!(trust = %shown, algs = ?cfg.allowed_algs, "trusted actor token issuer");
             }
             out.push(entry);
         }
@@ -411,18 +406,23 @@ impl ActorTrustRegistry {
                 .and_then(Value::as_str)
                 .filter(|j| !j.is_empty())
                 .map(str::to_owned),
+            key: KeyDigest::of(&key),
         })
     }
 }
 
-fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Result<Entry> {
+fn build_entry(
+    cfg: &ActorTrustConfig,
+    client: &crate::idp::jwks::FetchClient,
+) -> anyhow::Result<Entry> {
     let nonempty = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
     let label = match (&cfg.issuer, &cfg.spiffe_trust_domain) {
         (_, Some(td)) => format!("spiffe://{}", td.to_ascii_lowercase()),
         (Some(i), None) => i.clone(),
         (None, None) => "(unnamed)".into(),
     };
-    let fail = |msg: &str| anyhow::anyhow!("[[actor_trust]] `{label}`: {msg}");
+    let shown = crate::idp::jwks::url_for_log(&label);
+    let fail = |msg: &str| anyhow::anyhow!("[[actor_trust]] `{shown}`: {msg}");
     if cfg.audience.is_empty() {
         return Err(fail("audience must not be empty"));
     }
@@ -451,7 +451,12 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
             ))
         }
     };
-    crate::idp::jwks::check_fetch_url(&url).map_err(|e| fail(&format!("key URL {url:?}: {e}")))?;
+    crate::idp::jwks::check_fetch_url(&url).map_err(|e| {
+        fail(&format!(
+            "key URL {:?}: {e}",
+            crate::idp::jwks::url_for_log(&url)
+        ))
+    })?;
     let trust_domain = match &cfg.spiffe_trust_domain {
         Some(td) => {
             let td = td.to_ascii_lowercase();
@@ -757,7 +762,11 @@ mod tests {
     }
 
     fn entry(cfg: ActorTrustConfig) -> Entry {
-        build_entry(&cfg, &reqwest::Client::new()).unwrap()
+        build_entry(
+            &cfg,
+            &crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[]).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -879,6 +888,11 @@ mod tests {
                 assert!(err.contains("must be https://"), "{bad}: {err}");
                 assert!(err.contains(bad), "{bad}: {err}");
             }
+        }
+        for cfg in [generic, spiffe].map(|c: fn(&str) -> _| c("https://u:s3cret@wl.example/k")) {
+            let err = ActorTrustRegistry::from_config(&[cfg]).err().unwrap();
+            let want = "key URL \"https://***@wl.example/k\": carries user info";
+            assert!(err.to_string().contains(want), "{err}");
         }
     }
 
@@ -1032,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_key_uses_jti_or_the_signing_input() {
+    fn the_keys_of_an_actor_token_name_its_tenant_or_its_signing_input() {
         let v = |jti: Option<&str>| VerifiedActor {
             agent: "coder".into(),
             subject: "s".into(),
@@ -1040,13 +1054,47 @@ mod tests {
             expires_at: 10,
             clock_skew_seconds: 5,
             jti: jti.map(Into::into),
+            key: KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         };
+        use attenuo_core::TenantId;
+        let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
+        let at = |tenant, tenancy| UsedAt { tenant, tenancy };
+        // SHA-256 of `h.p`.
+        let digest = "51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let no_jti = format!("actor-sha256\n{digest}");
+        let acmes_no_jti = format!("tenant-actor-sha256\n[\"acme\",\"{digest}\"]");
+        let marker = |key: &str, until: i64| (key.to_owned(), until);
+        let first = marker("actor\nspiffe://example.org\nj", 15);
+        let acmes = "tenant-actor\n[\"acme\",\"spiffe://example.org\",\"j\"]";
+        let token = v(Some("j"));
+        let shared = token.markers("h.p.s", at(&default, true)).remove(1);
+        assert!(shared.0.starts_with("actor-signed\n"), "{shared:?}");
+        assert_eq!(shared.1, 610);
         assert_eq!(
-            v(Some("j")).replay_key("a.b.c"),
-            "actor\nspiffe://example.org\nj"
+            token.markers("h.p.s", at(&default, false)),
+            std::slice::from_ref(&first)
         );
-        assert_eq!(v(None).replay_key("h.p.s1"), v(None).replay_key("h.p.s2"));
-        assert_ne!(v(None).replay_key("h.p.s"), v(None).replay_key("h.q.s"));
-        assert_eq!(v(None).replay_until(), 15);
+        assert_eq!(
+            token.markers("h.p.s", at(&default, true)),
+            [first, shared.clone()]
+        );
+        assert_eq!(
+            token.markers("h.p.another-signature", at(&acme, true)),
+            [marker(acmes, 15), shared.clone()]
+        );
+        for (tenant, tenancy, own) in [
+            (&default, false, &no_jti),
+            (&default, true, &no_jti),
+            (&acme, true, &acmes_no_jti),
+        ] {
+            let at = at(tenant, tenancy);
+            let mut all = vec![marker(own, 15), shared.clone()];
+            all.truncate(if tenancy { 2 } else { 1 });
+            assert_eq!(v(None).markers("h.p.s1", at), all);
+            assert_eq!(v(None).markers("h.p.s2", at), all);
+            for (other, same) in v(None).markers("h.q.s", at).iter().zip(&all) {
+                assert_ne!(other, same);
+            }
+        }
     }
 }

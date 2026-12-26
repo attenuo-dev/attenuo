@@ -103,6 +103,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // encryption rules (ADR-0040) and its tenancy rules again, with the end of turning
             // tenancy on (ADR-0039 section 6), then the DPoP fence (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
+            let keyless = crate::cluster_status::KeylessToTell::new(&state);
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
             check_encryption_again(&state).await?;
             // The platform key is read and held to the rules here, and put on the platform
@@ -116,7 +117,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // promotion record, which lists them, with the record of the digests in force
             // (`crate::cluster_status`).
             crate::cluster_status::begin_holding(&state);
-            if let Err(e) = reload_files(&state).await {
+            let reloaded = reload_files(&state).await;
+            drop(keyless);
+            if let Err(e) = reloaded {
                 crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }

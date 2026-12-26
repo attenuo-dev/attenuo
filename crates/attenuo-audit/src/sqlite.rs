@@ -25,6 +25,7 @@ mod approvals;
 mod backup;
 mod budgets;
 mod compact;
+mod conn_lock;
 mod connection;
 mod console;
 mod console_accounts;
@@ -57,6 +58,9 @@ mod outbox;
 #[cfg(test)]
 mod outcome_tests;
 mod replay;
+mod restored;
+#[cfg(test)]
+mod restored_tests;
 mod retention;
 mod schema;
 mod signer;
@@ -132,6 +136,10 @@ pub use migrations::{SchemaState, SCHEMA_VERSION};
 #[cfg(all(test, feature = "postgres"))]
 pub(crate) use migrations::{MIGRATIONS, TENANT_TABLES};
 pub use outbox::{NewNotice, OutboxNotice};
+pub use restored::{
+    backup_mark, BackupMark, BackupMarkAsk, BackupMarkReport, EndedAccess, RestoredAccess,
+    RestoredStart, BACKUP_MARK_KEY,
+};
 pub use single_writer::SingleWriterLatch;
 pub use span_counts::SpanCountMismatch;
 pub use wal::{

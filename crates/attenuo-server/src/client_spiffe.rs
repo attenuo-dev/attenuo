@@ -472,7 +472,7 @@ pub(crate) struct Inner {
     /// The `https_spiffe` profile's settings and endpoint trust (ADR-0034); `None` for
     /// `https_web`.
     pub(crate) endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
-    pub(crate) client: reqwest::Client,
+    pub(crate) client: crate::idp::jwks::FetchClient,
     /// `[tenancy] egress_allow`, for a source made for a tenant
     /// (`crate::idp::jwks::with_egress`): the URL is checked against it before each fetch.
     egress: Option<crate::tenancy::egress::ClientEgress>,
@@ -556,7 +556,7 @@ impl BundleSource {
         ca_pem_path: Option<PathBuf>,
         ca_pem_sha256: Option<String>,
         endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
-        client: reqwest::Client,
+        client: crate::idp::jwks::FetchClient,
         clock: Arc<dyn attenuo_core::Clock>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
     ) -> Self {
@@ -726,17 +726,23 @@ impl BundleSource {
         }
     }
 
-    /// Run one fetch in a task of its own. The lock must not be held.
+    /// Run one fetch in a task of its own. The fetch keeps the place of the request that starts
+    /// it ([`crate::place`]). The write of the state file after it does not: it waits for the
+    /// write before it, which can take as long as the disk does. The lock must not be held.
     fn spawn_fetch(&self) {
         let guard = FetchGuard(Some(Arc::clone(&self.inner)));
+        let fetched = crate::place::along(async move {
+            let inner = guard.0.clone()?;
+            let outcome = fetch(&inner).await;
+            guard.finish(outcome);
+            Some(inner)
+        });
         let started = tokio::runtime::Handle::try_current().map(|h| {
             h.spawn(async move {
-                let Some(inner) = guard.0.clone() else {
-                    return;
-                };
-                let outcome = fetch(&inner).await;
-                guard.finish(outcome);
-                persist(&inner).await;
+                let fetched = fetched.await;
+                if let Some(inner) = fetched {
+                    persist(&inner).await;
+                }
             })
         });
         // Without a runtime the guard was dropped with the closure: the fetch ended as failed.
@@ -983,11 +989,8 @@ pub(crate) async fn persist(inner: &Arc<Inner>) {
         &bundle.roots.ders(),
         bundle.sequence,
     );
-    let path = ep.state_path.clone();
-    let written = tokio::task::spawn_blocking(move || {
-        crate::client_spiffe_endpoint::write_state(&path, &doc)
-    })
-    .await;
+    let place = ep.state_place.clone();
+    let written = tokio::task::spawn_blocking(move || place.write(&doc)).await;
     match written {
         Ok(Ok(())) => {
             tracing::info!(
@@ -1033,7 +1036,7 @@ pub(crate) enum Profile<'a> {
 pub(crate) struct Sources {
     list: Vec<BundleSource>,
     /// One HTTP client for the sources without an endpoint CA file, made on first need.
-    shared_client: Option<reqwest::Client>,
+    shared_client: Option<crate::idp::jwks::FetchClient>,
     clock: Arc<dyn attenuo_core::Clock>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     /// The `[[actor_trust]]` bundle URLs (normalised) and their trust domains: a URL that one
@@ -1128,8 +1131,12 @@ impl Sources {
             }
             return Ok(s.clone());
         }
-        crate::idp::jwks::check_fetch_url(url)
-            .map_err(|e| format!("tls_client_spiffe_bundle_url {url:?}: {e}"))?;
+        crate::idp::jwks::check_fetch_url(url).map_err(|e| {
+            format!(
+                "tls_client_spiffe_bundle_url {:?}: {e}",
+                crate::idp::jwks::url_for_log(url)
+            )
+        })?;
         let built = |e: reqwest::Error| {
             format!(
                 "the HTTP client cannot be built ({})",
@@ -1233,7 +1240,7 @@ impl Sources {
 
 /// The HTTP client of a bundle endpoint without `tls_client_spiffe_bundle_ca_pem_path`: the
 /// built-in web PKI roots. With the file, [`crate::idp::jwks::fetch_client_only`].
-fn web_pki_client() -> reqwest::Result<reqwest::Client> {
+fn web_pki_client() -> reqwest::Result<crate::idp::jwks::FetchClient> {
     crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[])
 }
 
@@ -1405,7 +1412,7 @@ mod tests {
             None,
             None,
             None,
-            reqwest::Client::new(),
+            web_pki_client().unwrap(),
             clock,
             None,
         )
@@ -1534,6 +1541,28 @@ mod tests {
             s.bundle(clock.t(), no).await.unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    /// A fetch keeps the place of the request that started it until it ends, also when that
+    /// request is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_bundle_fetch_keeps_the_place_of_the_request_that_started_it() {
+        let clock = attenuo_core::ManualClock::new();
+        let s = source(clock.clone());
+        s.set_fake(Arc::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Err("down".to_owned())
+            })
+        }));
+        let place = Arc::new(());
+        let request = crate::place::holding(Arc::clone(&place), s.bundle(now(&clock), |_| true));
+        assert!(tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .is_err());
+        assert_eq!(Arc::strong_count(&place), 2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(Arc::strong_count(&place), 1);
     }
 
     #[tokio::test]
@@ -1782,7 +1811,7 @@ mod tests {
             None,
             None,
             None,
-            reqwest::Client::new(),
+            web_pki_client().unwrap(),
             clock.clone(),
             None,
         );
@@ -2000,7 +2029,7 @@ mod tests {
                 .unwrap();
             (s.inner.client.clone(), s.inner.url.clone())
         };
-        let get = |(client, url): (reqwest::Client, String)| async move {
+        let get = |(client, url): (crate::idp::jwks::FetchClient, String)| async move {
             crate::idp::jwks::fetch_json(&client, &url, 1 << 20).await
         };
         let web_no_file = client(web_port, None);

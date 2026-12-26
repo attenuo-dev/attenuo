@@ -181,13 +181,11 @@ impl WagEntry {
 }
 
 fn label(cfg: &WagIssuerConfig) -> String {
+    let issuer = super::jwks::url_for_log(&cfg.issuer);
+    let issuer = issuer.escape_debug();
     match &cfg.tenant_value {
-        Some(t) => format!(
-            "[[wag_issuers]] `{}` (tenant {})",
-            cfg.issuer.escape_debug(),
-            t.escape_debug()
-        ),
-        None => format!("[[wag_issuers]] `{}`", cfg.issuer.escape_debug()),
+        Some(t) => format!("[[wag_issuers]] `{issuer}` (tenant {})", t.escape_debug()),
+        None => format!("[[wag_issuers]] `{issuer}`"),
     }
 }
 
@@ -211,8 +209,8 @@ pub(crate) struct VerifiedWag {
     pub(crate) expires_at: i64,
     /// The whole verified payload.
     claims: Map<String, Value>,
-    /// The key the WAG is used once under: the entry and `jti`.
-    pub(crate) replay_key: String,
+    /// `jti`: the WAG is used once under [`replay_key`].
+    pub(crate) jti: String,
     /// Until when the replay marker must live: `exp` plus the entry's clock skew.
     pub(crate) replay_until: i64,
 }
@@ -270,8 +268,9 @@ impl WagRegistry {
                         .map_err(|e| anyhow::anyhow!("{name}: jwks: {e}"))?,
                 ),
                 (None, Some(url)) => {
-                    jwks::check_fetch_url(url)
-                        .map_err(|e| anyhow::anyhow!("{name}: jwks_url {url:?}: {e}"))?;
+                    jwks::check_fetch_url(url).map_err(|e| {
+                        anyhow::anyhow!("{name}: jwks_url {:?}: {e}", jwks::url_for_log(url))
+                    })?;
                     let client =
                         jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
                             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
@@ -543,7 +542,7 @@ impl WagRegistry {
         Ok(VerifiedWag {
             issuer: cfg.issuer.clone(),
             principal: format!("{}{sub}", cfg.subject_prefix),
-            replay_key: replay_key(cfg, &jti),
+            jti,
             replay_until: exp.saturating_add(skew),
             sub,
             expires_at: exp,
@@ -857,13 +856,21 @@ pub(crate) fn named_principal(entry: &WagEntry, assertion: &str) -> Option<Strin
 }
 
 /// The replay key of a WAG: the entry (its issuer and tenant value, neither of which holds a
-/// newline) and `jti`, in a namespace of its own.
-fn replay_key(cfg: &WagIssuerConfig, jti: &str) -> String {
-    format!(
-        "wag\n{}\n{}\n{jti}",
-        cfg.issuer,
-        cfg.tenant_value.as_deref().unwrap_or("")
-    )
+/// newline) and `jti`, in a namespace of its own. Its audience is the issuer URL of `tenant`, so
+/// it is valid there only, and the key names the tenant when it is not the default
+/// (`crate::replay`).
+pub(crate) fn replay_key(
+    cfg: &WagIssuerConfig,
+    jti: &str,
+    tenant: &attenuo_core::TenantId,
+) -> String {
+    let (issuer, value) = (&cfg.issuer, cfg.tenant_value.as_deref().unwrap_or(""));
+    if tenant.is_default() {
+        format!("wag\n{issuer}\n{value}\n{jti}")
+    } else {
+        let of_tenant = serde_json::json!([tenant.as_str(), issuer, value, jti]);
+        format!("tenant-wag\n{of_tenant}")
+    }
 }
 
 /// The `sub` rules of [`super::check_subject`], and with `prefix` at most

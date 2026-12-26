@@ -17,7 +17,7 @@ A server runs on the result with [`[store] backend = "postgres"`](../reference/c
 - The server stopped. The import refuses a file a server holds.
 - The attenuo version the server ran, built with `postgres`. The import reads only the SQLite schema version of its own build, and does not migrate the file.
 - A Postgres database set up with the role script (`attenuo_audit::postgres::ROLES_SQL`, run once by a superuser), and the password of the migration login, `attenuo_migrate`. The import logs in as the schema's owner. It refuses the runtime login, which may not write some of what it copies.
-- The server's JWKS with every key that ever signed a checkpoint or a prune anchor, retired keys too: save `/.well-known/jwks.json` from the running server, and add the keys a rotation retired. The import verifies the whole log with these keys before it writes anything.
+- The keys of the audit log, with every key that ever signed a checkpoint or a prune anchor, retired keys too: save `/.well-known/attenuo-audit-keys.json` from the running server (from a server before that document, its `/.well-known/jwks.json`), and add the keys a rotation retired that it no longer lists. The import verifies the whole log with these keys before it writes anything.
 - A backup of the SQLite file (`attenuo audit backup`).
 - For a store tenancy was turned on for: a directory of the public keys of every other audit chain, given with `--jwks-dir`. Put each tenant's JWK Set (with its retired keys) in `<tenant>.json`, the platform chain's in `platform.json`, and for a tenant whose chain was imported from another store, that store's keys in `<tenant>.source.json`. Each chain is verified under its own file only, and a key listed for two chains is refused. Such a store holds records of the second record format, so only a build that reads it can import the store.
 
@@ -47,10 +47,10 @@ Take a backup while the server runs, and import it with `--dry-run`:
 
 ```sh
 attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /tmp/attenuo-rehearsal.sqlite
-attenuo store import $PG --from /tmp/attenuo-rehearsal.sqlite --jwks jwks.json --dry-run
+attenuo store import $PG --from /tmp/attenuo-rehearsal.sqlite --jwks audit-keys.json --dry-run
 ```
 
-A dry run does every step and every check, then rolls the copy back: the schema is left empty, with no marker. What it prints:
+A dry run does every step and every check, then rolls the copy back: the schema is left empty, with no marker. It takes this backup, which a real import refuses ([why](#importing-a-backup-in-place-of-the-file)), and prints a `warning:` line about that. What else it prints:
 
 - `copied: ... in N ms`: the time the copy and its check took. The server is stopped for about the time of step 4, so this is your downtime estimate.
 - `verified:` the entries, checkpoints and anchors of the log, the same on both sides.
@@ -71,13 +71,13 @@ attenuo audit backup --db /var/lib/attenuo/attenuo.sqlite --out /var/backups/att
 ### 4. Import
 
 ```sh
-attenuo store import $PG --from /var/lib/attenuo/attenuo.sqlite --jwks jwks.json
+attenuo store import $PG --from /var/lib/attenuo/attenuo.sqlite --jwks audit-keys.json
 ```
 
 What it does, in order:
 
 1. Opens the file read-only under the server's lock, and checks it: its schema version, `PRAGMA integrity_check`, its tables and columns, its `audit_meta` keys, every value's type. A NUL byte in text, a record holding U+0000, or a value over 16 MiB is refused with its table and the row's key.
-2. Verifies the audit log with your JWKS: the hash chain, every checkpoint and every prune anchor.
+2. Verifies the audit log with your keys: the hash chain, every checkpoint and every prune anchor.
 3. Checks the schema: this build's version, every audit trigger on, empty, and owned by the login.
 4. Marks the schema `pending` (the `audit_meta` row `import_from_sqlite`). While the mark is there and not `done`, no server opens the schema, and a node that tries to take the lead refuses. A node already waiting as a standby waits for the copy, and then refuses to lead, as its budget keys are not the imported ones: restart it.
 5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry. The certificates of delegated token keys (`delegated_keys`, a table no server writes yet) are copied too, with the withdrawn and expired ones.
@@ -112,8 +112,8 @@ If the connection drops at the very end, while Postgres commits the copy, or Pos
 There is no tool to copy Postgres back into SQLite. Going back means starting the server on the SQLite file again:
 
 1. Stop every server on Postgres.
-2. Start the server with its old config, on the file you imported from (or the backup of step 3). The file is exactly as it was when you stopped the server.
-3. Everything written to Postgres after the import is not in the file: audit entries, revocations, approvals, counters. Export the Postgres audit log first (`attenuo audit export`) if you need to keep those entries. Revoke again any lease revoked only on Postgres.
+2. Start the server with its old config, on the file you imported from (or the backup of step 3). The file is exactly as it was when you stopped the server. Before the start, run `attenuo audit restore-mark --db <file> --end-access` (not in any release yet), whichever of the two files it is, so that no lease revoked on Postgres comes back: the server then revokes every lease in the file, and agents log in again. The backup of step 3 has [that mark](backup-restore.md#the-mark-of-a-backup) already, unless you ran `--keep-access` on it. Setting it again does no harm.
+3. Everything written to Postgres after the import is not in the file: audit entries, revocations, approvals, counters. Export the Postgres audit log first (`attenuo audit export`) if you need to keep those entries. Without the mark, revoke again any lease revoked only on Postgres.
 
 The older the switch, the more is lost going back. Decide soon after the import.
 
@@ -134,19 +134,30 @@ A refusal (exit 2) writes nothing. The code says which check refused:
 | --- | --- | --- |
 | `in_use` | A server, or another tool, holds the file's lock. | Stop it. |
 | `network_filesystem` | The file is on NFS or another network filesystem, where locks cannot show it is unused. | Copy it to a local disk, with the server stopped, and import the copy. |
-| `not_attenuo`, `integrity` | The file is not an attenuo database, or SQLite's integrity check found damage. | Import a backup. |
+| `not_attenuo`, `integrity` | The file is not an attenuo database, or SQLite's integrity check found damage. | Import a backup ([below](#importing-a-backup-in-place-of-the-file)). |
 | `schema_version` | The file, or the Postgres schema, is not at this build's version. | For the file: start this version's server on it once, stop it, then import. For the schema: run this build's `store migrate`. |
 | `unknown_schema` | A table, a column or an `audit_meta` key this build does not know, in the file or the schema, or a file whose `min_reader_version` is above what this build reads (it may hold records only a newer build reads), or that has none. | Use the attenuo version that wrote the file; import into a schema `store migrate` made. |
 | `latched` | The file holds a single-writer latch marker, or an acknowledgement not in the log yet ([ADR-0038](../decisions/0038-single-writer-latch.md)). | Look into it with `attenuo audit single-writer`, start the server on the file once so it records the acknowledgement, stop it, then import. |
+| `restored` | The file has the [mark of a backup](backup-restore.md#the-mark-of-a-backup). It is a copy made by `attenuo audit backup`, or you marked it with `attenuo audit restore-mark --end-access`, and no server has ended its old access yet. Or a server ended it and could not record that yet. | [Below](#importing-a-backup-in-place-of-the-file). |
 | `bad_value` | A value Postgres cannot hold, or one no server writes: a NUL byte in text, a `tenant` that is not a tenant name, a record holding U+0000, a value over 16 MiB, a real number, an export cursor past the head, a value a `CHECK` of the Postgres table refuses (a negative counter, a span count of 0, a blind key not 32 bytes long), an audit record of a format above the file's `min_reader_version` (a record no server of that file's build should have written). For a store with tenancy on, also: two rows of one key in a tenant table, a tenant compared under another collation than its bytes, a row or checkpoint of a chain at or below its newest anchor's boundary (a prune not finished: start the server until it is), an imported anchor out of place, and a name whose state is not `served` or `retired`. The message names the table, the key and the column. | Such a log cannot be imported as it is. |
 | `tail_ahead` | An entry after the last checkpoint is timed more than 10 minutes ahead of this host's clock. No checkpoint signs it, so nothing vouches for its time, and a prune would wait for it. | Check the clocks of this host and of the server that wrote the file. If the time is right, start the server on the file until it signs a checkpoint past that entry, stop it, then import. |
-| `source_unverified` | The log, or another chain under its own keys, does not verify with the keys given. | Give the JWKS with every retired key. If it still fails, run `attenuo audit verify` on a backup: the file was changed outside attenuo. |
+| `source_unverified` | The log, or another chain under its own keys, does not verify with the keys given. | Give the keys with every retired one. If it still fails, run `attenuo audit verify` on a backup: the file was changed outside attenuo. |
 | `keys_missing` | A store with tenancy on: a chain other than the default has no JWK Set in `--jwks-dir`, or its JWK Set lacks a key that signed it. The message names the file to add. | Put the chain's public keys (with its retired ones) in the directory under that name. |
 | `key_shared` | One key is given for two chains: the default chain's `--jwks` and a tenant's, two tenants, or a tenant's own keys and the keys of the store its chain was imported from. | Give each chain its own keys only. No key serves two chains. |
 | `jwks_invalid`, `jwks_private` | A file of `--jwks-dir` does not read, is a directory, is over 1 MiB, is not a JWK Set of Ed25519 keys, has a name that is not a chain's (`<tenant>.json`, `platform.json`, `<tenant>.source.json`), or holds a private key. A symbolic link is followed to the file it names. | Give the public JWK Sets only, under the chains' names. |
 | `chain_unsigned`, `tenancy_records_unsigned` | A store with tenancy on: a chain other than the default keeps rows and no signed checkpoint, or a record that turned tenancy on is past its chain's newest checkpoint (and, for the default chain's record, past its newest anchor's boundary too). Without a signature, only the hash chain vouches for it, and anyone who can write the file can make one. | Start the server on the file until it signs a checkpoint of each chain, stop it, then import again. |
-| `tenant_rows_without_tenancy`, `tenancy_marker_mismatch`, `tenancy_records_mismatch` | The tenant chains, export cursors or names and the `tenancy` marker do not agree as a server's start judges them: a `chain_meta` row, export cursor or name without the marker (a row of a chain `chain_meta` does not list is `bad_value` first), a marker changed by hand or with `min_reader_version` below 2, or the records that turned tenancy on are not where the marker says. A server would refuse to start on such a file too. | The file was changed outside attenuo. Import a backup. |
-| `tenant_import_unrecorded`, `tenant_import_mismatch` | A tenant's chain was imported but has no import marker, or an import marker names no imported chain, is not a JSON object, or does not name as `source_jwks` the keys of `<tenant>.source.json`. | Give the keys the tenant's chain was imported with as `<tenant>.source.json`. If they are right, the file was changed outside attenuo: import a backup. |
-| `encryption` | The file holds customer-held encryption keys, or an export cursor whose blind key is wrapped. This version does not import them, and no released server writes them. | Import a backup from before the keys were written, or wait for the version that can turn encryption on. |
+| `tenant_rows_without_tenancy`, `tenancy_marker_mismatch`, `tenancy_records_mismatch` | The tenant chains, export cursors or names and the `tenancy` marker do not agree as a server's start judges them: a `chain_meta` row, export cursor or name without the marker (a row of a chain `chain_meta` does not list is `bad_value` first), a marker changed by hand or with `min_reader_version` below 2, or the records that turned tenancy on are not where the marker says. A server would refuse to start on such a file too. | The file was changed outside attenuo. Import a backup ([below](#importing-a-backup-in-place-of-the-file)). |
+| `tenant_import_unrecorded`, `tenant_import_mismatch` | A tenant's chain was imported but has no import marker, or an import marker names no imported chain, is not a JSON object, or does not name as `source_jwks` the keys of `<tenant>.source.json`. | Give the keys the tenant's chain was imported with as `<tenant>.source.json`. If they are right, the file was changed outside attenuo: import a backup ([below](#importing-a-backup-in-place-of-the-file)). |
+| `encryption` | The file holds customer-held encryption keys, or an export cursor whose blind key is wrapped. This version does not import them, and no released server writes them. | Import a backup from before the keys were written ([below](#importing-a-backup-in-place-of-the-file)), or wait for the version that can turn encryption on. |
 | `not_owner` | The login is not a member of the role that owns the schema. | Log in as `attenuo_migrate`. |
 | `not_empty` | The schema holds rows, a node led it, or an import finished in it. | Drop it and migrate it again, or use another schema. |
+
+### Importing a backup in place of the file
+
+A backup does not know what was revoked after it was taken, and an import ends no access. So the import refuses a backup (`restored`), and only a dry run takes it, as `attenuo audit backup` made it. Let a SQLite server end the old access first ([The mark of a backup](backup-restore.md#the-mark-of-a-backup)):
+
+1. Restore the backup as in [Restoring](backup-restore.md#restoring), with no traffic to the server.
+2. Start the SQLite server on it, and check that its log says `this database is a restored backup` with the number of `leases` it revoked. Then stop it.
+3. Import that file. Agents log in again after the import.
+
+If you stopped the server before you took the backup, and it never ran again, the backup lost nothing. Then you can keep the logins: run `attenuo audit restore-mark --db <file> --keep-access`, and import the file. Its leases are copied as they are. If you are not sure, take the steps above.

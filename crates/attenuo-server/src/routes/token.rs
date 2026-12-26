@@ -789,11 +789,11 @@ fn exchange_verified(
     // at hop 0. If this refuses, the token just minted is dropped before its lease is
     // registered, so it could not be used anyway.
     let exchange_key = format!("exchange\n{}\n{}", parent.claims.jti, req.actor.0);
-    let actor_key =
-        actor.map(|(verified, token)| (verified.replay_key(token), verified.replay_until()));
+    let used_at = state.used_at(tenant.id());
+    let actor_markers = actor.map(|(verified, token)| verified.markers(token, used_at));
     let mut keys = vec![(exchange_key.as_str(), parent.claims.exp)];
-    if let Some((key, until)) = &actor_key {
-        keys.push((key.as_str(), *until));
+    if let Some(markers) = &actor_markers {
+        keys.extend(crate::replay::as_keys(markers));
     }
     let replay_failure = |r: ReplayRefusal| match r {
         ReplayRefusal::Replayed => Failure::Refused(REASON_EXCHANGE_REPLAYED, r.into()),
@@ -816,6 +816,9 @@ fn exchange_verified(
         }
         return Err(quota_failure(e));
     }
+    // The actor and the subject token were checked against the tenant's state the request found;
+    // neither is used up and nothing is issued unless that state is still the one in force.
+    crate::tenancy::require_in_force_to_commit(state, tenant, "exchange")?;
     state
         .replay
         .use_all_once(tenant.id(), &keys, now)

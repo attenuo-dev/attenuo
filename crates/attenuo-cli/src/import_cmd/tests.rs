@@ -656,6 +656,25 @@ fn a_config_of_another_file_is_a_warning() {
     }
 }
 
+/// The saved `/.well-known/attenuo-audit-keys.json` of the source is taken as its keys, and its
+/// `authorities` vouch for no checkpoint.
+#[test]
+fn a_saved_audit_keys_document_is_taken_as_the_source_keys() {
+    let place = sqlite();
+    let file = place.root.join("source.jwks.json");
+    let keys: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let keys = &keys["keys"];
+    let strangers: Value = serde_json::from_str(&jwks_of(&key())).unwrap();
+    let document = |keys: &Value, authorities: &Value| {
+        json!({"format": "attenuo-audit-keys-v1", "keys": keys, "authorities": authorities})
+            .to_string()
+    };
+    std::fs::write(&file, document(&strangers["keys"], keys)).unwrap();
+    refusal(&place.run(&["--dry-run"]), codes::KEYS_MISSING);
+    std::fs::write(&file, document(keys, &json!([]))).unwrap();
+    assert_eq!(place.run(&["--dry-run"]).outcome, Outcome::Ok);
+}
+
 /// Each refusal of the flags and of the source: exit status 2, its code, and the target as it
 /// was.
 #[test]
@@ -679,6 +698,13 @@ fn what_the_checks_refuse_changes_nothing() {
         place.at(name)
     };
     refuses(&["--jwks", &written("a", b"not json")], codes::JWKS_INVALID);
+    // The keys twice: a reader that takes the last ones finds nothing wrong.
+    let source = std::fs::read_to_string(place.root.join("source.jwks.json")).unwrap();
+    let twice = source.replacen('{', r#"{"keys":[],"#, 1);
+    refuses(
+        &["--jwks", &written("twice", twice.as_bytes())],
+        codes::JWKS_INVALID,
+    );
     refuses(&["--jwks", &written("b", b"[]")], codes::JWKS_INVALID);
     let large = format!("{{\"keys\":[]{}}}", " ".repeat(1024 * 1024));
     let large = written("c", large.as_bytes());

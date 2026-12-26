@@ -9,7 +9,7 @@ This guide is for an operator who runs a server with tenancy on, and wants to br
 | Moves | Does not move |
 | --- | --- |
 | The audit log since its last prune, with its checkpoints and prune anchors | The config: agents, operators, upstreams, policies |
-| The history of leases, approvals and budgets | Live leases and approvals that wait for an answer |
+| The history of leases, approvals and budgets | Live leases, and approvals that wait for an answer or for their call |
 | Export cursors and open notices | Tokens. Agents must get new ones |
 | | The source's private key. The tenant gets a key of its own |
 | | Usage windows of single users, span indexes, MCP sessions |
@@ -22,7 +22,7 @@ This guide is for an operator who runs a server with tenancy on, and wants to br
 - **The name.** 1 to 40 characters of `a-z`, `0-9` and `-`, starting with a letter. It cannot be `default`, `platform`, or a name that starts with `attenuo`, and not a name that was retired.
 - **Do not make the tenant's directory before the import.** A server that has once seen a directory with this name, at a start or a tenants reload, has taken the name, even when the tenant did not load. The import then answers `tenant_exists`, and you need another name.
 - **The source is at the same schema as the target.** Start the server of the target's build on it once.
-- **No live lease and no open approval in the source.** The command refuses both.
+- **No live lease and no open approval in the source.** The command refuses both. An approval is open while it waits for an answer, and also after a grant until a call uses it or it expires.
 
 In the examples the source's file is `/backup/single.sqlite`, the tenant is `gamma`, and the paths of the target are those of [Turning tenancy on](turning-tenancy-on.md).
 
@@ -33,12 +33,14 @@ In the examples the source's file is `/backup/single.sqlite`, the tenant is `gam
 1. Save its public keys, retired ones too. They verify the records later, so take them from the running server:
 
    ```sh
-   curl -fsS https://single.example.com/.well-known/jwks.json > single-jwks.json
+   curl -fsS https://single.example.com/.well-known/attenuo-audit-keys.json > single-audit-keys.json
    ```
 
-2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each open approval, or let it expire. The dry run below says how many are left.
+   A source from before that document answers `404`: save its `/.well-known/jwks.json` under the same name.
+
+2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each approval that waits, or let it expire. A granted one that no call used must expire too: 120 seconds after it was asked for by default (`[approvals] ttl_seconds`). The dry run below says how many are left. A lease with a reason or a user that this build does not take must be deleted by the source first, which can take days (`bad_lease` [below](#when-the-command-refuses)).
 3. **Then leave the server running for one checkpoint interval** (`[audit] checkpoint_interval_seconds`, 300 by default). A checkpoint must cover the newest record, or the import refuses the file with `source_unverified`.
-4. Stop it for good. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server: the command makes a lock file next to it.
+4. Stop it for good, except that some refusals below ask you to start it once more before the import. After the import it must not run again. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server: the command makes a lock file next to it.
 
 ### 2. Stop the target and back it up
 
@@ -47,7 +49,7 @@ Stop every server of the target. Back up the store, the tenants directory and th
 ### 3. Run the command dry
 
 ```sh
-attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-jwks.json \
+attenuo tenant import --from /backup/single.sqlite --as gamma --jwks single-audit-keys.json \
     --config /etc/attenuo/attenuo.toml --db /var/lib/attenuo/attenuo.sqlite --operator ops --dry-run
 ```
 
@@ -74,7 +76,7 @@ Run the same command without `--dry-run`. The report has:
   marker = "sha256:<64 hex characters>"
   ```
 
-**Keep the report and `single-jwks.json` for good.** Without that key set nobody can check the imported records in a file, and the check needs the number in the report's `its head: seq` line.
+**Keep the report and `single-audit-keys.json` for good.** Without that key set nobody can check the imported records in a file, and the check needs the number in the report's `its head: seq` line.
 
 Running it again is safe. The same source under the same name answers `already_imported`, writes nothing, and prints the two lines again. Every server must be stopped for that too.
 
@@ -119,9 +121,9 @@ With keys in Vault, make the key and pin it in `[tenancy.vault.tenants.gamma]` b
 
   ```sh
   attenuo --server https://attenuo.example.com audit export --tenant gamma --out gamma.jsonl
-  curl -fsS https://attenuo.example.com/t/gamma/.well-known/jwks.json > gamma-jwks.json
-  attenuo audit verify --file gamma.jsonl --tenant gamma --jwks gamma-jwks.json \
-      --source-jwks single-jwks.json --imported-through <seq>
+  curl -fsS https://attenuo.example.com/t/gamma/.well-known/attenuo-audit-keys.json > gamma-audit-keys.json
+  attenuo audit verify --file gamma.jsonl --tenant gamma --jwks gamma-audit-keys.json \
+      --source-jwks single-audit-keys.json --imported-through <seq>
   ```
 
 - Give the agents their new tokens from `/t/gamma/token`. Tokens of the source are not accepted.
@@ -132,10 +134,12 @@ Keep the source's file until you are sure.
 
 It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refusals) has each check in full.
 
+Where a row asks you to start the source once more, make a new copy of its file after the last stop, under a new name, and import that one.
+
 | Code | What to do |
 | --- | --- |
 | `bad_name`, `operator_invalid` | Fix `--as` or `--operator`. |
-| `jwks_invalid` | Give the source's `/.well-known/jwks.json`: Ed25519 public keys, at most 1 MiB. |
+| `jwks_invalid` | Give the source's saved `/.well-known/attenuo-audit-keys.json` (or its JWKS, from a source before that document): Ed25519 public keys, at most 1 MiB. |
 | `keys_missing` | The file lacks a key that signed the source. The message lists the key ids. Add the retired keys. If it says that the file holds a private key, take that out. |
 | `config_invalid` | `--config` is not the config of a server with tenancy on, or not one for this kind of store. Use the target's own config. |
 | `config_mismatch` | The config belongs to another deployment: its platform key is not this store's. Use the target's own config. |
@@ -146,14 +150,17 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `encryption` | The source has encrypted values. This build cannot import them. |
 | `network_filesystem` | Copy the file to a local disk. |
 | `in_use` | Stop the server that runs on the source or on the target. On Postgres it can also be another store command, or a pooler that kept the lock of an earlier run. |
+| `restored` | The source is marked as a restored backup whose access is to be ended, or a server ended the access in it and could not record that yet. Start the source's server on it once, so that it does that, and stop it. (A copy that `attenuo audit backup` made is taken: the import refuses live leases in any case.) |
 | `latched` | Another process wrote to the source or to a SQLite target. Follow [When another process writes to the audit log](deploying.md#when-another-process-writes-to-the-audit-log) to its end: after the acknowledgement, start that store's server once and stop it. |
 | `source_has_tenants` | The source has tenants of its own. Only a server without tenants can be imported. |
 | `delegated_keys` | The source holds a certificate of a delegated token key. Name a new file for it with `--delegated-keys-out` and keep that file with the audit log of the source: the certificates are not copied. No server of this build writes one. |
 | `live_leases` | Start the source, revoke the leases or let them expire, wait one checkpoint interval, stop it. |
 | `pending_approvals` | Start the source, decide the approvals or let them expire, wait one checkpoint interval, stop it. |
+| `granted_approvals` | Let the approvals expire (`[approvals] ttl_seconds` after they were asked for, 120 seconds by default), then import. The source can stay stopped. |
 | `too_large` | A table has more rows than `--max-rows` (50,000,000 by default). Raise it. If the message is about the number of keys, the source cannot be imported. |
 | `bad_record` | A record or lease of the source is not one that attenuo writes. Do not import this file. Find out what changed it. |
-| `future_record` | A record is dated after this machine's clock. Check the clocks of both machines. |
+| `bad_lease` | The user of a lease, or the reason of its revocation, breaks the rules of this build. attenuo 0.6.0 and older took any reason, and older releases did not check the user, nor does the dev mint. There can be more such leases than the one the message names. A server deletes the leases of a run `[leases] retention_seconds` after the last of them ended: 7 days by default, never with 0. If that is too long, or 0, set a shorter time at the source. That deletes every run that ended longer ago than the time you set, so the tenant gets no lease rows of those. Start the source, and issue no new lease there. When the leases are gone, wait one checkpoint interval, stop it, copy its file again under a new name, and import that copy. The audit log keeps its records. |
+| `future_record` | A record or a revocation is dated after this machine's clock. Check the clocks of both machines. |
 | `source_unverified` | The audit log does not verify. Most often the newest record has no checkpoint yet: start the source, wait one checkpoint interval, stop it. An empty log cannot be imported. If neither is the case, run `attenuo audit verify` on the source and find out why. |
 | `target_not_enabled` | Turn tenancy on first, and start the server once ([Turning tenancy on](turning-tenancy-on.md)). |
 | `schema_not_current` | SQLite: start this build's server on the target once. Postgres: run `attenuo store migrate`. |
@@ -181,7 +188,7 @@ A held tenant has no routes, so its own keys reload answers `404 tenant_unknown`
 
 ## Known limits
 
-- **There is no way back** but the backup of step 2. When you restore it, take the two config lines out again: no server starts with lines for an import that its store does not have.
+- **There is no way back** but the backup of step 2. On SQLite a restore of a backup made by `attenuo audit backup` also [ends every login](backup-restore.md#the-mark-of-a-backup) of the target, unless somebody ran `--keep-access` on it. When you restore it, take the two config lines out again: no server starts with lines for an import that its store does not have.
 - **The source must be a SQLite file.** A source on Postgres cannot be imported.
 - **A server reads the two config lines at its start only.** An import means a restart of every node.
 - **On Postgres the command sees neither a standby nor the key files of another node.**

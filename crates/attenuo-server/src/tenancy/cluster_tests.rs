@@ -1314,6 +1314,71 @@ async fn a_takeover_counts_each_tenants_replay_markers_again() {
     assert_eq!(b.state().replay.share_held("beta", now), Some(0));
 }
 
+/// The markers of an ID token on Postgres, as `single_use_tests` has them on SQLite: taken at
+/// `acme`, the token is a replay at `beta` and at the default tenant, and leaves no marker there,
+/// so another token with its `jti` is still taken at each, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_two_tenants_accept_is_used_once_on_postgres() {
+    use crate::replay::{as_keys, Credential, KeyDigest, ReplayRefusal};
+    let Some(db) = Db::new("a_token_that_two_tenants_accept_is_used_once_on_postgres").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let present_by = |signer: u8, name: &'static str, jti: &'static str, jws: &'static str| {
+        let state = Arc::clone(&state);
+        crate::cluster::scoped(
+            Some(crate::cluster::Scope::Term { term, epoch }),
+            async move {
+                state
+                    .blocking(move |s| {
+                        // `default` is no name a tenant can take, so it does not parse.
+                        let tenant = attenuo_core::TenantId::parse(name)
+                            .unwrap_or_else(|_| attenuo_core::TenantId::default_tenant());
+                        let now = s.now();
+                        let token = Credential {
+                            kind: "idp",
+                            issuer: "https://idp.example",
+                            jti: Some(jti),
+                            jws,
+                            key: KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(
+                                &[signer; 32],
+                            )),
+                            expires_at: now.unix_timestamp() + 600,
+                            clock_skew_seconds: 60,
+                        };
+                        let markers = token.markers_at(s.used_at(&tenant));
+                        assert_eq!(markers.len(), 2);
+                        s.replay.use_all_once(&tenant, &as_keys(&markers), now)
+                    })
+                    .await
+            },
+        )
+    };
+    let present = |name, jws| present_by(1, name, "j1", jws);
+    let held = |name: &str| state.replay.share_held(name, state.now());
+    let replayed = Err(ReplayRefusal::Replayed);
+    assert_eq!(present("acme", "h.p.s").await, Ok(()));
+    for name in ["beta", "default"] {
+        assert_eq!(present(name, "h.p.again").await, replayed, "{name}");
+    }
+    assert_eq!((held("acme"), held("beta")), (Some(2), Some(0)));
+    assert_eq!(present("beta", "h.of-beta.s").await, Ok(()));
+    assert_eq!(present("default", "h.of-default.s").await, Ok(()));
+    assert_eq!(present("beta", "h.of-beta-too.s").await, replayed);
+    assert_eq!((held("acme"), held("beta")), (Some(2), Some(2)));
+    // One text that two keys signed is two tokens: the one that acme's own key verified does not
+    // use up the other.
+    assert_eq!(present_by(2, "acme", "j2", "h.next.s").await, Ok(()));
+    assert_eq!(present_by(1, "beta", "j2", "h.next.s").await, Ok(()));
+    assert_eq!(present_by(1, "default", "j2", "h.next.s").await, replayed);
+}
+
 /// On Postgres the units of an issuance write with a lease store of the audit log's own: the
 /// server gives it the tenant's quotas too, so a unit past `max_live_leases` is refused as the
 /// lease store's own write is, and writes nothing.
@@ -5275,6 +5340,7 @@ async fn a_report_whose_files_are_late_shows_no_drift() {
         ("keys", &["keys"], &["keys"]),
         ("guard", &["guard"], &["guard"]),
         ("tenants", &["tenants"], &["tenants"]),
+        ("retired names", &["tenants"], &["tenants"]),
     ] {
         let name = format!("cluster report: {read}");
         b.state().reload_reads.set_limit(&name, short);
@@ -5306,7 +5372,8 @@ async fn a_report_whose_files_are_late_shows_no_drift() {
         assert_eq!(status["drift"], json!([]), "{read}: {status}");
         for set in ["tenant:acme", "tenant-keys:acme"] {
             let late = status["files"]["digests"][set] == json!("unchecked");
-            assert_eq!(late, read == "tenants", "{read}, {set}: {status}");
+            let tenants = ["tenants", "retired names"].contains(&read);
+            assert_eq!(late, tenants, "{read}, {set}: {status}");
         }
         let in_force = &status["in_force"];
         assert_eq!(in_force["verified"], json!(true), "{read}: {status}");
@@ -7249,10 +7316,12 @@ async fn a_takeover_keeps_the_last_keys_of_each_tenant_with_none() {
 }
 
 /// The record of the digests in force of a cluster with tenancy off is what it was before
-/// tenancy was built, byte for byte: the five sets in name order, and nothing else.
+/// tenancy was built, byte for byte, but for `config`: the five sets and it in name order, and
+/// nothing else. The combined digest, which an operator accepts, is that of the five sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_alone() {
-    let Some(db) = Db::new("the_digests_in_force_with_tenancy_off_name_the_five_sets_alone").await
+async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_and_config() {
+    let Some(db) =
+        Db::new("the_digests_in_force_with_tenancy_off_name_the_five_sets_and_config").await
     else {
         return;
     };
@@ -7268,8 +7337,11 @@ async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_alone() {
     let state = node.state();
     let tenant = state.tenants().default_tenant();
     let policies = tenant.loaded_policies.snapshot().sha256.clone();
+    let config = format!(r#""config":"{}","#, state.config_digest);
+    assert_eq!(row.digests.matches(&config).count(), 1, "{}", row.digests);
+    let sets = row.digests.replace(&config, "");
     assert_eq!(
-        row.digests,
+        sets,
         format!(
             r#"{{"agents":"{}","keys":"{}","operators":"{}","policies":"{}","tls":"none"}}"#,
             crate::cluster_status::agents_digest(&tenant.clients.snapshot()),
@@ -7280,9 +7352,7 @@ async fn the_digests_in_force_with_tenancy_off_name_the_five_sets_alone() {
     );
     assert_eq!(
         crate::cluster_status::in_memory(state).combined(),
-        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
-            row.digests.as_bytes()
-        ))
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(sets.as_bytes()))
     );
 }
 
@@ -8250,6 +8320,325 @@ async fn a_takeover_after_a_retire_with_no_reload_leads() {
         .tenants()
         .routable(&attenuo_core::TenantId::parse("beta").unwrap())
         .is_some());
+}
+
+/// Tick `node` until its takeover is refused once more, and give the value the refusal printed.
+async fn refused_takeover(node: &Node) -> String {
+    let leadership = &node.state().leadership;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while leadership.refused_override().is_none() {
+        assert!(Instant::now() < deadline, "no takeover was refused");
+        node.tick().await;
+        assert_eq!(node.ready().await, None, "served with files that differ");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    leadership.refused_override().unwrap().value()
+}
+
+/// Tick `node` until it serves.
+async fn lead(node: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while node.ready().await.is_none() {
+        assert!(Instant::now() < deadline, "it does not serve");
+        node.tick().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The directory of a retired tenant that is still on disk has no digest in the files, as it
+/// has none in the memory of a node that took over: it is no drift on the leader, on a standby
+/// that loaded the tenant before or on one started after, and no gauge says so. It is named in
+/// `files.retired_directories`. With another change on the files, the value that
+/// `GET /admin/cluster` shows is the one a refused takeover prints, and the one it accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_directory_of_a_retired_tenant_is_no_difference() {
+    let Some(db) = Db::new("the_directory_of_a_retired_tenant_is_no_difference").await else {
+        return;
+    };
+    let url = String::new();
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "display_name = \"Beta\"\n");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    retire_unsigned_on(&a, "acme").await.unwrap();
+    assert!(db.tenants().join("acme").join("tenant.toml").exists());
+    let c = db.start_with("c", &url, false).await.expect("c starts");
+    assert_eq!(c.tick().await, Role::Standby);
+    let gauge = |node: &Node| -> u64 {
+        let drift = &node.state().leadership.counters().digest_drift;
+        let of = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::SeqCst);
+        drift.iter().map(of).sum()
+    };
+    for (name, node) in [("a", &a), ("b", &b), ("c", &c)] {
+        let row = ends(db.report_of(node)).await;
+        assert_eq!(row["drift"], json!([]), "{name}: {row}");
+        let named = &row["files"]["retired_directories"];
+        assert_eq!(*named, json!(["acme"]), "{name}: {row}");
+        assert_eq!(gauge(node), 0, "{name}");
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["drift"], json!([]), "{name}: {body}");
+        let files = &body["files"];
+        assert_eq!(files["retired_directories"], json!(["acme"]), "{name}");
+        let digests = files["digests"].as_object().unwrap();
+        let of_acme = |k: &String| k.ends_with(":acme");
+        assert!(!digests.keys().any(of_acme), "{name}: {body}");
+        assert!(digests.contains_key("tenant:beta"), "{name}: {body}");
+    }
+    // While the names cannot be read, which directories count is not known.
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        db.admin.execute_batch(&sql).unwrap();
+    };
+    rename("tenant_names", "tenant_names_away");
+    let body = ends(route_of(&b)).await;
+    rename("tenant_names_away", "tenant_names");
+    let why = &body["files"]["unread"]["tenants"]["error"];
+    let why = why.as_str().unwrap_or_else(|| panic!("{body}"));
+    assert!(why.starts_with("the retired names could not"), "{why}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+
+    db.write_tenant("beta", "display_name = \"Other\"\n");
+    let mut shown = Vec::new();
+    for node in [&b, &c] {
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["drift"], json!(["tenant:beta"]), "{body}");
+        shown.push(
+            body["in_force"]["accept_value"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(shown[0], shown[1]);
+    drop((a, c));
+    db.run_out();
+    let promotion = promotion_arguments(&b);
+    assert_eq!(refused_takeover(&b).await, shown[0]);
+    let args = promotion.lock().unwrap().take().expect("a promotion");
+    assert_eq!(args["differing"], json!(["tenant:beta"]), "{args}");
+    let accepted = b.state().leadership.accept_cluster_digests(&shown[0]);
+    accepted.unwrap();
+    lead(&b).await;
+    let row = ends(db.report_of(&b)).await;
+    assert_eq!(row["drift"], json!([]), "{row}");
+    assert_eq!(gauge(&b), 0);
+}
+
+/// The files of a tenant that the last load refused: a takeover that refuses them again keeps
+/// what is in memory, so the digest of those files is not what it compares. No value is shown
+/// for it until a takeover printed one, and that one is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_accept_value_is_shown_for_files_the_last_load_refused() {
+    let Some(db) = Db::new("no_accept_value_is_shown_for_files_the_last_load_refused").await else {
+        return;
+    };
+    let url = String::new();
+    for tenant in ["acme", "beta"] {
+        db.write_tenant(tenant, "");
+        db.write_key(tenant, &new_key());
+    }
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    // The report reads the bytes of the policy file, a load reads the policies.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "no policy").unwrap();
+    db.write_tenant("acme", WITH_POLICIES);
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    assert!(last_error_on(&b, "acme").is_some());
+    let value = |body: &Value| body["in_force"]["accept_value"].clone();
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(value(&body), Value::Null, "{body}");
+    drop(a);
+    db.run_out();
+    let printed = refused_takeover(&b).await;
+    let body = ends(route_of(&b)).await;
+    assert_eq!(value(&body), json!(printed), "{body}");
+    let accepted = b.state().leadership.accept_cluster_digests(&printed);
+    accepted.unwrap();
+    lead(&b).await;
+}
+
+/// Files that changed since the start, and that a takeover refuses, are as other files until a
+/// takeover read them. From its refusal on the value shown is the one it printed, though it put
+/// back what was in memory before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed() {
+    let Some(db) =
+        Db::new("the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed").await
+    else {
+        return;
+    };
+    let url = String::new();
+    for tenant in ["acme", "beta"] {
+        db.write_tenant(tenant, "");
+        db.write_key(tenant, &new_key());
+    }
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "no policy").unwrap();
+    db.write_tenant("acme", WITH_POLICIES);
+    db.write_tenant("beta", "display_name = \"Other\"\n");
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    let of_files = body["in_force"]["accept_value"].clone();
+    assert!(of_files.is_string(), "{body}");
+    drop(a);
+    db.run_out();
+    let printed = refused_takeover(&b).await;
+    assert_ne!(json!(printed), of_files);
+    assert!(last_error_on(&b, "acme").is_none(), "put back");
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
+    // acme put right: its files are as any others again, and the value is that of the files.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "").unwrap();
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    let of_files = body["in_force"]["accept_value"].as_str().unwrap();
+    assert_ne!(of_files, printed);
+    let accepted = b.state().leadership.accept_cluster_digests(of_files);
+    accepted.unwrap();
+    lead(&b).await;
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    // The refused takeover is over: what counts is what the leader's own reload refuses.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "none either").unwrap();
+    reload_tenants_on(&b).await.unwrap();
+    assert!(last_error_on(&b, "acme").is_some());
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+}
+
+/// The keys of a tenant that a takeover does not have as its files give them: refused as another
+/// tenant's, or with no signing key file, when the takeover holds the tenant to the keys in
+/// force. `files.unsettled` names them, the leader's files being the same, and no value is shown
+/// for the files. With another change, the value is the one the refused takeover printed, which
+/// is the one it accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_accept_value_is_shown_for_keys_a_takeover_does_not_load() {
+    for missing in [false, true] {
+        let Some(db) = Db::new("no_accept_value_is_shown_for_keys_a_takeover_does_not_load").await
+        else {
+            return;
+        };
+        let url = String::new();
+        let (acme, beta) = (new_key(), new_key());
+        db.write_tenant("acme", "");
+        db.write_tenant("beta", "");
+        // No takeover loads the keys of a tenant that is not enabled, so its missing key file
+        // does not count.
+        db.write_tenant("gamma", "enabled = false\n");
+        db.write_key("acme", &acme);
+        db.write_key("beta", &beta);
+        if !missing {
+            // beta lists the key acme signs with among its retired keys.
+            let previous = db.keys().join("beta").join(super::keys::PREVIOUS_DIR);
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(previous.join("1.pem"), acme.private_key_pem()).unwrap();
+        }
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        if missing {
+            let signing = db.keys().join("beta").join(super::keys::SIGNING_FILE);
+            std::fs::remove_file(signing).unwrap();
+        }
+        let value = |body: &Value| body["in_force"]["accept_value"].clone();
+        let body = ends(route_of(&b)).await;
+        let unsettled = json!(["tenant-keys:beta"]);
+        assert_eq!(body["files"]["unsettled"], unsettled, "{missing}: {body}");
+        assert_eq!(value(&body), Value::Null, "{missing}: {body}");
+        let row = ends(db.report_of(&b)).await;
+        assert_eq!(row["files"]["unsettled"], unsettled, "{missing}: {row}");
+        // With the key files changed, a takeover may take them: the value is that of the files.
+        let file = if missing {
+            db.write_key("beta", &beta);
+            db.keys().join("beta").join(super::keys::SIGNING_FILE)
+        } else {
+            let previous = db.keys().join("beta").join(super::keys::PREVIOUS_DIR);
+            std::fs::remove_file(previous.join("1.pem")).unwrap();
+            previous.join("1.pem")
+        };
+        let body = ends(route_of(&b)).await;
+        assert!(
+            body["files"].get("unsettled").is_none(),
+            "{missing}: {body}"
+        );
+        assert!(value(&body).is_string(), "{missing}: {body}");
+        if missing {
+            std::fs::remove_file(file).unwrap();
+        } else {
+            std::fs::write(file, acme.private_key_pem()).unwrap();
+        }
+
+        db.write_tenant("acme", "display_name = \"Other\"\n");
+        drop(a);
+        db.run_out();
+        let promotion = promotion_arguments(&b);
+        let printed = refused_takeover(&b).await;
+        let args = promotion.lock().unwrap().take().expect("a promotion");
+        // The keys of beta are no difference to the takeover, though its files show one.
+        assert_eq!(args["differing"], json!(["tenant:acme"]), "{args}");
+        let body = ends(route_of(&b)).await;
+        assert_eq!(value(&body), json!(printed), "{missing}: {body}");
+        let accepted = b.state().leadership.accept_cluster_digests(&printed);
+        accepted.unwrap();
+        lead(&b).await;
+    }
+}
+
+/// A tenant whose files are the leader's, but refused by this node for its own `[tenancy]`: the
+/// files show no difference, and the takeover is refused. `files.unsettled` names the tenant
+/// before, beside `config` in the drift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_refused_for_this_nodes_own_settings_is_unsettled() {
+    let Some(db) = Db::new("a_tenant_refused_for_this_nodes_own_settings_is_unsettled").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", WITH_POLICIES);
+    let policy = format!(
+        "// {}\npermit(principal, action, resource);\n",
+        "x".repeat(9_000)
+    );
+    std::fs::write(db.tenants().join("acme/policies.cedar"), policy).unwrap();
+    db.write_key("acme", &new_key());
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let narrow = TenancySection {
+        keys_directory: Some(db.keys()),
+        max_policy_bytes: 8_000,
+        ..TenancySection::default()
+    };
+    let b = db.node_in("b", narrow).await;
+    assert_eq!(b.tick().await, Role::Standby);
+    assert!(last_error_on(&b, "acme").is_some());
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"], json!(["config"]), "{body}");
+    let unsettled = json!(["tenant-keys:acme", "tenant:acme"]);
+    assert_eq!(body["files"]["unsettled"], unsettled, "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+    drop(a);
+    db.run_out();
+    let printed = refused_takeover(&b).await;
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
 }
 
 /// Append `n` records to the chain of `tenant` on the leader `node`, as its requests would.
@@ -11621,6 +12010,77 @@ fn assert_recorded(db: &Db, args: &Value, decision: &str) {
     assert_eq!(stored("audit") + stored("tenant_audit"), 1, "{args}");
 }
 
+/// The promotion record says whether the settings that only a start reads differ from the last
+/// leader's (`config_differs`): they do, they do not, or the last leader's record says nothing of
+/// them, as that of a version without the digest `config`. Only a difference takes the
+/// reason that says that no digest differs away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_record_says_whether_the_config_differs() {
+    let Some(db) = Db::new("a_promotion_record_says_whether_the_config_differs").await else {
+        return;
+    };
+    let url = String::new();
+    let no_drift = attenuo_audit::PROMOTE_NO_DRIFT;
+    let of = |reason: &str| promotions_in(&db, "platform", reason);
+    let mut leader = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(leader.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(leader.ready().await, Some(1));
+    let first = of("admin_action");
+    let file = db.dir.path().join("attenuo.toml");
+    let same = std::fs::read_to_string(&file).unwrap();
+    let other = format!("{same}\n[oauth_discovery]\nresource_name = \"other\"\n");
+    for (step, (text, older, differs, reasons)) in [
+        (&other, false, json!(true), (first + 1, 0)),
+        (&other, false, json!(false), (first + 1, 1)),
+        (&same, true, Value::Null, (first + 1, 2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&file, text).unwrap();
+        let name = format!("n{step}");
+        let next = db.start_with(&name, &url, false).await.expect("it starts");
+        assert_eq!(next.tick().await, Role::Standby);
+        if older {
+            // The record as a leader of a version without the digest writes it.
+            let mut digests = again(newest_in_force(&db).await);
+            let mut signed: serde_json::Map<String, Value> =
+                serde_json::from_str(&digests.signed).unwrap();
+            assert!(signed.remove("config").is_some(), "{signed:?}");
+            digests.signed = Value::Object(signed).to_string();
+            record_again(&leader, digests).await;
+        }
+        let promotion = promotion_arguments(&next);
+        drop(leader);
+        db.run_out();
+        assert!(matches!(next.tick().await, Role::Leader { .. }));
+        assert!(next.eventually_serving().await.is_some(), "step {step}");
+        let args = promotion.lock().unwrap().take().expect("a promotion");
+        assert_eq!(args["config_differs"], differs, "step {step}: {args}");
+        assert_eq!(args["differing"], json!([]), "step {step}: {args}");
+        assert_recorded(&db, &args, "allow");
+        assert_eq!((of("admin_action"), of(no_drift)), reasons, "step {step}");
+        leader = next;
+    }
+}
+
+/// `leader` records `digests` as those in force, signed as its own records are.
+async fn record_again(leader: &Node, digests: attenuo_audit::InForceDigests) {
+    let state = Arc::clone(leader.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let record = async move {
+        let write = move |s: &AppState| {
+            let signer = crate::cluster_status::in_force_signer(s, None).unwrap();
+            let store = s.leadership.cluster_store().unwrap();
+            store.record_in_force(epoch, &digests, &signer)
+        };
+        state.blocking(write).await
+    };
+    crate::cluster::scoped(Some(crate::cluster::Scope::Term { term, epoch }), record)
+        .await
+        .unwrap();
+}
+
 /// A tenant whose keys the last leader could not read has the digest `unreadable` in force: no
 /// keys were enforced for it, so a standby that reads its files takes over and serves it, with
 /// no operator. A standby that cannot read them either keeps no digest for it, so a tenants
@@ -11746,6 +12206,7 @@ async fn a_promotion_record_without_tenancy_has_no_member_for_the_sets_passed_ov
     ];
     let made = [
         "accepted_digests",
+        "config_differs",
         "differing",
         "digests",
         "first_leader",
@@ -12178,10 +12639,12 @@ async fn reports(db: &Db, node: &Node, what: &str, verified: Value, drift: &[&st
 
 /// The sets of a node with tenancy on and the tenant `acme` that differ from what a leader
 /// without tenancy recorded with the same files.
-const NEW_WITH_TENANCY: [&str; 5] = [
+const NEW_WITH_TENANCY: [&str; 6] = [
     "operators",
     "guard",
     "platform-keys",
+    // The `[tenancy]` settings: shown, and no reason to refuse a takeover.
+    "config",
     "tenant:acme",
     "tenant-keys:acme",
 ];

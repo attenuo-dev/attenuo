@@ -125,8 +125,11 @@ fn read_jwks(path: &Path) -> Result<Value, String> {
             "--jwks {shown} is larger than {MAX_JWKS_BYTES} bytes"
         ));
     }
-    // The parser's own words quote nothing of the file.
-    serde_json::from_slice(&bytes).map_err(|e| format!("--jwks {shown} is not JSON: {e}"))
+    // The parser's own words quote nothing of the file but the name of a member it has twice.
+    std::str::from_utf8(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|text| attenuo_audit::strict_json(text).map_err(|e| e.to_string()))
+        .map_err(|e| format!("--jwks {shown} is not JSON: {e}"))
 }
 
 /// What the import takes from the config of the target's servers.

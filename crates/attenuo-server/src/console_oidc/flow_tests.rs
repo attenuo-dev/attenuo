@@ -76,6 +76,10 @@ struct Knobs {
     end_session: bool,
     /// The token endpoint answers 400 `server_error` to everything.
     token_error: bool,
+    /// The token endpoint answers 307 with this `Location` to everything.
+    token_redirect: Option<String>,
+    /// The status of an answer with an ID token, in place of 200.
+    token_status: Option<AxStatus>,
     /// Sign the ID token with a key that is not in the JWKS (same `kid`).
     other_key: bool,
     /// Sign the ID token with HS256 (an algorithm the allow-list refuses).
@@ -222,6 +226,9 @@ async fn token(
     if s.knobs.lock().unwrap().token_error {
         return bad("server_error");
     }
+    if let Some(to) = s.knobs.lock().unwrap().token_redirect.clone() {
+        return (AxStatus::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
+    }
     let want = format!(
         "Basic {}",
         STANDARD.encode(format!("{CLIENT_ID}:{}", s.secret))
@@ -262,7 +269,12 @@ async fn token(
     }
     let (nonce, fresh) = (g.nonce.clone(), g.fresh);
     drop(grants);
-    Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": s.id_token(&nonce, fresh)}))
+    let status = s.knobs.lock().unwrap().token_status;
+    let id_token = s.id_token(&nonce, fresh);
+    (
+        status.unwrap_or(AxStatus::OK),
+        Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": id_token})),
+    )
         .into_response()
 }
 
@@ -353,6 +365,8 @@ struct Started {
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // The browser's side reaches the test's servers directly.
+        .no_proxy()
         .build()
         .unwrap()
 }
@@ -654,6 +668,29 @@ impl H {
             .collect()
     }
 
+    /// The address keys of the sign-ins in progress, taken or not, as the store holds them.
+    fn sign_ins(&self) -> Vec<String> {
+        rusqlite::Connection::open(&self.cfg.audit.sqlite_path)
+            .unwrap()
+            .prepare("SELECT client FROM console_logins ORDER BY client")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Wait until no sign-in is in progress.
+    async fn no_sign_ins(&self) {
+        for _ in 0..1_000 {
+            if self.sign_ins().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("still in progress: {:?}", self.sign_ins());
+    }
+
     async fn live(&self) -> usize {
         let now = self.state.now().unix_timestamp();
         self.oidc.sessions().live(now).await.unwrap()
@@ -820,20 +857,15 @@ async fn the_callback_refuses_a_bad_or_foreign_state() {
         .await;
     assert_eq!(c, "console_login_state_invalid");
 
-    // No login cookie, then a wrong one: and the sign-in is used up by the attempt.
+    // No login cookie, then a wrong one.
     let s = h.start_login().await;
     let code = h.idp.authorize(&s.location);
-    let (_, c, _) = h
-        .refused(&[("code", &code), ("state", &s.state)], None)
-        .await;
-    assert_eq!(c, "console_login_state_invalid");
-    let (_, c, _) = h
-        .refused(
-            &[("code", &code), ("state", &s.state)],
-            Some(&s.login_cookie),
-        )
-        .await;
-    assert_eq!(c, "console_login_state_invalid", "a state is used once");
+    for cookie in [None, Some("not-the-cookie")] {
+        let (_, c, _) = h
+            .refused(&[("code", &code), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_state_invalid", "{cookie:?}");
+    }
 
     // Login CSRF: the state of one browser with the login cookie of another.
     let mine = h.start_login().await;
@@ -1188,6 +1220,62 @@ fn the_unusable_id_token_warning_is_bounded_and_names_no_subject() {
         "https://other.example",
         &IntakeError::SubjectInvalid("empty"),
     ));
+}
+
+/// A whole sign-in at a provider on loopback, with a proxy named by the environment: the
+/// discovery document, the code with the client secret, and the key set reach the provider and
+/// nothing reaches the proxy. A redirect of the token endpoint is not followed.
+#[tokio::test]
+async fn a_provider_on_loopback_is_reached_directly() {
+    use crate::idp::fetch_proxy_tests::{alone, proxy};
+    if !alone(module_path!(), "a_provider_on_loopback_is_reached_directly") {
+        return;
+    }
+    let proxy = proxy().await;
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    assert_eq!(h.whoami(&session).await.0, StatusCode::OK);
+    assert_eq!(h.idp.token_calls(), 1);
+    assert_eq!(proxy.seen(), [""; 0]);
+
+    for to in ["http://other.test/token", "https://other.test/token"] {
+        h.idp.knobs(|k| k.token_redirect = Some(to.into()));
+        let (_, code, _) = h.sign_in_refused().await;
+        assert_eq!(code, "console_idp_unavailable", "{to}");
+        assert_eq!(proxy.seen(), [""; 0], "{to}");
+    }
+    assert_eq!(h.idp.token_calls(), 3);
+}
+
+/// The answer of the token endpoint counts with the status 200 only, whatever its body says. (A
+/// 204 has no body on the wire, so its ID token does not arrive either.)
+#[tokio::test]
+async fn a_token_answer_with_another_status_than_200_signs_nobody_in() {
+    let h = H::start().await;
+    for status in [
+        AxStatus::CREATED,
+        AxStatus::ACCEPTED,
+        AxStatus::NO_CONTENT,
+        AxStatus::PARTIAL_CONTENT,
+    ] {
+        h.idp.knobs(|k| k.token_status = Some(status));
+        let (st, c, _) = h.sign_in_refused().await;
+        assert_eq!(
+            (st, c.as_str()),
+            (StatusCode::BAD_REQUEST, "console_login_code_refused"),
+            "{status}"
+        );
+    }
+    // A redirect is not followed, and says nothing of the code.
+    h.idp.knobs(|k| k.token_status = Some(AxStatus::FOUND));
+    let (st, c, _) = h.sign_in_refused().await;
+    assert_eq!(
+        (st, c.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "console_idp_unavailable")
+    );
+    assert_eq!(h.live().await, 0);
+    h.idp.knobs(|k| k.token_status = Some(AxStatus::OK));
+    h.sign_in().await;
 }
 
 #[tokio::test]
@@ -1666,6 +1754,165 @@ async fn sign_ins_in_progress_are_bounded_per_address() {
     assert_eq!(c, "console_login_state_invalid");
 }
 
+/// A callback without the login cookie of its `state` changes nothing, whatever else it carries:
+/// the browser that has the cookie still completes the sign-in.
+#[tokio::test]
+async fn a_callback_without_the_login_cookie_changes_nothing() {
+    let h = H::start().await;
+    let other = h.start_login().await;
+    let s = h.start_login().await;
+    let code = h.idp.authorize(&s.location);
+    // This listener gives no peer address, so every request here counts for one: `unknown`.
+    let before = h.sign_ins();
+    assert_eq!(before, ["unknown", "unknown"]);
+    for cookie in [None, Some("x"), Some(other.login_cookie.as_str())] {
+        let (_, c, _) = h
+            .refused(&[("code", &code), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_state_invalid", "{cookie:?}");
+        let (_, c, _) = h
+            .refused(&[("error", "access_denied"), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_idp_error", "{cookie:?}");
+        assert_eq!(h.sign_ins(), before, "{cookie:?}");
+    }
+    assert_eq!(h.idp.token_calls(), 0);
+    let r = h
+        .callback(
+            &[("code", &code), ("state", &s.state)],
+            Some(&s.login_cookie),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER, "{:?}", r.text().await);
+    assert_eq!(h.sign_ins(), ["unknown"], "the other one is still there");
+}
+
+/// A callback that is refused after it took its sign-in leaves none behind, whichever check
+/// refused it.
+#[tokio::test]
+async fn a_refused_callback_leaves_no_sign_in() {
+    let h = H::start().await;
+    let issuer = h.idp.issuer.clone();
+    for (query, want) in [
+        (vec![("error", "access_denied")], "console_login_idp_error"),
+        (
+            vec![("code", "c"), ("iss", "https://other.example")],
+            "console_login_idp_error",
+        ),
+        (
+            vec![("iss", issuer.as_str())],
+            "console_login_state_invalid",
+        ),
+        (vec![("code", "")], "console_login_state_invalid"),
+        (vec![("code", "unknown")], "console_login_code_refused"),
+    ] {
+        let s = h.start_login().await;
+        let mut q = query.clone();
+        q.push(("state", &s.state));
+        let (_, c, _) = h.refused(&q, Some(&s.login_cookie)).await;
+        assert_eq!(c, want, "{query:?}");
+        assert!(h.sign_ins().is_empty(), "{query:?}: {:?}", h.sign_ins());
+    }
+    // After the ID token verified: a wrong nonce, and no role.
+    for (claim, value, want) in [
+        ("nonce", json!("other"), "console_login_id_token_invalid"),
+        ("groups", json!(["staff"]), "console_login_no_role"),
+    ] {
+        h.idp.claims(move |c| {
+            c.insert(claim.into(), value.clone());
+        });
+        let (_, c, _) = h.sign_in_refused().await;
+        assert_eq!(c, want);
+        assert!(h.sign_ins().is_empty(), "{want}: {:?}", h.sign_ins());
+    }
+    assert_eq!(h.live().await, 0);
+}
+
+/// One address holds at most its share of the sign-ins in progress, those whose callback is
+/// under way included, so it never uses up the room of the others. Its callbacks go on when
+/// their clients go away, and leave nothing behind.
+#[tokio::test]
+async fn one_address_cannot_use_up_the_sign_ins() {
+    use tower::ServiceExt;
+    let h = H::start().await;
+    let per = super::MAX_PENDING_LOGINS_PER_ADDRESS;
+    let hold = Arc::new(Hold::default());
+    h.idp.knobs(|k| k.hold_token = Some(hold.clone()));
+    let mut held = Vec::new();
+    for _ in 0..per {
+        let s = h.start_login().await;
+        let url = h.url("/admin/ui/callback");
+        held.push(tokio::spawn(async move {
+            client()
+                .get(url)
+                .query(&[("code", "unknown"), ("state", s.state.as_str())])
+                .header(
+                    "cookie",
+                    format!("{}={}", super::LOGIN_COOKIE, s.login_cookie),
+                )
+                .send()
+                .await
+        }));
+        hold.entered.notified().await;
+    }
+    let all = h.sign_ins();
+    // This listener gives no peer address, so every request to it counts for one: `unknown`.
+    assert_eq!(all, vec!["(taken) unknown"; per]);
+    // The address has no room for one more, and nothing of it gives way.
+    for _ in 0..3 {
+        let r = client().get(h.url("/admin/ui/login")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(set_cookies(r.headers()).is_empty());
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "console_sign_ins_full", "{v}");
+    }
+    assert_eq!(h.sign_ins(), all);
+    // Any other address starts one.
+    let mut req = axum::http::Request::builder()
+        .uri("/admin/ui/login")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let peer: std::net::SocketAddr = "192.0.2.1:40000".parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let r = crate::admin_ui::router(h.state.clone(), &h.cfg)
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), axum::http::StatusCode::SEE_OTHER);
+    let theirs = started(r.headers());
+    assert_eq!(h.sign_ins().len(), per + 1);
+
+    // Every client goes away while the provider still has the request.
+    for t in held {
+        t.abort();
+        assert!(t.await.is_err());
+    }
+    h.idp.knobs(|k| k.hold_token = None);
+    for _ in 0..per {
+        hold.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The sign-in of the other address is all that is left, and it completes.
+    for _ in 0..1_000 {
+        if h.sign_ins().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.sign_ins(), ["192.0.2.1"]);
+    let code = h.idp.authorize(&theirs.location);
+    let r = h
+        .callback(
+            &[("code", &code), ("state", &theirs.state)],
+            Some(&theirs.login_cookie),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER, "{:?}", r.text().await);
+    h.no_sign_ins().await;
+    h.sign_in().await;
+}
+
 /// A session id is chosen by the server at each sign-in: a cookie planted before the sign-in
 /// (session fixation) is neither adopted nor kept, and never names a session.
 #[tokio::test]
@@ -1780,6 +2027,60 @@ async fn a_session_keeps_the_client_id_of_its_sign_in() {
         .expect("the session is stored");
     assert_eq!(row.client_id.as_deref(), Some(CLIENT_ID));
     assert_eq!(row.external_id, None);
+}
+
+/// A session made with another issuer or client id than the configured one ends at its next
+/// request, whatever its claims map to. One from before the client id was kept is judged by its
+/// issuer alone.
+#[tokio::test]
+async fn a_session_of_another_issuer_or_client_id_ends() {
+    let h = H::start().await;
+    let row = |session: &str, set: &str| {
+        let id = Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap());
+        rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+            .unwrap()
+            .execute(
+                &format!("UPDATE console_sessions SET {set} WHERE id_sha256 = ?1"),
+                [id.as_slice()],
+            )
+            .unwrap()
+    };
+    for (set, stays) in [
+        ("issuer = issuer", true),
+        ("client_id = NULL", true),
+        ("issuer = 'https://other.example'", false),
+        ("client_id = 'another-client'", false),
+        ("issuer = 'https://other.example', client_id = NULL", false),
+    ] {
+        let session = h.sign_in().await;
+        assert_eq!(h.whoami(&session).await.0, StatusCode::OK, "{set}");
+        let live = h.live().await;
+        assert_eq!(row(&session, set), 1, "{set}");
+        let (st, v) = h.whoami(&session).await;
+        if stays {
+            assert_eq!(st, StatusCode::OK, "{set}: {v}");
+            assert_eq!(h.live().await, live, "{set}");
+        } else {
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{set}: {v}");
+            assert_eq!(v["code"], "console_session_invalid", "{set}: {v}");
+            assert_eq!(h.live().await, live - 1, "{set}: it is deleted");
+        }
+    }
+}
+
+/// After a restart with another client id, a session of the one before ends at its next request,
+/// also with no `[admin_ui.scim]`.
+#[tokio::test]
+async fn a_new_client_id_ends_the_sessions_of_the_old_one() {
+    let mut h = H::start().await;
+    let session = h.sign_in().await;
+    h.cfg.admin_ui.oidc.as_mut().unwrap().client_id = "another-client".into();
+    let h = h.restart().await;
+    assert_eq!(h.live().await, 1, "the start itself ends nothing");
+    let (st, v) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["code"], "console_session_invalid", "{v}");
+    assert_eq!(h.live().await, 0);
 }
 
 /// Sessions and sign-ins survive a restart on the same database file: a signed-in browser
@@ -2215,6 +2516,31 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
     assert!(metrics
         .render()
         .contains("attenuo_console_token_logins_total 0\n"));
+}
+
+/// What a route writes to its end keeps the place of its request when the client goes away.
+#[tokio::test]
+async fn work_that_goes_to_its_end_keeps_the_place_of_its_request() {
+    let place = Arc::new(());
+    let (began, begins) = tokio::sync::oneshot::channel::<()>();
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let work = super::to_the_end(async move {
+        began.send(()).unwrap();
+        let _ = wait.await;
+    });
+    let request = tokio::spawn(crate::place::holding(Arc::clone(&place), work));
+    begins.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(Arc::strong_count(&place), 2);
+    go.send(()).unwrap();
+    let given_back = async {
+        while Arc::strong_count(&place) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let in_time = Duration::from_secs(20);
+    tokio::time::timeout(in_time, given_back).await.unwrap();
 }
 
 mod email_tests;

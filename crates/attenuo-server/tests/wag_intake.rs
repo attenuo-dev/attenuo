@@ -671,6 +671,7 @@ fn idp_entry(issuer: &str, jwks_url: Option<String>) -> IdpConfig {
         credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
         client_ids: BTreeMap::new(),
+        id_token_required_claims: Vec::new(),
         user_key_claim: None,
     }
 }
@@ -861,6 +862,12 @@ async fn bad_entries_refuse_to_start() {
     // R10: a key URL that is plain http off loopback.
     let err = with(&|c| c.wag_issuers[0].jwks_url = Some("http://keys.example/jwks".into()));
     assert!(err.contains("jwks_url"), "{err}");
+    let url = "https://u:s3cret@keys.example/jwks";
+    let err = with(&|c| c.wag_issuers[0].jwks_url = Some(url.into()));
+    assert!(
+        err.contains("jwks_url \"https://***@keys.example/jwks\": carries user info"),
+        "{err}"
+    );
     // R11: HMAC.
     let err = with(&|c| c.wag_issuers[0].allowed_algs = vec!["HS256".into()]);
     assert!(err.contains("symmetric algorithm"), "{err}");

@@ -507,6 +507,15 @@ pub struct TenantRegistry {
     /// drops what was taken out, before it does.
     #[cfg(test)]
     pub(crate) taken_out_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: called with the name of a step that commits, right before it asks whether the
+    /// tenant's state is still in force
+    /// ([`require_in_force_to_commit`](crate::tenancy::require_in_force_to_commit)).
+    #[cfg(test)]
+    pub(crate) commit_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: the step that commits which is refused as if the tenant's state had been replaced:
+    /// for a state that no reload replaces.
+    #[cfg(test)]
+    pub(crate) replaced_at: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// Tests: the hook of [`TenantRegistry::build_hook`].
@@ -633,6 +642,10 @@ impl TenantRegistry {
             builds: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             taken_out_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            commit_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            replaced_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -917,6 +930,22 @@ impl TenantRegistry {
         self.reloads.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Tests: call [`TenantRegistry::commit_hook`], when set, with `step`. Whether the step is
+    /// refused as if the state had been replaced ([`TenantRegistry::replaced_at`]).
+    #[cfg(test)]
+    pub(crate) fn run_commit_hook(&self, step: &str) -> bool {
+        let hook = self
+            .commit_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(step);
+        }
+        let replaced = self.replaced_at.lock();
+        *replaced.unwrap_or_else(PoisonError::into_inner) == Some(step)
+    }
+
     /// Tests: call [`TenantRegistry::build_hook`], when set, with `at`.
     #[cfg(test)]
     pub(crate) fn run_build_hook(&self, at: &str) {
@@ -1127,6 +1156,14 @@ impl TenantRegistry {
     pub(crate) fn registered_check(&self) -> crate::rollback::RegisteredNow {
         let others = Arc::clone(&self.others);
         Arc::new(move || crate::tenancy::registered(&others.snapshot()))
+    }
+
+    /// Whether this node knows a tenant as one not meant to be served, asked of the tenants in
+    /// force at each call (`crate::rollback::FullCheck::resting_by`).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn at_rest_check(&self) -> crate::rollback::RestingNow {
+        let others = Arc::clone(&self.others);
+        Arc::new(move |t| crate::tenancy::at_rest(&others.snapshot(), t.as_str()))
     }
 
     /// Put `tenants` in force in place of the others; returns what it replaces.

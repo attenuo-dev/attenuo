@@ -30,7 +30,7 @@ use attenuo_core::ManualClock;
 use attenuo_policy::{ArgType, ToolAttrs};
 use attenuo_proxy::testing::{FakeMcpServer, Spawned};
 use attenuo_proxy::{ExtAuthzRoute, UpstreamConfig};
-use attenuo_server::Config;
+use attenuo_server::{AppState, Config};
 use attenuo_token::DpopKey;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -65,6 +65,7 @@ fn secret(id: &str) -> String {
 struct Harness {
     _upstream: Spawned,
     server: Running,
+    state: Arc<AppState>,
     clock: Arc<ManualClock>,
     client: reqwest::Client,
 }
@@ -125,6 +126,7 @@ impl Harness {
         let (router, state) = attenuo_server::build_with_clock(&cfg, clock.clone()).unwrap();
         Self {
             _upstream: upstream,
+            state: Arc::clone(&state),
             server: Running::start(cfg, state, router).await,
             clock,
             client: reqwest::Client::new(),
@@ -741,6 +743,40 @@ async fn dpop_proofs_are_checked_against_the_gateway_url() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_eq!(b["error"]["data"]["code"], "dpop_required");
 
+    // With `Bearer`, a bound token is refused with a good proof too, as the proxy refuses it:
+    // the same status, code and challenge. The proof is not used up.
+    let mut answers = Vec::new();
+    for (path, url) in [
+        (ADAPTER, GATEWAY_URL.to_string()),
+        ("/mcp/github", h.url("/mcp/github")),
+    ] {
+        let p = key.proof("POST", &url, Some(&token), now());
+        let send = |scheme: &str| {
+            let req = AgentReq::call(&token, "read_file", "acme/api");
+            h.client
+                .post(h.url(path))
+                .header("authorization", format!("{scheme} {token}"))
+                .header("dpop", &p)
+                .header("x-attenuo-gateway-secret", GATEWAY_SECRET)
+                .header("x-envoy-auth-partial-body", "false")
+                .header("content-type", "application/json")
+                .body(req.body.unwrap())
+                .send()
+        };
+        let resp = send("Bearer").await.unwrap();
+        let challenge = resp.headers()["www-authenticate"].clone();
+        let (s, b) = read(resp).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(b["error"]["data"]["code"], "dpop_required", "{path}");
+        answers.push((challenge, b["error"].clone()));
+        assert_eq!(
+            send("DPoP").await.unwrap().status(),
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    assert_eq!(answers[0], answers[1]);
+
     // An entry without `dpop_url` takes no proof at all.
     let p = key.proof("POST", GATEWAY_URL, Some(&token), now());
     let (s, b, _) = h
@@ -957,6 +993,101 @@ async fn a_control_character_in_an_argument_is_refused_by_both_paths() {
     }
 }
 
+/// A call on which the policies would cost more than a decision may is refused by both paths. It
+/// is a deny like any other: recorded, and counted under its reason. Neither the answer nor the
+/// record holds the argument.
+#[tokio::test]
+async fn a_call_whose_policies_cost_too_much_is_refused_by_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(dir.path(), |cfg| {
+        cfg.proxy.max_request_body_bytes = 1 << 20;
+        let path = cfg.policy.policies_path.clone().unwrap();
+        let pattern = "a".repeat(10_000);
+        let scan = format!(
+            "\n@id(\"scan\") forbid(principal, action, resource) when {{ context.input has repo && \
+             context.input.repo like \"*{pattern}b*\" }};"
+        );
+        let policies = std::fs::read_to_string(&path).unwrap() + &scan;
+        std::fs::write(&path, policies).unwrap();
+    })
+    .await;
+    let (token, _) = h.root(json!(["github:read_file"]), None, None).await;
+    let long = "a".repeat(101_000);
+    let call = |repo: &str| AgentReq::call(&token, "read_file", repo);
+    assert_eq!(same_decision(&h, "short", &call("acme/api")).await, Ok(()));
+    assert_eq!(
+        same_decision(&h, "long", &call(&long)).await,
+        Err("policy_cost_exceeded".into())
+    );
+    let (_, answer) = h.proxy(&call(&long)).await;
+    assert!(!answer.to_string().contains("aaaa"), "{answer}");
+    let audit = h.audit().await;
+    let refused: Vec<_> = audit
+        .iter()
+        .filter(|e| e["record"]["reason"] == "policy_cost_exceeded")
+        .collect();
+    assert_eq!(refused.len(), 3);
+    for e in refused {
+        assert_eq!(e["record"]["decision"], "deny");
+        assert_eq!(e["record"]["tool"], "read_file");
+        assert!(!e.to_string().contains("aaaa"), "{e}");
+    }
+    let counted = "attenuo_decisions_total{decision=\"deny\",reason=\"policy_cost_exceeded\"} 3\n";
+    let metrics = h.state.metrics.render();
+    assert!(metrics.contains(counted), "{metrics}");
+}
+
+/// An argument name, or a member name inside an argument, of more than 1,024 bytes is refused by
+/// both paths before any other rule about the arguments. The decision is recorded as a deny with
+/// its reason, and no record holds the name.
+#[tokio::test]
+async fn a_long_argument_name_is_refused_by_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(dir.path(), |_| {}).await;
+    let (token, _) = h.root(json!(["github:read_file"]), None, None).await;
+    let call = |args: Value| {
+        AgentReq::post(
+            &token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_file", "arguments": args}}),
+        )
+    };
+    let (long, at_bound) = ("n".repeat(1_025), "n".repeat(1_024));
+    let refused = || Err("argument_name_too_long".to_string());
+    for (case, args, want) in [
+        (
+            "at the bound",
+            json!({"repo": "acme/api", &at_bound: 1}),
+            Ok(()),
+        ),
+        (
+            "an argument",
+            json!({"repo": "acme/api", &long: 1}),
+            refused(),
+        ),
+        (
+            "a member, deep",
+            json!({"repo": "acme/api", "opts": [{"a": {&long: 1}}]}),
+            refused(),
+        ),
+        (
+            "before a control character",
+            json!({"repo": "acme/api\u{0}", &long: 1}),
+            refused(),
+        ),
+    ] {
+        assert_eq!(same_decision(&h, case, &call(args)).await, want, "{case}");
+    }
+    let audit = h.audit().await;
+    let of_it = |e: &&Value| e["record"]["reason"] == "argument_name_too_long";
+    assert_eq!(audit.iter().filter(of_it).count(), 6);
+    let mut all = Vec::new();
+    for e in &audit {
+        strings(e, &mut all);
+    }
+    assert!(!all.iter().any(|s| s.contains(&long)));
+}
+
 /// A message that is not well-formed JSON-RPC is refused by both paths, with nothing decided:
 /// before, the proxy forwarded such a message after the lease check and the adapter answered
 /// it `200`. A member JSON-RPC does not define is stripped by the proxy and refused by the
@@ -998,6 +1129,10 @@ async fn malformed_messages_are_refused_by_both_paths() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
         ),
         ("answer without id", json!({"jsonrpc": "2.0", "result": {}})),
+        (
+            "notification with an id",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "notifications/initialized"}),
+        ),
     ] {
         let req = AgentReq::post(&token, msg);
         assert_eq!(

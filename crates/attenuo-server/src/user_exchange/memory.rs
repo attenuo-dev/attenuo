@@ -454,7 +454,8 @@ impl<F: Fetch> TokenMemory<F> {
                     to,
                     over: false,
                 };
-                tokio::spawn(running.run());
+                // It goes on when this call is gone, and keeps the place of its request.
+                tokio::spawn(crate::place::along(running.run()));
                 (answer, numbers)
             }
         };

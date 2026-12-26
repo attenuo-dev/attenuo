@@ -110,8 +110,8 @@ pub use checkpoint::{
     PRUNE_TOOL,
 };
 pub use console::{
-    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    taken_client, taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke,
+    ConsoleSession, ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
 pub use console_accounts::{
@@ -191,9 +191,10 @@ pub use quota::{QuotaKind, TenantQuota, TenantQuotas};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use scoped::TenantScoped;
 pub use shipped::{
-    checkpoint_sha256, cross_check, cross_check_anchors, parse_shipped, parse_shipped_anchors,
-    AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
-    ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
+    checkpoint_sha256, cross_check, cross_check_anchors, cross_check_anchors_with,
+    cross_check_with, parse_shipped, parse_shipped_anchors, AnchorCheckReport, CrossCheckOptions,
+    CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine, ShippedMismatch,
+    SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 #[cfg(any(test, feature = "testing"))]
@@ -202,6 +203,10 @@ pub use sqlite::{
     backup, backup_with_timeout, compact, BackupError, BackupReport, CompactError, CompactOptions,
     CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, TenantChainWalk,
     AFTER_VACUUM_STEPS, BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
+};
+pub use sqlite::{
+    backup_mark, BackupMark, BackupMarkAsk, BackupMarkReport, EndedAccess, RestoredAccess,
+    RestoredStart, BACKUP_MARK_KEY,
 };
 pub use sqlite::{
     checkpoint_slack, held_to_no_bound, ordinary_tail_limit, slack_eligible, slack_tail_limit,

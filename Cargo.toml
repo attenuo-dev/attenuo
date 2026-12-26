@@ -61,6 +61,7 @@ hex = "0.4"
 base64 = "0.23"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 cedar-policy = "4.16"
+cedar-policy-core = "4.16"
 stacker = "0.1.25"
 rusqlite = { version = "0.44", features = ["backup", "bundled", "hooks"] }
 # No crypto provider of its own: the clients take attenuo-tls's (`http_client_builder`), and one

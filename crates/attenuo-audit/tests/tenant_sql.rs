@@ -95,6 +95,32 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "UPDATE leases SET revoked_at = ?1 WHERE revoked_at IS NULL",
+        "the start of a server on a restored backup: it ends the access of every tenant, before \
+         it serves any",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM run_spans",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM run_span_counts",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM budget_counters WHERE kind IN (?1, ?2, ?3)",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM budget_charges WHERE kind IN (?1, ?2, ?3)",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
         "attenuo-audit/src/sqlite/approvals.rs",
         "SELECT count(*) FROM (SELECT 1 FROM approvals WHERE chain_id = ?1 LIMIT ?2)",
         "how many approvals a run has, up to a cap, which only chooses how its listing is read: \
@@ -567,14 +593,16 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/deliveries.rs",
         "platform_snapshot",
-        3,
+        4,
         "what the full rollback check reads of up to 256 tenant chains at once, with no fence \
          because a standby and a node taking over run it: the newest delivery of each, and in \
          one snapshot each chain's head, row and checkpoint at its reference, newest anchor \
          and newest delivery. Each row is put with its chain by the tenant it names, a \
          signature is checked for that chain, and no row is written. And the names of the \
          chains whose newest deliveries the plan of a keys reload reads, to find the keys that \
-         signed them",
+         signed them. And the hash of one entry of each of up to 256 chains that the node has \
+         no key of, from its row or its newest anchor, found by the tenant it names: it is \
+         compared with the checkpoint the sink holds of that chain",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",

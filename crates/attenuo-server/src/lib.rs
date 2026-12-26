@@ -156,6 +156,7 @@ pub(crate) mod oidc_client;
 pub(crate) mod opened;
 // Used by the integration tests.
 pub mod operators;
+pub(crate) mod place;
 pub mod pod_label;
 #[cfg(test)]
 pub(crate) mod read_limits_tests;
@@ -163,6 +164,7 @@ pub(crate) mod refused_keys;
 pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
+mod restored;
 // Every test of this crate that captures log lines needs it, whatever other tests run beside it.
 #[cfg(test)]
 #[allow(dead_code, unreachable_pub, unsafe_code)]
@@ -1552,8 +1554,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             }
         }
         Err(_) => tracing::warn!(
-            "requests still running after the drain, or an [[audit.export]] sink that waits for \
-             a key service, hold the server's stores: the database stays open and fenced until \
+            "requests or console sign-ins still running after the drain, or an [[audit.export]] \
+             sink that waits for a key service, hold the server's stores: the database stays open and fenced until \
              they end or the process exits"
         ),
     }

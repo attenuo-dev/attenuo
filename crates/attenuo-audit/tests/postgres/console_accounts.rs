@@ -81,7 +81,7 @@ fn taken(store: &PostgresLeaseStore, n: u8) -> [u8; 32] {
     };
     store.console_put_login(&login, &LIMITS, NOW).unwrap();
     store
-        .console_take_login(&login.state_sha256, &LIMITS, NOW)
+        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, NOW)
         .unwrap()
         .unwrap();
     login.state_sha256
@@ -579,7 +579,7 @@ fn migration_22_adds_the_accounts_and_groups() {
     assert_eq!((kept.external_id, kept.client_id), (None, None));
     // The sign-in from before the migration is older than any change after it.
     store
-        .console_take_login(&[1; 32], &LIMITS, NOW)
+        .console_take_login(&[1; 32], &[1; 32], &LIMITS, NOW)
         .unwrap()
         .unwrap();
     let (account, group) = ann(&store);

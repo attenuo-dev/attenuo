@@ -844,7 +844,8 @@ async fn a_chain_selector_and_a_session_selector_each_send_one_notice() {
 }
 
 /// A user selector over more than 100 top leases lists the first 100, says `truncated`, and
-/// counts them all; a long reason is cut in the notice only, while the response keeps it.
+/// counts them all; a reason over 1024 bytes (500 characters of three bytes, the longest the
+/// route takes) is cut in the notice only, while the response keeps it.
 #[tokio::test]
 async fn more_than_a_hundred_top_leases_are_cut_and_a_long_reason_is_capped() {
     let (r, _hook, url) = receiver(0).await;
@@ -854,7 +855,7 @@ async fn more_than_a_hundred_top_leases_are_cut_and_a_long_reason_is_capped() {
         roots.push(h.mint_root("harry").await.lease);
     }
     roots.sort();
-    let reason = format!("{}{}", "r".repeat(2000), "\u{e9}".repeat(500));
+    let reason = "\u{20ac}".repeat(500);
     let sel = h
         .revoke_selected(json!({"user": "harry", "reason": reason}))
         .await;

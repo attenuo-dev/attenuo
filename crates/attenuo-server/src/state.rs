@@ -117,6 +117,9 @@ pub struct AppState {
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
+    /// The digest of the settings in force that only a start reads
+    /// ([`crate::config::start_digest`]): the `config` digest of the cluster report.
+    pub(crate) config_digest: String,
     /// `[dev] allow_root_mint`.
     pub dev_allow_root_mint: bool,
     /// `[token] require_actor_auth`.
@@ -718,7 +721,8 @@ impl AppState {
             startup_key_uses.push("[token] dpop_nonce");
         }
 
-        let (engine, policies_sha256) = build_engine(config)?;
+        let (engine, policies_sha256, config_digest) =
+            build_engine(config, &PolicyBounds::default())?;
         if config
             .approvals
             .audience_check(engine.asks_for_approval(), config.server.listen)?
@@ -1098,6 +1102,7 @@ impl AppState {
             reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
+            config_digest,
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             authzen_max_batch: config.authzen.max_batch,
@@ -1266,6 +1271,7 @@ impl AppState {
             guard,
             engine,
             policies_sha256,
+            config_digest,
             tenants,
             keyring,
             platform,
@@ -1274,6 +1280,7 @@ impl AppState {
         let tenants = tenants
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.config_digest = config_digest;
         let changing = crate::in_force::Changing::unshared(&mut self);
         self.admin_credentials.swap(Arc::new(admin), &changing);
         let now = self.now();
@@ -1305,6 +1312,7 @@ impl AppState {
         #[cfg(feature = "postgres")]
         if let Some(check) = self.leadership.full_check() {
             check.follow_registry(self.tenants.registered_check());
+            check.resting_by(self.tenants.at_rest_check());
         }
         // Each served tenant's shares of the limits (plan PR 11), before any request.
         crate::tenancy::forget_unserved(&self);
@@ -1319,6 +1327,17 @@ impl AppState {
     /// `[tenancy]` with tenancy on, `None` otherwise.
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
+    }
+
+    /// Where a credential of a request to `tenant` is used up, for its single-use markers.
+    pub(crate) fn used_at<'a>(
+        &self,
+        tenant: &'a attenuo_core::TenantId,
+    ) -> crate::replay::UsedAt<'a> {
+        crate::replay::UsedAt {
+            tenant,
+            tenancy: self.tenancy.is_some(),
+        }
     }
 
     /// The store's key for what is shown of the tenants' files ([`crate::tenancy::digests`]):
@@ -1921,7 +1940,8 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
 /// With Google Cloud KMS they come from the versions the config names, so there it is a version
 /// left out of `verify_versions`.
 /// An HSM (`[issuer.pkcs11]`) has one key for the issuer, so there the earlier ones can only
-/// come from `previous_key_paths`.
+/// come from `previous_audit_key_paths`, or from `previous_key_paths` when the tokens they
+/// signed must go on verifying.
 /// A key file is not checked here, as before external signers.
 fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
     let Some(backend) = keys.issuer.signer_backend() else {
@@ -1936,10 +1956,11 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     if !missing.is_empty() && backend == crate::external_signer::gcp_kms::BACKEND {
         anyhow::bail!(
             "[issuer.gcp_kms]: the audit log holds checkpoints or anchors signed by kid {}, \
-             which is not among the verifying keys (key_version, verify_versions and \
-             previous_key_paths), so `audit verify` would fail. Name the version in \
-             verify_versions and its kid in expected_kids, or put the key's public file in \
-             previous_key_paths",
+             which is not among the verifying keys (key_version, verify_versions, \
+             previous_key_paths and previous_audit_key_paths), so `audit verify` would fail. \
+             Name the version in verify_versions and its kid in expected_kids, or put the key's \
+             public file in previous_audit_key_paths (previous_key_paths only if the tokens it \
+             signed must go on verifying)",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))
@@ -1950,8 +1971,10 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     if !missing.is_empty() && backend == crate::external_signer::pkcs11::BACKEND {
         anyhow::bail!(
             "[issuer.pkcs11]: the audit log holds checkpoints or anchors signed by kid {}, which \
-             is not among the verifying keys (the HSM's key, and previous_key_paths), so `audit \
-             verify` would fail. Put the key's public file in previous_key_paths",
+             is not among the verifying keys (the HSM's key, previous_key_paths and \
+             previous_audit_key_paths), so `audit verify` would fail. Put the key's public file \
+             in previous_audit_key_paths (previous_key_paths only if the tokens it signed must go \
+             on verifying)",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))
@@ -1962,10 +1985,11 @@ fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow:
     if !missing.is_empty() {
         anyhow::bail!(
             "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
-             is not among the verifying keys (Vault's versions that expected_kids lists, and \
-             previous_key_paths), so `audit verify` would fail. Add the kid to expected_kids \
-             if Vault still lists its version, or put the key's public file in \
-             previous_key_paths",
+             is not among the verifying keys (Vault's versions that expected_kids lists, \
+             previous_key_paths and previous_audit_key_paths), so `audit verify` would fail. Add \
+             the kid to expected_kids if Vault still lists its version, or put the key's public \
+             file in previous_audit_key_paths (previous_key_paths only if the tokens it signed \
+             must go on verifying)",
             missing
                 .iter()
                 .map(|k| format!("`{k}`"))
@@ -1990,6 +2014,8 @@ pub(crate) struct TenancyAtStart {
     /// The default tenant's engine with the tenancy bounds, and the digest of its policies.
     engine: PolicyEngine,
     policies_sha256: Option<String>,
+    /// The digest of the settings only a start reads, with the texts that engine was made from.
+    config_digest: String,
     /// The tenants, each checked with the guard, then with the name guard once the store is
     /// open ([`TenancyAtStart::guard_names`]).
     tenants: std::sync::Mutex<crate::tenancy::Tenants>,
@@ -2070,9 +2096,8 @@ impl TenancyAtStart {
                 )
             })?;
         let bounds = PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone());
-        let (engine, policies_sha256) =
-            build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
-                .context("the default tenant's policies with tenancy on")?;
+        let (engine, policies_sha256, config_digest) = build_engine(config, &bounds)
+            .context("the default tenant's policies with tenancy on")?;
         // Last: it makes the key of a tenant that has none.
         let none = crate::tenancy::keys::Keyring::new();
         let read = tenancy.read_first_loads(metrics, &none, &tenants);
@@ -2085,6 +2110,7 @@ impl TenancyAtStart {
             guard,
             engine,
             policies_sha256,
+            config_digest,
             tenants: std::sync::Mutex::new(tenants),
             read: std::sync::Mutex::new(read),
             keyring: std::sync::Mutex::new(None),
@@ -2658,16 +2684,25 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build the policy engine, and return the hex SHA-256 of the policy file text it loaded.
+/// Build the default tenant's policy engine within `bounds` (none with tenancy off), and return
+/// the hex SHA-256 of the policy file text it loaded, and the digest of the settings only a start
+/// reads ([`crate::config::start_digest`]), which has the texts of the catalog and the schema the
+/// engine was made from.
 ///
-/// The file is read here (not by the builder) so the digest is of exactly the text the engine
-/// holds.
-pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    build_engine_for(
-        config,
-        crate::tenant::DEFAULT_TENANT,
-        &PolicyBounds::default(),
-    )
+/// The files are read here (not by the builder) so the digests are of exactly the texts the
+/// engine holds.
+pub(crate) fn build_engine(
+    config: &Config,
+    bounds: &PolicyBounds,
+) -> anyhow::Result<(PolicyEngine, Option<String>, String)> {
+    let inputs = PolicyInputs::read(config, crate::tenant::DEFAULT_TENANT, bounds)?;
+    let files = crate::config::start_digest::PolicyFiles {
+        catalog: inputs.catalog_text.as_deref(),
+        schema: inputs.schema_text.as_deref(),
+    };
+    let config_digest = crate::config::start_digest::start_digest(config, files);
+    let (engine, policies_sha256) = inputs.build_and_log()?;
+    Ok((engine, policies_sha256, config_digest))
 }
 
 /// What the platform puts on a tenant's policy set with tenancy on (ADR-0039 section 5): the
@@ -2786,8 +2821,8 @@ pub(crate) fn read_policy_bounded(path: &Path, max: u64) -> std::io::Result<Boun
 /// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
 /// request the engine builds (ADR-0039 section 3, "Naming in Cedar"), with `bounds` (the
 /// largest policy file, the platform guard and the reservation of its ids; none with tenancy
-/// off). Every engine a tenant decides with, the default included, is built here, so each
-/// carries the guard in force when it was built.
+/// off). Every engine a tenant decides with is built here, but for the default tenant's
+/// ([`build_engine`]): each carries the guard in force when it was built.
 pub(crate) fn build_engine_for(
     config: &Config,
     tenant: &str,
@@ -3032,9 +3067,15 @@ fn log_engine(tenant: &str, engine: &PolicyEngine, sha256: Option<&str>) {
     for w in engine.validation_warnings() {
         tracing::warn!(tenant, warning = %w, "policy validation warning");
     }
+    if let Some(warning) = engine.policy_cost_warning() {
+        tracing::warn!(tenant, %warning, "policy cost warning");
+    }
+    let heaviest = engine.heaviest_policy();
     tracing::info!(
         tenant,
         policies = ?engine.policy_ids(),
+        heaviest_policy = heaviest.as_ref().map(|h| h.policy_id.as_str()),
+        heaviest_units_per_byte = heaviest.as_ref().map(|h| h.units_per_byte),
         sha256 = ?sha256,
         run_usage = ?engine.usage_tracking_reasons(),
         "policies loaded"
@@ -3968,6 +4009,20 @@ fn open_storage(
     );
     // Before the server serves: it says at once when they do not open.
     encryption.watch_run_limits(vec![leases.run_limit_keys()])?;
+    // Before the server serves, and once the log takes records: a restored backup brings back
+    // access that was ended after it was taken (`crate::restored`).
+    let now = OffsetDateTime::now_utc();
+    if let Some(start) = leases
+        .end_restored_access(now)
+        .with_context(|| format!("ending the access in the restored backup {path}"))?
+    {
+        let platform = at_start
+            .is_some_and(|t| t.platform.is_enabled())
+            .then(TenantId::platform);
+        crate::restored::record_at_start(path, &*audit, &start, platform.as_ref(), now, || {
+            leases.forget_backup_mark()
+        });
+    }
     let leases = server_store(leases);
     #[cfg(test)]
     if let Some(see) = AUDIT_FOR_TESTS.take() {
@@ -4217,6 +4272,15 @@ fn open_postgres(
     .holding(at_start.is_some())
     // The platform chain too: never held, never passed unjudged.
     .judging_platform(rules.is_some_and(|r| r.tenancy_on));
+    if let Some(t) = at_start {
+        let tenants = t.tenants.lock();
+        let tenants = tenants
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        start_check.resting_by(Arc::new(move |t| {
+            crate::tenancy::at_rest(&tenants, t.as_str())
+        }));
+    }
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => {
             tracing::info!(
@@ -4940,7 +5004,7 @@ mod tests {
         )
         .unwrap();
         cfg.policy.policies_path = Some(policies);
-        let (engine, _) = build_engine(&cfg).unwrap();
+        let (engine, ..) = build_engine(&cfg, &PolicyBounds::default()).unwrap();
         let now = OffsetDateTime::now_utc();
         let chain = DelegationChain::root(
             OriginatingUser {
@@ -4976,7 +5040,10 @@ mod tests {
         cfg.policy
             .user_attributes
             .insert("limit".into(), "decimal".into());
-        let err = build_engine(&cfg).err().unwrap().to_string();
+        let err = build_engine(&cfg, &PolicyBounds::default())
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             err.contains("decimal is a catalog input type only"),
             "{err}"
@@ -5287,6 +5354,63 @@ mod tests {
         assert_eq!(version, newer, "the refused file is left as it was");
         // The failed start released the fence.
         drop(attenuo_audit::WriterFence::acquire(&db).unwrap());
+    }
+
+    /// A start that cannot end the access of a restored backup is refused, and changes nothing:
+    /// its last write fails here, so what it had ended by then is back, and the mark is still
+    /// there for the next start.
+    #[test]
+    fn a_start_that_cannot_end_the_restored_access_is_refused() {
+        use attenuo_audit::BackupMarkAsk::{EndAccess, Show};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.sqlite");
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = db.to_string_lossy().into_owned();
+        drop(crate::build(&cfg).unwrap());
+        let sql = |text: &str| {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(text).unwrap();
+        };
+        sql("INSERT INTO leases (tenant, id, expires_at) \
+               VALUES ('default', 'l', '2100-01-01T00:00:00Z'); \
+             INSERT INTO run_spans (chain_id, hash, seq, tenant) \
+               VALUES ('l', x'01', 1, 'default'); \
+             INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
+             INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
+               csrf_sha256, created_at, last_seen, expires_at) \
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
+        let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
+        // The new mark is the last write of the ending.
+        sql(
+            "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
+             BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
+        );
+        // The live leases, the spans and the sessions.
+        let left = || -> [i64; 3] {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            [
+                "leases WHERE revoked_at IS NULL",
+                "run_spans",
+                "console_sessions",
+            ]
+            .map(|t| {
+                let count = format!("SELECT count(*) FROM {t}");
+                c.query_row(&count, [], |r| r.get(0)).unwrap()
+            })
+        };
+
+        let err = crate::build(&cfg).err().expect("the start is refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("ending the access"), "{text}");
+        assert!(text.contains("no new mark"), "{text}");
+        assert_eq!(left(), [1, 1, 1]);
+        let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
+        assert!(mark.is_some() && mark == marked, "{mark:?}");
+
+        sql("DROP TRIGGER kept");
+        drop(crate::build(&cfg).unwrap());
+        assert_eq!(left(), [0, 0, 0]);
+        assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 
     /// The stores of a file outlive the state when something else holds them: a router's

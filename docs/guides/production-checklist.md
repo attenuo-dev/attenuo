@@ -35,7 +35,7 @@ Only if you chose `[store] backend = "postgres"` ([High availability](high-avail
 - [ ] Backups run on a schedule (`attenuo audit backup`, or stop and copy on 0.2.1), and are kept encrypted, owner only. ([Backup and restore](backup-restore.md))
 - [ ] With `[[audit.export]]`, you know the backup holds the export cursors and each sink's blind key (`attenuo audit backup` lists the `audit_export_cursors` row count, and `--json` lists the table), and that a restore makes the sinks send again from the backup's cursors. ([Audit export after a restore](backup-restore.md#audit-export-after-a-restore))
 - [ ] A restore has been practised: `scripts/backup-restore-smoke.sh`, then once on your own setup.
-- [ ] Your runbook says what to do after restoring an older backup: wait out the old tokens, re-apply revocations, or replace the issuer key. ([What to do about it](backup-restore.md#what-to-do-about-it))
+- [ ] Your runbook says what to do after restoring an older backup: check that the server revoked the old leases (on SQLite, not in any release yet), or, where it does not do that, wait out the old tokens, re-apply revocations or replace the issuer key. ([What to do about it](backup-restore.md#what-to-do-about-it), [when the server does not do it](backup-restore.md#when-the-server-does-not-end-the-old-access))
 
 ## Upgrades
 
@@ -48,5 +48,5 @@ Only if you chose `[store] backend = "postgres"` ([High availability](high-avail
 
 - [ ] `attenuo audit verify` on a schedule, and an offline verify of an export against the shipped checkpoints.
 - [ ] The checkpoint `seq` only grows.
-- [ ] Old issuer keys stay in `[issuer] previous_key_paths`, or in `previous_audit_key_paths` once their tokens have expired, while you keep checkpoints they signed.
+- [ ] Old issuer keys stay in `[issuer] previous_key_paths`, or in `previous_audit_key_paths` once their tokens have expired, while you keep checkpoints they signed. Each export and archive has a copy of `/.well-known/attenuo-audit-keys.json` (in no release yet) saved with it.
 - [ ] With Vault or Google Cloud KMS: alert on `signer_requests_total` results other than `ok` (with Google see [which](deploying.md#when-google-is-down)), on `signer_rate_limited_total{class="audit"}` when `max_signatures_per_second` is set (one limit for the server, and with tenancy on for its tenants too), and on `admin_actions_unaudited_total`. ([When Vault is down](deploying.md#when-vault-is-down)) With an HSM the same metrics count, and the log lines that say the HSM refused the PIN or that a call did not come back need an alert of their own: a server that is restarted again and again with a wrong PIN can lock the token. ([The PIN](deploying.md#the-pin))
