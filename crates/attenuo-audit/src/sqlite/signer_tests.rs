@@ -18,6 +18,7 @@ use super::signer::STOP_WAIT;
 use super::tests::{issuer, own_record, record, revocation};
 use super::{ExportSinkSpec, ExportStart, PruneGuard};
 use crate::audit_store::{AuditExportCursors, AuditLog, AuditRetention};
+use crate::chain::ChainRef;
 use crate::chain_engine::{
     ordinary_tail_limit, slack_eligible, slack_tail_limit, store_checkpoint, store_signed,
     PROMOTE_NO_DRIFT, PROMOTE_TOOL,
@@ -3040,4 +3041,208 @@ fn a_chain_that_waits_for_its_keys_says_that_its_checkpoint_was_not_stored() {
     });
     let e = answer.unwrap().unwrap_err().to_audit();
     assert!(e.to_string().contains("refused on purpose"), "{e}");
+}
+
+/// While a prune is paused before its hooks: wait until the checkpoint at its record is in the
+/// store (`stored`), then give whoever stored it time to call the hook with it (`handed`). That
+/// never happens while the prune is paused, so the time only lets a wrong order show.
+pub(super) fn let_a_pass_reach_its_hook(stored: impl Fn() -> bool, handed: impl Fn() -> bool) {
+    let by = Instant::now() + WAIT;
+    while !stored() {
+        assert!(Instant::now() < by, "nothing signed the prune record");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let by = Instant::now() + Duration::from_millis(500);
+    while !handed() && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Wait until `what` is in `seen`.
+pub(super) fn wait_seen(seen: &Mutex<Vec<String>>, what: &str) {
+    let by = Instant::now() + WAIT;
+    while !seen.lock().unwrap().iter().any(|s| s == what) {
+        assert!(Instant::now() < by, "the hooks never saw {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A pass that runs between a prune's commit and the prune's own hooks signs the prune record
+/// itself. It hands that checkpoint to the hook only after the prune has called its hooks: the
+/// "before" checkpoint, the anchor, then the checkpoint at the prune record, once.
+#[test]
+fn a_pass_during_a_prune_ships_the_prune_records_checkpoint_after_the_anchor() {
+    let issuer = issuer();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (s1, s2, s3) = (seen.clone(), seen.clone(), seen.clone());
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 4)
+            .with_checkpoint_hook(move |cp| {
+                s1.lock().unwrap().push(format!("checkpoint {}", cp.seq));
+            })
+            .with_anchor_hook(move |an| {
+                s2.lock().unwrap().push(format!("anchor {}", an.prune_seq));
+            }),
+    );
+    log.start_checkpoint_signer();
+    for i in 0..6 {
+        log.append(record(i)).unwrap();
+    }
+    wait_seen(&seen, "checkpoint 4");
+    let paused = log.clone();
+    log.on_next_prune_committed(move || {
+        paused.inner.signer.wake();
+        let_a_pass_reach_its_hook(
+            || checkpoint_seqs(&paused).contains(&7),
+            || s3.lock().unwrap().iter().any(|s| s == "checkpoint 7"),
+        );
+    });
+    let out = log.prune_through(4, None, &limits(), prune_record).unwrap();
+    assert_eq!(out.anchor.anchor.prune_seq, 7);
+    wait_seen(&seen, "checkpoint 7");
+    assert_eq!(checkpoint_seqs(&log), [4, 6, 7]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["checkpoint 4", "checkpoint 6", "anchor 7", "checkpoint 7"]
+    );
+}
+
+/// Two prunes of one chain, by `prune` (through 4, then through 8). The first is paused before
+/// its hooks, and the second signs its "before" checkpoint at the first's record, 11. That
+/// checkpoint reaches the hook after the first's anchor. `prune` first deletes what an earlier
+/// prune left to delete: until then the next one is refused. `log` signs every 4 entries and has 10
+/// in the chain; `seqs` are the checkpoints of the chain. No pass runs until the first prune
+/// goes on, so it is the second prune that signs at 11.
+pub(super) fn the_second_of_two_prunes_waits_for_the_firsts_anchor(
+    log: &SqliteAudit,
+    seen: &Mutex<Vec<String>>,
+    prune: impl Fn(u64) + Sync,
+    seqs: impl Fn() -> Vec<u64>,
+) {
+    assert_eq!(seqs(), [4, 8]);
+    seen.lock().unwrap().clear();
+    let (paused_tx, paused) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel::<()>();
+    log.on_next_prune_committed(move || {
+        let _ = paused_tx.send(());
+        let _ = go_rx.recv_timeout(WAIT * 2);
+    });
+    let prune = &prune;
+    std::thread::scope(|s| {
+        // Moved in, so that a panic here lets the prunes and the passes go on.
+        let (go, no_pass) = (go, log.inner.signer.hold_pass());
+        s.spawn(move || prune(4));
+        paused.recv_timeout(WAIT).expect("the first prune paused");
+        s.spawn(move || prune(8));
+        let_a_pass_reach_its_hook(
+            || seqs().contains(&11),
+            || seen.lock().unwrap().iter().any(|s| s == "checkpoint 11"),
+        );
+        drop(go);
+        drop(no_pass);
+    });
+    wait_seen(seen, "checkpoint 12");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "checkpoint 10",
+            "anchor 11",
+            "checkpoint 11",
+            "anchor 12",
+            "checkpoint 12"
+        ]
+    );
+}
+
+#[test]
+fn a_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follows() {
+    let issuer = issuer();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (s1, s2) = (seen.clone(), seen.clone());
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_checkpoint_hook(move |cp| {
+            s1.lock().unwrap().push(format!("checkpoint {}", cp.seq));
+        })
+        .with_anchor_hook(move |an| {
+            s2.lock().unwrap().push(format!("anchor {}", an.prune_seq));
+        });
+    log.start_checkpoint_signer();
+    for i in 0..10 {
+        log.append(record(i)).unwrap();
+        if i == 3 {
+            wait_seen(&seen, "checkpoint 4");
+        }
+    }
+    wait_seen(&seen, "checkpoint 8");
+    the_second_of_two_prunes_waits_for_the_firsts_anchor(
+        &log,
+        &seen,
+        |through| {
+            while log.prune_step(100).unwrap().through_seq.is_some() {}
+            log.prune_through(through, None, &limits(), prune_record)
+                .unwrap();
+        },
+        || checkpoint_seqs(&log),
+    );
+}
+
+/// A prune's hold keeps back the checkpoints of its chain from its prune record on, until it is
+/// dropped. It does not keep back one below the prune record, which a prune's own "before"
+/// checkpoint is, nor one of another chain, whose seqs say nothing about this one's.
+#[test]
+fn a_prunes_hold_keeps_back_only_the_checkpoints_of_its_chain_from_its_record_on() {
+    let state = super::signer::SignerState::default();
+    let tenant = |name| attenuo_core::TenantId::parse(name).unwrap();
+    let (a, b) = (tenant("chain-a"), tenant("chain-b"));
+    let imported = crate::chain::ChainMeta::imported(2, 4).unwrap();
+    let default = ChainRef::default_chain();
+    std::thread::scope(|s| {
+        // Held in here, so that a panic below lets the threads go.
+        let first = state.hold_hooks(&default, 7);
+        let _second = state.hold_hooks(&default, 9);
+        // One chain, whichever form it is named in.
+        let on_a = state.hold_hooks(&ChainRef::with_meta(&a, imported).unwrap(), 3);
+        let (tx, rx) = mpsc::channel();
+        let ask = |chain: &ChainRef, seq: u64| {
+            let (state, tx, chain) = (&state, tx.clone(), chain.clone());
+            s.spawn(move || {
+                state.wait_for_prune_hooks(&chain, seq);
+                tx.send((chain, seq)).unwrap();
+            });
+        };
+        let goes = |chain: &ChainRef, seq: u64| {
+            assert_eq!(rx.recv_timeout(WAIT), Ok((chain.clone(), seq)));
+        };
+        let nothing_goes = || {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+        };
+        ask(&default, 7);
+        ask(&ChainRef::of(&a), 7);
+        nothing_goes();
+        // Below the record, as a prune's own "before" checkpoint is.
+        ask(&default, 6);
+        goes(&default, 6);
+        ask(&ChainRef::of(&a), 2);
+        goes(&ChainRef::of(&a), 2);
+        // Of another chain, past the seqs of both holds.
+        ask(&ChainRef::of(&b), 9);
+        goes(&ChainRef::of(&b), 9);
+        // The hold of a later prune does not keep back a checkpoint below its record.
+        drop(first);
+        goes(&default, 7);
+        nothing_goes();
+        // Chain A's hold at 3 does not keep back the default chain's checkpoint at 7.
+        ask(&default, 7);
+        goes(&default, 7);
+        drop(on_a);
+        goes(&ChainRef::of(&a), 7);
+    });
+    state.wait_for_prune_hooks(&default, 9);
 }

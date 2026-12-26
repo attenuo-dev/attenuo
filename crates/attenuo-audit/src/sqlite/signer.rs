@@ -21,7 +21,10 @@
 //!    ([`chain_engine::store_signed`]). Any failure rolls the whole transaction back.
 //! 4. With no lock held: the checkpoint hook, once for each checkpoint this pass inserted, in
 //!    seq order. So a checkpoint reaches the sink only once it and every entry it covers are
-//!    on disk.
+//!    on disk. No checkpoint at or past the record of a prune of its chain reaches the hook
+//!    before that prune's anchor: it waits until the prune has called its own hooks
+//!    ([`SignerState::hold_hooks`]). A checkpoint of the head stored just before the prune does
+//!    not wait, and can come after the anchor.
 //!
 //! **Wakes.** An append whose commit owes a checkpoint wakes the thread and does not wait. An
 //! append that finds the log at its bound, [`AuditLog::checkpoint_signed`], the timer, and a
@@ -238,6 +241,9 @@ struct Flags {
     trusted: u64,
     /// Hooks that panicked.
     hook_panics: u64,
+    /// The chain (`None`: the default one) and the prune record's seq of each prune whose own
+    /// hooks are still to be called ([`SignerState::hold_hooks`]).
+    held_hooks: Vec<(Option<TenantId>, u64)>,
     /// What the signer keeps for the tenants' chains (`chain_book.rs`).
     chains: ChainBook<PassError>,
 }
@@ -308,6 +314,24 @@ impl Drop for WantConn<'_> {
         w.woken = false;
         drop(w);
         self.0.yielded.notify_all();
+    }
+}
+
+/// A prune's hold on the checkpoint hook ([`SignerState::hold_hooks`]); dropping it lets
+/// what waits for it go on.
+pub(super) struct HooksHeld<'a> {
+    state: &'a SignerState,
+    held: (Option<TenantId>, u64),
+}
+
+impl Drop for HooksHeld<'_> {
+    fn drop(&mut self) {
+        let mut f = self.state.flags();
+        if let Some(i) = f.held_hooks.iter().position(|h| *h == self.held) {
+            f.held_hooks.swap_remove(i);
+        }
+        drop(f);
+        self.state.changed.notify_all();
     }
 }
 
@@ -416,6 +440,37 @@ impl SignerState {
     pub(super) fn hand_off_chain(&self, tenant: &TenantId, head: Link, boundary: Option<Link>) {
         self.note_tenant_chains();
         self.flags().chains.hand_off(tenant, head, boundary);
+    }
+
+    /// A prune of `chain` is about to call its own hooks: keep the checkpoints of that chain at
+    /// or past its record at `prune_seq` from the hook until the returned hold is dropped, so
+    /// that none of them reaches the hook before the prune's anchor. Taken under
+    /// the connection's lock, before a pass can read the prune record.
+    ///
+    /// A hold orders the hooks of this handle only. It does not order a checkpoint below the
+    /// prune record that a pass stored before the prune and has not handed over yet: that one
+    /// can still come after the anchor.
+    pub(super) fn hold_hooks(&self, chain: &ChainRef, prune_seq: u64) -> HooksHeld<'_> {
+        // By the tenant alone: a pass and a prune can name one chain in two forms.
+        let held = (chain.tenant().cloned(), prune_seq);
+        self.flags().held_hooks.push(held.clone());
+        HooksHeld { state: self, held }
+    }
+
+    /// The checkpoint of `chain` at `seq` is about to go to the hook: wait while a prune of that
+    /// chain holds it back ([`Self::hold_hooks`]). A pass calls this with no lock held but
+    /// `pass`, which no prune takes while it has a hold. A prune calls it for its "before"
+    /// checkpoint with no lock held.
+    ///
+    /// There is no cycle: a prune's own hold is at its record, one past its "before"
+    /// checkpoint, so it waits only for prunes of its chain whose records are at lower seqs,
+    /// and no prune waits for a pass while it has a hold.
+    pub(super) fn wait_for_prune_hooks(&self, chain: &ChainRef, seq: u64) {
+        let holds = |h: &(Option<TenantId>, u64)| h.0.as_ref() == chain.tenant() && h.1 <= seq;
+        let mut f = self.flags();
+        while f.held_hooks.iter().any(holds) {
+            f = self.changed.wait(f).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// The store holds a tenant's chain ([`Self::has_tenant_chains`]).
@@ -1269,6 +1324,7 @@ impl Inner {
                         // 5c), so the sink files them under the chain's own prefix.
                         if let (Ok(created), Some(hook)) = (&r, &c.on_created) {
                             for cp in created {
+                                state.wait_for_prune_hooks(&ChainRef::of(&t), cp.seq);
                                 run_hook(state, "checkpoint", cp.seq, || hook(cp));
                             }
                         }
@@ -1499,6 +1555,7 @@ impl Inner {
         // checkpoint stored still reaches its hook.
         if let Some(hook) = &c.on_created {
             for cp in &created {
+                state.wait_for_prune_hooks(&chain, cp.seq);
                 run_hook(state, "checkpoint", cp.seq, || hook(cp));
             }
         }

@@ -8,7 +8,10 @@ use attenuo_audit::postgres::{judge_reference, Delivery, DeliveryKind, Reference
 use attenuo_audit::{AuditChainsIn, AuditLog, AuditSink, ChainOptions, ChainRef};
 use attenuo_core::TenantId;
 
-use crate::audit::{issuer, keys, limits, prune_record, signed, sql};
+use crate::audit::{
+    hooks_of_a_paused_prune, issuer, keys, limits, noting_hooks, prune_record, signed, sql,
+    the_second_of_two_prunes_waits_for_the_firsts_anchor,
+};
 use crate::cluster::Bare;
 use crate::common::record;
 use crate::replication::{checkpointed, led_log};
@@ -415,4 +418,79 @@ fn pending_records_reach_the_platform_chain_only() {
     assert_eq!(log.chain_head(&acme).unwrap().unwrap().seq, 1);
     assert_eq!(log.head().unwrap().unwrap().seq, 1);
     assert!(log.chain_verify(&platform).unwrap().ok);
+}
+
+/// A pass that runs right after the commit of a prune of a tenant's chain hands the checkpoint
+/// at the prune record to the hook after the anchor, and once, as on the default chain.
+#[test]
+fn a_pass_during_a_tenant_prune_ships_the_prune_records_checkpoint_after_the_anchor() {
+    let Some(schema) =
+        ready("a_pass_during_a_tenant_prune_ships_the_prune_records_checkpoint_after_the_anchor")
+    else {
+        return;
+    };
+    let issuer = issuer();
+    let (log, seen) = noting_hooks(signed(&schema, &issuer, 4));
+    let acme = t("acme");
+    for i in 0..6 {
+        log.chain_append(&acme, record(i), PLAIN).unwrap();
+        log.chain_settle_checkpoints(&acme).unwrap();
+    }
+    let seqs = || -> Vec<u64> {
+        let cps = log.chain_checkpoints_between(&acme, 0, 100).unwrap();
+        cps.iter().map(|c| c.seq).collect()
+    };
+    assert_eq!(seqs(), [4]);
+    let ra = log.chain_retention(&acme).unwrap();
+    let hooks = hooks_of_a_paused_prune(
+        &log,
+        &seen,
+        "checkpoint 7",
+        || {
+            ra.prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+                .unwrap();
+        },
+        // It asks for a pass; whether that pass ends in time is not what is tested.
+        || _ = log.chain_settle_checkpoints(&acme),
+        || seqs().contains(&7),
+    );
+    assert_eq!(hooks, ["checkpoint 6", "anchor 7", "checkpoint 7"]);
+    assert_eq!(seqs(), [4, 6, 7]);
+}
+
+/// The "before" checkpoint of a prune of a tenant's chain waits for the anchor of the prune it
+/// follows, as on the default chain.
+#[test]
+fn a_tenant_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follows() {
+    let Some(schema) =
+        ready("a_tenant_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follows")
+    else {
+        return;
+    };
+    let acme = t("acme");
+    the_second_of_two_prunes_waits_for_the_firsts_anchor(
+        signed(&schema, &issuer(), 4),
+        |log, through| {
+            let ra = log.chain_retention(&acme).unwrap();
+            while ra.prune_step(100).unwrap().through_seq.is_some() {}
+            ra.prune_through_expecting(
+                through,
+                None,
+                &Default::default(),
+                &limits(),
+                &prune_record,
+            )
+            .unwrap();
+        },
+        |log| {
+            for i in 0..10 {
+                log.chain_append(&acme, record(i), PLAIN).unwrap();
+                log.chain_settle_checkpoints(&acme).unwrap();
+            }
+        },
+        |log| {
+            let cps = log.chain_checkpoints_between(&acme, 0, 100).unwrap();
+            cps.iter().any(|c| c.seq == 11)
+        },
+    );
 }

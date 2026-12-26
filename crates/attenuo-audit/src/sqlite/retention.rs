@@ -663,7 +663,11 @@ impl SqliteAudit {
                 (prepared.entry.seq, prepared.entry.entry_hash.clone()),
             );
         }
+        let mut hold = None;
         if done.as_ref().is_ok_and(|p| p.created.is_some()) {
+            // Under the connection's lock too: no pass has read the prune record yet, so none
+            // hands its checkpoint to the hook before this prune has called its own hooks.
+            hold = Some(self.inner.signer.hold_hooks(&chain, prepared.entry.seq));
             // The prune record is the head, one past the "before" checkpoint.
             self.inner.note_tail(1);
             // The signer signs the prune record only while the row holds what this commit
@@ -681,11 +685,15 @@ impl SqliteAudit {
                 .committed((prepared.entry.seq, prepared.entry.entry_hash.clone()));
         }
         drop(conn);
+        #[cfg(test)]
+        self.run_prune_committed_hook();
         let pruned = done?;
         // After the synced commit, outside the gate: the sink only queues. A hook that panics
         // is logged and counted; the other hook, and the "after" checkpoint, still run.
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
+                // An earlier prune's anchor goes first, when this checkpoint is at its record.
+                self.inner.signer.wait_for_prune_hooks(&chain, cp.seq);
                 super::signer::run_hook(&self.inner.signer, "checkpoint", cp.seq, || hook(cp));
             }
         }
@@ -695,6 +703,9 @@ impl SqliteAudit {
                 super::signer::run_hook(&self.inner.signer, "anchor", seq, || hook(anchor));
             }
         }
+        // The anchor is with its hook: the passes may hand over the checkpoints from its prune
+        // record on.
+        drop(hold);
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.

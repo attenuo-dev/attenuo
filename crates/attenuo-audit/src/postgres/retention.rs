@@ -787,6 +787,7 @@ impl PostgresAudit {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kid = current.kid();
+        let mut hold = None;
         // Run again after a deadlock or a serialization failure, as every write is: the
         // server rolled the attempt back, and the next one checks everything again.
         let done = inner.store.platform_write_with(|tx| {
@@ -807,12 +808,18 @@ impl PostgresAudit {
             ctx.flush()?;
             // A repeat only read: it rolls back.
             Ok(if pruned.wrote() {
+                // A pass takes no gate and reads the prune record as soon as it is committed:
+                // from here until this prune has called its own hooks, that checkpoint is kept
+                // from the hook. None can be stored before: this transaction has the head.
+                hold = Some(inner.signer.hold_hooks(&chain, prepared.entry.seq));
                 super::End::Commit(pruned)
             } else {
                 super::End::Rollback(pruned)
             })
         });
         drop(current);
+        #[cfg(any(test, feature = "testing"))]
+        super::log::take_hook(&inner.hooks.on_prune_committed);
         if done.as_ref().is_ok_and(|p| p.created.is_some()) {
             inner.signer.hand_off(
                 (prepared.entry.seq, prepared.entry.entry_hash.clone()),
@@ -826,6 +833,8 @@ impl PostgresAudit {
         let pruned = done?;
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
+                // An earlier prune's anchor goes first, when this checkpoint is at its record.
+                inner.signer.wait_for_prune_hooks(&chain, cp.seq);
                 inner.signer.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
@@ -835,6 +844,9 @@ impl PostgresAudit {
                 inner.signer.run_hook("anchor", seq, || hook(anchor));
             }
         }
+        // The anchor is with its hook: the passes may hand over the checkpoints from its prune
+        // record on.
+        drop(hold);
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.

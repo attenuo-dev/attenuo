@@ -2,10 +2,15 @@
 //! of migration 15 refusing what it is there for, per tenant; a version 1 anchor refused for a
 //! tenant's chain and reported by verify; and the prune of one tenant leaving another's rows.
 
+use std::sync::{Arc, Mutex};
+
 use attenuo_core::TenantId;
 
 use super::log::SqliteAudit;
-use super::signer_tests::{limits, prune_record};
+use super::signer_tests::{
+    let_a_pass_reach_its_hook, limits, prune_record,
+    the_second_of_two_prunes_waits_for_the_firsts_anchor, wait_seen,
+};
 use super::tests::{checkpoint_keys, issuer, record};
 use crate::chain::ChainRef;
 use crate::chain_engine::PruneTx;
@@ -291,4 +296,107 @@ fn a_version_1_anchor_is_refused_and_reported() {
     .unwrap();
     let report = log.chain_verify_signed(&a, &keys).unwrap();
     assert!(!report.ok, "a version 1 anchor verified: {report:?}");
+}
+
+/// A pass that runs between the commit of a prune of a tenant's chain and the prune's own
+/// hooks hands the checkpoint at the prune record to the hook after the anchor, and once, as
+/// on the default chain.
+#[test]
+fn a_pass_during_a_tenant_prune_ships_the_prune_records_checkpoint_after_the_anchor() {
+    let a = t("chain-a");
+    let issuer = issuer();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (s1, s2, s3) = (seen.clone(), seen.clone(), seen.clone());
+    let log = Arc::new(
+        SqliteAudit::open_in_memory()
+            .unwrap()
+            .with_checkpointing(issuer.detached_signer(), 2)
+            .with_checkpoint_hook(move |cp| {
+                s1.lock().unwrap().push(format!("checkpoint {}", cp.seq));
+            })
+            .with_anchor_hook(move |an| {
+                s2.lock().unwrap().push(format!("anchor {}", an.prune_seq));
+            }),
+    );
+    log.start_checkpoint_signer();
+    // One entry past the boundary, so that the prune signs a "before" checkpoint and its
+    // record is at the next boundary, which a pass signs with no caller asking for the chain.
+    for i in 0..3 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        if i == 1 {
+            wait_seen(&seen, "checkpoint 2");
+        }
+    }
+    let seqs = |log: &SqliteAudit, a: &TenantId| -> Vec<u64> {
+        let cps = log.chain_checkpoints_between(a, 0, 100).unwrap();
+        cps.iter().map(|c| c.seq).collect()
+    };
+    let (paused, chain) = (log.clone(), a.clone());
+    log.on_next_prune_committed(move || {
+        paused.inner.signer.wake();
+        let_a_pass_reach_its_hook(
+            || seqs(&paused, &chain).contains(&4),
+            || s3.lock().unwrap().iter().any(|s| s == "checkpoint 4"),
+        );
+    });
+    let out = log
+        .chain_retention(&a)
+        .unwrap()
+        .prune_through_expecting(2, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    assert_eq!(out.anchor.anchor.prune_seq, 4);
+    wait_seen(&seen, "checkpoint 4");
+    assert_eq!(seqs(&log, &a), [2, 3, 4]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["checkpoint 2", "checkpoint 3", "anchor 4", "checkpoint 4"]
+    );
+}
+
+/// The "before" checkpoint of a prune of a tenant's chain waits for the anchor of the prune it
+/// follows, as on the default chain.
+#[test]
+fn a_tenant_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follows() {
+    let a = t("chain-a");
+    let issuer = issuer();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (s1, s2) = (seen.clone(), seen.clone());
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 4)
+        .with_checkpoint_hook(move |cp| {
+            s1.lock().unwrap().push(format!("checkpoint {}", cp.seq));
+        })
+        .with_anchor_hook(move |an| {
+            s2.lock().unwrap().push(format!("anchor {}", an.prune_seq));
+        });
+    log.start_checkpoint_signer();
+    for i in 0..10 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        if i == 3 {
+            wait_seen(&seen, "checkpoint 4");
+        }
+    }
+    wait_seen(&seen, "checkpoint 8");
+    let retention = log.chain_retention(&a).unwrap();
+    the_second_of_two_prunes_waits_for_the_firsts_anchor(
+        &log,
+        &seen,
+        |through| {
+            while retention.prune_step(100).unwrap().through_seq.is_some() {}
+            retention
+                .prune_through_expecting(
+                    through,
+                    None,
+                    &Default::default(),
+                    &limits(),
+                    &prune_record,
+                )
+                .unwrap();
+        },
+        || {
+            let cps = log.chain_checkpoints_between(&a, 0, 100).unwrap();
+            cps.iter().map(|c| c.seq).collect()
+        },
+    );
 }

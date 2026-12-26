@@ -36,15 +36,20 @@
 //! the S3 credentials are read once at start too, and nothing refreshes them.
 //!
 //! A prune of the log (`[audit.retention]`, ADR-0015) ships its signed anchor through the same
-//! queue, between the checkpoint before the prune record and the one after it, as a
-//! [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`, file line or S3
-//! object (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
+//! queue, as a [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`,
+//! file line or S3 object
+//! (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
 //! [`SinkHandle::delivered_through`] is the highest checkpoint seq known to be delivered (since
 //! start, or noted before it), which the prune's "sink caught up" guard reads. An anchor is
 //! never dropped from a full queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
 //! it holds every later checkpoint behind it, and the sink goes degraded. Each delivery is
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
+//!
+//! On one node the log's hooks queue no checkpoint at or past a prune's record before that
+//! prune's anchor. A checkpoint that the prune itself signs before its record goes before the
+//! anchor. A checkpoint of the head that the signer stored just before the prune can still
+//! come after the anchor, and nothing orders what two nodes or two handles on the log queue.
 //!
 //! The queues are in memory only. What the log signed and no delivery is known of, of any
 //! chain, is read from the log and queued again by a job of its own (`sink/owed.rs`).
