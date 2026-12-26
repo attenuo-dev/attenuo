@@ -343,18 +343,13 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+    # As in `test-postgres`: a throwaway database, its password from the environment and not in
+    # the URL, and PgBouncer required, for the start-up refusal of a transaction pooler.
     env:
       ATTENUO_REQUIRE_POSTGRES: "1"
-      # No password in the URL: the backend refuses one there (PR 5). The password of this
-      # throwaway database comes from the environment, as libpq reads it.
       ATTENUO_TEST_POSTGRES_URL: postgres://attenuo@localhost:5432/attenuo_test
       PGPASSWORD: attenuo-ci
-      # The service is made for this job only, so the role script test may change its roles.
       ATTENUO_TEST_POSTGRES_THROWAWAY: "1"
-      # ATTENUO_TEST_POSTGRES_SOCKET_URL is not set: the service runs in its own container and
-      # only its TCP port is mapped, so its Unix socket cannot be reached from this job, and
-      # `a_store_opens_over_a_unix_socket` skips (run it locally against a server's socket).
-      # The pooler tests (plan PR 11) must run: PgBouncer is started below.
       ATTENUO_REQUIRE_PGBOUNCER: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -402,8 +397,8 @@ jobs:
   # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
   # without the `postgres` feature, into a failure, not a skip, so this job cannot pass with the
   # Postgres cases quietly not run. A job of its own beside `test-postgres`: it is the longest
-  # single step (14 to 23 minutes in December 2026, by the runner), and the two jobs together
-  # end when the longer one does. It needs the database only, no PgBouncer.
+  # single step (14 to 23 minutes in December 2026, by the runner), and the three jobs together
+  # end when the longest one does. It needs the database only, no PgBouncer.
   test-postgres-conformance:
     name: test-postgres (conformance)
     needs: changes
