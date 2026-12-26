@@ -1018,11 +1018,11 @@ mod otel {
         settings: &TraceSettings,
         rt: tokio::runtime::Handle,
     ) -> anyhow::Result<opentelemetry_otlp::SpanExporter> {
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Telemetry)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(settings.timeout);
         let client = OtlpClient {
-            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Telemetry)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(settings.timeout)
-                .build()?,
+            client: crate::config::direct_to_loopback(client, &settings.endpoint).build()?,
             rt,
             timeout: settings.timeout,
         };

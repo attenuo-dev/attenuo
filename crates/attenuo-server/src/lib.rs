@@ -125,6 +125,8 @@ pub mod config;
 pub mod console_oidc;
 pub mod console_scim;
 mod delegated_keys;
+#[cfg(test)]
+pub(crate) mod delivery_proxy_tests;
 // Used by the fuzz targets.
 pub mod dpop;
 // Used by the integration tests (the paths).

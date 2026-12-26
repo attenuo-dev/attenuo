@@ -1311,8 +1311,8 @@ impl WebhookNotify {
         }
         let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Webhook)
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        let client = crate::config::direct_to_loopback(client, url).build()?;
         Ok(Self {
             client,
             url: url.to_string(),
