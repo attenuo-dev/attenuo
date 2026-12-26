@@ -605,6 +605,56 @@ async fn whoami_takes_its_role_and_scope_from_one_place() {
     );
 }
 
+/// A session made with another issuer or client id than the configured one reaches no tenant,
+/// whatever its claims map to there. One with no client id stored does.
+#[tokio::test]
+async fn a_session_of_another_issuer_or_client_id_reaches_no_tenant() {
+    let h = start(&format!(
+        "alpha-op-{}",
+        hex::encode(super::super::random32())
+    ))
+    .await;
+    h.idp.claims(|c| {
+        c.insert("team".into(), json!(["alpha-ops"]));
+    });
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    let audit = || async {
+        let r = h
+            .session_req(reqwest::Method::GET, "/t/alpha/admin/audit", &session)
+            .header(super::super::CSRF_HEADER, &csrf)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let (st, v) = audit().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let set = |issuer: &str, client: Option<&str>| {
+        rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+            .unwrap()
+            .execute(
+                "UPDATE console_sessions SET issuer = ?1, client_id = ?2",
+                rusqlite::params![issuer, client],
+            )
+            .unwrap();
+    };
+    let oidc = h.cfg.admin_ui.oidc.as_ref().unwrap();
+    for (issuer, client) in [
+        (oidc.issuer.as_str(), Some("another")),
+        ("https://other.example", Some(oidc.client_id.as_str())),
+        ("https://other.example", None),
+    ] {
+        set(issuer, client);
+        let (st, v) = audit().await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{issuer} {client:?}: {v}");
+        assert_eq!(v["code"], "tenant_unknown", "{issuer} {client:?}: {v}");
+    }
+    set(&oidc.issuer, None);
+    let (st, v) = audit().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
 /// Under the prefix of a tenant other than the default, a cookie of no session, or a session
 /// with no role there, answers exactly as a tenant that does not exist, for a read and for a
 /// write, whatever else is wrong with the request (no `Origin`, another content type, no CSRF
