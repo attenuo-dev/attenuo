@@ -117,6 +117,9 @@ pub struct AppState {
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
+    /// The digest of the settings in force that only a start reads
+    /// ([`crate::config::start_digest`]): the `config` digest of the cluster report.
+    pub(crate) config_digest: String,
     /// `[dev] allow_root_mint`.
     pub dev_allow_root_mint: bool,
     /// `[token] require_actor_auth`.
@@ -718,7 +721,8 @@ impl AppState {
             startup_key_uses.push("[token] dpop_nonce");
         }
 
-        let (engine, policies_sha256) = build_engine(config)?;
+        let (engine, policies_sha256, config_digest) =
+            build_engine(config, &PolicyBounds::default())?;
         if config
             .approvals
             .audience_check(engine.asks_for_approval(), config.server.listen)?
@@ -1094,6 +1098,7 @@ impl AppState {
             reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
+            config_digest,
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             authzen_max_batch: config.authzen.max_batch,
@@ -1262,6 +1267,7 @@ impl AppState {
             guard,
             engine,
             policies_sha256,
+            config_digest,
             tenants,
             keyring,
             platform,
@@ -1270,6 +1276,7 @@ impl AppState {
         let tenants = tenants
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.config_digest = config_digest;
         let changing = crate::in_force::Changing::unshared(&mut self);
         self.admin_credentials.swap(Arc::new(admin), &changing);
         let now = self.now();
@@ -1998,6 +2005,8 @@ pub(crate) struct TenancyAtStart {
     /// The default tenant's engine with the tenancy bounds, and the digest of its policies.
     engine: PolicyEngine,
     policies_sha256: Option<String>,
+    /// The digest of the settings only a start reads, with the texts that engine was made from.
+    config_digest: String,
     /// The tenants, each checked with the guard, then with the name guard once the store is
     /// open ([`TenancyAtStart::guard_names`]).
     tenants: std::sync::Mutex<crate::tenancy::Tenants>,
@@ -2078,9 +2087,8 @@ impl TenancyAtStart {
                 )
             })?;
         let bounds = PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone());
-        let (engine, policies_sha256) =
-            build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
-                .context("the default tenant's policies with tenancy on")?;
+        let (engine, policies_sha256, config_digest) = build_engine(config, &bounds)
+            .context("the default tenant's policies with tenancy on")?;
         // Last: it makes the key of a tenant that has none.
         let none = crate::tenancy::keys::Keyring::new();
         let read = tenancy.read_first_loads(metrics, &none, &tenants);
@@ -2093,6 +2101,7 @@ impl TenancyAtStart {
             guard,
             engine,
             policies_sha256,
+            config_digest,
             tenants: std::sync::Mutex::new(tenants),
             read: std::sync::Mutex::new(read),
             keyring: std::sync::Mutex::new(None),
@@ -2666,16 +2675,25 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build the policy engine, and return the hex SHA-256 of the policy file text it loaded.
+/// Build the default tenant's policy engine within `bounds` (none with tenancy off), and return
+/// the hex SHA-256 of the policy file text it loaded, and the digest of the settings only a start
+/// reads ([`crate::config::start_digest`]), which has the texts of the catalog and the schema the
+/// engine was made from.
 ///
-/// The file is read here (not by the builder) so the digest is of exactly the text the engine
-/// holds.
-pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    build_engine_for(
-        config,
-        crate::tenant::DEFAULT_TENANT,
-        &PolicyBounds::default(),
-    )
+/// The files are read here (not by the builder) so the digests are of exactly the texts the
+/// engine holds.
+pub(crate) fn build_engine(
+    config: &Config,
+    bounds: &PolicyBounds,
+) -> anyhow::Result<(PolicyEngine, Option<String>, String)> {
+    let inputs = PolicyInputs::read(config, crate::tenant::DEFAULT_TENANT, bounds)?;
+    let files = crate::config::start_digest::PolicyFiles {
+        catalog: inputs.catalog_text.as_deref(),
+        schema: inputs.schema_text.as_deref(),
+    };
+    let config_digest = crate::config::start_digest::start_digest(config, files);
+    let (engine, policies_sha256) = inputs.build_and_log()?;
+    Ok((engine, policies_sha256, config_digest))
 }
 
 /// What the platform puts on a tenant's policy set with tenancy on (ADR-0039 section 5): the
@@ -2794,8 +2812,8 @@ pub(crate) fn read_policy_bounded(path: &Path, max: u64) -> std::io::Result<Boun
 /// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
 /// request the engine builds (ADR-0039 section 3, "Naming in Cedar"), with `bounds` (the
 /// largest policy file, the platform guard and the reservation of its ids; none with tenancy
-/// off). Every engine a tenant decides with, the default included, is built here, so each
-/// carries the guard in force when it was built.
+/// off). Every engine a tenant decides with is built here, but for the default tenant's
+/// ([`build_engine`]): each carries the guard in force when it was built.
 pub(crate) fn build_engine_for(
     config: &Config,
     tenant: &str,
@@ -4798,7 +4816,7 @@ mod tests {
         )
         .unwrap();
         cfg.policy.policies_path = Some(policies);
-        let (engine, _) = build_engine(&cfg).unwrap();
+        let (engine, ..) = build_engine(&cfg, &PolicyBounds::default()).unwrap();
         let now = OffsetDateTime::now_utc();
         let chain = DelegationChain::root(
             OriginatingUser {
@@ -4834,7 +4852,10 @@ mod tests {
         cfg.policy
             .user_attributes
             .insert("limit".into(), "decimal".into());
-        let err = build_engine(&cfg).err().unwrap().to_string();
+        let err = build_engine(&cfg, &PolicyBounds::default())
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             err.contains("decimal is a catalog input type only"),
             "{err}"

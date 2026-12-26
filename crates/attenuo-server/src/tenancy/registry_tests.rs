@@ -1594,6 +1594,7 @@ async fn without_tenancy_the_routes_are_absent() {
         .keys()
         .collect();
     let mut expected = crate::cluster_status::SETS.to_vec();
+    expected.push("config");
     expected.sort_unstable();
     assert_eq!(sets, expected);
     // No series of the name guard either.
