@@ -20,8 +20,10 @@
 //!   the store's connection. Nor is what another digest of the report has.
 //!
 //! Each section is taken apart field by field with no `..`: a new key does not compile until
-//! someone says here whether it counts. The one exception is a capability: it is in the digest
-//! as tokens hold it, where a member at its default is left out too.
+//! someone says here whether it counts. Not so for the sections of which only their being there
+//! or their names count (`[audit.sink]`, `[[audit.export]]`, the `notify` sections and
+//! `[server.forwarded_client_cert]`), nor for a capability, which is in the digest as tokens hold
+//! it, where a member at its default is left out too.
 
 use std::collections::BTreeMap;
 
