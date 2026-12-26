@@ -2673,6 +2673,8 @@ impl Metrics {
                     true
                 } else if *set == crate::cluster_status::CONSOLE_ROLES {
                     console
+                } else if *set == crate::cluster_status::CONFIG {
+                    true
                 } else {
                     tenancy
                 }
@@ -2685,7 +2687,11 @@ impl Metrics {
              the last leader recorded (Postgres), by set. Always 0 on SQLite.",
             "counter",
         );
-        for &(i, set) in &sets {
+        // `config` refuses no takeover: it is in the drift only.
+        let refusing = sets
+            .iter()
+            .filter(|(_, set)| *set != crate::cluster_status::CONFIG);
+        for &(i, set) in refusing {
             let n = counters.map_or(0, |c| {
                 c.takeover_digest_mismatches[i].load(Ordering::Relaxed)
             });
@@ -2699,7 +2705,8 @@ impl Metrics {
             "cluster_digest_drift",
             "1 when this node's files of a set differ from the digests in force at its last \
              check (its report every 5 s, or a refused takeover), 0 otherwise (Postgres), by \
-             set. Always 0 on SQLite.",
+             set. `config`, the settings only a start reads, refuses no takeover. Always 0 on \
+             SQLite.",
             "gauge",
         );
         for &(i, set) in &sets {
@@ -4384,8 +4391,11 @@ mod tests {
             "cluster_takeover_digest_mismatches_total",
         ] {
             let got = samples(&out, name);
+            // `config` refuses no takeover, so no refusal counts it.
+            let config = (name == "cluster_digest_drift").then_some("config");
             let want: Vec<String> = crate::cluster_status::SETS
-                .iter()
+                .into_iter()
+                .chain(config)
                 .map(|set| format!("{PREFIX}_{name}{{set=\"{set}\"}} 0"))
                 .collect();
             assert_eq!(got, want, "{name}");
@@ -4395,7 +4405,7 @@ mod tests {
         m.show_tenancy_digest_sets();
         let out = m.render();
         let drift = samples(&out, "cluster_digest_drift");
-        assert_eq!(drift.len(), 9, "{drift:?}");
+        assert_eq!(drift.len(), 10, "{drift:?}");
         assert!(drift.contains(&format!(
             "{PREFIX}_cluster_digest_drift{{set=\"tenant_keys\"}} 1"
         )));

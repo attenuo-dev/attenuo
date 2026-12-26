@@ -23,6 +23,7 @@ mod console_scim;
 mod gcp_kms;
 mod overrides;
 mod pkcs11;
+pub(crate) mod start_digest;
 mod store;
 mod tenancy;
 mod token_brokers;
