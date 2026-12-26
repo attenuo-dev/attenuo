@@ -46,9 +46,9 @@
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
 //!
-//! On one node the log's hooks queue no checkpoint at or past a prune's record before that
-//! prune's anchor. A checkpoint that the prune itself signs before its record goes before the
-//! anchor. A checkpoint of the head that the signer stored just before the prune can still
+//! On one node the log's hooks queue the anchor of a prune whose commit was confirmed before
+//! any checkpoint at or past its record, and after the anchor of an earlier prune of the
+//! chain. A checkpoint that the prune itself signs before its record goes before the anchor. A checkpoint of the head that the signer stored just before the prune can still
 //! come after the anchor, and nothing orders what two nodes or two handles on the log queue.
 //!
 //! The queues are in memory only. What the log signed and no delivery is known of, of any

@@ -462,10 +462,14 @@ impl PgTenantRetention<'_> {
         drop(gate);
         let pruned = done?;
         // Both name the tenant: the hooks route them to the chain's own place.
+        // The hooks of an earlier prune of this chain go first, its anchor too: its hold is at
+        // its record, at or below the head this prune began from, and this prune's own is one
+        // past that head.
+        if pruned.created.is_some() || pruned.created_before.is_some() {
+            inner.signer.wait_for_prune_hooks(chain, prepared.head);
+        }
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
-                // An earlier prune's anchor goes first, when this checkpoint is at its record.
-                inner.signer.wait_for_prune_hooks(chain, cp.seq);
                 inner.signer.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }

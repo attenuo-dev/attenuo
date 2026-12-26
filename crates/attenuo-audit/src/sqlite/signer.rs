@@ -499,14 +499,15 @@ impl SignerState {
         HooksHeld { state: self, held }
     }
 
-    /// The checkpoint of `chain` at `seq` is about to go to the hook: wait while a prune of that
-    /// chain holds it back ([`Self::hold_hooks`]). A pass calls this with no lock held but
-    /// `pass`, which no prune takes while it has a hold. A prune calls it for its "before"
-    /// checkpoint with no lock held.
+    /// Wait while a prune of `chain` holds back what is at `seq` ([`Self::hold_hooks`]). A pass
+    /// calls this for a checkpoint that is about to go to the hook, with no lock held but
+    /// `pass`, which no prune takes while it has a hold. A prune calls it with the head it
+    /// began from before it calls its own hooks, with no lock held, so that the hooks of an
+    /// earlier prune of the chain go first.
     ///
-    /// There is no cycle: a prune's own hold is at its record, one past its "before"
-    /// checkpoint, so it waits only for prunes of its chain whose records are at lower seqs,
-    /// and no prune waits for a pass while it has a hold.
+    /// There is no cycle: a prune's own hold is at its record, one past the head it began
+    /// from, so it waits only for prunes of its chain whose records are at lower seqs, and
+    /// no prune waits for a pass while it has a hold.
     pub(super) fn wait_for_prune_hooks(&self, chain: &ChainRef, seq: u64) {
         let holds = |h: &(Option<TenantId>, u64)| h.0.as_ref() == chain.tenant() && h.1 <= seq;
         let mut f = self.flags();
