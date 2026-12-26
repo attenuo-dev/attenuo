@@ -35,12 +35,14 @@
 //! The walk has no catch-all: a kind of expression or an operator that a new version of Cedar
 //! adds does not compile until it is given its cost here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use cedar_policy::{ActionConstraint, Entities, EntityUid, PolicySet};
 use cedar_policy_core::ast::{BinaryOp, Expr, ExprKind, Pattern, PatternElem, UnaryOp, Var};
 use serde_json::Value;
+
+use crate::schema::GENERIC_ACTION;
 
 /// The most units the policies of one decision may cost. A call above it is denied with reason
 /// `policy_cost_exceeded` ([`crate::REASON_POLICY_COST_EXCEEDED`]). A unit is about a nanosecond
@@ -124,6 +126,10 @@ const SCREEN_COPY: u64 = 6;
 /// the values in it are.
 const SCREEN_WRITTEN: u64 = 4;
 
+/// The list screen: what each list and each object in the user's attributes counts beside its
+/// size, for the same work.
+const SCREEN_NESTED: u64 = 3 * NODE;
+
 /// The list screen: what counting the cost of one tool takes by itself, whether the list has
 /// room for the tool or not. For the tool, for each policy of the set and for each part of their
 /// expressions.
@@ -139,6 +145,19 @@ pub(crate) fn size_of(v: &Value) -> u64 {
         Value::Object(members) => sum(members.iter().map(|(k, v)| member(k, v))),
     };
     NODE.saturating_add(inside)
+}
+
+/// What the lists and the objects among `attributes`, those of the user, add to the size of the
+/// request for the list screen.
+pub(crate) fn screened_beside_size(attributes: &BTreeMap<String, Value>) -> u64 {
+    fn nested(v: &Value) -> u64 {
+        match v {
+            Value::Array(items) => 1 + sum(items.iter().map(nested)),
+            Value::Object(members) => 1 + sum(members.values().map(nested)),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 0,
+        }
+    }
+    sum(attributes.values().map(nested)).saturating_mul(SCREEN_NESTED)
 }
 
 /// The size of a string.
@@ -590,6 +609,11 @@ pub struct HeaviestPolicy {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PolicyCosts(Vec<Arc<PolicyCost>>);
 
+/// Whether `action` is the one that every tool's action is under.
+fn is_generic(action: &EntityUid) -> bool {
+    action.id().unescaped() == GENERIC_ACTION
+}
+
 impl PolicyCosts {
     /// The costs of `policies`. With `approval_ids`, the policies that ask for an approval, the
     /// engine may evaluate all others once more without these, so the others count twice.
@@ -711,15 +735,30 @@ impl PolicyCosts {
         total
     }
 
-    /// Says so when what all the policies cost on any call, one without arguments too, is more
-    /// than half of the bound: an operator sees it before a call is denied for it.
+    /// Says so when what the policies cost on every call of some action, one without arguments
+    /// too, is more than half of the bound: an operator sees it before a call is denied for it.
     pub(crate) fn warning(&self) -> Option<String> {
-        let always = sum(self.0.iter().map(|p| p.cost.fixed));
+        let mut of_all: u64 = 0;
+        let mut by_action: HashMap<&EntityUid, u64> = HashMap::new();
+        for policy in &self.0 {
+            match &policy.actions {
+                Actions::Under(these) if !these.iter().any(is_generic) => {
+                    for action in these.iter().collect::<HashSet<_>>() {
+                        let sum = by_action.entry(action).or_default();
+                        *sum = sum.saturating_add(policy.cost.fixed);
+                    }
+                }
+                Actions::Any | Actions::Under(_) => {
+                    of_all = of_all.saturating_add(policy.cost.fixed);
+                }
+            }
+        }
+        let always = of_all.saturating_add(by_action.into_values().max().unwrap_or(0));
         (always > MAX_POLICY_COST / 2).then(|| {
             format!(
-                "the policies cost {always} units on a call without arguments, and a call may cost \
-                 {MAX_POLICY_COST}: a call above that is denied with `policy_cost_exceeded`. Name \
-                 the action in the scope of the policies, and put long lists that they write (of \
+                "the policies cost up to {always} units on a call without arguments, and a call may \
+                 cost {MAX_POLICY_COST}: a call above that is denied with `policy_cost_exceeded`. \
+                 Name the action in the scope of the policies, and put long lists that they write (of \
                  `ip(..)`, for example) into fewer of them"
             )
         })
@@ -1138,6 +1177,17 @@ mod tests {
         }
         assert!(json!(f64::MIN_POSITIVE).to_string().len() < 64);
         assert!(json!(-f64::MAX).to_string().len() < 64);
+    }
+
+    /// For the list screen each list and object in the claims of a user adds 192.
+    #[test]
+    fn what_nested_claims_add_to_a_list() {
+        let of = |claims: Value| {
+            screened_beside_size(&claims.as_object().unwrap().clone().into_iter().collect())
+        };
+        assert_eq!(of(json!({"a": "x", "b": 1, "c": null, "d": true})), 0);
+        assert_eq!(of(json!({"a": []})), 192);
+        assert_eq!(of(json!({"a": [[1], {"b": {}}], "c": {}})), 5 * 192);
     }
 
     /// Nothing wraps: a cost past what a number holds is the largest one.

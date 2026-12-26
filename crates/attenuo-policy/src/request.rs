@@ -14,7 +14,7 @@ use time::OffsetDateTime;
 
 use crate::catalog::{ArgType, ToolAttrs};
 use crate::control_chars::MAX_SHOWN_NAME;
-use crate::policy_cost::{size_of, size_of_text};
+use crate::policy_cost::{screened_beside_size, size_of, size_of_text};
 use crate::schema::GENERIC_ACTION;
 use crate::CallLabels;
 
@@ -1012,7 +1012,8 @@ pub(crate) struct ScreenBase {
     originating_user: RestrictedExpression,
     chain: RestrictedExpression,
     entities: Entities,
-    /// The size of all of the above, as [`size_of`] counts it.
+    /// The size of all of the above, as [`size_of`] counts it, with [`screened_beside_size`] for
+    /// the attributes of the user, which are in the context and in the user's entity.
     size: u64,
 }
 
@@ -1056,7 +1057,9 @@ impl ScreenBase {
             "parents": [],
         }));
         let entities = Value::Array(entities);
-        let size = records_size.saturating_add(size_of(&entities));
+        let size = records_size
+            .saturating_add(size_of(&entities))
+            .saturating_add(screened_beside_size(&user.attributes).saturating_mul(2));
         let entities = Entities::from_json_value(entities, None)
             .map_err(|e| TranslationError(format!("entities: {e}")))?;
         Ok(Self {

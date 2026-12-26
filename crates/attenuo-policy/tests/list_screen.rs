@@ -420,6 +420,22 @@ fn a_tool_that_fits_only_once_of_twice_does_not_stop_the_list() {
     assert_eq!(e.screened_tools(), 2);
 }
 
+/// The claims of a user are in the context and in the user's entity: what is nested in them adds
+/// to the cost of a tool more than its size.
+#[test]
+fn nested_claims_make_a_tool_cost_more() {
+    let e = engine_with(DEFAULT_POLICIES, UnknownTools::Allow);
+    let cost = |claims: serde_json::Value| {
+        let mut c = chain(1, None, &["github"]);
+        c.originating_user.attributes = serde_json::from_value(claims).unwrap();
+        attenuo_policy::bench_support::screen_cost(&e, &c, "github", "read_file")
+    };
+    // Of 194 and of 193, with one list, and with a list and an object.
+    let flat = cost(json!({"a": ["x", "x"]}));
+    let nested = cost(json!({"a": [{"x": 1}]}));
+    assert!(nested - flat >= 2 * 192 * 6 - 1_000, "{flat} {nested}");
+}
+
 /// Counting what a tool costs is counted too, also when the tool is then not evaluated.
 #[test]
 fn a_long_list_is_counted_in_parts() {

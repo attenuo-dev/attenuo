@@ -1176,7 +1176,8 @@ fn append_standing(
 
 /// Run `work`, what a route writes to the session store and then records, to its end: it is a
 /// task of its own, under the scope and the span of the request and with its place
-/// ([`crate::place`]), so it goes on when the request's handler is dropped (the client went away). A panic of it is the caller's.
+/// ([`crate::place`]), so it goes on when the request's handler is dropped (the client went
+/// away). A panic of it is the caller's.
 async fn to_the_end<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {

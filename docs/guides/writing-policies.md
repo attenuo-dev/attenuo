@@ -239,7 +239,7 @@ The size of a value is the bytes of its strings and member names, plus 64 for ea
 | `==` and `!=` with a set, or of two values that are both read from the call | 2, for each side that the text does not fix |
 | `containsAll`, `containsAny` | 8, as above |
 | `in` with a set | 2 for the right side |
-| a set written with values that are read from the call, `[context.input.a, context.input.b]` | 5, and one more for every two of its elements, up to 15 |
+| a set written with values that are read from the call, `[context.input.a, context.input.b]` | 5, and one more for every two of its elements, up to 15 (16 from 2,048 elements, one more each time their number doubles) |
 | `contains`, when the value looked for is read from the call | 2, for that value and for the set |
 | `ip()`, `decimal()`, `datetime()`, `duration()` of a string that is read from the call (a policy that does this on an argument the catalog declares does not load) | 220 |
 | `ip("10.0.0.0/8")` and the like, written in the policy | nothing; about 3,000 units each, whatever the call holds |
@@ -249,7 +249,7 @@ A policy that reads `context.input.repo` counts the size of `repo`. One that rea
 
 An ordinary policy set is far below it. The largest shipped with attenuo, on an argument of 4 MiB, comes to under a third. With one argument of that size, about 34 conditions of the form `like "*secret*"` on it fit in one decision, and with one of 100 kB more than a thousand. To make a set cheaper, use a pattern that starts with fixed text, name the action in the policy's scope, and put a list of words into one `contains` instead of one `like` for each.
 
-`attenuo policy lint` names the heaviest policy of a file, with the units it costs for each byte of an argument, and so do `attenuo policy check` and the server's log line `policies loaded`. When what the policies cost on every call, whatever it holds, is more than half of the bound, the lint has a warning (stage `cost`), and so has the server's log. When you see the reason in the audit log, look at these first. It is chosen by what it reads of the arguments, so when the users have very long lists of groups or claims, look at the policies that read those too.
+`attenuo policy lint` names the heaviest policy of a file, with the units it costs for each byte of an argument (twice those of the table when the file has an approval policy, since the others may be evaluated twice then), and so do `attenuo policy check` and the server's log line `policies loaded`. When what the policies cost on every call of some tool, whatever it holds, is more than half of the bound, the lint has a warning (stage `cost`), and so has the server's log. When you see the reason in the audit log, look at these first. It is chosen by what it reads of the arguments, so when the users have very long lists of groups or claims, look at the policies that read those too.
 
 ### MFA for sensitive tools
 

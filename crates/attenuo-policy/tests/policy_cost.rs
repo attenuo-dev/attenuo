@@ -304,6 +304,30 @@ fn long_lists_of_addresses_leave_a_call_its_room() {
     assert_eq!(engine.policy_cost_warning(), None);
 }
 
+/// The warning is for the policies that one call reads: those of its action and those of all.
+#[test]
+fn the_warning_adds_up_what_one_call_can_meet() {
+    let one = |scope: &str| {
+        let run = "a".repeat(9_000);
+        format!("forbid(principal, {scope}, resource) when {{ \"{run}\" like \"*{run}b*\" }};\n")
+    };
+    let told = |scopes: &[(&str, usize)]| {
+        let text = scopes.iter().map(|(scope, n)| one(scope).repeat(*n));
+        engine(&format!("{PERMIT}{}", text.collect::<String>())).policy_cost_warning()
+    };
+    let (read, write) = (
+        "action == Action::\"files/read\"",
+        "action == Action::\"files/write\"",
+    );
+    assert_eq!(told(&[(read, 5), (write, 5)]), None);
+    assert!(told(&[(read, 7)]).is_some());
+    assert!(told(&[(read, 4), ("action", 3), (write, 1)]).is_some());
+    let any_tool = "action in Action::\"invoke\"";
+    assert!(told(&[(read, 4), (any_tool, 3)]).is_some());
+    let both = "action in [Action::\"files/read\", Action::\"files/write\"]";
+    assert!(told(&[(both, 4), (read, 3)]).is_some());
+}
+
 /// When what every call costs is more than half of the bound, the engine and the lint say so,
 /// and the policies load.
 #[test]
