@@ -395,6 +395,20 @@ async fn the_jwks_is_taken_on_a_404_only() {
     }
     assert_eq!(elsewhere.asked(), Vec::<String>::new());
 
+    // The JWKS of an older server is held to the same rules.
+    let twice = jwks.replacen('{', r#"{"keys":[],"#, 1);
+    let bad = [
+        (Answer::Is(203, jwks.clone()), "answered 203"),
+        (ok(&twice), "duplicate member"),
+    ];
+    for (answer, says) in bad {
+        fake.answer(&[(JWKS, answer)]);
+        let (code, text) = run(cli(&fake_url, &verify)).await;
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(says), "{text}");
+        assert_eq!(fake.asked(), [DOCUMENT, JWKS], "{text}");
+    }
+
     // A tenant's chain is asked about below its own path, with the same rule.
     let tenant = ["audit", "verify", "--file", export, "--tenant", "acme"];
     let (documents, sets) = (format!("/t/acme{DOCUMENT}"), format!("/t/acme{JWKS}"));
@@ -417,5 +431,9 @@ async fn the_jwks_is_taken_on_a_404_only() {
     assert_eq!(fake.asked(), ["/admin/platform/audit/keys"], "{text}");
     // The admin route does get the token, which shows that the stand-in notes it.
     assert_eq!(fake.authorized(), fake.asked(), "{text}");
+    fake.answer(&[("/admin/platform/audit/keys", Answer::Is(202, jwks.clone()))]);
+    let (code, text) = run(cli(&fake_url, &platform)).await;
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("answered 202 Accepted"), "{text}");
     drop((state, second_state));
 }
