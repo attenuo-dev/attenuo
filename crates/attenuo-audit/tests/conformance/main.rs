@@ -243,6 +243,7 @@ macro_rules! with_cases {
             chains_a_chain_at_its_share_refuses_alone => cases::chains::a_chain_at_its_share_refuses_alone, [];
             chains_tenant_checkpoints_name_their_chain => cases::chains::tenant_checkpoints_name_their_chain, [SignedLog];
             chains_tenant_chains_are_signed_on_their_own => cases::chains::tenant_chains_are_signed_on_their_own, [SignedLog];
+            chains_the_heads_of_the_chains_named_are_signed => cases::chains::the_heads_of_the_chains_named_are_signed, [SignedLog];
             chains_the_platform_chain_is_signed_as_the_others_are => cases::chains::the_platform_chain_is_signed_as_the_others_are, [SignedLog];
             chains_the_platform_chains_key_is_never_the_stores_to_keep => cases::chains::the_platform_chains_key_is_never_the_stores_to_keep, [SignedLog, SecondHandle];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
@@ -395,6 +396,7 @@ macro_rules! with_cases {
             names_a_retired_name_is_served_again_only_where_the_store_may => cases::names::a_retired_name_is_served_again_only_where_the_store_may, [];
             names_a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows => cases::names::a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows, [SignedLog];
             names_the_record_of_a_retire_is_written_at_the_bound => cases::names::the_record_of_a_retire_is_written_at_the_bound, [SignedLog];
+            names_how_far_a_chain_is_signed_is_read_without_its_key => cases::names::how_far_a_chain_is_signed_is_read_without_its_key, [SignedLog];
             // The key rows of customer-held encryption keys (ADR-0040 plan PR 4, schema 21).
             key_rows_insert_and_read_back => cases::key_rows::insert_and_read_back, [];
             key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];

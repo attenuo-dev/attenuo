@@ -518,6 +518,12 @@ impl<E: Clone> ChainBook<E> {
         self.callers.get(tenant)?.get(&want)?.answer.clone()
     }
 
+    /// Whether there is an [`answer`](Self::answer).
+    pub(crate) fn is_answered(&self, tenant: &TenantId, want: u64) -> bool {
+        let callers = self.callers.get(tenant).and_then(|c| c.get(&want));
+        callers.is_some_and(|c| c.answer.is_some())
+    }
+
     /// A caller who asked for the chains of `tenants` in pass `want` waits no more. What it asked
     /// for is still done.
     pub(crate) fn leave(&mut self, tenants: &[TenantId], want: u64) {

@@ -443,7 +443,7 @@ pub(crate) async fn reload_tenants(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let (audit_id, held, without_keys) = state
+    let (audit_id, held, without_keys, mut warnings) = state
         .blocking(move |s| {
             let _reloading = reloading;
             let _pass = pass.enter();
@@ -459,7 +459,8 @@ pub(crate) async fn reload_tenants(
             // disabled or removed has none. The keyring lock comes before the lock of the
             // digests in force that the record takes (the lock order of
             // `TenantRegistry::lock_keyring`); the record is the default chain's, as the
-            // platform's keys reload's, and no tenant's chain is waited on here.
+            // platform's keys reload's. The only wait for tenants' chains under it is the one for
+            // the last checkpoints below, for one signing budget in all.
             let _keyring = s.tenants().lock_keyring();
             let before = s.tenants().keyring();
             let keyring = keys_of.keyring_for(
@@ -505,12 +506,27 @@ pub(crate) async fn reload_tenants(
             for name in &retired {
                 crate::cluster_status::forget_kept(s, name);
             }
-            let put = crate::tenancy::put_keyring_in_force(s, &before, keyring, |c| {
-                s.tenants().replace_others(c, next);
-                for name in &ended {
-                    s.admin_access.forget_tenant(name);
-                }
-            });
+            // The last checkpoints of the tenants this reload takes out: the store's calls under
+            // this lock may take longer already, and the signer needs none of the locks held. A
+            // takeover asks for none: the keys it finds in memory were not judged in its term.
+            let gone = if crate::cluster_status::in_takeover() {
+                Vec::new()
+            } else {
+                crate::tenancy::last_checkpoints::taken_out(&before, &keyring)
+            };
+            let mut warnings = Vec::new();
+            let put = crate::tenancy::put_keyring_in_force(
+                s,
+                &before,
+                keyring,
+                |c| {
+                    s.tenants().replace_others(c, next);
+                    for name in &ended {
+                        s.admin_access.forget_tenant(name);
+                    }
+                },
+                || warnings = crate::tenancy::last_checkpoints::sign(s, &gone, now),
+            );
             if put.is_err() {
                 // The tenants of the reload may be in force, with those that were to get keys
                 // held.
@@ -536,7 +552,7 @@ pub(crate) async fn reload_tenants(
                     without_keys.push(named);
                 }
             }
-            Ok::<_, ApiError>((audit_id, held, without_keys))
+            Ok::<_, ApiError>((audit_id, held, without_keys, warnings))
         })
         .await?;
     let tenants = state.tenants().others();
@@ -551,12 +567,8 @@ pub(crate) async fn reload_tenants(
         "tenants reloaded"
     );
     let mut body = tenants_json(&tenancy, &file_key, &tenants, None);
-    body["warnings"] = json!(state
-        .signature_limiter
-        .crowded()
-        .map(|c| c.to_string())
-        .into_iter()
-        .collect::<Vec<_>>());
+    warnings.extend(state.signature_limiter.crowded().map(|c| c.to_string()));
+    body["warnings"] = json!(warnings);
     // An enabled tenant with no keys serves nothing, whatever the reload changed: the reload is
     // not complete.
     body["complete"] = json!(changes.complete() && held.is_empty() && without_keys.is_empty());
