@@ -1403,7 +1403,7 @@ impl AuditChainsIn for SqliteAudit {
             AuditError::Signer(attenuo_token::SignerError::new(
                 self.inner.signer_backend(),
                 attenuo_token::SignerErrorKind::Timeout,
-                "no checkpoint of the head was signed within the signing budget",
+                crate::signer_wait::HEAD_NOT_COVERED,
             ))
         })
     }

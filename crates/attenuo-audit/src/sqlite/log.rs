@@ -2111,6 +2111,7 @@ impl SqliteAudit {
     /// [`from_connection`](Self::from_connection) for a build that reads records of the format
     /// `reader`.
     fn from_connection_reading(mut conn: Connection, reader: u32) -> Result<Self, AuditError> {
+        crate::signer_wait::store_opens();
         let schema = migrate(&mut conn)?;
         check_entry_hash(&conn, false)?;
         check_reader_version(&conn, reader)?;
@@ -2137,7 +2138,7 @@ impl SqliteAudit {
                 file,
                 append_queue: DEFAULT_APPEND_QUEUE,
                 queued: std::sync::atomic::AtomicUsize::new(0),
-                append_timeout: DEFAULT_APPEND_TIMEOUT,
+                append_timeout: crate::signer_wait::default_append_timeout(),
                 shed: ShedCounters::default(),
                 delivery_sink: None,
                 unfit_notes: Mutex::default(),
@@ -2546,7 +2547,7 @@ impl AuditLog for SqliteAudit {
             AuditError::Signer(attenuo_token::SignerError::new(
                 self.inner.signer_backend(),
                 attenuo_token::SignerErrorKind::Timeout,
-                "no checkpoint of the head was signed within the signing budget",
+                crate::signer_wait::HEAD_NOT_COVERED,
             ))
         })
     }
@@ -2906,6 +2907,23 @@ impl SqliteAudit {
         inner.append_queue = queue.max(1);
         inner.append_timeout = timeout;
         self
+    }
+
+    /// Tests: a caller waits at most `wait` for a pass of the checkpoint signer, in place of
+    /// [`SIGNING_BUDGET`]: for a test about that wait.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_signer_wait(self, wait: Duration) -> Self {
+        self.set_signer_wait(wait);
+        self
+    }
+
+    /// Tests: [`Self::with_signer_wait`] on a log that is in use.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_signer_wait(&self, wait: Duration) {
+        self.inner.signer.set_caller_wait(wait);
     }
 
     /// How many appends were shed so far ([`with_append_limits`](Self::with_append_limits)).

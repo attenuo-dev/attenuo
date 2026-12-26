@@ -2,6 +2,9 @@
 //! that does not know it. One test in this file: the choice is the process's, set once.
 #![cfg(feature = "postgres")]
 
+#[path = "common/without_bounds.rs"]
+mod without_bounds;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;

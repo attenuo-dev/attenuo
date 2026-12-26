@@ -10,6 +10,9 @@
 //! It uses only the public store API, so the same file runs against an older tree. The
 //! numbers of 2026-11-30 are in `docs/design/bench/2026-11-30-vm-span-counts.md`.
 
+#[path = "common/without_bounds.rs"]
+mod without_bounds;
+
 use std::time::Instant;
 
 use attenuo_audit::{LeaseRegistry, RunState, SqliteLeaseStore, MAX_SPANS_PER_RUN};

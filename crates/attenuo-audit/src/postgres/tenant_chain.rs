@@ -1883,7 +1883,7 @@ impl AuditChainsIn for PostgresAudit {
             .ok_or_else(|| {
                 super::signer::timeout(
                     self.inner.signer_backend(),
-                    "no checkpoint of the head was signed within the signing budget",
+                    crate::signer_wait::HEAD_NOT_COVERED,
                 )
             })
     }

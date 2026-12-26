@@ -44,6 +44,10 @@ pub mod encryption_rows;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+#[cfg(test)]
+#[allow(unreachable_pub)]
+#[path = "../tests/common/hang_watchdog.rs"]
+mod hang_watchdog;
 mod hmac_keys;
 pub mod key_bundle;
 pub mod key_check;
@@ -72,6 +76,7 @@ mod sealed_console;
 pub mod sealed_log;
 mod sealed_rows;
 pub mod shipped;
+mod signer_wait;
 pub mod spans;
 pub mod sqlite;
 pub mod store;
@@ -196,6 +201,11 @@ pub use shipped::{
     CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine, ShippedMismatch,
     SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
+#[doc(hidden)]
+pub use signer_wait::default_append_timeout;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use signer_wait::without_bounds_for_tests;
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 #[cfg(any(test, feature = "testing"))]
 pub use sqlite::EXPORT_SYNCS;

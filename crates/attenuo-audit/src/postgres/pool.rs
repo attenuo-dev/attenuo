@@ -987,7 +987,7 @@ mod tests {
     }
 
     /// A connection whose usability the test sets, and whose drop, when the gate is armed,
-    /// waits (at most 10 s) for another thread to give a connection back to the pool.
+    /// waits for another thread to give a connection back to the pool.
     struct Gated {
         usable: Arc<std::sync::atomic::AtomicBool>,
         gate: Arc<Gate>,
@@ -997,8 +997,7 @@ mod tests {
         fn drop(&mut self) {
             if self.gate.armed.swap(false, Ordering::SeqCst) {
                 self.gate.in_drop.store(true, Ordering::SeqCst);
-                let until = Instant::now() + Duration::from_secs(10);
-                while !self.gate.given_back.load(Ordering::SeqCst) && Instant::now() < until {
+                while !self.gate.given_back.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }
                 let seen = self.gate.given_back.load(Ordering::SeqCst);
@@ -1026,6 +1025,7 @@ mod tests {
     /// its drop runs, another thread can still give a connection back.
     #[test]
     fn an_unusable_idle_connection_is_dropped_outside_the_lock() {
+        crate::hang_watchdog::hang_watchdog();
         let gate = Arc::new(Gate::default());
         let pool = Pool::new(gate.clone(), 2, Duration::from_secs(30));
         let held = pool.get().unwrap();
@@ -1037,8 +1037,7 @@ mod tests {
         std::thread::scope(|s| {
             let gate = &gate;
             s.spawn(move || {
-                let until = Instant::now() + Duration::from_secs(10);
-                while !gate.in_drop.load(Ordering::SeqCst) && Instant::now() < until {
+                while !gate.in_drop.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }
                 drop(held);

@@ -3,13 +3,13 @@
 pub mod archives;
 pub mod delegated;
 pub mod enabling;
-pub mod hang_watchdog;
 pub mod imported;
 pub mod opening;
 pub mod pruning;
 pub mod rows;
 pub mod sealed;
 pub mod searching;
+pub mod without_bounds;
 
 use std::collections::BTreeMap;
 

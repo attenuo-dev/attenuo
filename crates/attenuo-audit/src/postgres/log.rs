@@ -994,13 +994,18 @@ impl PostgresAudit {
     }
 
     /// Tests: a caller waits at most `wait` for a pass of the checkpoint signer, in place of
-    /// [`SIGNING_BUDGET`](crate::SIGNING_BUDGET): long, so that a slow machine or database fails no
-    /// test that is not about that wait, or short, for one that is.
+    /// [`SIGNING_BUDGET`](crate::SIGNING_BUDGET): for a test about that wait.
     #[doc(hidden)]
     #[must_use]
     pub fn with_signer_wait(self, wait: std::time::Duration) -> Self {
-        self.inner.signer.set_caller_wait(wait);
+        self.set_signer_wait(wait);
         self
+    }
+
+    /// Tests: [`Self::with_signer_wait`] on a log that is in use.
+    #[doc(hidden)]
+    pub fn set_signer_wait(&self, wait: std::time::Duration) {
+        self.inner.signer.set_caller_wait(wait);
     }
 
     /// Tests: how many appends of this handle found the prune gate held and waited for it.
@@ -2248,7 +2253,7 @@ impl AuditLog for PostgresAudit {
         signed.ok_or_else(|| {
             super::signer::timeout(
                 self.inner.signer_backend(),
-                "no checkpoint of the head was signed within the signing budget",
+                crate::signer_wait::HEAD_NOT_COVERED,
             )
         })
     }

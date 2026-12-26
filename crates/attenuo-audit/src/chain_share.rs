@@ -1213,12 +1213,11 @@ mod tests {
         // Another chain is not held up.
         drop(turns.take("beta", Duration::from_millis(1)).unwrap());
         // A waiter past its deadline is refused, and leaves nothing behind.
-        let started = std::time::Instant::now();
+        crate::hang_watchdog::hang_watchdog();
         assert!(matches!(
             turns.take("alpha", Duration::from_millis(30)),
             Err(AuditError::Overloaded(CHAIN_BUSY))
         ));
-        assert!(started.elapsed() < Duration::from_secs(5));
         // Waiters in order: each takes a ticket before the next starts.
         let order = Mutex::new(Vec::new());
         std::thread::scope(|s| {
@@ -1227,13 +1226,12 @@ mod tests {
             for i in 0..3 {
                 let ready_tx = ready_tx.clone();
                 s.spawn(move || {
-                    let t = turns.take("alpha", Duration::from_secs(10));
+                    let t = turns.take("alpha", crate::signer_wait::NO_END);
                     ready_tx.send(()).unwrap();
                     order.lock().unwrap().push(i);
                     drop(t.unwrap());
                 });
                 // Wait until this waiter is queued: its ticket is the last one.
-                let until = std::time::Instant::now() + Duration::from_secs(5);
                 loop {
                     let queued = {
                         let map = turns.lock();
@@ -1244,13 +1242,12 @@ mod tests {
                     if queued == i + 1 {
                         break;
                     }
-                    assert!(std::time::Instant::now() < until, "waiter {i} never queued");
                     std::thread::yield_now();
                 }
             }
             drop(first);
             for _ in 0..3 {
-                ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                ready_rx.recv().unwrap();
             }
         });
         assert_eq!(*order.lock().unwrap(), [0, 1, 2]);

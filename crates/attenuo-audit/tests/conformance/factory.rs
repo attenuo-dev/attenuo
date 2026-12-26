@@ -1219,11 +1219,6 @@ mod pg {
         roles: bool,
     }
 
-    /// How long a case waits for the checkpoint signer: without an end of its own. No case is about
-    /// that wait: a signer that is down answers at once. So a disk or a machine that stands still
-    /// fails none, and a signer that never answers is ended by the hang watchdog.
-    const SIGNER_WAIT: std::time::Duration = std::time::Duration::MAX;
-
     /// The role the handles' stores run as on a cluster made for the tests.
     pub const RLS_ROLE: &str = "attenuo_conformance";
 
@@ -1327,7 +1322,6 @@ mod pg {
         }
 
         fn schema(&self, opts: Options) -> Result<Arc<Schema>, attenuo_audit::AuditError> {
-            crate::common::hang_watchdog::hang_watchdog();
             let mut config = self.base.clone();
             if let Some(size) = opts.pool_size {
                 config.pool_size = size;
@@ -1372,9 +1366,7 @@ mod pg {
                     attenuo_audit::LeaseRegistryIn::tenant_quotas(&*leases).clone(),
                 );
             if let Some((signer, every)) = &schema.opts.checkpoints {
-                log = log
-                    .with_checkpointing(signer.clone(), *every)
-                    .with_signer_wait(SIGNER_WAIT);
+                log = log.with_checkpointing(signer.clone(), *every);
             }
             if let Some(sealing) = &sealing {
                 log = log.with_value_sealing(sealing.clone());
