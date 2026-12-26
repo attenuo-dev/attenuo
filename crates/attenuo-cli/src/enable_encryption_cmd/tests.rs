@@ -965,6 +965,7 @@ fn the_export_verifies(export: &str) {
         cut.header.as_mut().unwrap().to = n as u64 + 1;
         let options = VerifyOptions {
             allow_unsigned_tail: true,
+            ..Default::default()
         };
         let report = verify_export_with(&cut, &keys, options).unwrap().report;
         // The first three were there before the step.
