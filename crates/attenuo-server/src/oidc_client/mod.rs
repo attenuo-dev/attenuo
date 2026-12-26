@@ -11,6 +11,7 @@ use attenuo_core::log_limit::LogLimit;
 use axum::http::{header, HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -22,6 +23,8 @@ use crate::idp::jwks;
 const LOG_TARGET: &str = "attenuo_server::console_oidc";
 /// How long the discovery document is kept.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+/// How long a failed fetch of the discovery document is the answer before the next one.
+const DISCOVERY_FAILURE_STANDS: Duration = Duration::from_secs(5);
 /// Largest token endpoint answer read.
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -31,6 +34,17 @@ pub(crate) struct Discovery {
     pub(crate) authorization_endpoint: String,
     pub(crate) token_endpoint: String,
     pub(crate) end_session_endpoint: Option<String>,
+}
+
+/// How a fetch of the discovery document ended, and when.
+type Fetched = (Result<Arc<Discovery>, ProviderFault>, Instant);
+
+/// How long `outcome` is the answer, from the end of its fetch.
+fn stands(outcome: &Result<Arc<Discovery>, ProviderFault>) -> Duration {
+    match outcome {
+        Ok(_) => DISCOVERY_TTL,
+        Err(_) => DISCOVERY_FAILURE_STANDS,
+    }
 }
 
 /// Why the provider gave no answer that can be used. The log says what was wrong; the caller
@@ -64,8 +78,9 @@ pub(crate) struct OidcClient {
     redirect_uri: String,
     scopes: Vec<String>,
     http: jwks::FetchClient,
-    /// The discovery document as last fetched, `None` before the first sign-in.
-    discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
+    /// The last fetch of the discovery document, running or ended; `None` before the first
+    /// sign-in.
+    discovery: Mutex<Option<Shared<BoxFuture<'static, Fetched>>>>,
 }
 
 impl OidcClient {
@@ -97,17 +112,52 @@ impl OidcClient {
         }
     }
 
-    pub(crate) async fn discovery(&self) -> Result<Arc<Discovery>, ProviderFault> {
-        if let Some((d, at)) = self
-            .discovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            if at.elapsed() < DISCOVERY_TTL {
-                return Ok(d.clone());
+    /// The provider's discovery document, at most [`DISCOVERY_TTL`] old.
+    ///
+    /// One fetch runs at a time, and all who need the document wait for its end. It runs in a
+    /// task of its own, so it goes on when those who wait go away. A failed one is the answer
+    /// for [`DISCOVERY_FAILURE_STANDS`]. So the number of requests that need the document does
+    /// not decide how often the provider is asked for it.
+    pub(crate) async fn discovery(self: &Arc<Self>) -> Result<Arc<Discovery>, ProviderFault> {
+        loop {
+            let fetch = {
+                let mut last = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                let ended = last.as_ref().and_then(|fetch| fetch.peek());
+                match (&*last, ended) {
+                    (_, Some((outcome, at))) if at.elapsed() < stands(outcome) => {
+                        return outcome.clone();
+                    }
+                    (Some(running), None) => running.clone(),
+                    _ => last.insert(self.start_fetch()).clone(),
+                }
+            };
+            // A fetch that ended with nobody waiting for it is read here for the first time, so
+            // its time may be over.
+            let (outcome, at) = fetch.await;
+            if at.elapsed() < stands(&outcome) {
+                return outcome;
             }
         }
+    }
+
+    /// Fetch the discovery document in a task of its own, and give what waits for its end. A
+    /// task that stopped without an outcome counts as a failed fetch. It takes no place of the
+    /// request along: there is one such task at a time, and it ends at the client's timeout.
+    fn start_fetch(self: &Arc<Self>) -> Shared<BoxFuture<'static, Fetched>> {
+        let client = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let outcome = client.fetch_discovery().await;
+            (outcome, Instant::now())
+        });
+        async move {
+            task.await
+                .unwrap_or_else(|_| (Err(ProviderFault::Unavailable), Instant::now()))
+        }
+        .boxed()
+        .shared()
+    }
+
+    async fn fetch_discovery(&self) -> Result<Arc<Discovery>, ProviderFault> {
         let url = format!(
             "{}/.well-known/openid-configuration",
             self.issuer.trim_end_matches('/')
@@ -118,13 +168,10 @@ impl OidcClient {
                 self.warn("discovery", &e, "the provider's discovery failed");
                 ProviderFault::Unavailable
             })?;
-        let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
+        self.read_discovery(&doc).map(Arc::new).map_err(|e| {
             self.warn("discovery_refused", &e, "the discovery document is refused");
             ProviderFault::Unavailable
-        })?);
-        *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((d.clone(), Instant::now()));
-        Ok(d)
+        })
     }
 
     /// The discovery document's endpoints, if it names the configured issuer exactly and

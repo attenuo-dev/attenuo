@@ -1,9 +1,12 @@
 //! The values the console derives, the cookies, the checks of the discovery document, the
 //! authorization URL and the log lines.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use axum::http::StatusCode;
 use axum::{Json, Router};
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::console_oidc::{csrf_token_of, derived};
@@ -15,9 +18,9 @@ const SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const STEP_UP: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.\
                        ctu3M2x2eAAj-D2kw1Xy7uqFczsT00d2l5F3kMEikIQ";
 
-fn client(issuer: &str) -> OidcClient {
+fn client(issuer: &str) -> Arc<OidcClient> {
     static LOG: LogLimit = LogLimit::new(Duration::from_secs(60));
-    OidcClient::new(
+    Arc::new(OidcClient::new(
         "console sign-in",
         &LOG,
         Registration {
@@ -28,7 +31,7 @@ fn client(issuer: &str) -> OidcClient {
         },
         Zeroizing::new("not a secret".into()),
         jwks::fetch_client(Duration::from_secs(10), &[]).unwrap(),
-    )
+    ))
 }
 
 fn endpoints(base: &str) -> Discovery {
@@ -265,4 +268,203 @@ async fn the_log_lines_keep_their_target_and_text() {
     }
     assert!(!text.contains("the-code"), "{text}");
     assert!(!text.contains("not+a+secret") && !text.contains("not a secret"));
+}
+
+/// A provider that counts the fetches of its discovery document, holds each one while `held`
+/// is set, and answers with the document or, while `broken`, with 503.
+#[derive(Clone, Default)]
+struct Provider {
+    issuer: Arc<Mutex<String>>,
+    fetches: Arc<AtomicU32>,
+    broken: Arc<AtomicBool>,
+    held: Arc<Mutex<Option<Arc<Semaphore>>>>,
+}
+
+impl Provider {
+    async fn start() -> (Self, attenuo_proxy::testing::Spawned) {
+        let me = Self::default();
+        let served = me.clone();
+        let app = Router::new().fallback(move || served.clone().answer());
+        let running = attenuo_proxy::testing::spawn_router(app).await.unwrap();
+        *me.issuer.lock().unwrap() = running.url("");
+        (me, running)
+    }
+
+    async fn answer(self) -> (StatusCode, Json<Value>) {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        let held = self.held.lock().unwrap().clone();
+        if let Some(held) = held {
+            held.acquire().await.unwrap().forget();
+        }
+        if self.broken.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
+        let issuer = self.issuer.lock().unwrap().clone();
+        let doc = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+        });
+        (StatusCode::OK, Json(doc))
+    }
+
+    fn client(&self) -> Arc<OidcClient> {
+        client(&self.issuer.lock().unwrap())
+    }
+
+    fn fetches(&self) -> u32 {
+        self.fetches.load(Ordering::SeqCst)
+    }
+
+    /// Hold the answers from now on; a permit lets one go.
+    fn hold(&self) -> Arc<Semaphore> {
+        let held = Arc::new(Semaphore::new(0));
+        *self.held.lock().unwrap() = Some(held.clone());
+        held
+    }
+
+    async fn reached(&self, fetches: u32) {
+        let wait = async {
+            while self.fetches() < fetches {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait)
+            .await
+            .expect("the provider was not asked");
+    }
+}
+
+/// Make the fetch that ended last one that ended `age` ago.
+fn age_last_fetch(c: &OidcClient, age: Duration) {
+    let mut last = c.discovery.lock().unwrap();
+    let (outcome, _) = last.as_ref().unwrap().peek().unwrap().clone();
+    let at = Instant::now().checked_sub(age).unwrap();
+    let aged = std::future::ready((outcome, at)).boxed().shared();
+    assert!(aged.clone().now_or_never().is_some());
+    *last = Some(aged);
+}
+
+/// Many who need the document at once make one fetch, and all get its outcome: the document,
+/// and as well a failure.
+#[tokio::test]
+async fn all_who_need_the_document_at_once_wait_for_one_fetch() {
+    for broken in [false, true] {
+        let (idp, _running) = Provider::start().await;
+        idp.broken.store(broken, Ordering::SeqCst);
+        let held = idp.hold();
+        let c = idp.client();
+        let mut asking = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            let c = c.clone();
+            asking.spawn(async move { c.discovery().await.map(|_| ()) });
+        }
+        idp.reached(1).await;
+        // Every permit there could be a use for, so that more fetches would all be answered.
+        held.add_permits(1000);
+        let mut answers = 0;
+        while let Some(answer) = asking.join_next().await {
+            assert_eq!(answer.unwrap().is_err(), broken);
+            answers += 1;
+        }
+        assert_eq!((answers, idp.fetches()), (50, 1), "broken: {broken}");
+    }
+}
+
+/// A failed fetch is the answer for 5 seconds, and then the provider is asked again; the
+/// document is the answer for 300.
+#[tokio::test]
+async fn a_failed_fetch_stands_for_5_seconds_and_a_document_for_300() {
+    let (idp, _running) = Provider::start().await;
+    let c = idp.client();
+    idp.broken.store(true, Ordering::SeqCst);
+    let gone = Err(ProviderFault::Unavailable);
+    assert_eq!(c.discovery().await, gone);
+    // The provider is back; within the 5 seconds it is not asked.
+    idp.broken.store(false, Ordering::SeqCst);
+    age_last_fetch(&c, Duration::from_secs(4));
+    for _ in 0..3 {
+        assert_eq!(c.discovery().await, gone);
+    }
+    assert_eq!(idp.fetches(), 1);
+    age_last_fetch(&c, Duration::from_secs(5));
+    assert!(c.discovery().await.is_ok());
+    assert_eq!(idp.fetches(), 2);
+    // The provider is gone again; the document is used until it is 300 seconds old.
+    idp.broken.store(true, Ordering::SeqCst);
+    age_last_fetch(&c, Duration::from_secs(290));
+    assert!(c.discovery().await.is_ok());
+    assert_eq!(idp.fetches(), 2);
+    age_last_fetch(&c, Duration::from_secs(300));
+    assert_eq!(c.discovery().await, gone);
+    assert_eq!(idp.fetches(), 3);
+}
+
+/// The fetch goes on when the one who started it goes away: the next one waits for that
+/// fetch and starts no other, and it comes to its end with nobody waiting.
+#[tokio::test]
+async fn a_fetch_outlives_the_request_that_started_it() {
+    let (idp, _running) = Provider::start().await;
+    let held = idp.hold();
+    let c = idp.client();
+    for _ in 0..5 {
+        let asked = tokio::time::timeout(Duration::from_millis(50), c.discovery()).await;
+        assert!(
+            asked.is_err(),
+            "answered while the provider held its answer"
+        );
+        idp.reached(1).await;
+    }
+    held.add_permits(1000);
+    // The fetch holds the client until it ends.
+    let ended = async {
+        while Arc::strong_count(&c) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the fetch did not go on with nobody waiting");
+    assert!(c.discovery().await.is_ok());
+    assert_eq!(idp.fetches(), 1);
+}
+
+/// A fetch that ended while nobody waited, longer ago than its outcome stands, is not the
+/// answer: the provider is asked again.
+#[tokio::test]
+async fn an_outcome_nobody_waited_for_is_not_used_past_its_time() {
+    let (idp, _running) = Provider::start().await;
+    let c = idp.client();
+    let old = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
+    let unread = async move { (Err(ProviderFault::Unavailable), old) };
+    *c.discovery.lock().unwrap() = Some(unread.boxed().shared());
+    assert!(c.discovery().await.is_ok());
+    assert_eq!(idp.fetches(), 1);
+}
+
+/// A fetch whose task stopped with no outcome is a failed one: nobody waits for it forever,
+/// and the provider is asked again after 5 seconds.
+#[tokio::test]
+async fn a_fetch_that_stopped_counts_as_failed() {
+    let (idp, _running) = Provider::start().await;
+    let _held = idp.hold();
+    let c = idp.client();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let starting = c.clone();
+    rt.spawn(async move { starting.discovery().await.map(|_| ()) });
+    idp.reached(1).await;
+    rt.shutdown_background();
+    let answer = tokio::time::timeout(Duration::from_secs(20), c.discovery())
+        .await
+        .expect("waited for a fetch that no longer runs");
+    assert_eq!(answer, Err(ProviderFault::Unavailable));
+    *idp.held.lock().unwrap() = None;
+    assert_eq!(c.discovery().await, Err(ProviderFault::Unavailable));
+    assert_eq!(idp.fetches(), 1);
+    age_last_fetch(&c, Duration::from_secs(5));
+    assert!(c.discovery().await.is_ok());
 }

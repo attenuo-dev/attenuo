@@ -3501,6 +3501,12 @@ mod tests {
                  or by the maintenance pass: Carry takes the scope of either along; a fenced write \
                  on Postgres",
             ),
+            (
+                "oidc_client/mod.rs",
+                1,
+                "the one fetch of an identity provider's discovery document that every sign-in \
+                 in need of it awaits: no store, and the document decides nothing on this node",
+            ),
             ("main.rs", 1, "the process's signal wait: no store"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
