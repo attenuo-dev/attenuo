@@ -10,8 +10,8 @@
 //! the place along.
 //!
 //! A task of its own (`tokio::spawn`) takes the place along when its work is wrapped in
-//! [`along`]. The ones that a tenant's requests start without it
-//! are named in the threat model (docs/spec/threat-model.md, "Noisy neighbours").
+//! [`along`]. The threat model (docs/spec/threat-model.md, "Noisy neighbours") names the work on
+//! the blocking pool that a tenant's requests start without it.
 
 use std::future::Future;
 use std::sync::Arc;

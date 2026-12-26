@@ -3528,8 +3528,9 @@ impl ProxySection {
 ///   is answered `503` with `Retry-After` at once instead of queueing. `/healthz` and `/readyz`
 ///   are never refused by it, and the `[metrics]`, `[admin] listen` and `[admin_ui]` listeners
 ///   are not counted. A request counts until its answer starts and the work it handed to the
-///   blocking pool has ended: a streamed MCP answer (SSE, the `GET` listen stream) stops
-///   counting once its headers are sent.
+///   blocking pool has ended, and a fetch of keys, of a SPIFFE bundle or of a user's token
+///   that it started: a streamed MCP answer (SSE, the `GET` listen stream) stops counting
+///   once its headers are sent.
 /// - `header_read_timeout_seconds` bounds the wait for a request's headers on every listener,
 ///   the idle time of a kept-alive connection included; past it the connection is closed.
 /// - `request_body_timeout_seconds` bounds the read of a request body, from the moment its

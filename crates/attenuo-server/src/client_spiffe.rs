@@ -726,19 +726,24 @@ impl BundleSource {
         }
     }
 
-    /// Run one fetch in a task of its own, with the place of the request that starts it
-    /// ([`crate::place`]). The lock must not be held.
+    /// Run one fetch in a task of its own. The fetch keeps the place of the request that starts
+    /// it ([`crate::place`]). The write of the state file after it does not: it waits for the
+    /// write before it, which can take as long as the disk does. The lock must not be held.
     fn spawn_fetch(&self) {
         let guard = FetchGuard(Some(Arc::clone(&self.inner)));
+        let fetched = crate::place::along(async move {
+            let inner = guard.0.clone()?;
+            let outcome = fetch(&inner).await;
+            guard.finish(outcome);
+            Some(inner)
+        });
         let started = tokio::runtime::Handle::try_current().map(|h| {
-            h.spawn(crate::place::along(async move {
-                let Some(inner) = guard.0.clone() else {
-                    return;
-                };
-                let outcome = fetch(&inner).await;
-                guard.finish(outcome);
-                persist(&inner).await;
-            }))
+            h.spawn(async move {
+                let fetched = fetched.await;
+                if let Some(inner) = fetched {
+                    persist(&inner).await;
+                }
+            })
         });
         // Without a runtime the guard was dropped with the closure: the fetch ended as failed.
         drop(started);

@@ -12,9 +12,10 @@
 //! unbounded queue of tasks, blocked SQLite calls and buffered bodies. `/healthz` and `/readyz`
 //! are not counted, so an orchestrator still sees a busy server as live and ready. A request
 //! holds its permit until its answer starts and the work it handed to the blocking pool has
-//! ended ([`crate::place`]): when the client goes away or a deadline passes, that work runs to
-//! its end and the permit stays taken until then. A streamed answer runs without one. The same
-//! holds for every place below. With
+//! ended, and a fetch of keys, of a SPIFFE bundle or of a user's token that it started
+//! ([`crate::place`]): when the client goes away or a deadline passes, they run to their end and
+//! the permit stays taken until then. A streamed answer runs without one. The same holds for
+//! every place below. With
 //! tenancy on, a request under a served tenant's prefix (`/t/{tenant}/...`, its MCP routes
 //! included) first takes a permit of that tenant's share ([`TenantShare`], `[tenancy]
 //! max_in_flight`; its admin routes `/t/{tenant}/admin/*` take one of the tenant's small admin

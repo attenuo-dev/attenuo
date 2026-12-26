@@ -695,8 +695,8 @@ struct StartFetch<K> {
 
 impl<K: Send + Sync + 'static> StartFetch<K> {
     /// Run the fetch in a task of its own, with the place of the request that starts it
-    /// ([`crate::place`]): it goes on when that is gone. The state lock must not be held: if the runtime is
-    /// shutting down, the task is dropped here, and its guard takes the lock.
+    /// ([`crate::place`]): it goes on when that is gone. The state lock must not be held: if the
+    /// runtime is shutting down, the task is dropped here, and its guard takes the lock.
     fn spawn(self) {
         let Self { discovered, guard } = self;
         #[cfg(test)]

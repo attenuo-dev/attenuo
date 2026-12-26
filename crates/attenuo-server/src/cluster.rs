@@ -3452,7 +3452,7 @@ mod tests {
             ("external_signer/test_vault.rs", 2, "tests only: the threads of the Vault the tests start, no store"),
             ("cloud/refresh.rs", 1, "the thread that refreshes a cloud signer's credentials (AWS or Google Cloud) over HTTP: no store"),
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
-            ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file, with the place of the request that starts it: no store"),
+            ("client_spiffe.rs", 2, "fetches a SPIFFE bundle, with the place of the request that starts it, and writes its file, without: no store"),
             ("issuer_keys.rs", 1, "on_blocking_pool: reads key files, no store"),
             ("tenancy/reads.rs", 1, "a reload's reading of all the tenants' files and the checks of them, which go on when the reload is gone: no store, no scope"),
             ("reload_reads.rs", 2, "a reload's or a cluster report's read of its files, or a reload's connection to Vault, in a task or on a thread of its own: no store"),

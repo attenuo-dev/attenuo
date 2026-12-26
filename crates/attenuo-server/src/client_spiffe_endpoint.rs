@@ -2123,6 +2123,35 @@ mod tests {
         assert_eq!(std::fs::read(files.state_path()).unwrap(), fresh);
     }
 
+    /// A write of the state file that waits for the one before it, which a disk can hold up for
+    /// as long as it likes, keeps no place of the request whose fetch it follows.
+    #[tokio::test]
+    async fn a_write_of_the_state_file_that_waits_keeps_no_place() {
+        let r1 = TestCa::new("root 1");
+        let endpoint = TestEndpoint::start(r1.svid(|_| {}), &doc(&[&r1], 1)).await;
+        let files = Files::new(&[&r1]);
+        let clock = attenuo_core::ManualClock::new();
+        let source = source(&clock, &endpoint.url(), &files).unwrap();
+        let state = source.inner.endpoint.as_ref().unwrap();
+        let write_before = state.write_lock.lock().await;
+        let place = Arc::new(());
+        let request = source.bundle(now(&clock), |_| true);
+        crate::place::holding(Arc::clone(&place), request)
+            .await
+            .unwrap();
+        let given_back = async {
+            while Arc::strong_count(&place) > 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), given_back)
+            .await
+            .expect("the place is given back while the write waits");
+        assert!(matches!(state_of(&files, &source), Ok(StateRead::Missing)));
+        drop(write_before);
+        assert!(state_roots(&files, &source, &sha(&[&r1])).await);
+    }
+
     #[tokio::test]
     async fn a_replaced_source_writes_the_state_file_no_more() {
         let (r1, r2, r3) = (
