@@ -279,6 +279,26 @@ mod tests {
         });
     }
 
+    /// A file may be a secret's by its owner as well as by its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_is_judged_by_its_owner_too() {
+        let me = rustix::process::geteuid().as_raw();
+        let mut files = CheckedFiles::default();
+        for (name, uid, mode) in [
+            ("mine", me, 0o100_600),
+            ("theirs", me + 1, 0o100_600),
+            ("open", me, 0o100_604),
+        ] {
+            files.insert_bytes(PathBuf::from(name), b"a secret value", uid, mode);
+        }
+        let may = |name: &str| files.may_be_secret(Path::new(name));
+        assert_eq!(may("mine"), Ok(()));
+        assert!(may("theirs").unwrap_err().contains("is owned by uid"));
+        assert!(may("open").unwrap_err().contains("mode 0604"));
+        assert!(may("another").is_err());
+    }
+
     /// The modules a tenant's build (and a tenants reload's checks) reach, and how many direct
     /// file reads or opens each has outside its tests, with why each is not a tenant file read
     /// around the checked readers. A new direct read in one of them fails here: route it

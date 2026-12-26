@@ -780,13 +780,18 @@ client_key_pem_path = "f"
     assert_eq!(
         of("secret"),
         [
-            "[[audit.export]] `s` client_key_pem_path",
-            "[[audit.export]] `s` hmac_secret_path",
             "[[audit.export]] `s` token_path",
             "[[token_brokers]] `b` client_secret_path",
             "[[upstreams]] `u` credential secret_path",
             "[approvals.notify] secret_path",
             "[leases.notify] secret_path",
+        ]
+    );
+    assert_eq!(
+        of("secret of a sink"),
+        [
+            "[[audit.export]] `s` client_key_pem_path",
+            "[[audit.export]] `s` hmac_secret_path",
         ]
     );
     assert_eq!(

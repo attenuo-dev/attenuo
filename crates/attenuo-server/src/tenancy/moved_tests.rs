@@ -16,6 +16,12 @@ const POLICIES: &str = "/t/acme/admin/policies";
 /// The two volumes of [`Fixture::tenant_of_volumes`].
 const VOLUMES: [&str; 2] = ["policy", "secrets"];
 
+/// In the refusal of files at another place that are other ones.
+const OTHERS: &str = "not the files that were checked";
+
+/// Those of [`SECRET_FILES`] that no load reads as a secret, but the export sink.
+const OF_SINK: [&str; 2] = ["secrets/hmac", "secrets/sink.key"];
+
 impl Fixture {
     /// [`tenant_of_volumes`](Self::tenant_of_volumes) with its files in volumes written at
     /// `STAMPS[0]`.
@@ -63,11 +69,13 @@ impl Server {
 
     /// `files_moved` of `tenant` in `GET /admin/tenants`, and that `GET /admin/cluster` names
     /// the tenant exactly when it is true.
+    /// It is left out when it names none.
     async fn moved(&self, tenant: &str) -> Value {
         let (_, body) = self.send("GET", "/admin/tenants", &platform(), "").await;
         let moved = entry(&body, tenant)["files_moved"].clone();
         let (_, body) = self.send("GET", "/admin/cluster", &platform(), "").await;
         let named = body["files"]["tenants_moved"].as_array();
+        assert!(named.is_none_or(|names| !names.is_empty()), "{body}");
         let named = named.is_some_and(|names| names.contains(&json!(tenant)));
         assert_eq!(named, moved == json!(true), "{moved}: {body}");
         moved
@@ -80,11 +88,16 @@ impl Server {
 }
 
 /// Why `spec` gives no files.
-fn refused(f: &Fixture, spec: &TenantSpec) -> String {
+fn refusal(f: &Fixture, spec: &TenantSpec) -> NotAsChecked {
     match read_checked(&f.tenants(), spec) {
         Ok(_) => panic!("the files were given"),
-        Err(why) => why.to_string(),
+        Err(why) => why,
     }
+}
+
+/// The text of [`refusal`].
+fn refused(f: &Fixture, spec: &TenantSpec) -> String {
+    refusal(f, spec).to_string()
 }
 
 /// Run `f` with `hook` called before each file that is read on this thread.
@@ -176,17 +189,16 @@ async fn a_state_is_built_from_files_at_another_place() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_files_at_another_place_are_refused() {
     type Change = fn(&Path);
-    let elsewhere = "resolves elsewhere since they were loaded";
     let cases: [(&str, Change, &str); 8] = [
         (
             "policy",
             |new| std::fs::write(new.join("policy.cedar"), format!("{POLICY}\n")).unwrap(),
-            elsewhere,
+            OTHERS,
         ),
         (
             "secrets",
             |new| std::fs::write(new.join("token"), "another-token-of-16").unwrap(),
-            elsewhere,
+            OTHERS,
         ),
         (
             "secrets",
@@ -238,8 +250,11 @@ async fn other_files_at_another_place_are_refused() {
         let (at, kept) = (f.in_tenant("acme", volume), f.root.join("kept"));
         Fixture::copy(&at.join(STAMPS[0]), &kept);
         Fixture::write_again(&at, STAMPS[1], change);
-        let why = refused(&f, &spec);
-        assert!(why.contains(want), "{n}: {why}");
+        let why = refusal(&f, &spec);
+        assert!(why.to_string().contains(want), "{n}: {why}");
+        // What decides whether a guard reload keeps what it knows of the tenant's policies.
+        let others = matches!(why, NotAsChecked::OtherFiles(_));
+        assert_eq!(others, want == OTHERS, "{n}: {why}");
         assert_eq!(s.policies("acme").await, StatusCode::NOT_FOUND, "{n}");
         assert_eq!(s.policies("beta").await, StatusCode::OK, "{n}");
         assert_eq!(s.state.metrics.tenant_builds_failed(), 1, "{n}");
@@ -259,6 +274,113 @@ async fn other_files_at_another_place_are_refused() {
 
 fn mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Only the owner of a secret file is another one at its new place: refused. (Where this process may
+/// give a file away.)
+#[test]
+fn a_secret_file_of_another_owner_is_refused_at_another_place() {
+    if !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::with_loopback();
+    f.mounted("acme");
+    let spec = f.start().spec("acme");
+    Fixture::write_again(&f.in_tenant("acme", "secrets"), STAMPS[1], |new| {
+        std::os::unix::fs::chown(new.join("token"), Some(4242), None).unwrap();
+    });
+    let why = refused(&f, &spec);
+    assert!(
+        why.contains("`secrets/token`: the file is owned by uid 4242"),
+        "{why}"
+    );
+}
+
+/// The mode that counts is that of the file when its bytes were read: one that was open to others
+/// then, and is not any more when all are read, is refused.
+#[test]
+fn a_secret_file_at_another_place_is_judged_as_it_was_read() {
+    let f = Fixture::with_loopback();
+    f.mounted("acme");
+    let spec = f.start().spec("acme");
+    let secrets = f.in_tenant("acme", "secrets");
+    Fixture::write_again(&secrets, STAMPS[1], |new| {
+        mode(&new.join("approvals"), 0o644);
+    });
+    let (file, strict) = (secrets.join("approvals"), Rc::new(Cell::new(false)));
+    let (read, made) = (Cell::new(false), Rc::clone(&strict));
+    let hook = move |name: &str| {
+        // Before the file that comes after it.
+        if read.replace(read.get() || name == "secrets/approvals") {
+            mode(&file, 0o600);
+            made.set(true);
+        }
+    };
+    let why = before_each_file(hook, || refused(&f, &spec));
+    assert!(strict.get());
+    assert!(
+        why.contains("`secrets/approvals`: the file has mode 0644"),
+        "{why}"
+    );
+    read_checked(&f.tenants(), &spec).unwrap();
+}
+
+/// A secret file open to others is refused at another place exactly when a load refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_at_another_place_judges_the_secret_files_that_a_load_judges() {
+    for name in SECRET_FILES {
+        let f = Fixture::with_loopback();
+        f.mounted("acme");
+        let s = f.start();
+        let spec = s.spec("acme");
+        Fixture::write_again(&f.in_tenant("acme", "secrets"), STAMPS[1], |new| {
+            mode(&new.join(name.strip_prefix("secrets/").unwrap()), 0o644);
+        });
+        let built = read_checked(&f.tenants(), &spec).map(drop);
+        s.reload().await;
+        let loaded = s.last_error("acme").map_or(Ok(()), Err);
+        let taken = OF_SINK.contains(&name);
+        assert_eq!(built.is_ok(), taken, "{name}: {built:?}");
+        assert_eq!(loaded.is_ok(), taken, "{name}: {loaded:?}");
+    }
+}
+
+/// The HMAC key and the client key of an export sink are for the sink to judge, at another place
+/// too: with one of them open to others the tenant is served, before and after its volumes are
+/// written again, and the sink is left out as after a load, by the owner and mode that its file has
+/// now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sink_that_may_not_read_its_file_is_left_out_at_another_place_too() {
+    for name in OF_SINK {
+        let f = Fixture::with_loopback();
+        f.mounted("acme");
+        let file = f.in_tenant("acme", name);
+        mode(&file, 0o644);
+        let s = f.start();
+        assert!(s.serves("acme"), "{name}: {:?}", s.last_error("acme"));
+        let without_sink = ([Some(false), Some(false)], false);
+        assert_eq!(running(&s), without_sink, "{name}");
+        f.both_again(STAMPS[1]);
+        assert_eq!(s.policies("acme").await, StatusCode::OK, "{name}");
+        assert_eq!(s.state.metrics.tenant_builds_failed(), 0, "{name}");
+
+        let spec = s.spec("acme");
+        let export = &spec.file.audit.export[0];
+        let recorded = match name {
+            "secrets/hmac" => &export.hmac_secret_path,
+            _ => &export.client_key_pem_path,
+        };
+        let files = read_checked(&f.tenants(), &spec).unwrap();
+        let why = with_checked(Arc::new(files), || {
+            crate::tls::read_file(recorded.as_deref().unwrap(), 4096, true).unwrap_err()
+        });
+        assert!(why.contains("the file has mode 0644"), "{name}: {why}");
+        start_again(&s).await;
+        assert_eq!(running(&s), without_sink, "{name}");
+        mode(&file, 0o600);
+        start_again(&s).await;
+        assert_eq!(running(&s), ([Some(false), Some(false)], true), "{name}");
+    }
 }
 
 /// A state that is built already goes on when the volumes are written again with other files, and is
@@ -314,15 +436,15 @@ fn a_file_that_is_a_secret_no_more_is_refused_at_another_place() {
             link();
         }
         let why = refused(&f, &spec);
-        assert!(why.contains("resolves elsewhere"), "{was_secret}: {why}");
+        assert!(why.contains(OTHERS), "{was_secret}: {why}");
     }
 }
 
 /// One file that two names led to when the tenant was loaded can still be one at its new place. When
 /// it is two now, one could be open to others where the other is not, so they are refused. Two that
 /// have become one are the same files.
-#[test]
-fn a_file_with_two_names_is_one_file_at_another_place_too() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_with_two_names_is_one_file_at_another_place_too() {
     let f = Fixture::with_loopback();
     f.tenant_of_volumes("acme");
     let [hmac, token] = ["secrets/hmac", "secrets/token"].map(|n| f.in_tenant("acme", n));
@@ -337,8 +459,15 @@ fn a_file_with_two_names_is_one_file_at_another_place_too() {
         std::fs::copy(new.join("hmac"), new.join("token")).unwrap();
     };
     Fixture::mount(&secrets, STAMPS[0]);
-    let spec_of_two = f.start().spec("acme");
+    let s = f.start();
+    let spec_of_two = s.spec("acme");
     Fixture::write_again(&secrets, STAMPS[1], one);
+    // It is a secret of a load by one of its names, whatever the other is.
+    let file = secrets.join("hmac");
+    mode(&file, 0o644);
+    let why = refused(&f, &spec_of_two);
+    assert!(why.contains("the file has mode 0644"), "{why}");
+    mode(&file, 0o600);
     let files = read_checked(&f.tenants(), &spec_of_two).unwrap();
     let export = &spec_of_two.file.audit.export[0];
     with_checked(Arc::new(files), || {
@@ -347,12 +476,14 @@ fn a_file_with_two_names_is_one_file_at_another_place_too() {
             assert_eq!(read, format!("{}\n", "secrets/hmac".repeat(3)).as_bytes());
         }
     });
-    let spec_of_one = f.start().spec("acme");
+    s.reload().await;
+    let spec_of_one = s.spec("acme");
+    assert!(!Arc::ptr_eq(&spec_of_one, &spec_of_two));
     Fixture::write_again(&secrets, STAMPS[2], one);
     read_checked(&f.tenants(), &spec_of_one).unwrap();
     Fixture::write_again(&secrets, STAMPS[3], two);
     let why = refused(&f, &spec_of_one);
-    assert!(why.contains("resolves elsewhere"), "{why}");
+    assert!(why.contains(OTHERS), "{why}");
 }
 
 /// A volume that is written again while its files are read is refused, with the old directory still
@@ -412,7 +543,7 @@ async fn another_tenant_file_is_refused_before_its_files_are_read() {
         std::fs::write(&toml, other).unwrap();
         let unread = |name: &str| panic!("`{name}` is read");
         let why = before_each_file(unread, || refused(&f, &spec));
-        assert!(why.contains("resolves elsewhere"), "{why}");
+        assert!(why.contains(OTHERS), "{why}");
         assert_eq!(s.moved("acme").await, Value::Null);
     }
     std::fs::write(&toml, text).unwrap();
@@ -452,7 +583,8 @@ async fn a_plain_directory_is_read_as_before() {
 }
 
 /// A file the server writes has no digest, so it has to be at the place that was loaded: with its
-/// directory elsewhere the files are refused until a tenants reload, and the status says so.
+/// directory elsewhere the files are refused until a tenants reload, and the status says so, also
+/// when no other file moved. With its directory where it was, the state is built after a swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_the_server_writes_is_never_taken_elsewhere() {
     let mut f = Fixture::with_loopback();
@@ -493,12 +625,28 @@ async fn a_file_the_server_writes_is_never_taken_elsewhere() {
     s.app = s.app.layer(axum::Extension(crate::listen::ServedOverTls));
     assert!(s.serves("acme"), "{:?}", s.last_error("acme"));
     let spec = s.spec("acme");
+    let lead_to = |dir: &str| {
+        std::fs::remove_file(&state).unwrap();
+        symlink(dir, &state).unwrap();
+    };
+    let is_refused = || {
+        let why = refusal(&f, &spec);
+        assert!(matches!(why, NotAsChecked::OtherFiles(_)), "{why}");
+        let why = why.to_string();
+        assert!(why.contains("a file that the server writes"), "{why}");
+    };
+    assert_eq!(s.moved("acme").await, false);
+    lead_to("state-2");
+    is_refused();
+    assert_eq!(s.moved("acme").await, true);
+    lead_to("state-1");
+    assert_eq!(s.moved("acme").await, false);
     f.both_again(STAMPS[1]);
     read_checked(&f.tenants(), &spec).unwrap();
-    std::fs::remove_file(&state).unwrap();
-    symlink("state-2", &state).unwrap();
-    let why = refused(&f, &spec);
-    assert!(why.contains("resolves elsewhere"), "{why}");
+    assert_eq!(s.policies("acme").await, StatusCode::OK);
+    assert_eq!(s.state.metrics.tenant_builds_failed(), 0);
+    lead_to("state-2");
+    is_refused();
     assert_eq!(s.moved("acme").await, true);
     s.reload().await;
     read_checked(&f.tenants(), &s.spec("acme")).unwrap();
@@ -552,10 +700,49 @@ async fn a_guard_reload_and_a_policy_reload_after_a_swap() {
     assert_eq!(body["complete"], false, "{body}");
     assert_eq!(body["stopped"], json!([]), "{body}");
     let why = body["not_checked"].to_string();
-    assert!(
-        why.contains("acme") && why.contains("resolves elsewhere"),
-        "{why}"
-    );
+    assert!(why.contains("acme") && why.contains(OTHERS), "{why}");
+}
+
+/// A tenant's own policy reload that finds another policy file loads all of the tenant's files, so
+/// it puts the new places of all of them in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_reload_with_another_policy_file_puts_the_places_in_force() {
+    let f = Fixture::with_loopback();
+    f.mounted("acme");
+    let s = f.start();
+    assert_eq!(s.policies("acme").await, StatusCode::OK);
+    f.both_again(STAMPS[1]);
+    Fixture::write_again(&f.in_tenant("acme", "policy"), STAMPS[2], |new| {
+        std::fs::write(new.join("policy.cedar"), format!("{POLICY}\n")).unwrap();
+    });
+    assert_eq!(s.moved("acme").await, true);
+    let own = tenant_admin("acme");
+    let reload = "/t/acme/admin/policies/reload";
+    let (status, body) = s.send("POST", reload, &own, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    let spec = s.spec("acme");
+    let secret = spec.file.approvals.notify.as_ref().unwrap();
+    let secret = secret.secret_path.as_deref().unwrap();
+    assert!(secret.starts_with(f.in_tenant("acme", "secrets").join(STAMPS[1])));
+    assert_eq!(s.moved("acme").await, false);
+}
+
+/// Whether the two notifiers of `acme` are held, and whether its export sink runs.
+fn running(s: &Server) -> ([Option<bool>; 2], bool) {
+    let workers = s.state.tenants().workers_of("acme").expect("workers");
+    let notifiers = [
+        workers.approval_notifier().map(|n| n.is_held()),
+        workers.lease_notifier().map(|n| n.is_held()),
+    ];
+    (notifiers, workers.audit_export().is_some())
+}
+
+/// Start the notifiers and export sinks of `acme` anew.
+async fn start_again(s: &Server) {
+    let gone = s.state.tenants().workers_lock().remove("acme");
+    drop(gone.expect("workers"));
+    s.state.blocking(crate::tenancy::forget_unserved).await;
 }
 
 /// The notifiers and export sinks start from the files at their new places.
@@ -565,20 +752,33 @@ async fn the_notifiers_and_sinks_start_after_a_swap() {
     f.mounted("acme");
     let s = f.start();
     f.both_again(STAMPS[1]);
-    let running = |s: &Server| {
-        let workers = s.state.tenants().workers_of("acme").expect("workers");
-        let notifiers = [
-            workers.approval_notifier().map(|n| n.is_held()),
-            workers.lease_notifier().map(|n| n.is_held()),
-        ];
-        (notifiers, workers.audit_export().is_some())
-    };
     let all = ([Some(false), Some(false)], true);
     assert_eq!(running(&s), all);
-    let gone = s.state.tenants().workers_lock().remove("acme");
-    drop(gone.expect("workers"));
-    s.state.blocking(crate::tenancy::forget_unserved).await;
+    start_again(&s).await;
     assert_eq!(running(&s), all);
+}
+
+/// Where the files are is told for a tenant that is loaded and disabled too, and is null when a
+/// name leads to no file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_of_a_disabled_tenant_and_of_a_missing_file() {
+    let f = Fixture::with_loopback();
+    f.mounted("acme");
+    f.mounted("off");
+    let toml = f.in_tenant("off", spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let text = text.replacen("enabled = true", "enabled = false", 1);
+    std::fs::write(&toml, text).unwrap();
+    let s = f.start();
+    assert!(!s.serves("off"));
+    assert_eq!(s.moved("off").await, false);
+    Fixture::write_again(&f.in_tenant("off", "secrets"), STAMPS[1], |_| {});
+    assert_eq!(s.moved("off").await, true);
+    assert_eq!(s.moved("acme").await, false);
+    Fixture::write_again(&f.in_tenant("acme", "secrets"), STAMPS[1], |new| {
+        std::fs::remove_file(new.join("hmac")).unwrap();
+    });
+    assert_eq!(s.moved("acme").await, Value::Null);
 }
 
 /// Where the files are is not known while they do not answer: `GET /admin/tenants` answers all the

@@ -5162,6 +5162,11 @@ mod tests {
         };
         assert_eq!(plain.short_json(), plain.json());
         assert_eq!(plain.json()["tenants_moved"], json!(["acme"]));
+        let none = OnDisk {
+            tenants_moved: Vec::new(),
+            ..plain
+        };
+        assert!(none.json().get("tenants_moved").is_none());
     }
 
     /// A list of names is cut to the first ones, with the number of the others.

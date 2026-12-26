@@ -313,8 +313,8 @@ impl TenantSpec {
     }
 
     /// Whether every path of its file is the same place as in `other`. The same names can lead
-    /// elsewhere with the same content, as when a mounted volume is written again. Until a tenants
-    /// reload puts the new places in force, each build finds the files anew ([`read_checked`]).
+    /// elsewhere with the same content, as when a mounted volume is written again. Until a load
+    /// puts the new places in force, each build finds the files anew ([`read_checked`]).
     pub(crate) fn same_places(&self, other: &Self) -> bool {
         places(&self.file) == places(&other.file)
     }
@@ -1093,8 +1093,15 @@ enum Use {
     /// A file the server reads that holds no secret: its SHA-256 may be shown.
     NotSecret,
     /// A file the server reads that holds a secret: its SHA-256 stays in the process
-    /// ([`crate::tenancy::digests`]).
+    /// ([`crate::tenancy::digests`]). A load reads it as a secret file, so it refuses one whose
+    /// owner or mode may not be, and so does a build at another place ([`read_checked`]).
     Secret,
+    /// A [`Secret`](Self::Secret) that no load reads as one: only the export sink does, when it
+    /// starts, and a sink that may not read it is left out with the tenant served
+    /// ([`crate::audit_export::check_tenant_tokens`] reads the tokens alone). A build leaves its
+    /// owner and mode to the sink too. A new field that holds a secret is a `Secret`, unless it is
+    /// certain that a load takes the tenant whatever the owner and mode of the file are.
+    SecretOfSink,
     /// A file the server writes (a SPIFFE bundle state file): not in the digest.
     Written,
 }
@@ -1209,7 +1216,11 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         let name = s.name.clone();
         for (key, v, usage) in [
             ("token_path", &mut s.token_path, Use::Secret),
-            ("hmac_secret_path", &mut s.hmac_secret_path, Use::Secret),
+            (
+                "hmac_secret_path",
+                &mut s.hmac_secret_path,
+                Use::SecretOfSink,
+            ),
             ("ca_pem_path", &mut s.ca_pem_path, Use::NotSecret),
             (
                 "client_cert_pem_path",
@@ -1219,7 +1230,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             (
                 "client_key_pem_path",
                 &mut s.client_key_pem_path,
-                Use::Secret,
+                Use::SecretOfSink,
             ),
         ] {
             if let Some(v) = v.as_mut() {
@@ -1270,9 +1281,12 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
     for (field, path, usage) in path_fields(file) {
         let canonical = match usage {
             Use::NotSecret => dir.file(&field, path)?,
-            Use::Secret => {
+            Use::Secret | Use::SecretOfSink => {
                 let c = dir.file(&field, path)?;
                 marked.secret.push(c.clone());
+                if usage != Use::SecretOfSink {
+                    marked.judged.push(c.clone());
+                }
                 c
             }
             Use::Written => {
@@ -1303,6 +1317,9 @@ struct Marked {
     written: Vec<PathBuf>,
     /// The files that hold a secret. A file two fields name holds one when either says so.
     secret: Vec<PathBuf>,
+    /// Those of `secret` whose owner and mode a load judges: all but the ones that only a
+    /// [`Use::SecretOfSink`] names.
+    judged: Vec<PathBuf>,
 }
 
 impl Marked {
@@ -1589,8 +1606,8 @@ fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
 /// Why [`read_checked`] gives no files.
 #[derive(Debug)]
 pub(crate) enum NotAsChecked {
-    /// The files are other ones than those `spec` was loaded from: their names, a digest or
-    /// which of them hold a secret. Nothing in them was looked at.
+    /// The files are other ones than those `spec` was loaded from: their names, a digest, which
+    /// of them hold a secret or the place of one the server writes. Nothing in them was looked at.
     OtherFiles(String),
     /// Anything else, so every cause that is not named above.
     Refused(String),
@@ -1619,11 +1636,14 @@ impl std::fmt::Display for NotAsChecked {
 /// **At another place.** The names can lead elsewhere than when `spec` was loaded, as when a
 /// mounted volume is written again. The files are then those the names lead to now, all of them
 /// found in one pass, and they are given only when that `tenant.toml`, the names, every digest and
-/// which files hold a secret are what `spec` has, and the owner and mode of each secret file are
-/// those a load takes. They are given under the places that `spec` has for them, which is where a
-/// build from `spec` asks for them. Nothing is kept of it: the next build looks again, and the
-/// tenants reload alone puts places in force. A file the server writes has no digest, so its
-/// place has to be the one of `spec`.
+/// which files hold a secret are what `spec` has, and each secret file has an owner and mode that
+/// a load takes. A load does not judge those of a file that only an export sink reads as a secret
+/// ([`Use::SecretOfSink`]), so they are not judged here: the sink gets the owner and mode with
+/// the bytes, and judges them as after a load. The files are given under the places that `spec` has
+/// for them, which is where a build from `spec` asks for them. Nothing is kept of it: the next
+/// build looks again, and only a load puts places in force, that of a tenants reload or of a
+/// tenant's policy reload that found another policy file. A file the server writes has no digest,
+/// so its place has to be the one of `spec`.
 ///
 /// # Errors
 ///
@@ -1639,9 +1659,11 @@ pub(crate) fn read_checked(
     let mut fresh: TenantFile =
         toml::from_str(&text).map_err(|_| format!("{TENANT_FILE} no longer parses"))?;
     let marked = check_paths(&mut dir, &mut fresh)?;
-    let elsewhere = || {
+    let others = || {
         NotAsChecked::OtherFiles(
-            "a path the tenant's files name resolves elsewhere since they were loaded".into(),
+            "the tenant's files are at another place than when they were loaded, and they are not \
+             the files that were checked; a tenants reload checks them and puts them in force"
+                .into(),
         )
     };
     let (now, loaded) = (places(&fresh), places(&spec.file));
@@ -1650,9 +1672,16 @@ pub(crate) fn read_checked(
     if moved {
         let same =
             spec.files.get(TENANT_FILE).map(|f| &f.sha256) == Some(&ContentSha256::of(&bytes));
+        if !same {
+            return Err(others());
+        }
         let mut of_both = now.iter().zip(&loaded);
-        if !same || of_both.any(|(n, l)| l.1 == Use::Written && n != l) {
-            return Err(elsewhere());
+        if of_both.any(|(n, l)| l.1 == Use::Written && n != l) {
+            return Err(NotAsChecked::OtherFiles(
+                "the path of a file that the server writes leads to another place than when the \
+                 tenant was loaded; a tenants reload puts that place in force"
+                    .into(),
+            ));
         }
     }
     let mut out = crate::tenancy::files::CheckedFiles::default();
@@ -1662,17 +1691,17 @@ pub(crate) fn read_checked(
     dir.recheck()?;
     if moved {
         if files != spec.files {
-            return Err(elsewhere());
+            return Err(others());
         }
         let names = dir.names();
-        for path in &marked.secret {
+        for path in &marked.judged {
             out.may_be_secret(path)
                 .map_err(|why| format!("`{}`: {why}", names.of(path).unwrap_or_default()))?;
         }
         let read = now.iter().zip(&loaded).filter(|(_, l)| l.1 != Use::Written);
         return out
             .placed(read.map(|(n, l)| (n.0.as_path(), l.0.as_path())))
-            .ok_or_else(elsewhere);
+            .ok_or_else(others);
     }
     if files != spec.files {
         return Err(NotAsChecked::OtherFiles(
@@ -1754,7 +1783,7 @@ fn digest_files_keeping(
 }
 
 /// Tests: each path field `file` sets, as [`path_fields`] names it, and what it names: `secret`,
-/// `not secret` or `written`.
+/// `secret of a sink`, `not secret` or `written`.
 #[cfg(test)]
 pub(crate) fn path_marks_for_tests(file: &TenantFile) -> BTreeMap<String, &'static str> {
     path_fields(&mut file.clone())
@@ -1763,6 +1792,7 @@ pub(crate) fn path_marks_for_tests(file: &TenantFile) -> BTreeMap<String, &'stat
             let mark = match usage {
                 Use::NotSecret => "not secret",
                 Use::Secret => "secret",
+                Use::SecretOfSink => "secret of a sink",
                 Use::Written => "written",
             };
             (field, mark)

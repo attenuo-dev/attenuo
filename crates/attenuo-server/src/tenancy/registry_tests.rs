@@ -1484,7 +1484,7 @@ fn the_loaded_config_holds_the_checked_path() {
     });
     f.file("acme", "other/policy.cedar", &format!("{POLICY}\n"));
     let why = spec::read_checked(&f.dir, &spec).err().unwrap().to_string();
-    assert!(why.contains("resolves elsewhere"), "{why}");
+    assert!(why.contains("not the files that were checked"), "{why}");
     f.file("acme", "other/policy.cedar", POLICY);
     let again = f.load("acme").unwrap();
     assert_eq!(again.files, spec.files);
