@@ -164,3 +164,5 @@ Related: [ADR-0001](0001-separate-enforcement-layer.md) (the separate enforcemen
 The follow-up for a token of the user (option D) is [ADR-0046](0046-per-user-upstream-credentials.md). Its first step is built, as experimental ([guide](../guides/per-user-credentials.md)).
 
 2026-12-25: [ADR-0049](0049-loopback-hosts-without-a-proxy.md) (proposed) would replace one sentence of "No forward proxy of the environment, and `localhost` pinned", the one about upstreams without a credential.
+
+2026-12-26: ADR-0049 is accepted and replaces that sentence. The change for upstreams without a credential follows in its own pull request; until then the code does what this ADR says.
