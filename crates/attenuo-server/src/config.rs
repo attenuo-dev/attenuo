@@ -1782,7 +1782,7 @@ pub struct SinkSection {
     #[serde(default)]
     pub path: Option<PathBuf>,
     /// s3: endpoint base URL, e.g. `https://s3.eu-west-1.amazonaws.com` or
-    /// `http://minio:9000`. Requests are path-style: `<endpoint>/<bucket>/<key>`.
+    /// `https://minio:9000`. Requests are path-style: `<endpoint>/<bucket>/<key>`.
     #[serde(default)]
     pub endpoint: Option<String>,
     /// s3: bucket name.
@@ -1813,6 +1813,13 @@ pub struct SinkSection {
     /// unchanged. As `[[idps]] ca_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_pem_path: Option<PathBuf>,
+    /// webhook and s3: accept a plain `http://` `url`, `reference_url` or `endpoint` whose host
+    /// is not a literal loopback address. The checkpoints, and the bearer token or session token
+    /// when one is set, then cross the network in cleartext, and the answers are not
+    /// authenticated; the server logs a warning at start. Default `false`: such a URL refuses to
+    /// start.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     /// Checkpoints waiting to be delivered, at most. When full, the oldest queued one is
     /// dropped (a later checkpoint covers every entry an earlier one does) and
     /// `attenuo_audit_sink_dropped_total` counts it. Default 1024.
@@ -1870,6 +1877,7 @@ impl SinkSection {
             secret_access_key: None,
             session_token: None,
             ca_pem_path: None,
+            allow_insecure_http: false,
             queue_capacity: default_sink_queue_capacity(),
             max_lag_seconds: default_sink_max_lag_seconds(),
             fail_readiness: false,
@@ -1884,9 +1892,12 @@ impl SinkSection {
     ///
     /// # Errors
     ///
-    /// When a field `kind` needs is missing or another kind's field is set; when `url` or
-    /// `endpoint` is not `http(s)://`, `endpoint` has a path, query or fragment, or `bucket` is not
-    /// a bucket name; or when `queue_capacity` is 0 or a lag, timeout or backoff is 0.
+    /// When a field `kind` needs is missing or another kind's field is set; when `url`,
+    /// `reference_url` or `endpoint` is not an `http(s)://` URL, `endpoint` has a user name, a
+    /// password, a path, a query or a fragment, or `bucket` is not a bucket name; when a URL is
+    /// plain `http://` to a host that is not a literal loopback address without
+    /// `allow_insecure_http`, or that key is set with no such URL; or when `queue_capacity` is 0
+    /// or a lag, timeout or backoff is 0.
     pub fn validate(&self) -> anyhow::Result<()> {
         let set = |name: &'static str, present: bool| present.then_some(name);
         let webhook = [
@@ -1895,7 +1906,10 @@ impl SinkSection {
             set("reference_url", self.reference_url.is_some()),
         ];
         let file = [set("path", self.path.is_some())];
-        let https = [set("ca_pem_path", self.ca_pem_path.is_some())];
+        let http = [
+            set("ca_pem_path", self.ca_pem_path.is_some()),
+            set("allow_insecure_http", self.allow_insecure_http),
+        ];
         let s3 = [
             set("endpoint", self.endpoint.is_some()),
             set("bucket", self.bucket.is_some()),
@@ -1911,7 +1925,7 @@ impl SinkSection {
             SinkKind::File => webhook
                 .iter()
                 .chain(&s3)
-                .chain(&https)
+                .chain(&http)
                 .flatten()
                 .copied()
                 .collect(),
@@ -1932,13 +1946,17 @@ impl SinkSection {
                 ))
             }
         };
+        // No message quotes a URL: its user info or query may hold a credential.
         let http_url = |name: &str, v: &str| {
-            if v.starts_with("https://") || v.starts_with("http://") {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(
-                    "[audit.sink] {name} = {v:?} must start with https:// or http://"
-                ))
+            if !v.starts_with("https://") && !v.starts_with("http://") {
+                anyhow::bail!("[audit.sink] {name} must start with https:// or http://");
+            }
+            match reqwest::Url::parse(v) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(anyhow::anyhow!(
+                    "[audit.sink] {name} is not a URL ({e}); in a user name or a password write \
+                     each reserved character percent-encoded (`/` as %2F)"
+                )),
             }
         };
         match kind {
@@ -1958,7 +1976,7 @@ impl SinkSection {
                 let rest = ep.split_once("://").map_or("", |(_, r)| r);
                 if rest.trim_end_matches('/').contains('/') || rest.contains(['?', '#']) {
                     anyhow::bail!(
-                        "[audit.sink] endpoint = {ep:?} must be a base URL without a path \
+                        "[audit.sink] endpoint must be a base URL without a path \
                          (requests are path-style: <endpoint>/<bucket>/<key>)"
                     );
                 }
@@ -1966,12 +1984,29 @@ impl SinkSection {
                 // request URL `http:///<bucket>/<key>` would take the bucket as its host; a
                 // backslash is a `/` to the URL parser, so a path the check above missed.
                 crate::sink::check_s3_endpoint(ep)
-                    .map_err(|e| anyhow::anyhow!("[audit.sink] endpoint = {ep:?} {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("[audit.sink] endpoint {e}"))?;
                 let bucket = self.bucket.as_deref().unwrap_or_default();
                 if bucket.is_empty() || bucket.contains('/') {
                     anyhow::bail!("[audit.sink] bucket = {bucket:?} is not a bucket name");
                 }
             }
+        }
+        let cleartext = self.cleartext_urls().map(|(key, _)| key);
+        let cleartext = cleartext.collect::<Vec<_>>().join(", ");
+        if self.allow_insecure_http && cleartext.is_empty() {
+            anyhow::bail!(
+                "[audit.sink] allow_insecure_http is only for a plain http:// URL whose host is \
+                 not a literal loopback address; remove it"
+            );
+        }
+        if !self.allow_insecure_http && !cleartext.is_empty() {
+            anyhow::bail!(
+                "[audit.sink] {cleartext}: plain http:// to a host that is not a literal loopback \
+                 address (127.0.0.0/8 or [::1]; localhost is a name and does not count), so the \
+                 checkpoints, and the bearer token or session token when one is set, would cross \
+                 the network in cleartext. Use an https:// URL (ca_pem_path for a private CA), or \
+                 set allow_insecure_http = true in [audit.sink] if this network is one you trust"
+            );
         }
         if self.queue_capacity == 0 {
             anyhow::bail!("[audit.sink] queue_capacity must be at least 1");
@@ -1985,6 +2020,20 @@ impl SinkSection {
             );
         }
         Ok(())
+    }
+
+    /// Each URL that is plain `http://` to a host that is not a literal loopback address, by the
+    /// rule of the `[[audit.export]]` sinks, with its key. A message names the key only: the
+    /// URL's user info or query may hold a credential.
+    pub(crate) fn cleartext_urls(&self) -> impl Iterator<Item = (&'static str, reqwest::Url)> + '_ {
+        [
+            ("url", &self.url),
+            ("reference_url", &self.reference_url),
+            ("endpoint", &self.endpoint),
+        ]
+        .into_iter()
+        .filter_map(|(key, url)| Some((key, reqwest::Url::parse(url.as_deref()?).ok()?)))
+        .filter(|(_, url)| crate::audit_export::config::cleartext_off_loopback(url))
     }
 }
 

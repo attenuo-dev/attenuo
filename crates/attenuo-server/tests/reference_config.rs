@@ -203,6 +203,7 @@ access_key_id = "a"
 secret_access_key = "s"
 session_token = "s"
 ca_pem_path = "sink-ca.pem"
+allow_insecure_http = true
 
 [audit.retention]
 prune = "auto"

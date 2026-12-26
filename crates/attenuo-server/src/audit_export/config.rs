@@ -342,6 +342,12 @@ pub fn literal_loopback(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Is `url` plain `http://` to a host that is not a literal loopback address
+/// ([`literal_loopback`])? The rule of the export sinks and of `[audit.sink]`.
+pub(crate) fn cleartext_off_loopback(url: &reqwest::Url) -> bool {
+    url.scheme() == "http" && !literal_loopback(url.host_str().unwrap_or_default())
+}
+
 /// Check `url` for a sink: `https://` with a host, or `http://` to a literal loopback
 /// address; no user info. The message never quotes the URL (its query may hold a
 /// credential).
@@ -364,7 +370,7 @@ pub fn check_url(url: &str) -> Result<(), String> {
     }
     match parsed.scheme() {
         "https" => Ok(()),
-        "http" if literal_loopback(host) => Ok(()),
+        "http" if !cleartext_off_loopback(&parsed) => Ok(()),
         "http" => Err(
             "url is plain http:// to a host that is not a literal loopback address \
              (127.0.0.0/8 or [::1]; localhost is a name and does not count), so audit \

@@ -2191,6 +2191,24 @@ impl CheckpointSink {
         metrics: Arc<Metrics>,
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
+        // `validate` accepts such a URL only with the key.
+        let (keys, urls): (Vec<_>, Vec<_>) = cfg.cleartext_urls().unzip();
+        if !keys.is_empty() {
+            let user_info = urls
+                .iter()
+                .any(|u| !u.username().is_empty() || u.password().is_some());
+            tracing::warn!(
+                "[audit.sink] allow_insecure_http = true: {} is plain http:// off loopback, so \
+                 the checkpoints, and the bearer token or session token when one is set, cross \
+                 the network in cleartext{}",
+                keys.join(", "),
+                if user_info {
+                    ", and so do the user name and password in the URL"
+                } else {
+                    ""
+                }
+            );
+        }
         let timeout = Duration::from_secs(cfg.timeout_seconds);
         let roots = sink_roots(cfg)?;
         // The default chain's deliverer is made now. The lanes' are made later, with one HTTP
@@ -3314,10 +3332,10 @@ fn s3_put_headers(
 }
 
 /// Is `endpoint` an S3 base URL as the HTTP client reads it (SR-119)? It must parse, have a
-/// host, and have no path (`/` at most), query or fragment. Without a host, the request URL
-/// `<endpoint>/<bucket>/<key>` is `http:///<bucket>/<key>`, which the URL parser reads with
-/// the bucket as its host. A backslash, whitespace or a control character is refused: the
-/// parser reads `\` as `/` and drops tabs and line breaks.
+/// host, and have no user name, password, path (`/` at most), query or fragment. Without a
+/// host, the request URL `<endpoint>/<bucket>/<key>` is `http:///<bucket>/<key>`, which the URL
+/// parser reads with the bucket as its host. A backslash, whitespace or a control character is
+/// refused: the parser reads `\` as `/` and drops tabs and line breaks.
 ///
 /// # Errors
 ///
@@ -3334,6 +3352,14 @@ pub(crate) fn check_s3_endpoint(endpoint: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(endpoint).map_err(|e| format!("is not a URL ({e})"))?;
     if url.host_str().is_none_or(str::is_empty) {
         return Err("has no host".into());
+    }
+    // The client would send them as an `Authorization` of its own beside the signature.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "has a user name or a password; the store's credentials are access_key_id and \
+             secret_access_key"
+                .into(),
+        );
     }
     if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
         return Err(format!(
@@ -4671,6 +4697,143 @@ mod tests {
         assert_eq!(sink.lanes.retired(), 1);
         assert_eq!(sink.lanes.running(), ["acme"]);
         sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// A URL that is plain `http://` to anything but a literal loopback address refuses the start,
+    /// naming its key and not the URL. With `allow_insecure_http` the sink starts and a warning
+    /// names the key; without such a URL that key is refused.
+    #[test]
+    fn a_cleartext_url_off_loopback_needs_allow_insecure_http() {
+        let webhook = |url: &str, reference: Option<&str>| SinkSection {
+            url: Some(url.into()),
+            reference_url: reference.map(Into::into),
+            ..SinkSection::new(SinkKind::Webhook)
+        };
+        let s3 = |endpoint: &str| SinkSection {
+            endpoint: Some(endpoint.into()),
+            bucket: Some("b".into()),
+            access_key_id: Some("id".into()),
+            secret_access_key: Some("key".into()),
+            ..SinkSection::new(SinkKind::S3)
+        };
+        // Whether it starts, and the warning about cleartext it logs.
+        let start = |cfg: &SinkSection| {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || Lines(writer.clone()))
+                .finish();
+            let started = tracing::subscriber::with_default(subscriber, || {
+                CheckpointSink::start(cfg, None, Metrics::new())
+                    .map(|sink| sink.shutdown(Duration::from_secs(1)))
+                    .map_err(|e| e.to_string())
+            });
+            let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(!log.contains("in-the-query"), "{log}");
+            let warned = log
+                .lines()
+                .find(|l| l.contains("in cleartext"))
+                .map(|l| l[l.find("[audit.sink]").unwrap()..].to_owned());
+            (started, warned)
+        };
+        let far = "http://collector.example/c?k=in-the-query";
+        for (mut cfg, keys) in [
+            (webhook(far, None), "url"),
+            (webhook("http://localhost:9000/c", None), "url"),
+            (
+                webhook("http://10.0.0.5/c", Some(far)),
+                "url, reference_url",
+            ),
+            (webhook("https://a.example/c", Some(far)), "reference_url"),
+            (s3("http://minio:9000"), "endpoint"),
+        ] {
+            let (started, warned) = start(&cfg);
+            let refused = started.unwrap_err();
+            assert!(
+                refused.starts_with(&format!("[audit.sink] {keys}: plain http://"))
+                    && refused.contains("allow_insecure_http = true"),
+                "{refused}"
+            );
+            assert!(!refused.contains("in-the-query"), "{refused}");
+            assert_eq!(warned, None);
+            cfg.allow_insecure_http = true;
+            let (started, warned) = start(&cfg);
+            started.unwrap();
+            let warned = warned.unwrap_or_else(|| panic!("{keys}: no warning"));
+            assert!(
+                warned.starts_with(&format!(
+                    "[audit.sink] allow_insecure_http = true: {keys} is plain http://"
+                )),
+                "{warned}"
+            );
+        }
+        for mut cfg in [
+            webhook("https://a.example/c", Some("https://a.example/r")),
+            webhook("http://127.0.0.1:9/c", Some("http://[::1]:9/r")),
+            s3("https://s3.example"),
+            s3("http://127.0.0.1:9000"),
+        ] {
+            assert_eq!(start(&cfg), (Ok(()), None), "{cfg:?}");
+            cfg.allow_insecure_http = true;
+            let refused = start(&cfg).0.unwrap_err();
+            assert!(refused.contains("remove it"), "{refused}");
+        }
+        // A user name and password in the URL are named as sent in cleartext too, never shown.
+        for (user_info, told) in [("", false), ("ops:hidden-word@", true), ("ops@", true)] {
+            let mut cfg = webhook(&format!("http://{user_info}10.0.0.5/c"), None);
+            let refused = start(&cfg).0.unwrap_err();
+            assert!(!refused.contains("ops"), "{refused}");
+            cfg.allow_insecure_http = true;
+            let (started, warned) = start(&cfg);
+            started.unwrap();
+            let warned = warned.unwrap();
+            assert_eq!(
+                warned.contains("the user name and password in the URL"),
+                told,
+                "{warned}"
+            );
+            assert!(!warned.contains("hidden-word"), "{warned}");
+        }
+        // Nor does any other refusal of a URL show it.
+        for cfg in [
+            webhook("ftp://ops:hidden-word@a.example/c", None),
+            webhook("https://a.example/c", Some("ops:hidden-word@a.example")),
+            s3("ftp://ops:hidden-word@s3.example"),
+            s3("https://ops:hidden-word@s3.example/path"),
+            s3("https://ops:hidden-word@s3.example\\path"),
+            s3("https://ops:hidden-word@s3.example"),
+            s3("https://:hidden-word@s3.example"),
+            // Read as the host `ops` with a port that is no number.
+            webhook("https://ops:hidden-word/x@a.example/c", None),
+            webhook(
+                "https://a.example/c",
+                Some("https://ops:hidden-word/x@a.example"),
+            ),
+        ] {
+            let refused = start(&cfg).0.unwrap_err();
+            assert!(
+                refused.starts_with("[audit.sink] ") && !refused.contains("hidden-word"),
+                "{refused}"
+            );
+        }
+        // Of a URL that does not parse, that is what is said, not that a key is to be removed.
+        let mut cfg = webhook("http://ops:hidden-word/x@10.0.0.5/c", None);
+        cfg.allow_insecure_http = true;
+        let refused = start(&cfg).0.unwrap_err();
+        assert!(
+            refused.starts_with("[audit.sink] url is not a URL"),
+            "{refused}"
+        );
+        let mut file = SinkSection::new(SinkKind::File);
+        file.path = Some("/tmp/never-opened.jsonl".into());
+        file.allow_insecure_http = true;
+        let refused = file.validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("kind = \"file\" does not use allow_insecure_http"),
+            "{refused}"
+        );
     }
 
     /// The line that says what a retired lane dropped names its tenant and the number, also

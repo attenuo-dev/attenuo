@@ -5,7 +5,8 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use attenuo_audit::{
     cross_check, parse_export, parse_shipped, parse_shipped_anchors, verify_export, AnchorState,
@@ -15,7 +16,10 @@ use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::config::{PruneMode, SinkKind, SinkSection};
 use attenuo_server::{AppState, Config};
+use axum::extract::State;
 use axum::http::StatusCode;
+use axum::routing::post;
+use axum::Router;
 use serde_json::{json, Value};
 use sha2::Digest;
 use time::{Duration, OffsetDateTime};
@@ -783,6 +787,143 @@ async fn an_undelivered_anchor_is_shipped_after_a_restart() {
     let anchors = parse_shipped_anchors(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(anchors.len(), 1);
     assert_eq!(anchors[0].1.anchor.through_seq, 20);
+    running.stop(state).await;
+}
+
+/// What a webhook got, and whether it takes it.
+#[derive(Default)]
+struct Hook {
+    refuses: AtomicBool,
+    got: Mutex<Vec<String>>,
+}
+
+impl Hook {
+    /// What came since the last call: each checkpoint by its seq, each anchor by the seq it was
+    /// pruned through.
+    fn take(&self) -> Vec<(&'static str, u64)> {
+        let got = std::mem::take(&mut *self.got.lock().unwrap());
+        got.iter()
+            .map(|body| {
+                let v: Value = serde_json::from_str(body).unwrap();
+                match v["anchor"]["through_seq"].as_u64() {
+                    Some(seq) => ("anchor", seq),
+                    None => ("checkpoint", v["checkpoint"]["seq"].as_u64().unwrap()),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The id of a webhook sink is that of its URL without the user name and password. A file that
+/// notes the deliveries under the id of the whole URL has none under it: the newest checkpoint
+/// is sent once more, a prune waits for it, and the anchor that was delivered is not sent
+/// again. From then on another password changes nothing.
+#[tokio::test]
+async fn deliveries_noted_under_the_whole_url_are_made_once_more() {
+    let hook = Arc::new(Hook::default());
+    let take = |State(hook): State<Arc<Hook>>, body: String| async move {
+        if hook.refuses.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        hook.got.lock().unwrap().push(body);
+        StatusCode::OK
+    };
+    let app = Router::new().route("/hook", post(take));
+    let receiver = spawn_router(app.with_state(hook.clone())).await.unwrap();
+    let at = receiver.url("/hook");
+    let url = |user_info: &str| at.replacen("//", &format!("//{user_info}@"), 1);
+    let id = |url: &str| hex::encode(sha2::Sha256::digest(format!("webhook\n{url}")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir, PruneMode::Manual);
+    let mut sink = SinkSection::new(SinkKind::Webhook);
+    sink.url = Some(url("ops:one"));
+    sink.initial_backoff_ms = 5;
+    sink.max_backoff_seconds = 1;
+    cfg.audit.sink = Some(sink);
+    let begin = |cfg: Config| async move {
+        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        (Running::start(cfg, state.clone(), router).await, state)
+    };
+    let prune = |running: &Running, through: u64| {
+        let to = running.url("/admin/audit/prune");
+        async move {
+            let body = json!({ "through": through });
+            let sent = reqwest::Client::new().post(to).bearer_auth(ADMIN);
+            let r = sent.json(&body).send().await.unwrap();
+            (r.status(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let delivered = |state: &Arc<AppState>, seq: u64| {
+        let state = state.clone();
+        wait_for(move || {
+            let sink = state.checkpoint_sink.as_ref().unwrap();
+            sink.delivered_through() >= Some(seq)
+        })
+    };
+
+    let (running, state) = begin(cfg.clone()).await;
+    for i in 0..40 {
+        state.unscoped_audit().append(record(i, old())).unwrap();
+        state.unscoped_audit().settle_checkpoints().unwrap();
+    }
+    delivered(&state, 40).await;
+    let (status, body) = prune(&running, 10).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let s = state.clone();
+    wait_for(move || {
+        let log = s.unscoped_audit();
+        log.prune_step(100).unwrap();
+        let anchor = log.newest_anchor().unwrap().unwrap();
+        anchor.state == AnchorState::Done && log.unshipped_anchors().unwrap().is_empty()
+    })
+    .await;
+    state.unscoped_audit().settle_checkpoints().unwrap();
+    let newest = state
+        .unscoped_audit()
+        .checkpoints_before(u64::MAX, 1)
+        .unwrap()
+        .remove(0);
+    delivered(&state, newest.seq).await;
+    running.stop(state).await;
+    assert!(hook.take().contains(&("anchor", 10)));
+
+    // The file with its notes under that id.
+    let log = attenuo_audit::SqliteAudit::open(dir.path().join("audit.sqlite")).unwrap();
+    let moved = log.with_connection(|c| {
+        let to = [id(&url("ops:one")), id(&at)];
+        Ok(c.execute("UPDATE sink_notes SET sink = ?1 WHERE sink = ?2", to)?)
+    });
+    assert_eq!(moved.unwrap(), 1);
+    drop(log);
+
+    hook.refuses.store(true, Ordering::SeqCst);
+    let (running, state) = begin(cfg.clone()).await;
+    let (status, body) = prune(&running, 30).await;
+    let refused = (status, body["code"].as_str());
+    assert_eq!(refused, (StatusCode::CONFLICT, Some("sink_behind")));
+    hook.refuses.store(false, Ordering::SeqCst);
+    delivered(&state, newest.seq).await;
+    let s = state.clone();
+    let noted = move || {
+        let keys = s.tenants().default_tenant().keys();
+        let chain = [attenuo_core::TenantId::default_tenant()];
+        let owed = s
+            .unscoped_audit()
+            .chains_owed(&chain, &keys.checkpoint_keys);
+        owed.unwrap().remove(0).unwrap().checkpoint.is_none()
+    };
+    wait_for(noted).await;
+    assert_eq!(hook.take(), [("checkpoint", newest.seq)]);
+    running.stop(state).await;
+    assert_eq!(hook.take(), []);
+
+    cfg.audit.sink.as_mut().unwrap().url = Some(url("ops:two"));
+    let (running, state) = begin(cfg).await;
+    delivered(&state, newest.seq).await;
+    assert_eq!(hook.take(), [], "known from the note, with nothing sent");
+    let (status, body) = prune(&running, 30).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     running.stop(state).await;
 }
 
