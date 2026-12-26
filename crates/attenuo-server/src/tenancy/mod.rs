@@ -455,6 +455,18 @@ impl Tenancy {
         &self.pins
     }
 
+    /// The keys `[tenancy] dropped_audit_kids` lists: none on Postgres, where the digests in
+    /// force hold a tenant to its keys, and a keys reload alone drops one.
+    pub(crate) fn dropped_audit_kids(&self) -> &[String] {
+        if self.platform.store.is_postgres() {
+            return &[];
+        }
+        self.platform
+            .tenancy
+            .as_ref()
+            .map_or(&[], |t| &t.dropped_audit_kids)
+    }
+
     /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
     pub fn caps(&self) -> &TenantCaps {
         &self.caps

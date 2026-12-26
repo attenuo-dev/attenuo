@@ -164,6 +164,19 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
             Some(meta) => crate::ChainRef::with_meta(t, meta).map_err(AuditError::ChainNotServed),
         }
     }
+
+    /// The newest checkpoint of this handle's chain, and whether it verifies under `keys`
+    /// ([`AuditChainsIn::chain_newest_checkpoint`]).
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn newest_checkpoint(
+        &self,
+        keys: &CheckpointKeys,
+    ) -> Result<Option<crate::NewestCheckpoint>, AuditError> {
+        self.inner.chain_newest_checkpoint(&self.tenant, keys)
+    }
 }
 
 impl<S: LeaseRegistryIn + ?Sized> TenantScoped<S> {

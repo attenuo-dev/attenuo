@@ -23,8 +23,8 @@
 //! value does not open: that session is refused, and not deleted. A session is deleted by its
 //! id, and one that ended is found, with no key.
 //!
-//! **Bounds, in the statement that writes.** Each call is one transaction, and every bound is
-//! checked in it, with the server's clock passed in ([`ConsoleLimits`]):
+//! **Bounds, in the statement that writes.** Each call that writes is one transaction, and
+//! every bound is checked in it, with the server's clock passed in ([`ConsoleLimits`]):
 //!
 //! - [`console_put_login`](ConsoleSessionStore::console_put_login) deletes the sign-ins that
 //!   ended, then makes room from the sign-ins not yet taken: a client address at

@@ -392,6 +392,54 @@ fn a_checkpoint_owed_before_a_restart_is_signed_at_start_with_no_append() {
     assert_eq!(checkpoint_seqs(&log), [4]);
 }
 
+/// The record that a setting of the config file drops a key comes before anything the new key
+/// signs: its append starts no signer, though checkpoints are owed and the log takes no
+/// ordinary record until one is signed. On the default chain and on a tenant's.
+#[test]
+fn the_record_of_a_dropped_key_starts_no_signer() {
+    use crate::chains::AuditChainsIn as _;
+    let h = Handles::new(Gate::Down);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_checkpointing(h.issuer.detached_signer(), 3)
+    };
+    {
+        let log = open();
+        let at_bound = ordinary_tail_limit(3) - 1;
+        for i in 0..at_bound {
+            log.append(record(i64::try_from(i).unwrap())).unwrap();
+        }
+        assert!(matches!(log.append(record(9)), Err(AuditError::Signer(_))));
+    }
+    h.set(Gate::Good);
+    let dropped = || {
+        let mut r = record(0);
+        r.kind = RecordKind::Admin;
+        r.server = "attenuo".into();
+        r.tool = crate::KEY_DROP_TOOL.into();
+        r.reason = "admin_action".into();
+        r.originating_subject = crate::CONFIG_SUBJECT.into();
+        r
+    };
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    {
+        let log = open();
+        let head = log.append(dropped()).unwrap().seq;
+        assert_eq!(head, ordinary_tail_limit(3));
+        let on_tenant = log.chain_append(&acme, dropped(), crate::ChainOptions::default());
+        assert_eq!(on_tenant.unwrap().seq, 1);
+    }
+    // Neither the appends nor the close of the store signed what is owed.
+    let log = open();
+    assert_eq!(checkpoint_seqs(&log), [0_u64; 0]);
+    // Any other append does: at the bound it waits for the head's checkpoint.
+    log.append(record(9)).unwrap();
+    assert_eq!(checkpoint_seqs(&log), [ordinary_tail_limit(3)]);
+}
+
 /// Requirement 4: after an outage the head is checkpointed as soon as the signer answers
 /// again, with no append: the thread tries again every [`super::signer::RETRY_EVERY`] while its last pass
 /// failed.

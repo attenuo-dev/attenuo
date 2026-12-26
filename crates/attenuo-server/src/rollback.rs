@@ -890,8 +890,8 @@ impl FullCheck {
             .map_or_else(|| self.registered.clone(), |now| now())
     }
 
-    /// The same check, keeping what it finds in `facts` from now on (with the last run so
-    /// far).
+    /// The same check, keeping what it finds in `facts` from now on, with the last run so far
+    /// and the chains counted so far: what the log told of them, the metrics count.
     #[must_use]
     pub fn with_facts(mut self, facts: SharedFacts) -> Self {
         let last = self.facts.lock().last_check.clone();
@@ -901,6 +901,14 @@ impl FullCheck {
         if let Some(run) = last {
             facts.count(&run.outcome);
             facts.lock().last_check = Some(run);
+        }
+        let (so_far, on) = (&self.facts.1, &facts.1);
+        for (from, to) in [
+            (&so_far.rollback_unjudged, &on.rollback_unjudged),
+            (&so_far.rollback_unserved, &on.rollback_unserved),
+            (&so_far.rollback_late, &on.rollback_late),
+        ] {
+            to.fetch_add(from.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         self.facts = facts;
         self

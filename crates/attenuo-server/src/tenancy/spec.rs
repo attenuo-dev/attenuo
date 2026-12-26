@@ -813,6 +813,7 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                 "private_key_pem_path"
                 | "previous_key_paths"
                 | "previous_audit_key_paths"
+                | "dropped_audit_kids"
                 | "vault"
                 | "gcp_kms"
                 | "pkcs11" => {

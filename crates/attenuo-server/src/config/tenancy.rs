@@ -168,6 +168,11 @@ pub struct TenancySection {
     /// own files.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub imports: std::collections::BTreeMap<String, PinnedImport>,
+    /// Keys that signed a tenant's audit chain and must not be trusted any more, by `kid`: what
+    /// `[issuer] dropped_audit_kids` is for the default tenant's. Read at start, on SQLite. A
+    /// tenant whose keys hold one of them is held with no keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_audit_kids: Vec<String>,
 }
 
 /// `[tenancy.imports.<tenant>]`.
@@ -268,6 +273,7 @@ impl Default for TenancySection {
             overrides: std::collections::BTreeMap::new(),
             reuse_names: Vec::new(),
             imports: std::collections::BTreeMap::new(),
+            dropped_audit_kids: Vec::new(),
         }
     }
 }
@@ -1066,6 +1072,11 @@ impl TenancySection {
         }
         self.check_reuse_names()?;
         self.import_pins()?;
+        crate::external_signer::check_kids(
+            crate::key_change::TENANTS_DROPPED,
+            &self.dropped_audit_kids,
+            crate::external_signer::MAX_KIDS_OF_TENANTS,
+        )?;
         Ok(dir)
     }
 

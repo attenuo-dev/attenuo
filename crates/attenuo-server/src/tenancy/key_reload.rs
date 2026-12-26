@@ -768,10 +768,9 @@ pub async fn reload_tenant_keys(
             return Err(refused(state, &id, who, kid_args(), refusal, now).await);
         }
     };
-    let dropped_audit: Vec<String> = audit_kids
+    let unknown = audit_kids
         .into_iter()
-        .filter(|k| !new_audit_kids.contains(k))
-        .collect();
+        .filter(|k| !new_audit_kids.contains(k));
     let quoted = |kids: &[String]| {
         let kids: Vec<String> = kids.iter().map(|k| format!("`{k}`")).collect();
         kids.join(", ")
@@ -783,6 +782,18 @@ pub async fn reload_tenant_keys(
         crate::tenancy::names::writes_of(state),
         crate::tenancy::names::Writes::Leader
     );
+    // A key the platform lists as dropped is not asked for. None is on Postgres, where a key of
+    // the chain is dropped by the rules below only.
+    let listed = crate::state::dropped_kids_of(state);
+    let (mut dropped_audit, left_out) = crate::key_change::without_dropped(unknown, listed);
+    if let Some(why) = crate::key_change::holds_dropped(&new, listed) {
+        let refusal = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            crate::key_change::TENANT_AUDIT_KEY_REPLACED,
+            format!("tenant `{tenant}`: {why}; {UNCHANGED}"),
+        );
+        return Err(refused(state, &id, who, kid_args(), refusal, now).await);
+    }
     if !dropped_audit.is_empty() && !opts.allow_drop_audit_key {
         let mut args = kid_args();
         args["dropped_audit_kids"] = json!(dropped_audit);
@@ -805,6 +816,7 @@ pub async fn reload_tenant_keys(
         );
         return Err(refused(state, &id, who, args, refusal, now).await);
     }
+    dropped_audit.extend(left_out.iter().cloned());
     let changed = new_kids != old_kids;
     let removed: Vec<String> = old_kids
         .iter()
@@ -890,6 +902,13 @@ pub async fn reload_tenant_keys(
                     .to_owned(),
             );
         }
+    }
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "the check of the keys left out kid {}, which {} lists",
+            quoted(&left_out),
+            crate::key_change::TENANTS_DROPPED
+        ));
     }
     if let Some(why) = &hold {
         warnings.push(format!(
@@ -1036,7 +1055,7 @@ pub async fn reload_tenant_keys(
                 // The same keys: a failed build of the tenant's state is still tried again at
                 // its next request, as after any reload.
                 s.tenants().note_reload();
-                return Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)));
+                return Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id, Ok(()))));
             }
             let mut holders_changed = was_keyless;
             let refusal = {
@@ -1261,10 +1280,21 @@ pub async fn reload_tenant_keys(
                 config_changed,
                 "tenant keys reloaded"
             );
-            Ok(Ok((stores.audit.checkpoint_signer_kid(), audit_id)))
+            // The next start compares the chain's newest checkpoint with the keys. After the
+            // keyring lock is released: this waits for a signature.
+            let settled = settle_chain(s, &stores.audit, &who.subject());
+            Ok(Ok((
+                stores.audit.checkpoint_signer_kid(),
+                audit_id,
+                settled,
+            )))
         })
         .await?;
-    let (audit_signing_kid, audit_id) = done?;
+    let (audit_signing_kid, audit_id, settled) = done?;
+    if let Err(why) = settled {
+        let then = "a start holds the tenant with no keys";
+        warnings.push(crate::key_change::not_settled(then, &why));
+    }
     Ok(json!({
         "tenant": tenant,
         "issuer": issuer,
@@ -1280,6 +1310,41 @@ pub async fn reload_tenant_keys(
         "warnings": warnings,
         "audit_id": audit_id,
     }))
+}
+
+/// [`crate::key_change::settle_reload`] for the chain of a tenant, under the keys in force for it
+/// now. Nothing for a tenant with none, since nothing signs its chain, and nothing on Postgres,
+/// where no start compares the two.
+fn settle_chain(
+    s: &AppState,
+    chain: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+    subject: &str,
+) -> Result<(), crate::key_change::NotSettled> {
+    if matches!(
+        crate::tenancy::names::writes_of(s),
+        crate::tenancy::names::Writes::Leader
+    ) {
+        return Ok(());
+    }
+    let id = chain.tenant();
+    let Some(keys) = s
+        .tenants()
+        .tenant_keys(id.as_str())
+        .and_then(|k| k.keys().ok())
+    else {
+        return Ok(());
+    };
+    let audit = &**s.unscoped_audit();
+    let pins = crate::state::import_pins_of(s);
+    let trust = crate::state::chain_trust_of(audit, None, pins, id, &keys).map_err(|_| {
+        crate::key_change::NotSettled::Unsigned("its import could not be read".to_owned())
+    })?;
+    crate::key_change::settle_reload(
+        chain,
+        &trust.uncapped_keys(),
+        &keys.issuer.key_id(),
+        subject,
+    )
 }
 
 /// The refusal of a key that shares a `kid` with the platform or another tenant

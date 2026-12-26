@@ -3589,6 +3589,45 @@ fn an_older_second_answer_does_not_hide_the_first() {
     assert_eq!(counted(&counters.rollback_unserved), 0);
 }
 
+/// The check of a start tells its chains before the node has its counters: they are given with
+/// the check, so each chain counts as often as the log tells it, at the start and after it.
+#[test]
+fn what_a_start_tells_is_counted_when_the_node_gets_the_check() {
+    let test = "what_a_start_tells_is_counted_when_the_node_gets_the_check";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let mut holds = BTreeMap::new();
+    for name in ["enabled", "resting", "slow"] {
+        bed.key(name);
+        holds.insert(name.to_owned(), bed.write(name, 2));
+        close(&bed.audit, name);
+    }
+    let sink = Sink {
+        holds,
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &[]).holding(true);
+    check.resting_by(Arc::new(|t| t.as_str() != "enabled"));
+    let (out, said) = logged(|| check.run(When::Start));
+    assert_eq!(out, Ok(None), "{said}");
+    check.count_late(3, true);
+    let counters = Arc::new(ClusterCounters::default());
+    let check = check.with_facts(SharedFacts::counted(Arc::clone(&counters)));
+    let counted = || {
+        let of = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        (
+            of(&counters.rollback_unjudged),
+            of(&counters.rollback_unserved),
+            of(&counters.rollback_late),
+            of(&counters.full_checks[0]),
+        )
+    };
+    assert_eq!(counted(), (1, 2, 3, 1));
+    assert_eq!(check.run(When::Reconnect), Ok(None));
+    assert_eq!(counted(), (2, 4, 3, 2));
+}
+
 /// Change the rows of the database behind its triggers.
 fn damage(bed: &Bed, change: &str) {
     let sql = format!(

@@ -78,6 +78,11 @@ pub(crate) fn load_issuer(
 pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow::Result<()> {
     crate::external_signer::gcp_kms::check_only_source(issuer)?;
     crate::external_signer::pkcs11::check_only_source(issuer)?;
+    crate::external_signer::check_kids(
+        crate::key_change::DROPPED,
+        &issuer.dropped_audit_kids,
+        crate::external_signer::MAX_KIDS,
+    )?;
     if issuer.vault.is_some() && issuer.private_key_pem_path.is_some() {
         anyhow::bail!(
             "[issuer] sets both private_key_pem_path and [issuer.vault]: the signing key is either in a file or held by Vault. To move from the file to Vault, remove private_key_pem_path and list the file in previous_key_paths so that tokens it signed keep verifying"

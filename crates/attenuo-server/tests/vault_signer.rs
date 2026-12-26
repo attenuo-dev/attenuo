@@ -892,15 +892,16 @@ async fn a_version_that_signed_the_log_cannot_leave_without_notice() {
         )
         .unwrap();
     write_secret(&copy.path().join("vault-token"), &h.vault.token());
-    let path = write_config(
-        copy.path(),
-        &h.admin,
-        &Opts {
+    let config = |issuer_extra: &str| {
+        let opts = Opts {
             key_version: "2",
-            kids: pins,
+            kids: pins.clone(),
+            issuer_extra,
             ..Opts::of(&h.vault)
-        },
-    );
+        };
+        write_config(copy.path(), &h.admin, &opts)
+    };
+    let path = config("");
     let err = format!(
         "{:#}",
         attenuo_server::build(&Config::load(&path).unwrap())
@@ -911,6 +912,20 @@ async fn a_version_that_signed_the_log_cannot_leave_without_notice() {
         err.contains(&kid(pk1)) && err.contains("audit verify"),
         "{err}"
     );
+    // Listed as a key that must go, it is not asked for: the start passes, and its head is
+    // signed with version 2.
+    let path = config(&format!("dropped_audit_kids = [{:?}]", kid(pk1)));
+    let started = attenuo_server::build(&Config::load(&path).unwrap());
+    assert!(started.is_ok(), "{:#}", started.err().unwrap());
+    let newest: String = rusqlite::Connection::open(copy.path().join("audit.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT kid FROM checkpoints ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(newest, kid(pk2));
 }
 
 /// M-3: the deploying guide's order for retiring a version (its public key into a file of

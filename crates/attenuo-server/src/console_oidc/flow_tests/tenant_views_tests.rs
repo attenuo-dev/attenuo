@@ -32,7 +32,7 @@ fn tenant_files(name: &str, console_roles: &str) -> String {
 /// `admin`; the platform lets tenants map `team` and `groups`. `alpha` also has an operator
 /// token. `off` (disabled) and `nokey` (no signing key) map `groups` = `staff` to `admin`, which
 /// gives nobody a role: they serve no route.
-async fn start(alpha_token: &str) -> H {
+pub(super) async fn start(alpha_token: &str) -> H {
     start_with(alpha_token, None).await
 }
 

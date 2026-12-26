@@ -299,7 +299,8 @@ async fn a_takeover_tells_keyless_chains_by_the_files_it_reads() {
     db.spoil_key("beta");
     reload_tenants_on(&a).await.unwrap();
     drop(a);
-    assert_eq!(keyless_counted(&b), (0, 0));
+    let at_start = (0, 1);
+    assert_eq!(keyless_counted(&b), at_start, "beta, by the start's check");
 
     // The policies are reloaded before the tenants.
     std::fs::write(&policy, "permit(").unwrap();
@@ -308,7 +309,8 @@ async fn a_takeover_tells_keyless_chains_by_the_files_it_reads() {
     assert_eq!(b.ready().await, None);
     b.refused_to_lead_for("policies");
     let before = (2, 1);
-    assert_eq!(keyless_counted(&b), before, "acme and gamma, then beta");
+    let first = (at_start.0 + before.0, at_start.1 + before.1);
+    assert_eq!(keyless_counted(&b), first, "acme and gamma, then beta");
 
     // Every attempt that failed told them, the last one by the files.
     std::fs::write(&policy, rules).unwrap();
@@ -325,7 +327,7 @@ async fn a_takeover_tells_keyless_chains_by_the_files_it_reads() {
     let failed = reloads.load(std::sync::atomic::Ordering::SeqCst);
     assert!(chain_signer(&b, "gamma").is_some());
     let tried = (before.0 * failed, before.1 * failed);
-    let after = (tried.0 + 1, tried.1 + 1);
+    let after = (at_start.0 + tried.0 + 1, at_start.1 + tried.1 + 1);
     assert_eq!(keyless_counted(&b), after, "beta, then acme");
 }
 

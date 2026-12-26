@@ -128,6 +128,7 @@ trusted_peers = ["127.0.0.1/32"]
 private_key_pem_path = "issuer.pem"
 previous_key_paths = ["old.pem"]
 previous_audit_key_paths = ["older.pem"]
+dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 max_ttl_seconds = 3600
 
 [issuer.vault]
@@ -436,6 +437,7 @@ max_pending_approvals = 100
 max_policy_bytes = 1048576
 max_policy_checks = 5000000
 max_sessions = 1000
+dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
 
 [tenancy.overrides.acme]

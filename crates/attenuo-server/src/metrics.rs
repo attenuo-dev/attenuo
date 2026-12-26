@@ -231,6 +231,34 @@ pub enum TimeoutKind {
     Handler = 1,
 }
 
+/// What the look-up of the session of a request's cookie came to (`result` of
+/// `console_session_lookups_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleLookup {
+    /// A live session.
+    Live,
+    /// No live session has this id.
+    None,
+    /// The look-up got no turn: too many others ran and waited.
+    Overloaded,
+    /// The store did not answer, or what it holds cannot be read.
+    Failed,
+}
+
+impl ConsoleLookup {
+    /// In the order of the variants, which index the counters.
+    const ALL: [Self; 4] = [Self::Live, Self::None, Self::Overloaded, Self::Failed];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::None => "none",
+            Self::Overloaded => "overloaded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// The steps on the way to a new delegated token key ([`Metrics`]' `delegated_key_failures`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DelegatedKeyStep {
@@ -595,6 +623,8 @@ pub struct Metrics {
     /// Console sign-ins refused because sessions whose roles all come from tenant files had
     /// their share of the session cap (tenancy on).
     console_tenant_share_refusals: AtomicU64,
+    /// Look-ups of the session of a request's cookie, by [`ConsoleLookup`].
+    console_session_lookups: [AtomicU64; ConsoleLookup::ALL.len()],
     /// How the last signature of each class asked of the external signer went: 0 none yet,
     /// 1 it verified, 2 it failed (for `/readyz`), by [`attenuo_token::SignatureClass::ALL`].
     signer_last: [std::sync::atomic::AtomicU8; 2],
@@ -750,6 +780,7 @@ impl Default for Metrics {
             console_sso: std::sync::atomic::AtomicBool::new(false),
             console_token_logins: AtomicU64::new(0),
             console_tenant_share_refusals: AtomicU64::new(0),
+            console_session_lookups: Default::default(),
             signer_last: Default::default(),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
             signer_credentials: Mutex::default(),
@@ -1319,6 +1350,11 @@ impl Metrics {
     /// Count one console login with an admin token while sign-in is on.
     pub fn console_token_login(&self) {
         self.console_token_logins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The session of a request's cookie was looked up on the console.
+    pub(crate) fn console_session_lookup(&self, found: ConsoleLookup) {
+        self.console_session_lookups[found as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one console sign-in refused at the tenant sessions' share of the cap.
@@ -2533,6 +2569,22 @@ impl Metrics {
             );
             let n = self.console_token_logins.load(Ordering::Relaxed);
             let _ = writeln!(out, "{PREFIX}_console_token_logins_total {n}");
+            header_lines(
+                &mut out,
+                "console_session_lookups_total",
+                "Look-ups of the session of a request's cookie, by result: live, none (no live \
+                 session has this id), overloaded (too many look-ups were waiting, answered 503) \
+                 or failed (the store). Written only when sign-in is on.",
+                "counter",
+            );
+            for (result, n) in ConsoleLookup::ALL.iter().zip(&self.console_session_lookups) {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_console_session_lookups_total{{result=\"{}\"}} {}",
+                    result.as_str(),
+                    n.load(Ordering::Relaxed)
+                );
+            }
             // Only from the first refusal on: a server that never refused one (tenancy off
             // among them) writes the series it always wrote.
             let n = self.console_tenant_share_refusals.load(Ordering::Relaxed);
@@ -2727,7 +2779,7 @@ impl Metrics {
             "Tenant chains a full rollback check could not judge against the sink, counted once \
              per chain and run (Postgres): the sink holds a checkpoint of the chain and this \
              node holds no key of it (whether or not the database holds the chain), or, at a \
-             takeover or a reconnect, the checkpoint does not verify under the tenant's keys. The \
+             start, a takeover or a reconnect, the checkpoint does not verify under the tenant's keys. The \
              tenant is held with no keys, and its chain is judged under its keys before they go \
              in force. A required reference changes nothing here. A tenant that this node knows \
              as disabled, removed or retired counts in cluster_rollback_unserved_total when the \
