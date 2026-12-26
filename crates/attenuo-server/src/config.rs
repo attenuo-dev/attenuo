@@ -74,11 +74,11 @@ pub const CONFIG_ENV: &str = "ATTENUO_CONFIG";
 /// the file). The CLI reads the same variable.
 pub const ADMIN_TOKEN_ENV: &str = "ATTENUO_ADMIN_TOKEN";
 
-/// Minimum length of `[admin] token` outside loopback.
+/// Minimum length of `[admin] token` of a server that another host can reach.
 pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 
-/// Admin tokens that have appeared in examples and docs. Refused outside loopback whatever
-/// their length.
+/// Admin tokens that have appeared in examples and docs. Refused when another host can reach the
+/// server, whatever their length.
 pub const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
     "dev-admin-token-change-me",
     "demo-admin-token",
@@ -92,7 +92,7 @@ pub const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
 
 /// Client secrets that shipped configs, examples and docs use for `[[agents]]` entries. An
 /// `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the SHA-256 of one of them is
-/// refused outside loopback, as [`PLACEHOLDER_ADMIN_TOKENS`] are.
+/// refused when another host can reach the server, as [`PLACEHOLDER_ADMIN_TOKENS`] are.
 ///
 /// The shipped configs that listen off loopback inside a container (the docker-compose demo,
 /// the compose high-availability demo and the Helm chart's CI config) hold a placeholder where
@@ -2820,9 +2820,10 @@ pub struct AdminSection {
     /// `urn:attenuo:admin` (ADR-0016). With neither this nor [`operators`](Self::operators),
     /// every admin endpoint answers 403.
     ///
-    /// Outside a loopback `listen` address the server refuses to start when no admin
-    /// credential is configured, or when this is set and shorter than [`MIN_ADMIN_TOKEN_LEN`]
-    /// bytes or a known placeholder; on loopback it only warns. Generate one with `openssl rand -hex 32`, or set [`ADMIN_TOKEN_ENV`].
+    /// When it is reachable from another host ([`Config::check_admin_token`]), the server
+    /// refuses to start with no admin credential, or when this is set and shorter than
+    /// [`MIN_ADMIN_TOKEN_LEN`] bytes or a known placeholder; otherwise it only warns. Generate
+    /// one with `openssl rand -hex 32`, or set [`ADMIN_TOKEN_ENV`].
     #[serde(default)]
     pub token: Option<String>,
     /// Serve the admin API (`/admin/*`) on a listener of its own at this address, and not on
@@ -5137,8 +5138,9 @@ impl Config {
     }
 
     /// Every setting that says the server is reached from another host: a listener of the API, of
-    /// the admin API or of the console whose address is not loopback, and a `public_url` or a console `redirect_uri` whose host is not
-    /// loopback, which names a proxy or a tunnel in front of a listener that is.
+    /// the admin API or of the console whose address is not loopback, and a `public_url` or a
+    /// console `redirect_uri` whose host is not loopback, which names a proxy or a tunnel in
+    /// front of a listener that is.
     fn exposures(&self) -> impl Iterator<Item = Exposure> + '_ {
         // The console listener serves the admin API too, so it counts as exposure.
         let console = self

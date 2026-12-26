@@ -3035,7 +3035,7 @@ impl ClientRules {
     /// # Errors
     ///
     /// As [`crate::config::check_reserved_client_ids`], [`crate::config::check_client_secrets`]
-    /// (a published example secret while a listener is off loopback) and
+    /// (a published example secret while the server is reachable from another host) and
     /// [`Clients::from_config`], when
     /// `[authzen] allow_unsigned_chain = true` and `peps` is empty, and when an entry has
     /// `tls_client_cert_sha256` or `tls_client_ca_pem_path` while no listener takes a client
