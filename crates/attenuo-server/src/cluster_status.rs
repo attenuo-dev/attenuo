@@ -1625,8 +1625,8 @@ fn is_a_chains_key(set: &str) -> bool {
 ///   `tenant-keys:<name>` too.
 /// - `tenant-keys:<name>` of an enabled tenant whose keys were refused as another's, or that has
 ///   no signing key file (a takeover makes none for a tenant that had keys: it is held to the
-///   keys in force). Keys
-///   refused as another's may be put right in the other's files, so a change of any counts.
+///   keys in force). Keys refused as another's may be put right in the other's files, so a
+///   change of any counts.
 fn not_settled(
     source: &crate::tenancy::keys::KeySource,
     refused: &LoadRefusals,

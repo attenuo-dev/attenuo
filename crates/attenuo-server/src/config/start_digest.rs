@@ -8,7 +8,7 @@
 //! - **A key at its default is left out.** So a section written out with its defaults and one
 //!   that is not in the file are one, and a later version with one more key gives the same digest
 //!   for the same file. A default that changes between two versions does not show.
-//! - **No secret is in it.** The digest is shown to console and API viewers and kept in the
+//! - **No secret is in it.** The digest is shown to admins and kept in the
 //!   database, and a short secret could be guessed from it. Only whether one is set is in the
 //!   digest. A URL a node sends to or reads from is in it without its user info and its query,
 //!   which may hold one ([`place`]); its path is in the digest. The names in tokens (an issuer, an
