@@ -8473,6 +8473,9 @@ async fn no_accept_value_is_shown_for_keys_a_takeover_does_not_load() {
         let (acme, beta) = (new_key(), new_key());
         db.write_tenant("acme", "");
         db.write_tenant("beta", "");
+        // No takeover loads the keys of a tenant that is not enabled, so its missing key file
+        // does not count.
+        db.write_tenant("gamma", "enabled = false\n");
         db.write_key("acme", &acme);
         db.write_key("beta", &beta);
         if !missing {
