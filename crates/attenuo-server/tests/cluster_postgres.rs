@@ -3693,6 +3693,92 @@ fn console_section_with(db: &Db, roles: &[(&str, &str)], more: &str) -> String {
     t
 }
 
+/// The way back from the provider to `console`, of the sign-in or step-up that sent the browser
+/// to `location` with the cookie `login`.
+async fn back_from(
+    provider: &Provider,
+    browser: &reqwest::Client,
+    console: String,
+    location: &str,
+    login: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let url = reqwest::Url::parse(location).unwrap();
+    let of = |name: &str| {
+        let found = url.query_pairs().find(|(k, _)| k == name);
+        found.unwrap().1.into_owned()
+    };
+    *provider.nonce.lock().unwrap() = of("nonce");
+    browser
+        .get(format!("{console}/admin/ui/callback"))
+        .query(&[("code", "granted"), ("state", &of("state"))])
+        .header("cookie", format!("{LOGIN_COOKIE}={login}"))
+        .send()
+        .await
+}
+
+/// A sign-in that started on one leader ends on the next, whose issuer key is the same, and
+/// one that was used on the first is not used again on the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_ends_on_the_next_leader() {
+    let Some(db) = Db::new("a_sign_in_ends_on_the_next_leader").await else {
+        return;
+    };
+    let provider = Provider::start().await;
+    let section = console_section(&db, &[("ops", "admin")]).replace(
+        "issuer = \"http://127.0.0.1:9\"",
+        &format!("issuer = \"{}\"", provider.served.url("")),
+    );
+    db.write_config(&Files {
+        extra: &section,
+        ..Files::default()
+    });
+    let (a, b) = two_paused(&db).await;
+    let cfg = Config::load(&db.path("attenuo.toml")).unwrap();
+    let console_of = |node: &Node| {
+        spawn_router(attenuo_server::admin_ui::router(
+            node.state.clone().unwrap(),
+            &cfg,
+        ))
+    };
+    let (on_a, on_b) = (console_of(&a).await.unwrap(), console_of(&b).await.unwrap());
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start = || async {
+        let started = browser.get(on_a.url("/admin/ui/login")).send();
+        let started = started.await.unwrap();
+        assert_eq!(started.status(), StatusCode::SEE_OTHER);
+        let location = started.headers()["location"].to_str().unwrap().to_owned();
+        (location, cookie_set(&started, LOGIN_COOKIE))
+    };
+    let used = start().await;
+    let done = back_from(&provider, &browser, on_a.url(""), &used.0, &used.1).await;
+    assert_eq!(done.unwrap().status(), StatusCode::SEE_OTHER);
+    let under_way = start().await;
+
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    // The provider of this test takes a code any number of times.
+    let again = back_from(&provider, &browser, on_b.url(""), &used.0, &used.1).await;
+    let again = again.unwrap();
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    let v: Value = again.json().await.unwrap();
+    assert_eq!(code_of(&v), Some("console_login_state_invalid"), "{v}");
+    let done = back_from(
+        &provider,
+        &browser,
+        on_b.url(""),
+        &under_way.0,
+        &under_way.1,
+    )
+    .await;
+    let done = done.unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert!(!cookie_set(&done, SESSION_COOKIE).is_empty());
+}
+
 /// Console sign-in on the leader of a cluster: the sign-in, the session it makes, the use of
 /// the session, a step-up, the logout and the maintenance pass each reach the store and the
 /// audit log inside the scope they were admitted in, which the fence asks for.
@@ -3725,20 +3811,9 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    // The way back from the provider, of the sign-in or step-up that sent the browser to
-    // `location` with the cookie `login`.
-    let back = |location: &str, login: String| {
-        let url = reqwest::Url::parse(location).unwrap();
-        let of = |name: &str| {
-            let found = url.query_pairs().find(|(k, _)| k == name);
-            found.unwrap().1.into_owned()
-        };
-        *provider.nonce.lock().unwrap() = of("nonce");
-        browser
-            .get(console.url("/admin/ui/callback"))
-            .query(&[("code", "granted"), ("state", &of("state"))])
-            .header("cookie", format!("{LOGIN_COOKIE}={login}"))
-            .send()
+    let back = |location: String, login: String| {
+        let (provider, browser, console) = (&provider, &browser, console.url(""));
+        async move { back_from(provider, browser, console, &location, &login).await }
     };
 
     let started = browser
@@ -3748,7 +3823,7 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
         .unwrap();
     assert_eq!(started.status(), StatusCode::SEE_OTHER);
     let signed_in = back(
-        started.headers()["location"].to_str().unwrap(),
+        started.headers()["location"].to_str().unwrap().to_owned(),
         cookie_set(&started, LOGIN_COOKIE),
     )
     .await
@@ -3784,23 +3859,22 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
     assert_eq!(started.status(), StatusCode::OK);
     let login = cookie_set(&started, LOGIN_COOKIE);
     let v: Value = started.json().await.unwrap();
-    let raised = back(v["authorization_url"].as_str().unwrap(), login)
+    let raised = back(v["authorization_url"].as_str().unwrap().to_owned(), login)
         .await
         .unwrap();
     assert_eq!(raised.status(), StatusCode::SEE_OTHER);
 
-    // A sign-in nobody came back for: a maintenance pass of this term deletes its row.
-    let started = browser.get(console.url("/admin/ui/login")).send();
-    assert_eq!(started.await.unwrap().status(), StatusCode::SEE_OTHER);
+    // The marks of the sign-in and the step-up, when their time is over: a maintenance pass of
+    // this term deletes them.
     db.admin
-        .execute_batch("UPDATE console_logins SET expires_at = 0")
+        .execute_batch("UPDATE console_used_sign_ins SET keep_until = 0")
         .unwrap();
     let state = a.state.clone().unwrap();
     let pass = attenuo_server::cluster::Scope::Term { term: 1, epoch: 1 };
     let pruned = attenuo_server::cluster::scoped(Some(pass), async {
         attenuo_server::prune_console_sessions(&state).await
     });
-    assert_eq!(pruned.await, 1);
+    assert_eq!(pruned.await, 2);
 
     let ended = post("/admin/ui/logout").await.unwrap();
     assert_eq!(ended.status(), StatusCode::OK);

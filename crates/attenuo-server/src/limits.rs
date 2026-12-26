@@ -3602,37 +3602,6 @@ mod tests {
         assert_eq!(peer_key(None), "unknown");
     }
 
-    /// The address key of a console sign-in is `peer_key`, so it can never be the marker of a
-    /// taken sign-in (`attenuo_audit::TAKEN_CLIENT`, which the stores also refuse in a put):
-    /// every key is an address in hex or decimal digits, `.`, `:` and `/`, or `unknown`.
-    #[test]
-    fn a_peer_key_is_never_the_taken_sign_in_marker() {
-        let peers: Vec<Option<SocketAddr>> = [
-            "192.0.2.7:1",
-            "0.0.0.0:0",
-            "255.255.255.255:65535",
-            "[::]:1",
-            "[::1]:1",
-            "[::ffff:192.0.2.7]:1",
-            "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:1",
-            "[2001:db8:1:2::1]:443",
-        ]
-        .iter()
-        .map(|s| Some(s.parse().unwrap()))
-        .chain([None])
-        .collect();
-        for p in peers {
-            let k = peer_key(p);
-            assert!(!k.starts_with(attenuo_audit::TAKEN_CLIENT), "{p:?}");
-            assert!(
-                k == "unknown"
-                    || k.chars()
-                        .all(|c| c.is_ascii_hexdigit() || ".:/".contains(c)),
-                "{p:?}: {k}"
-            );
-        }
-    }
-
     /// A body error from the deadline is recognised through the wrappers axum puts round it.
     #[tokio::test]
     async fn a_body_timeout_is_recognised_through_the_extractor() {

@@ -14,12 +14,13 @@
 //! - `takes.rs`: approvals that change after a store opened them, and the keys of a change
 //!   unit whose transaction is open.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalTake, Approver, AuditError,
-    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, Holder, HopLimit,
+    ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, Holder, HopLimit,
     IssuedLease, NewNotice, SealingFault, SessionPut,
 };
 use attenuo_core::{LeaseId, Limits, TenantId, UntrustedArg, UntrustedKind};
@@ -68,8 +69,6 @@ const LIMITS: ConsoleLimits = ConsoleLimits {
     clock_step_seconds: 60,
     max_sessions: 50,
     max_sessions_per_subject: 3,
-    max_pending_logins: 50,
-    max_pending_logins_per_client: 50,
 };
 
 /// The console's sessions of `db`, the platform's rows whichever tenant it is for.
@@ -77,21 +76,16 @@ fn sessions(db: &Db) -> &dyn ConsoleSessionStore {
     &*db.raw
 }
 
-/// A sign-in in progress that its callback took: its `state`.
-fn taken_sign_in(s: &dyn ConsoleSessionStore, n: u8) -> [u8; 32] {
-    let login = ConsoleLogin {
-        state_sha256: [n; 32],
-        binding_sha256: [0xb1; 32],
-        client: "192.0.2.1".into(),
-        created_at: NOW,
-        expires_at: NOW + 600,
-    };
-    s.console_put_login(&login, &LIMITS, NOW).unwrap();
-    assert!(s
-        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, NOW)
-        .unwrap()
-        .is_some());
-    login.state_sha256
+/// A new sign-in in progress, as its callback brings it back.
+fn sign_in(s: &dyn ConsoleSessionStore) -> ConsoleSignIn {
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    let mut state_sha256 = [0x51; 32];
+    state_sha256[..4].copy_from_slice(&STARTED.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    ConsoleSignIn {
+        state_sha256,
+        started_at: NOW,
+        counters: s.console_sign_in_counters().unwrap(),
+    }
 }
 
 /// The user, issuer, call hash and texts of a [`Mark`] all hold its name, so that each value
@@ -199,7 +193,7 @@ impl Mark {
     /// Sign the mark in to the console, by its callback.
     fn sign_in(self, db: &Db) {
         let s = sessions(db);
-        let state = taken_sign_in(s, self.0.as_bytes()[0]);
+        let state = sign_in(s);
         let put = s.console_finish_sign_in(&state, &self.session(), None, &LIMITS, NOW);
         assert_eq!(put.unwrap(), SessionPut::Created { ended: 0 });
     }

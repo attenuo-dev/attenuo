@@ -63,6 +63,9 @@ attenuo-encryption = { workspace = true }
 attenuo-proxy = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+# The seal of the login cookie (`src/console_oidc/sign_in_cookie.rs`), and in the tests the
+# signatures and RSA keys made without `jsonwebtoken`. The version rustls already uses.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
@@ -117,8 +120,6 @@ rustix = { workspace = true, features = ["process"] }
 cryptoki = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Signatures and RSA keys of the token tests, made without `jsonwebtoken`.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
 # clients are made with attenuo-tls's.
 reqwest = { workspace = true, features = ["rustls-tls"] }

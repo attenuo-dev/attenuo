@@ -1,21 +1,20 @@
-//! The console's sign-ins in progress and sessions (`ConsoleSessionStore`, schema 12): a
-//! sign-in is taken once and not after it ends; one client address keeps at most its share and
-//! a full table makes room from the address that holds the most; a session ends by idle time,
-//! by its absolute end and when the clock went back; the per-account cap ends the least
-//! recently used session and the total cap refuses with nothing changed; a delete, the live
-//! count and the bounded prune. The concurrent cases start their threads on a barrier: two
-//! callbacks with one `state` (exactly one has it), creates of one account at once (never more
-//! than its cap, never past the total), a touch racing a delete (gone once both returned).
+//! The console's sessions and what ends a sign-in in progress (`ConsoleSessionStore`, schema 12
+//! and ADR-0050): a session ends by idle time, by its absolute end and when the clock went back;
+//! the per-account cap ends the least recently used session and the total cap refuses with
+//! nothing changed; a delete, the live count and the bounded prune. The concurrent cases start
+//! their threads on a barrier: two callbacks of one sign-in (exactly one makes a session),
+//! creates of one account at once (never more than its cap, never past the total), a touch
+//! racing a delete (gone once both returned).
 //!
-//! Step-up (plan PR 15): a step-up uses up its taken sign-in, raises `auth_time` (never lowers
-//! it) and sets `acr`, the claims and the role only on a live session of the same issuer and
-//! subject; claims that map to no role delete the session; another account's session, an
-//! unknown one and an ended one are left as they were (an ended one deleted); without its
-//! taken sign-in it changes nothing. A callback makes its session only with its taken sign-in,
-//! once. Revocation deletes every sign-in in progress and every session of one account, ended
-//! ones too, counts the live ones, and leaves every other account's sessions (the same subject
-//! at another issuer included); a step-up or a callback racing a revocation leaves no
-//! session.
+//! Step-up (plan PR 15): a step-up uses up its sign-in, raises `auth_time` (never lowers it) and
+//! sets `acr`, the claims and the role only on a live session of the same issuer and subject;
+//! claims that map to no role delete the session; another account's session, an unknown one and
+//! an ended one are left as they were (an ended one deleted); with a sign-in that was used or
+//! cancelled it changes nothing. A callback makes its session once. A revocation, and a change
+//! of the join settings, cancel every sign-in in progress; a revocation ends every session of
+//! one account, ended ones too, counts the live ones, and leaves every other account's sessions
+//! (the same subject at another issuer included); a step-up or a callback racing a revocation
+//! leaves no session.
 //!
 //! These are platform rows: every case calls the unscoped store (`db.raw`), the same on the
 //! second run for another tenant.
@@ -23,8 +22,9 @@
 use std::sync::Barrier;
 
 use attenuo_audit::{
-    ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
-    LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    ConsoleLimits, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, ConsoleSignIn,
+    JoinSettings, SessionPut, SignInCounters, StepUp, StepUpRequest, StepUpUndo, UnknownAccounts,
+    USED_SIGN_IN_SECONDS,
 };
 use serde_json::{json, Map, Value};
 
@@ -39,24 +39,12 @@ const LIMITS: ConsoleLimits = ConsoleLimits {
     clock_step_seconds: 60,
     max_sessions: 6,
     max_sessions_per_subject: 3,
-    max_pending_logins: 8,
-    max_pending_logins_per_client: 3,
 };
 
 fn key(tag: u8, n: u32) -> [u8; 32] {
     let mut k = [tag; 32];
     k[..4].copy_from_slice(&n.to_be_bytes());
     k
-}
-
-fn login(n: u32, client: &str, at: i64) -> ConsoleLogin {
-    ConsoleLogin {
-        state_sha256: key(0x51, n),
-        binding_sha256: key(0xb1, n),
-        client: client.into(),
-        created_at: at,
-        expires_at: at + 600,
-    }
 }
 
 fn session(n: u32, subject: &str, at: i64) -> ConsoleSession {
@@ -82,150 +70,6 @@ fn session(n: u32, subject: &str, at: i64) -> ConsoleSession {
 
 fn s(db: &Db) -> &dyn ConsoleSessionStore {
     &*db.raw
-}
-
-/// A put that kept its sign-in, `displaced` others giving way.
-fn kept(displaced: usize) -> LoginPut {
-    LoginPut::Kept { displaced }
-}
-
-/// Whether the sign-in `n` is still there: taking it says so (and uses it up).
-fn taken(db: &Db, n: u32, now: i64) -> bool {
-    s(db)
-        .console_take_login(&key(0x51, n), &key(0xb1, n), &LIMITS, now)
-        .unwrap()
-        .is_some()
-}
-
-pub fn logins_are_taken_once(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let l = login(1, "192.0.2.1", NOW);
-    assert_eq!(s(&db).console_put_login(&l, &LIMITS, NOW).unwrap(), kept(0));
-    // The same state twice is a fault, never a second sign-in.
-    assert!(
-        s(&db).console_put_login(&l, &LIMITS, NOW).is_err(),
-        "{name}"
-    );
-    let got = s(&db)
-        .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, NOW + 10)
-        .unwrap();
-    assert_eq!(got.as_ref(), Some(&l), "{name}: every field read back");
-    assert!(!taken(&db, 1, NOW + 10), "{name}: used once");
-    assert!(!taken(&db, 99, NOW), "{name}: unknown");
-    // At its end it cannot be completed, and the take removes it all the same.
-    s(&db)
-        .console_put_login(&login(2, "192.0.2.1", NOW), &LIMITS, NOW)
-        .unwrap();
-    assert!(!taken(&db, 2, NOW + 600), "{name}: ended");
-    s(&db)
-        .console_put_login(&login(2, "192.0.2.1", NOW + 600), &LIMITS, NOW + 600)
-        .unwrap();
-    assert!(
-        taken(&db, 2, NOW + 1199),
-        "{name}: the take removed the ended row"
-    );
-    // Made more than the clock step after now (the clock went back): refused.
-    s(&db)
-        .console_put_login(&login(3, "192.0.2.1", NOW), &LIMITS, NOW)
-        .unwrap();
-    assert!(
-        !taken(&db, 3, NOW - 61),
-        "{name}: the clock went back a minute"
-    );
-    s(&db)
-        .console_put_login(&login(4, "192.0.2.1", NOW), &LIMITS, NOW)
-        .unwrap();
-    assert!(taken(&db, 4, NOW - 60), "{name}: within the step");
-}
-
-pub fn one_client_keeps_its_share_and_a_full_table_makes_room(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let a = "198.51.100.7";
-    // One client: its fourth sign-in makes its oldest give way, and only its own.
-    s(&db)
-        .console_put_login(&login(100, "203.0.113.9", NOW), &LIMITS, NOW)
-        .unwrap();
-    for n in 1..=3 {
-        let t = NOW + i64::from(n);
-        assert_eq!(
-            s(&db)
-                .console_put_login(&login(n, a, t), &LIMITS, t)
-                .unwrap(),
-            kept(0),
-            "{name}"
-        );
-    }
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(4, a, NOW + 4), &LIMITS, NOW + 4)
-            .unwrap(),
-        kept(1),
-        "{name}"
-    );
-    assert!(
-        !taken(&db, 1, NOW + 5),
-        "{name}: the client's oldest gave way"
-    );
-    for n in [2, 3, 4, 100] {
-        assert!(taken(&db, n, NOW + 5), "{name}: {n} kept");
-    }
-
-    // A full table: eight sign-ins from three clients (3, 3, 2).
-    let db = f.open();
-    let clients = ["192.0.2.10", "192.0.2.11", "192.0.2.12"];
-    let mut n = 0;
-    for (c, count) in clients.iter().zip([3, 3, 2]) {
-        for _ in 0..count {
-            n += 1;
-            let t = NOW + i64::from(n);
-            s(&db)
-                .console_put_login(&login(n, c, t), &LIMITS, t)
-                .unwrap();
-        }
-    }
-    // A new client is let in: the oldest sign-in of a client holding the most (the first,
-    // whose oldest is oldest) gives way.
-    let t = NOW + 20;
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(50, "192.0.2.99", t), &LIMITS, t)
-            .unwrap(),
-        kept(1),
-        "{name}"
-    );
-    assert!(
-        !taken(&db, 1, t),
-        "{name}: the heaviest client's oldest gave way"
-    );
-    // Next: the second client now holds the most.
-    let t = NOW + 21;
-    s(&db)
-        .console_put_login(&login(51, "192.0.2.98", t), &LIMITS, t)
-        .unwrap();
-    assert!(!taken(&db, 4, t), "{name}");
-    for kept in [2, 3, 5, 6, 7, 8, 50, 51] {
-        assert!(taken(&db, kept, t), "{name}: {kept} kept");
-    }
-
-    // Ended sign-ins are dropped before anything live gives way.
-    let db = f.open();
-    for n in 1..=8 {
-        let c = format!("192.0.2.{n}");
-        s(&db)
-            .console_put_login(&login(n, &c, NOW), &LIMITS, NOW)
-            .unwrap();
-    }
-    let later = NOW + 600;
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(9, "192.0.2.1", later), &LIMITS, later)
-            .unwrap(),
-        kept(0),
-        "{name}: every old one ended, nothing live gave way"
-    );
-    assert!(taken(&db, 9, later), "{name}");
 }
 
 pub fn sessions_end_by_idle_absolute_and_a_clock_step(f: &dyn Factory) {
@@ -446,17 +290,22 @@ pub fn the_prune_is_bounded(f: &dyn Factory) {
     let big = ConsoleLimits {
         max_sessions: 100,
         max_sessions_per_subject: 100,
-        max_pending_logins: 100,
-        max_pending_logins_per_client: 100,
         ..LIMITS
     };
+    let sign_in = |n: u32, at: i64| {
+        let put = s(&db)
+            .console_finish_sign_in(
+                &pending(&db, n, at),
+                &session(n, "alice", at),
+                None,
+                &big,
+                at,
+            )
+            .unwrap();
+        assert_eq!(put, SessionPut::Created { ended: 0 }, "{name}: {n}");
+    };
     for n in 1..=5 {
-        s(&db)
-            .console_put_login(&login(n, "192.0.2.1", NOW), &big, NOW)
-            .unwrap();
-        s(&db)
-            .console_create_session(&session(n, "alice", NOW), &big, NOW)
-            .unwrap();
+        sign_in(n, NOW);
     }
     // Nothing ended yet.
     assert_eq!(
@@ -464,40 +313,32 @@ pub fn the_prune_is_bounded(f: &dyn Factory) {
         ConsolePrune::default(),
         "{name}"
     );
-    let later = NOW + 900;
-    assert_eq!(
-        s(&db).console_prune(&big, later, 2).unwrap(),
-        ConsolePrune {
-            logins: 2,
-            sessions: 2
-        },
-        "{name}"
-    );
-    assert_eq!(
-        s(&db).console_prune(&big, later, 10).unwrap(),
-        ConsolePrune {
-            logins: 3,
-            sessions: 3
-        },
-        "{name}"
-    );
-    assert_eq!(
-        s(&db).console_prune(&big, later, 10).unwrap(),
-        ConsolePrune::default(),
-        "{name}"
-    );
-    // A live session and sign-in are never pruned.
-    s(&db)
-        .console_put_login(&login(9, "192.0.2.1", later), &big, later)
+    // The sessions end by idling, the marks 20 minutes after the start of their sign-ins.
+    let pruned = |now: i64, max: usize| {
+        let done = s(&db).console_prune(&big, now, max).unwrap();
+        (done.used_sign_ins, done.sessions)
+    };
+    assert_eq!(pruned(NOW + 900, 2), (0, 2), "{name}");
+    assert_eq!(USED_SIGN_IN_SECONDS, 1200);
+    assert_eq!(pruned(NOW + 1199, 10), (0, 3), "{name}");
+    let again = s(&db)
+        .console_finish_sign_in(
+            &pending(&db, 1, NOW),
+            &session(6, "alice", NOW + 1199),
+            None,
+            &big,
+            NOW + 1199,
+        )
         .unwrap();
-    s(&db)
-        .console_create_session(&session(9, "alice", later), &big, later)
-        .unwrap();
-    assert_eq!(
-        s(&db).console_prune(&big, later, 10).unwrap(),
-        ConsolePrune::default()
-    );
-    assert!(taken(&db, 9, later), "{name}");
+    assert_eq!(again, SessionPut::SignInUsed, "{name}: marked to the end");
+    assert_eq!(pruned(NOW + 1200, 2), (2, 0), "{name}");
+    assert_eq!(pruned(NOW + 1200, 10), (3, 0), "{name}");
+    assert_eq!(pruned(NOW + 1200, 10), (0, 0), "{name}");
+    // A live session and a mark that is needed are never pruned.
+    let later = NOW + 1200;
+    sign_in(9, later);
+    assert_eq!(pruned(later, 10), (0, 0), "{name}");
+    assert!(read(&db, 9, later).is_some(), "{name}");
 }
 
 /// Run `side` on `a` and `b` at once, released by a barrier.
@@ -519,27 +360,41 @@ fn race<A: Send>(a: &Db, b: &Db, side: impl Fn(&Db) -> A + Sync) -> (A, A) {
 pub fn two_callbacks_with_one_state_have_one_winner(f: &dyn Factory) {
     let a = f.open();
     let b = other_handle(f, &a);
-    for round in 0..20 {
-        // Each round after the last one's sign-in ended: a taken sign-in that no callback
-        // finishes stays until its end, and never gives way to a new one.
-        let t = NOW + i64::from(round) * 600;
-        assert_eq!(
-            s(&a)
-                .console_put_login(&login(round, "192.0.2.1", t), &LIMITS, t)
-                .unwrap(),
-            kept(0)
-        );
+    for round in 0..20u32 {
+        let sign_in = pending(&a, round, NOW);
+        // Each callback made its own session id, so only the mark tells them apart.
+        let ids = std::sync::atomic::AtomicU32::new(0);
         let (x, y) = race(&a, &b, |db| {
+            let n = 1000 + 2 * round + ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             s(db)
-                .console_take_login(&key(0x51, round), &key(0xb1, round), &LIMITS, t + 1)
+                .console_finish_sign_in(&sign_in, &session(n, "alice", NOW), None, &LIMITS, NOW)
                 .unwrap()
         });
-        assert_eq!(
-            usize::from(x.is_some()) + usize::from(y.is_some()),
-            1,
+        let (made, refused) = if x == SessionPut::SignInUsed {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        assert!(
+            matches!(made, SessionPut::Created { .. }),
             "{} round {round}: {x:?} {y:?}",
             f.name()
         );
+        assert_eq!(
+            refused,
+            SessionPut::SignInUsed,
+            "{} round {round}",
+            f.name()
+        );
+        assert_eq!(
+            s(&a).console_live_sessions(&LIMITS, NOW).unwrap(),
+            1,
+            "{} round {round}",
+            f.name()
+        );
+        s(&a)
+            .console_revoke_subject(ISSUER, "alice", &LIMITS, NOW)
+            .unwrap();
     }
 }
 
@@ -655,15 +510,13 @@ fn read(db: &Db, n: u32, now: i64) -> Option<ConsoleSession> {
         .unwrap()
 }
 
-/// A sign-in that a callback took (`n`, from its own client address): its `state_sha256`.
-fn pending(db: &Db, n: u32, now: i64) -> [u8; 32] {
-    let l = login(n, &format!("198.18.{}.{}", n / 250, n % 250), now);
-    s(db).console_put_login(&l, &LIMITS, now).unwrap();
-    assert!(s(db)
-        .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, now)
-        .unwrap()
-        .is_some());
-    l.state_sha256
+/// A sign-in that starts at `now`, as its callback brings it back.
+fn pending(db: &Db, n: u32, now: i64) -> ConsoleSignIn {
+    ConsoleSignIn {
+        state_sha256: key(0x51, n),
+        started_at: now,
+        counters: s(db).console_sign_in_counters().unwrap(),
+    }
 }
 
 /// The claims of an operator, and of an account in no group.
@@ -922,8 +775,7 @@ pub fn a_step_up_takes_the_new_claims_and_no_role_ends_the_session(f: &dyn Facto
     let c = read(&db, 3, NOW + 61).unwrap();
     assert_eq!(c.role, "admin", "{name}: another account changed the role");
     assert_eq!(c.claims, session(3, "carol", NOW).claims, "{name}");
-    // Without its taken sign-in a step-up changes nothing: not a pending one, not one taken
-    // and already used, not an unknown one.
+    // With a sign-in that was used, or that a revocation cancelled, a step-up changes nothing.
     let admins = session(1, "alice", NOW).claims;
     let req = StepUpRequest {
         issuer: ISSUER,
@@ -932,90 +784,165 @@ pub fn a_step_up_takes_the_new_claims_and_no_role_ends_the_session(f: &dyn Facto
         acr: None,
         grant: Some((&admins, "admin")),
     };
-    let l = login(20, "198.51.100.20", NOW + 70);
-    s(&db).console_put_login(&l, &LIMITS, NOW + 70).unwrap();
-    for state in [l.state_sha256, key(0x51, 10), key(0x51, 99)] {
-        assert_eq!(
-            s(&db)
-                .console_step_up_session(&key(0x5e, 3), &state, &req, None, &LIMITS, NOW + 70)
-                .unwrap(),
-            StepUp::SignInGone,
-            "{name}"
-        );
-    }
+    let up = |sign_in: &ConsoleSignIn| {
+        s(&db)
+            .console_step_up_session(&key(0x5e, 3), sign_in, &req, None, &LIMITS, NOW + 70)
+            .unwrap()
+    };
+    assert_eq!(up(&pending(&db, 10, NOW)), StepUp::SignInUsed, "{name}");
+    let started = pending(&db, 20, NOW + 70);
+    s(&db)
+        .console_revoke_subject(ISSUER, "nobody", &LIMITS, NOW + 70)
+        .unwrap();
+    assert_eq!(up(&started), StepUp::SignInCancelled, "{name}");
     let c = read(&db, 3, NOW + 71).unwrap();
     assert_eq!(
         c.auth_time,
         Some(NOW - 5),
         "{name}: raised without its sign-in"
     );
-    assert!(
-        s(&db)
-            .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, NOW + 70)
-            .unwrap()
-            .is_some(),
-        "{name}: the pending sign-in was used up"
+    // Neither refusal marked anything: the same `state` started after the revocation goes through.
+    assert_eq!(
+        bare(up(&pending(&db, 20, NOW + 70))),
+        raised(),
+        "{name}: the refused sign-in was marked"
     );
 }
 
-pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
+pub fn a_callback_finishes_a_sign_in_once(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
-    let state = pending(&db, 1, NOW);
-    // A pending sign-in (not taken) does not finish one, nor does an unknown one.
-    let l = login(2, "198.51.100.2", NOW);
-    s(&db).console_put_login(&l, &LIMITS, NOW).unwrap();
-    for other in [l.state_sha256, key(0x51, 99)] {
+    let finish = |sign_in: &ConsoleSignIn, n: u32, who: &str| {
+        s(&db)
+            .console_finish_sign_in(sign_in, &session(n, who, NOW), None, &LIMITS, NOW)
+            .unwrap()
+    };
+    let sign_in = pending(&db, 1, NOW);
+    let made = SessionPut::Created { ended: 0 };
+    assert_eq!(finish(&sign_in, 1, "alice"), made, "{name}");
+    assert_eq!(read(&db, 1, NOW), Some(session(1, "alice", NOW)), "{name}");
+    // Used once, whoever comes back with it.
+    for who in ["alice", "bob"] {
         assert_eq!(
-            s(&db)
-                .console_finish_sign_in(&other, &session(9, "alice", NOW), None, &LIMITS, NOW)
-                .unwrap(),
-            SessionPut::SignInGone,
-            "{name}"
+            finish(&sign_in, 3, who),
+            SessionPut::SignInUsed,
+            "{name}: {who}"
         );
     }
-    assert!(read(&db, 9, NOW).is_none(), "{name}");
-    assert_eq!(
-        s(&db)
-            .console_finish_sign_in(&state, &session(1, "alice", NOW), None, &LIMITS, NOW)
-            .unwrap(),
-        SessionPut::Created { ended: 0 },
-        "{name}"
-    );
-    assert_eq!(read(&db, 1, NOW), Some(session(1, "alice", NOW)), "{name}");
-    // Used once.
-    assert_eq!(
-        s(&db)
-            .console_finish_sign_in(&state, &session(3, "alice", NOW), None, &LIMITS, NOW)
-            .unwrap(),
-        SessionPut::SignInGone,
-        "{name}"
-    );
     assert!(read(&db, 3, NOW).is_none(), "{name}");
-    // At the total cap nothing changes, the taken sign-in included: it finishes once there is
-    // room.
+    // At the total cap nothing changes, the mark included: it finishes once there is room.
     for n in 10..15 {
         s(&db)
             .console_create_session(&session(n, &format!("u{n}"), NOW), &LIMITS, NOW)
             .unwrap();
     }
-    let state = pending(&db, 4, NOW);
-    assert_eq!(
-        s(&db)
-            .console_finish_sign_in(&state, &session(4, "bob", NOW), None, &LIMITS, NOW)
-            .unwrap(),
-        SessionPut::Full,
-        "{name}"
-    );
+    let sign_in = pending(&db, 4, NOW);
+    assert_eq!(finish(&sign_in, 4, "bob"), SessionPut::Full, "{name}");
     assert!(read(&db, 4, NOW).is_none(), "{name}");
     assert!(s(&db).console_delete_session(&key(0x5e, 10)).unwrap());
     assert_eq!(
-        s(&db)
-            .console_finish_sign_in(&state, &session(4, "bob", NOW), None, &LIMITS, NOW)
-            .unwrap(),
-        SessionPut::Created { ended: 0 },
-        "{name}: the refusal used up the taken sign-in"
+        finish(&sign_in, 4, "bob"),
+        made,
+        "{name}: the refusal used up the sign-in"
     );
+}
+
+/// What moves the counters, and which sign-ins started before that still finish.
+pub fn what_cancels_the_sign_ins_in_progress(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let now_at = || s(&db).console_sign_in_counters().unwrap();
+    assert_eq!(now_at(), SignInCounters::default(), "{name}: no row yet");
+    let settings = |claim: &str| JoinSettings {
+        issuer: ISSUER.into(),
+        client_id: "attenuo-console".into(),
+        join_claim: claim.into(),
+        unknown_accounts: UnknownAccounts::Allow,
+    };
+    let apply = |join: Option<&JoinSettings>| {
+        s(&db)
+            .console_apply_join_settings(join, &LIMITS, NOW)
+            .unwrap()
+            .is_some()
+    };
+    let steps: [(&str, &dyn Fn(), i64); 7] = [
+        (
+            "one account revoked",
+            &|| {
+                let done = s(&db).console_revoke_subject(ISSUER, "nobody", &LIMITS, NOW);
+                assert_eq!(done.unwrap(), ConsoleRevoke::default());
+            },
+            1,
+        ),
+        (
+            "everyone revoked",
+            &|| {
+                s(&db).console_revoke_all(&LIMITS, NOW).unwrap();
+            },
+            1,
+        ),
+        (
+            "settings set",
+            &|| assert!(apply(Some(&settings("sub")))),
+            1,
+        ),
+        (
+            "the same settings",
+            &|| assert!(!apply(Some(&settings("sub")))),
+            0,
+        ),
+        (
+            "other settings",
+            &|| assert!(apply(Some(&settings("oid")))),
+            1,
+        ),
+        ("settings gone", &|| assert!(apply(None)), 1),
+        (
+            "a session revoked by its id, a prune",
+            &|| {
+                s(&db).console_delete_session(&key(0x5e, 99)).unwrap();
+                s(&db).console_prune(&LIMITS, NOW, 10).unwrap();
+            },
+            0,
+        ),
+    ];
+    for (n, (what, step, moved)) in (0u32..).zip(steps) {
+        let started = pending(&db, n, NOW);
+        step();
+        let mut at = started.counters;
+        at.cancelled += moved;
+        assert_eq!(now_at(), at, "{name}: {what}");
+        let put = s(&db)
+            .console_finish_sign_in(&started, &session(n, "alice", NOW), None, &LIMITS, NOW)
+            .unwrap();
+        let cancelled = put == SessionPut::SignInCancelled;
+        assert_eq!(cancelled, moved == 1, "{name}: {what}: {put:?}");
+        assert_eq!(read(&db, n, NOW).is_some(), !cancelled, "{name}: {what}");
+    }
+    // Counters that this store never had: from one that was put back to an older state.
+    let here = now_at();
+    for counters in [
+        SignInCounters {
+            cancelled: here.cancelled + 1,
+            ..here
+        },
+        SignInCounters {
+            changes: here.changes + 1,
+            ..here
+        },
+    ] {
+        let sign_in = ConsoleSignIn {
+            counters,
+            ..pending(&db, 50, NOW)
+        };
+        assert_eq!(
+            s(&db)
+                .console_finish_sign_in(&sign_in, &session(50, "alice", NOW), None, &LIMITS, NOW)
+                .unwrap(),
+            SessionPut::SignInCancelled,
+            "{name}: {counters:?}"
+        );
+    }
 }
 
 pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) {
@@ -1041,22 +968,14 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
         assert!(read(&db, n, NOW + 100).is_some(), "{name}: {n}");
     }
     let later = NOW + LIMITS.idle_seconds + 50;
-    // Sign-ins in progress, whoever started them: two pending, one taken by its callback.
-    for n in [7, 8] {
-        s(&db)
-            .console_put_login(&login(n, "192.0.2.7", later), &LIMITS, later)
-            .unwrap();
-    }
+    // A sign-in in progress, whoever started it.
     let held = pending(&db, 9, later);
     assert_eq!(
         s(&db)
             .console_revoke_subject(ISSUER, "alice", &LIMITS, later)
             .unwrap(),
-        ConsoleRevoke {
-            sessions: 2,
-            sign_ins: 3
-        },
-        "{name}: the live sessions and every sign-in in progress ended"
+        ConsoleRevoke { sessions: 2 },
+        "{name}: the live sessions ended"
     );
     for n in 1..=3 {
         assert!(
@@ -1064,15 +983,12 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
             "{name}: alice's session {n} is still stored"
         );
     }
-    for n in [7, 8] {
-        assert!(!taken(&db, n, later), "{name}: sign-in {n} survived");
-    }
     assert_eq!(
         s(&db)
             .console_finish_sign_in(&held, &session(6, "carol", later), None, &LIMITS, later)
             .unwrap(),
-        SessionPut::SignInGone,
-        "{name}: a taken sign-in survived"
+        SessionPut::SignInCancelled,
+        "{name}: a sign-in in progress survived"
     );
     assert!(
         read(&db, 4, later + 1).is_some(),
@@ -1135,9 +1051,10 @@ pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
             });
             let (up, revoked) = (x.join().unwrap(), y.join().unwrap());
             assert_eq!(revoked.sessions, 1, "{} round {round}", f.name());
-            // First, the step-up raised it; second, it found its sign-in gone.
+            // First, the step-up raised it; second, it found its sign-in
+            // cancelled.
             assert!(
-                matches!(up, StepUp::Raised { .. } | StepUp::SignInGone),
+                matches!(up, StepUp::Raised { .. } | StepUp::SignInCancelled),
                 "{} round {round}: {up:?}",
                 f.name()
             );
@@ -1155,8 +1072,7 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
     let b = other_handle(f, &a);
     let (mut first, mut second) = (0, 0);
     for round in 0..20u32 {
-        // The callback took its sign-in before the race (as it does before it asks the
-        // provider for the ID token); the revocation comes while it finishes.
+        // The sign-in started before the race; the revocation comes while its callback finishes.
         let state = pending(&a, 200 + round, NOW);
         let barrier = Barrier::new(2);
         let (made, revoked) = std::thread::scope(|scope| {
@@ -1181,30 +1097,22 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
             (x.join().unwrap(), y.join().unwrap())
         });
         match made {
-            // The callback went first: the revocation found and deleted its session, and no
-            // sign-in was left.
+            // The callback went first: the revocation found and deleted its session.
             SessionPut::Created { .. } => {
                 first += 1;
                 assert_eq!(
                     revoked,
-                    ConsoleRevoke {
-                        sessions: 1,
-                        sign_ins: 0
-                    },
+                    ConsoleRevoke { sessions: 1 },
                     "{} round {round}",
                     f.name()
                 );
             }
-            // The revocation went first: it deleted the taken sign-in, and the callback made
-            // nothing.
-            SessionPut::SignInGone => {
+            // The revocation went first: it cancelled the sign-in, and the callback made nothing.
+            SessionPut::SignInCancelled => {
                 second += 1;
                 assert_eq!(
                     revoked,
-                    ConsoleRevoke {
-                        sessions: 0,
-                        sign_ins: 1
-                    },
+                    ConsoleRevoke { sessions: 0 },
                     "{} round {round}",
                     f.name()
                 );
@@ -1218,382 +1126,6 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
         );
     }
     assert_eq!(first + second, 20);
-}
-
-/// A take without the digest of the sign-in's login cookie changes nothing: the browser that
-/// started it still completes it, whatever else came with its `state` before.
-pub fn a_take_needs_the_login_cookie(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let l = login(1, "192.0.2.1", NOW);
-    s(&db).console_put_login(&l, &LIMITS, NOW).unwrap();
-    for other in [key(0xb1, 2), l.state_sha256, [0; 32]] {
-        assert_eq!(
-            s(&db)
-                .console_take_login(&l.state_sha256, &other, &LIMITS, NOW + 1)
-                .unwrap(),
-            None,
-            "{name}"
-        );
-    }
-    // Not even one that ended is touched.
-    assert_eq!(
-        s(&db)
-            .console_take_login(&l.state_sha256, &key(0xb1, 2), &LIMITS, NOW + 600)
-            .unwrap(),
-        None,
-        "{name}"
-    );
-    assert!(
-        !still_taken(&db, &l.state_sha256, 1, NOW + 1),
-        "{name}: a refused take left a taken sign-in"
-    );
-    assert_eq!(
-        s(&db)
-            .console_take_login(&l.state_sha256, &l.binding_sha256, &LIMITS, NOW + 2)
-            .unwrap(),
-        Some(l),
-        "{name}"
-    );
-}
-
-/// The taken sign-in of a callback that ends without a session is deleted by the `state` it was
-/// taken from: its place is free, and nothing can finish with it. One not yet taken stays.
-pub fn a_taken_sign_in_can_be_dropped(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let a = "192.0.2.1";
-    for n in 1..=3 {
-        s(&db)
-            .console_put_login(&login(n, a, NOW), &LIMITS, NOW)
-            .unwrap();
-    }
-    let first = key(0x51, 1);
-    assert!(
-        !s(&db).console_drop_taken_login(&first).unwrap(),
-        "{name}: not taken yet"
-    );
-    assert!(taken(&db, 1, NOW), "{name}: the drop deleted it");
-    assert!(taken(&db, 2, NOW), "{name}");
-    assert!(s(&db).console_drop_taken_login(&first).unwrap(), "{name}");
-    assert!(!s(&db).console_drop_taken_login(&first).unwrap(), "{name}");
-    assert!(!still_taken(&db, &first, 1, NOW), "{name}: dropped");
-    // The address has room for one more, and what was not dropped is as it was.
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(4, a, NOW), &LIMITS, NOW)
-            .unwrap(),
-        kept(0),
-        "{name}"
-    );
-    assert!(still_taken(&db, &key(0x51, 2), 2, NOW), "{name}");
-    assert!(taken(&db, 3, NOW), "{name}");
-}
-
-/// A client address holds at most its share of the sign-ins in progress, whether their callbacks
-/// took them or not, so one address leaves the room of the others alone.
-pub fn one_address_never_holds_more_than_its_share(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let a = "198.51.100.7";
-    // Each sign-in is taken at once and never finished.
-    for n in 1..=20 {
-        let put = s(&db)
-            .console_put_login(&login(n, a, NOW), &LIMITS, NOW)
-            .unwrap();
-        if n <= 3 {
-            assert_eq!(put, kept(0), "{name}: sign-in {n}");
-            assert!(taken(&db, n, NOW), "{name}: sign-in {n}");
-        } else {
-            assert_eq!(put, LoginPut::Full, "{name}: sign-in {n}");
-            assert!(!taken(&db, n, NOW), "{name}: {n} was refused and kept");
-        }
-    }
-    // The others have the rest of the room, with nothing giving way.
-    for n in 31..=35 {
-        assert_eq!(
-            s(&db)
-                .console_put_login(&login(n, &format!("192.0.2.{n}"), NOW), &LIMITS, NOW)
-                .unwrap(),
-            kept(0),
-            "{name}: sign-in {n}"
-        );
-    }
-    // One of its callbacks ended: the address has one place again, and only one.
-    assert!(
-        s(&db).console_drop_taken_login(&key(0x51, 1)).unwrap(),
-        "{name}"
-    );
-    let mut lone = LIMITS;
-    lone.max_pending_logins = 100;
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(41, a, NOW), &lone, NOW)
-            .unwrap(),
-        kept(0),
-        "{name}"
-    );
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(42, a, NOW + 1), &lone, NOW + 1)
-            .unwrap(),
-        kept(1),
-        "{name}: its own sign-in not yet taken gives way"
-    );
-    assert!(!taken(&db, 41, NOW + 1), "{name}");
-    assert!(taken(&db, 42, NOW + 1), "{name}");
-
-    // A full table: the address with the most gives way, its taken ones counted. `a` has two
-    // taken and one that is not, made last; the others have two that are not.
-    let db = f.open();
-    for (n, c) in [
-        (1, "192.0.2.1"),
-        (2, "192.0.2.1"),
-        (3, "192.0.2.2"),
-        (4, "192.0.2.2"),
-        (5, a),
-        (6, a),
-        (7, a),
-        (8, "192.0.2.3"),
-    ] {
-        let t = NOW + i64::from(n);
-        assert_eq!(
-            s(&db)
-                .console_put_login(&login(n, c, t), &LIMITS, t)
-                .unwrap(),
-            kept(0),
-            "{name}: sign-in {n}"
-        );
-    }
-    assert!(taken(&db, 5, NOW + 9) && taken(&db, 6, NOW + 9), "{name}");
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(9, "192.0.2.4", NOW + 9), &LIMITS, NOW + 9)
-            .unwrap(),
-        kept(1),
-        "{name}"
-    );
-    assert!(!taken(&db, 7, NOW + 9), "{name}: 7 should have given way");
-    assert!(taken(&db, 1, NOW + 9), "{name}: 1 gave way");
-}
-
-/// Whether the sign-in taken from `state` is still kept: a callback finishing with it says so
-/// (and uses it up, making the session `n`, which is then deleted to leave room).
-fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
-    match s(db)
-        .console_finish_sign_in(
-            state,
-            &session(n, &format!("t{n}"), now),
-            None,
-            &LIMITS,
-            now,
-        )
-        .unwrap()
-    {
-        SessionPut::Created { .. } => {
-            assert!(s(db).console_delete_session(&key(0x5e, n)).unwrap());
-            true
-        }
-        SessionPut::SignInGone => false,
-        other => panic!("the total cap of sessions: {other:?}"),
-    }
-}
-
-/// A put and a take of one address at once: whichever comes first, the address holds its share
-/// and no more, a taken sign-in stays, and the put is refused only when every other is taken.
-pub fn a_put_racing_a_take_keeps_the_share(f: &dyn Factory) {
-    let name = f.name();
-    let a = f.open();
-    let b = other_handle(f, &a);
-    let c = "198.51.100.7";
-    // The first `already` of the three are taken before the race, and the next one in it.
-    for (round, already) in (0..20u32).map(|r| (r, 2 * (r % 2))) {
-        // After every sign-in of the round before ended.
-        let t = NOW + i64::from(round) * 1_000;
-        let n = |i: u32| round * 10 + i;
-        for i in 1..=3 {
-            let at = t + i64::from(i);
-            assert_eq!(
-                s(&a)
-                    .console_put_login(&login(n(i), c, at), &LIMITS, at)
-                    .unwrap(),
-                kept(0),
-                "{name}"
-            );
-        }
-        let now = t + 10;
-        for i in 1..=already {
-            assert!(taken(&a, n(i), now), "{name}");
-        }
-        let raced = n(already + 1);
-        let barrier = Barrier::new(2);
-        let (took, put) = std::thread::scope(|scope| {
-            let took = scope.spawn(|| {
-                barrier.wait();
-                taken(&a, raced, now)
-            });
-            let put = scope.spawn(|| {
-                barrier.wait();
-                s(&b)
-                    .console_put_login(&login(n(4), c, now), &LIMITS, now)
-                    .unwrap()
-            });
-            (took.join().unwrap(), put.join().unwrap())
-        });
-        let what = format!("{name}, round {round}: took {took}, {put:?}");
-        let want = if already == 2 && took {
-            LoginPut::Full
-        } else {
-            kept(1)
-        };
-        assert_eq!(put, want, "{what}");
-        let mut held = 0;
-        for i in 1..=already + 1 {
-            let state = key(0x51, n(i));
-            let there = s(&a).console_drop_taken_login(&state).unwrap();
-            assert_eq!(there, i <= already || took, "{what}: {i}");
-            held += u32::from(there);
-        }
-        for i in already + 1..=4 {
-            held += u32::from(taken(&a, n(i), now));
-        }
-        assert_eq!(held, 3, "{what}");
-    }
-}
-
-/// A flood of new sign-ins displaces only sign-ins not yet taken. A
-/// taken one (a callback redeeming its code) is never the client's oldest nor the heaviest
-/// client's; it still counts toward the total cap and still ends; when only taken ones are left
-/// at the cap, a new sign-in is refused and nothing changes. The taken address key cannot be
-/// put.
-pub fn a_login_flood_never_displaces_a_taken_sign_in(f: &dyn Factory) {
-    let name = f.name();
-    // One client at its share, its oldest taken: the taken one counts and stays, so the next one
-    // of that client displaces its oldest not taken, and the callback still finishes.
-    let db = f.open();
-    let a = "198.51.100.7";
-    for n in 1..=3 {
-        let t = NOW + i64::from(n);
-        s(&db)
-            .console_put_login(&login(n, a, t), &LIMITS, t)
-            .unwrap();
-    }
-    let first = key(0x51, 1);
-    assert!(s(&db)
-        .console_take_login(&first, &key(0xb1, 1), &LIMITS, NOW + 4)
-        .unwrap()
-        .is_some());
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(4, a, NOW + 5), &LIMITS, NOW + 5)
-            .unwrap(),
-        kept(1),
-        "{name}: the client's taken sign-in did not count toward its share"
-    );
-    // A fifth: its oldest not taken (3) gives way, never the taken one.
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(5, a, NOW + 6), &LIMITS, NOW + 6)
-            .unwrap(),
-        kept(1),
-        "{name}"
-    );
-    assert!(!taken(&db, 2, NOW + 7), "{name}: 2 should have given way");
-    assert!(!taken(&db, 3, NOW + 7), "{name}: 3 should have given way");
-    assert!(
-        still_taken(&db, &first, 1, NOW + 7),
-        "{name}: the client's own put displaced its taken sign-in"
-    );
-
-    // A full table with taken sign-ins: a flood from new clients displaces the others only.
-    let db = f.open();
-    let mut held = Vec::new();
-    for n in 1..=8u32 {
-        let t = NOW + i64::from(n);
-        let c = format!("192.0.2.{}", n % 3);
-        s(&db)
-            .console_put_login(&login(n, &c, t), &LIMITS, t)
-            .unwrap();
-        if n <= 3 {
-            assert!(s(&db)
-                .console_take_login(&key(0x51, n), &key(0xb1, n), &LIMITS, t)
-                .unwrap()
-                .is_some());
-            held.push(key(0x51, n));
-        }
-    }
-    for n in 20..40u32 {
-        let t = NOW + i64::from(n);
-        assert_eq!(
-            s(&db)
-                .console_put_login(&login(n, &format!("203.0.113.{n}"), t), &LIMITS, t)
-                .unwrap(),
-            kept(1),
-            "{name}: sign-in {n}"
-        );
-    }
-    for (i, state) in held.iter().enumerate() {
-        let n = 50 + u32::try_from(i).unwrap();
-        assert!(
-            still_taken(&db, state, n, NOW + 41),
-            "{name}: a flood displaced a taken sign-in"
-        );
-    }
-
-    // Only taken sign-ins left at the cap: the new one is refused, nothing changes.
-    let db = f.open();
-    let mut held = Vec::new();
-    for n in 1..=8u32 {
-        let t = NOW + i64::from(n);
-        s(&db)
-            .console_put_login(&login(n, &format!("192.0.2.{n}"), t), &LIMITS, t)
-            .unwrap();
-        assert!(s(&db)
-            .console_take_login(&key(0x51, n), &key(0xb1, n), &LIMITS, t)
-            .unwrap()
-            .is_some());
-        held.push(key(0x51, n));
-    }
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(9, "203.0.113.9", NOW + 9), &LIMITS, NOW + 9)
-            .unwrap(),
-        LoginPut::Full,
-        "{name}"
-    );
-    assert!(
-        !taken(&db, 9, NOW + 10),
-        "{name}: the refused sign-in was kept"
-    );
-    // They still end: past their end they are dropped, and a new sign-in is kept.
-    let later = NOW + 1 + 600;
-    assert_eq!(
-        s(&db)
-            .console_put_login(&login(10, "203.0.113.10", later), &LIMITS, later)
-            .unwrap(),
-        kept(0),
-        "{name}: the first taken sign-in ended and made room"
-    );
-    for (i, state) in held.iter().enumerate().skip(1) {
-        let n = 60 + u32::try_from(i).unwrap();
-        assert!(
-            still_taken(&db, state, n, later),
-            "{name}: taken sign-in {i}"
-        );
-    }
-
-    // The address key of a taken sign-in is not an address.
-    for client in [
-        TAKEN_CLIENT.to_owned(),
-        attenuo_audit::taken_client("192.0.2.1"),
-    ] {
-        assert!(
-            s(&db)
-                .console_put_login(&login(11, &client, NOW), &LIMITS, NOW)
-                .is_err(),
-            "{name}: {client}"
-        );
-    }
 }
 
 /// Review round 2, item 6: a step-up writes its own `auth_time` over a stored one that is

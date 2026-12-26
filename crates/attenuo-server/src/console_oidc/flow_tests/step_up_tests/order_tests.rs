@@ -252,12 +252,17 @@ async fn a_step_up_whose_commit_is_unknown_records_what_happened() {
 }
 
 /// A step-up whose write the store refused, on a session that holds the same raise already, is
-/// answered as made. It leaves no sign-in behind.
+/// answered as made. Its sign-in is not marked as used, since nothing was written.
 #[tokio::test]
-async fn a_step_up_found_on_its_session_leaves_no_sign_in() {
+async fn a_step_up_found_on_its_session_leaves_no_mark() {
     let h = H::start().await;
     let session = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
+    // The person signed in once for both step-ups, whichever second the second one runs in.
+    let signed_in = h.state.now().unix_timestamp() + 5;
+    h.idp.claims(move |c| {
+        c.insert("auth_time".into(), json!(signed_in));
+    });
     assert_eq!(h.step_up(&session).await.status(), StatusCode::SEE_OTHER);
     // The same raise: the provider answers the second step-up with the `auth_time` the session
     // holds. Its own read of the clock may be a second later, and that would be a newer raise,
@@ -273,7 +278,7 @@ async fn a_step_up_found_on_its_session_leaves_no_sign_in() {
          BEGIN SELECT RAISE(ABORT, 'test'); END;",
     );
     assert_eq!(h.step_up(&session).await.status(), StatusCode::SEE_OTHER);
-    assert!(h.sign_ins().is_empty(), "{:?}", h.sign_ins());
+    assert_eq!(h.used_sign_ins(), 2, "the sign-in and the first step-up");
     drop_trigger(&h, "refuse_raise");
 }
 
@@ -364,8 +369,6 @@ async fn what_the_console_writes_is_recorded_when_the_client_goes_away() {
     use crate::console_oidc as console;
     use axum::extract::{Extension, State};
 
-    use crate::routes::extract::Query;
-
     const LIVE: &str = "SELECT count(*) FROM console_sessions";
     let h = H::start().await;
     let ctx = || console::Ctx {
@@ -373,15 +376,18 @@ async fn what_the_console_writes_is_recorded_when_the_client_goes_away() {
         oidc: h.oidc.clone(),
     };
     let callback = |s: &Started| {
-        let mut headers = axum::http::HeaderMap::new();
-        let cookie = format!("{}={}", console::LOGIN_COOKIE, s.login_cookie);
-        headers.insert("cookie", cookie.parse().unwrap());
-        let q = console::CallbackQuery {
-            code: Some(h.idp.authorize(&s.location)),
-            state: Some(s.state.clone()),
-            ..Default::default()
-        };
-        console::callback(State(ctx()), headers, Query(q))
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("code", &h.idp.authorize(&s.location))
+            .append_pair("state", &s.state)
+            .finish();
+        let request = axum::http::Request::get(format!("/admin/ui/callback?{query}"))
+            .header(
+                "cookie",
+                format!("{}={}", console::LOGIN_COOKIE, s.login_cookie),
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        console::callback(State(ctx()), request)
     };
     let allowed = |r: &attenuo_core::DecisionRecord| {
         assert_eq!(r.decision, attenuo_core::Decision::Allow, "{r:?}");

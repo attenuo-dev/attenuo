@@ -64,8 +64,8 @@ const TABLES: &[&str] = &[
 /// A statement on one of them is not checked here.
 const PLATFORM_TABLES: &[(&str, &str)] = &[
     (
-        "console_logins",
-        "console sign-ins in progress (schema 12): console operators are platform operators \
+        "console_used_sign_ins",
+        "the marks of used console sign-ins (ADR-0050): console operators are platform operators \
          (a role mapping's scope is `platform` or absent), so a sign-in belongs to no tenant",
     ),
     (
@@ -87,7 +87,7 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
     ),
     (
         "console_scim_state",
-        "the change counter of those accounts and the settings that tie a sign-in to one \
+        "the change counter of those accounts, the cancel counter of the sign-ins and the settings that tie a sign-in to one \
          (schema 22): one row for the store",
     ),
 ];

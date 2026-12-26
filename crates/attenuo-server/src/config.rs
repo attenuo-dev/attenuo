@@ -36,7 +36,8 @@ pub use attenuo_encryption::section::{
 };
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
-    ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+    ConsoleRoleMapping, CALLBACK_PATH, DEFAULT_SIGN_IN_CALLS_PER_SECOND, MAX_IDLE_MINUTES,
+    MAX_SESSION_HOURS, MAX_SIGN_IN_CALLS_PER_SECOND, MAX_STEP_UP_SECONDS,
 };
 pub(crate) use console_scim::check_scim_tokens;
 pub use console_scim::{

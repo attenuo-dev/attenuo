@@ -1,5 +1,7 @@
-//! The `console_logins` and `console_sessions` tables: [`ConsoleSessionStore`] for
-//! [`SqliteLeaseStore`] (schema version 12, and the columns of version 22). Every write is one
+//! The `console_sessions` table (schema version 12, and the columns of version 22), the marks of
+//! used sign-ins (`console_used_sign_ins`) and the cancel counter
+//! ([`SIGN_INS_SCHEMA`](crate::console::SIGN_INS_SCHEMA)): [`ConsoleSessionStore`] for
+//! [`SqliteLeaseStore`]. Every write is one
 //! `BEGIN IMMEDIATE` transaction under the file's write gate, so the bounds checked in it hold
 //! against every other writer of the file. See [`crate::console`] for what is stored and why, and [`crate::sealed_console`] for
 //! how an encrypted platform's sessions are sealed, opened and looked up.
@@ -14,9 +16,9 @@ use super::console_accounts::SqliteRows;
 use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
-    check_client, digest32, raised_auth_time, same_account, session_for, taken_client,
-    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    digest32, raised_auth_time, same_account, session_for, ConsoleLimits, ConsolePrune,
+    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, SessionPut, SignInCounters,
+    SignInRefusal, StepUp, StepUpRequest, StepUpUndo,
 };
 use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
@@ -52,8 +54,16 @@ CREATE INDEX console_sessions_subject_idx ON console_sessions(issuer, subject, l
 CREATE INDEX console_sessions_seen_idx ON console_sessions(last_seen);
 CREATE INDEX console_sessions_expiry_idx ON console_sessions(expires_at);";
 
-/// A sign-in that cannot be completed at `?1` (`now`), `?2` being `now + clock_step`.
-const LOGIN_ENDED: &str = "(expires_at <= ?1 OR created_at > ?2)";
+/// The step of [`SIGN_INS_SCHEMA`](crate::console::SIGN_INS_SCHEMA): the rows of sign-ins in
+/// progress go, and with them the sign-ins; the marks of used ones and the cancel counter come.
+pub(super) const SIGN_INS_STEP: &str = "DROP TABLE console_logins;
+CREATE TABLE console_used_sign_ins (
+    state_sha256 BLOB    PRIMARY KEY CHECK (length(state_sha256) = 32),
+    keep_until   INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX console_used_sign_ins_until_idx ON console_used_sign_ins(keep_until);
+ALTER TABLE console_scim_state
+    ADD COLUMN cancel_counter INTEGER NOT NULL DEFAULT 0 CHECK (cancel_counter >= 0);";
 
 const SESSION_COLUMNS: &str = "id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
     auth_time, acr, created_at, last_seen, expires_at, external_id, client_id";
@@ -189,20 +199,13 @@ fn delete_ended_sessions(
     )?)
 }
 
-/// Delete the sign-ins that ended at `now`, at most `max` of them (soonest end first).
-fn delete_ended_logins(
-    tx: &Transaction<'_>,
-    limits: &ConsoleLimits,
-    now: i64,
-    max: i64,
-) -> Result<usize, AuditError> {
-    let (_, step) = limits.cutoffs(now);
+/// Delete the marks of used sign-ins whose time is over at `now`, at most `max` of them (the
+/// soonest first).
+fn delete_old_marks(tx: &Transaction<'_>, now: i64, max: i64) -> Result<usize, AuditError> {
     Ok(tx.execute(
-        &format!(
-            "DELETE FROM console_logins WHERE state_sha256 IN (SELECT state_sha256 FROM \
-             console_logins WHERE {LOGIN_ENDED} ORDER BY expires_at, state_sha256 LIMIT ?3)"
-        ),
-        params![now, step, max],
+        "DELETE FROM console_used_sign_ins WHERE state_sha256 IN (SELECT state_sha256 FROM \
+         console_used_sign_ins WHERE keep_until <= ?1 ORDER BY keep_until, state_sha256 LIMIT ?2)",
+        params![now, max],
     )?)
 }
 
@@ -210,20 +213,55 @@ fn count(tx: &Transaction<'_>, sql: &str, p: impl rusqlite::Params) -> Result<i6
     Ok(tx.query_row(sql, p, |r| r.get(0))?)
 }
 
-/// Delete the sign-in taken from `login_state`; the change counter when it started, or `None`
-/// when it was not there.
-fn delete_taken(tx: &Transaction<'_>, login_state: &[u8; 32]) -> Result<Option<i64>, AuditError> {
-    Ok(tx
+/// The counters; a missing row reads as zeros.
+fn counters(conn: &Connection) -> Result<SignInCounters, AuditError> {
+    Ok(conn
         .query_row(
-            "DELETE FROM console_logins WHERE state_sha256 = ?1 RETURNING started_at_change",
-            params![taken_login_key(login_state).as_slice()],
-            |r| r.get(0),
+            "SELECT cancel_counter, change_counter FROM console_scim_state",
+            [],
+            |r| {
+                Ok(SignInCounters {
+                    cancelled: r.get(0)?,
+                    changes: r.get(1)?,
+                })
+            },
         )
-        .optional()?)
+        .optional()?
+        .unwrap_or_default())
 }
 
-/// Delete every sign-in in progress, mark every group and delete every session; how many
-/// sign-ins and how many live sessions there were.
+/// Mark `sign_in` as used, or say why it cannot be. The insert itself refuses a second mark.
+fn use_sign_in(
+    tx: &Transaction<'_>,
+    sign_in: &ConsoleSignIn,
+) -> Result<Result<(), SignInRefusal>, AuditError> {
+    if sign_in.counters.cancelled_at(&counters(tx)?) {
+        return Ok(Err(SignInRefusal::Cancelled));
+    }
+    let marked = tx.execute(
+        "INSERT INTO console_used_sign_ins (state_sha256, keep_until) VALUES (?1, ?2) \
+         ON CONFLICT (state_sha256) DO NOTHING",
+        params![sign_in.state_sha256.as_slice(), sign_in.mark_until()],
+    )?;
+    Ok(if marked == 1 {
+        Ok(())
+    } else {
+        Err(SignInRefusal::Used)
+    })
+}
+
+/// Cancel every sign-in in progress: `step` more on the cancel counter.
+fn cancel_sign_ins(tx: &Transaction<'_>, step: i64) -> Result<(), AuditError> {
+    tx.execute(
+        "INSERT INTO console_scim_state (id, cancel_counter) VALUES (1, ?1) \
+         ON CONFLICT (id) DO UPDATE SET cancel_counter = cancel_counter + ?1",
+        [step],
+    )?;
+    Ok(())
+}
+
+/// Cancel every sign-in in progress, mark every group and delete every session; how many live
+/// sessions there were.
 fn end_everything(
     tx: &Transaction<'_>,
     limits: &ConsoleLimits,
@@ -236,23 +274,21 @@ fn end_everything(
          AND last_seen <= ?3",
         params![now, idle, step],
     )?;
-    let (_, sign_ins) = delete_everything(tx)?;
+    delete_everything(tx, 1)?;
     Ok(ConsoleRevoke {
         sessions: usize::try_from(live).unwrap_or(0),
-        sign_ins,
     })
 }
 
-/// The writes of [`end_everything`]: how many sessions, those that had run out included, and
-/// how many sign-ins were deleted.
-pub(super) fn delete_everything(tx: &Transaction<'_>) -> Result<(usize, usize), AuditError> {
-    let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
+/// The writes of [`end_everything`], with `step` more on the cancel counter: how many sessions
+/// were deleted, those that had run out included.
+pub(super) fn delete_everything(tx: &Transaction<'_>, step: i64) -> Result<usize, AuditError> {
+    cancel_sign_ins(tx, step)?;
     tx.execute(
         "UPDATE console_groups SET incomplete = 1 WHERE incomplete = 0",
         [],
     )?;
-    let sessions = tx.execute("DELETE FROM console_sessions", [])?;
-    Ok((sessions, sign_ins))
+    Ok(tx.execute("DELETE FROM console_sessions", [])?)
 }
 
 /// The create of [`ConsoleSessionStore::console_create_session`] in `tx`, not committed.
@@ -410,9 +446,12 @@ impl SqliteLeaseStore {
                 let mut conn = self.conn.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let put = f(&tx, cells, subjects)?;
-                // Full, or the sign-in is gone: dropping `tx` rolls back, nothing changed. A
-                // sign-in that the account rule refused is used up.
-                if !matches!(put, SessionPut::Full | SessionPut::SignInGone) {
+                // Full, or the sign-in is cancelled or used: dropping `tx` rolls back, nothing
+                // changed. A sign-in that the account rule refused is used up.
+                if !matches!(
+                    put,
+                    SessionPut::Full | SessionPut::SignInCancelled | SessionPut::SignInUsed
+                ) {
                     tx.commit()?;
                 }
                 Ok(put)
@@ -435,143 +474,8 @@ impl SqliteLeaseStore {
 }
 
 impl ConsoleSessionStore for SqliteLeaseStore {
-    fn console_put_login(
-        &self,
-        login: &ConsoleLogin,
-        limits: &ConsoleLimits,
-        now: i64,
-    ) -> Result<LoginPut, AuditError> {
-        check_client(&login.client)?;
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The table never holds more than the cap (and a few the cap was lowered under), so
-        // deleting every sign-in that ended is bounded by it.
-        delete_ended_logins(&tx, limits, now, i64::MAX)?;
-        let per = usize_to_i64(limits.max_pending_logins_per_client.max(1));
-        // The client's taken sign-ins count, and never go.
-        let over = count(
-            &tx,
-            "SELECT count(*) FROM console_logins WHERE client IN (?1, ?2)",
-            params![login.client, taken_client(&login.client)],
-        )? - per
-            + 1;
-        let mut displaced = 0;
-        if over > 0 {
-            displaced += tx.execute(
-                "DELETE FROM console_logins WHERE state_sha256 IN (SELECT state_sha256 FROM \
-                 console_logins WHERE client = ?1 ORDER BY created_at, state_sha256 LIMIT ?2)",
-                params![login.client, over],
-            )?;
-            if usize_to_i64(displaced) < over {
-                // Only taken sign-ins of the client are left: dropping `tx` rolls back.
-                return Ok(LoginPut::Full);
-            }
-        }
-        let max = usize_to_i64(limits.max_pending_logins.max(1));
-        loop {
-            let all = count(&tx, "SELECT count(*) FROM console_logins", [])?;
-            if all < max {
-                break;
-            }
-            // The oldest sign-in not yet taken of the client that holds the most, its taken ones
-            // counted (ties: the client whose oldest not taken is oldest, then by name). Taken
-            // ones count, never go.
-            let n = tx.execute(
-                "DELETE FROM console_logins WHERE state_sha256 = (SELECT state_sha256 FROM \
-                 console_logins WHERE client = (SELECT o.client FROM console_logins o \
-                 WHERE substr(o.client, 1, length(?1)) <> ?1 GROUP BY o.client \
-                 ORDER BY count(*) + (SELECT count(*) FROM console_logins t \
-                 WHERE t.client = ?1 || ' ' || o.client) DESC, min(o.created_at), o.client \
-                 LIMIT 1) ORDER BY created_at, state_sha256 LIMIT 1)",
-                params![TAKEN_CLIENT],
-            )?;
-            if n == 0 {
-                // Only taken sign-ins are left: dropping `tx` rolls back, nothing changed.
-                return Ok(LoginPut::Full);
-            }
-            displaced += n;
-        }
-        // The change counter of this moment: 0 while nobody was ever signed out by an account.
-        tx.execute(
-            "INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
-             expires_at, started_at_change) VALUES (?1, ?2, ?3, ?4, ?5, \
-             COALESCE((SELECT change_counter FROM console_scim_state), 0))",
-            params![
-                login.state_sha256.as_slice(),
-                login.binding_sha256.as_slice(),
-                login.client,
-                login.created_at,
-                login.expires_at
-            ],
-        )?;
-        tx.commit()?;
-        Ok(LoginPut::Kept { displaced })
-    }
-
-    fn console_take_login(
-        &self,
-        state_sha256: &[u8; 32],
-        binding_sha256: &[u8; 32],
-        limits: &ConsoleLimits,
-        now: i64,
-    ) -> Result<Option<ConsoleLogin>, AuditError> {
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Read, then moved in the same transaction: the file's writers are serial.
-        let found = tx
-            .query_row(
-                "SELECT client, created_at, expires_at FROM console_logins \
-                 WHERE state_sha256 = ?1 AND binding_sha256 = ?2",
-                params![state_sha256.as_slice(), binding_sha256.as_slice()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((client, created_at, expires_at)) = found else {
-            return Ok(None);
-        };
-        let l = ConsoleLogin {
-            state_sha256: *state_sha256,
-            binding_sha256: *binding_sha256,
-            client,
-            created_at,
-            expires_at,
-        };
-        if !limits.login_live(&l, now) {
-            tx.execute(
-                "DELETE FROM console_logins WHERE state_sha256 = ?1",
-                params![state_sha256.as_slice()],
-            )?;
-            tx.commit()?;
-            return Ok(None);
-        }
-        tx.execute(
-            "UPDATE console_logins SET state_sha256 = ?2, client = ?3 WHERE state_sha256 = ?1",
-            params![
-                state_sha256.as_slice(),
-                taken_login_key(state_sha256).as_slice(),
-                taken_client(&l.client)
-            ],
-        )?;
-        tx.commit()?;
-        Ok(Some(l))
-    }
-
-    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        let n = conn.execute(
-            "DELETE FROM console_logins WHERE state_sha256 = ?1",
-            params![taken_login_key(state_sha256).as_slice()],
-        )?;
-        Ok(n > 0)
+    fn console_sign_in_counters(&self) -> Result<SignInCounters, AuditError> {
+        counters(&*self.conn.lock()?)
     }
 
     fn console_create_session(
@@ -587,7 +491,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
 
     fn console_finish_sign_in(
         &self,
-        login_state: &[u8; 32],
+        sign_in: &ConsoleSignIn,
         session: &ConsoleSession,
         rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
@@ -595,11 +499,11 @@ impl ConsoleSessionStore for SqliteLeaseStore {
     ) -> Result<SessionPut, AuditError> {
         let session = &session_for(session, rule);
         self.create(session, limits, |tx, cells, subjects| {
-            let Some(started) = delete_taken(tx, login_state)? else {
-                return Ok(SessionPut::SignInGone);
-            };
-            if let Some(refusal) =
-                check_rule(&mut SqliteRows(tx), &session.issuer, rule, Some(started))?
+            if let Err(refused) = use_sign_in(tx, sign_in)? {
+                return Ok(refused.into());
+            }
+            let started = Some(sign_in.counters.changes);
+            if let Some(refusal) = check_rule(&mut SqliteRows(tx), &session.issuer, rule, started)?
             {
                 return Ok(refusal.into());
             }
@@ -666,7 +570,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        login_state: &[u8; 32],
+        sign_in: &ConsoleSignIn,
         up: &StepUpRequest<'_>,
         rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
@@ -676,10 +580,10 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             let _gate = self.gate.hold();
             let mut conn = self.conn.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if delete_taken(&tx, login_state)?.is_none() {
-                return Ok(Some(StepUp::SignInGone));
+            if let Err(refused) = use_sign_in(&tx, sign_in)? {
+                return Ok(Some(refused.into()));
             }
-            // The taken sign-in is used up whatever comes next.
+            // The sign-in is used up whatever comes next.
             let Some(row) = session_in(&tx, id_sha256)? else {
                 tx.commit()?;
                 return Ok(Some(StepUp::Gone));
@@ -788,7 +692,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             let mut conn = self.conn.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Every sign-in in progress first: none names its account yet.
-            let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
+            cancel_sign_ins(&tx, 1)?;
             let account = Account { issuer, subjects };
             let (of_account, n) = (account.condition(), account.next());
             let live = count(
@@ -808,7 +712,6 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             tx.commit()?;
             Ok(ConsoleRevoke {
                 sessions: usize::try_from(live).unwrap_or(0),
-                sign_ins,
             })
         })
     }
@@ -877,9 +780,12 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let logins = delete_ended_logins(&tx, limits, now, max)?;
+        let used_sign_ins = delete_old_marks(&tx, now, max)?;
         let sessions = delete_ended_sessions(&tx, limits, now, max)?;
         tx.commit()?;
-        Ok(ConsolePrune { logins, sessions })
+        Ok(ConsolePrune {
+            used_sign_ins,
+            sessions,
+        })
     }
 }

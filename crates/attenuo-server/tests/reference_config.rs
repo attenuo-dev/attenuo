@@ -88,6 +88,7 @@ scopes = ["openid", "profile"]
 session_idle_minutes = 15
 session_max_hours = 8
 step_up_max_age_seconds = 300
+sign_in_calls_per_second = 3
 step_up_acr = "urn:example:mfa"
 allow_token_login = true
 tenant_claims = ["groups"]

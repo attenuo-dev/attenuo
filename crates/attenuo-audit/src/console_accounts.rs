@@ -27,9 +27,9 @@
 //! **Signing someone out** is always three things in one transaction: every session with that
 //! issuer and `external_id` is deleted; the one change counter goes up by one (once for each
 //! transaction); and the new value is written on the account (`last_change`), also when the
-//! person has no session at that moment. A sign-in stores the counter when it starts
-//! ([`console_put_login`](crate::ConsoleSessionStore::console_put_login)), and a callback whose
-//! sign-in started below the account's `last_change` makes no session. So a sign-in in progress
+//! person has no session at that moment. A sign-in carries the counter from its start
+//! ([`console_sign_in_counters`](crate::ConsoleSessionStore::console_sign_in_counters)), and a
+//! callback whose sign-in started below the account's `last_change` makes no session. So a sign-in in progress
 //! cannot get past the change, and no clock is involved. `last_change` never goes down.
 //!
 //! Signing out everyone but a list does the same for every account of the issuer that is not on

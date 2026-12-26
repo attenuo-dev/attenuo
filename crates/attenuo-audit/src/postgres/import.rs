@@ -72,9 +72,10 @@
 //! the certificates the audit records name stay readable. A row whose certificate says
 //! something else than its columns is refused (`bad_value`).
 //!
-//! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
-//! operators sign in again. Their accounts and groups are copied, with the change counter, so
-//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (the
+//! **Not copied.** The console's sessions ([`NOT_COPIED_TABLES`]): operators sign in again.
+//! Their accounts and groups are copied, with the change counter, so that a person who was
+//! blocked stays blocked, and so are the cancel counter and the marks of used sign-ins, so that
+//! a sign-in that was cancelled or used stays so. `checkpoint_deliveries` starts empty (the
 //! SQLite file has only an unsigned note of what the sink took, which is left out): the first
 //! leader ships the newest checkpoint again, and a prune waits for a delivery after the import. The leader rows stay at epoch 0, so the
 //! first node to start is the first leader. Rows below the newest anchor that a prune had not
@@ -440,7 +441,7 @@ const NOT_COPIED: &[&str] = &[
     "the leader rows start at epoch 0: the first node to start becomes the first leader",
     "rows below the newest prune anchor that the prune had not deleted yet",
     "the SQLite file's single-writer lock and schema history (Postgres keeps its own)",
-    "console sign-ins in progress and console sessions (console_logins, console_sessions): \
+    "console sessions (console_sessions): \
      operators sign in to the console again after the import",
 ];
 
@@ -631,7 +632,7 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
      CASE WHEN EXISTS (SELECT 1 FROM delegated_keys) THEN 'delegated_keys' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_used_sign_ins) THEN 'console_used_sign_ins' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_accounts) THEN 'console_accounts' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_groups) THEN 'console_groups' END, \

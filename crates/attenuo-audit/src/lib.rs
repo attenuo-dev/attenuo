@@ -112,9 +112,9 @@ pub use checkpoint::{
     PRUNE_TOOL,
 };
 pub use console::{
-    taken_client, taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke,
-    ConsoleSession, ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
-    CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
+    ConsoleLimits, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, ConsoleSignIn,
+    SessionPut, SignInCounters, StepUp, StepUpRequest, StepUpUndo, CONSOLE_PRUNE_BATCH,
+    USED_SIGN_IN_SECONDS,
 };
 pub use console_accounts::{
     is_storable_account_text, AccountBounds, AccountCounts, AccountCreate, AccountDeleted,

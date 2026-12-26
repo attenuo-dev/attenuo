@@ -1303,10 +1303,10 @@ pub async fn prune_user_windows(state: &Arc<AppState>) -> u64 {
     .await
 }
 
-/// One pass over the console's sign-ins and sessions (`[admin_ui.oidc]`): deletes up to
-/// `[leases] maintenance_batch_rows` sign-ins and as many sessions that ended (by the server's
-/// clock), so rows nobody comes back for do not stay. A sign-in or a session that ended is
-/// already refused when it is used; this only clears the rows. Returns how many rows it
+/// One pass over the console's sessions and the marks of used sign-ins (`[admin_ui.oidc]`):
+/// deletes up to `[leases] maintenance_batch_rows` marks whose time is over and as many sessions
+/// that ended (by the server's clock), so rows nobody comes back for do not stay. A sign-in so
+/// old and a session that ended are already refused when used; this only clears the rows. Returns how many rows it
 /// deleted; 0 without console sign-in.
 pub async fn prune_console_sessions(state: &Arc<AppState>) -> u64 {
     let Some(oidc) = state.console_oidc() else {
@@ -1319,18 +1319,18 @@ pub async fn prune_console_sessions(state: &Arc<AppState>) -> u64 {
         .await
     {
         Ok(p) => {
-            let n = u64::try_from(p.logins + p.sessions).unwrap_or(u64::MAX);
+            let n = u64::try_from(p.used_sign_ins + p.sessions).unwrap_or(u64::MAX);
             if n > 0 {
                 tracing::info!(
-                    logins = p.logins,
+                    used_sign_ins = p.used_sign_ins,
                     sessions = p.sessions,
-                    "pruned console sign-ins and sessions that ended"
+                    "pruned console sessions that ended and old marks of used sign-ins"
                 );
             }
             n
         }
         Err(e) => {
-            tracing::error!(error = %e, "pruning console sign-ins and sessions failed");
+            tracing::error!(error = %e, "pruning console sessions and marks of used sign-ins failed");
             0
         }
     }

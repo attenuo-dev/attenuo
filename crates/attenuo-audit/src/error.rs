@@ -408,10 +408,9 @@ pub enum AuditError {
     /// other sessions of the account may be live. The same call is to be made again. Only an encrypted platform
     /// answers this (ADR-0040 section 6).
     #[error(
-        "ending the console sessions of an account did not finish ({} ended and {} sign-ins \
-         cancelled, which stays so): {error}",
-        ended.sessions,
-        ended.sign_ins
+        "ending the console sessions of an account did not finish ({} ended and every sign-in in \
+         progress cancelled, which stays so): {error}",
+        ended.sessions
     )]
     SessionsEndedInPart {
         /// What is known to have been ended before the failure. A step whose commit was not

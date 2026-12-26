@@ -187,8 +187,6 @@ pub(crate) fn limits() -> ConsoleLimits {
         clock_step_seconds: 60,
         max_sessions: 10,
         max_sessions_per_subject: 10,
-        max_pending_logins: 10,
-        max_pending_logins_per_client: 10,
     }
 }
 

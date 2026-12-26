@@ -1,4 +1,4 @@
-//! The values the console derives, the cookies, the checks of the discovery document, the
+//! The CSRF token, the cookies, the checks of the discovery document, the
 //! authorization URL and the log lines.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -9,15 +9,11 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::console_oidc::{csrf_token_of, derived};
+use crate::console_oidc::csrf_token_of;
 
 const ISSUER: &str = "https://id.example/realms/main";
-/// A login secret: the bytes 0 to 31 in base64url.
+/// The value of a session cookie: the bytes 0 to 31 in base64url.
 const SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
-/// The login cookie's value of a step-up: a login secret and the digest of a session's id.
-const STEP_UP: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.\
-                       ctu3M2x2eAAj-D2kw1Xy7uqFczsT00d2l5F3kMEikIQ";
-
 fn client(issuer: &str) -> Arc<OidcClient> {
     static LOG: LogLimit = LogLimit::new(Duration::from_secs(60));
     Arc::new(OidcClient::new(
@@ -42,32 +38,11 @@ fn endpoints(base: &str) -> Discovery {
     }
 }
 
-/// The `nonce`, the verifier with its challenge and the CSRF token are these for these inputs.
-/// The browser keeps only the login secret and the session id, so with another label or
-/// another encoding a sign-in under way would fail after an update of the server, and the page
-/// of a live session would hold a CSRF token that is refused. The expected values were worked
-/// out apart from this code.
+/// The CSRF token of a session is this one: with another label or encoding, the page of a live
+/// session would hold a token that is refused after an update of the server. The expected value
+/// was worked out apart from this code.
 #[test]
-fn the_values_the_console_derives_are_fixed() {
-    for (secret, nonce, verifier, challenge) in [
-        (
-            SECRET,
-            "m5NLix-efQTUecYg3yB9SEE9FSHQH8R4fKYcGfvX1co",
-            "GzoyURZWAVlQlv-XMwdJdbf2MWzuH1ojBHDgem9fSB0",
-            "EepjtwT-WFU84UMrXw_63-bgSwyQkHj25PGz2AdmySM",
-        ),
-        (
-            STEP_UP,
-            "fwkO-a17uy_4jfXA91SZiW1NnQzsZ8QWEGDJ2IKnWrQ",
-            "-72MAj-S7Sv44aKYN1h_j3Sidgz-7k1Jl61oJBOM2-8",
-            "pASPlrMp5A4XUZtJfAr6aeSE6mhcciKPRbbS7wVpBaw",
-        ),
-    ] {
-        let (n, v) = derived(secret);
-        assert_eq!(n, nonce);
-        assert_eq!(v.as_str(), verifier);
-        assert_eq!(b64(&sha256(v.as_bytes())), challenge);
-    }
+fn the_csrf_token_of_a_session_is_fixed() {
     let id = cookie_bytes(SECRET).unwrap();
     assert_eq!(
         csrf_token_of(&id),
@@ -177,14 +152,15 @@ fn the_authorization_url_is_fixed() {
     let c = client(ISSUER);
     let mut d = endpoints("https://id.example");
     d.authorization_endpoint.push_str("?ui=dark");
-    let (nonce, verifier) = derived(SECRET);
+    let nonce = "m5NLix-efQTUecYg3yB9SEE9FSHQH8R4fKYcGfvX1co";
+    let verifier = "GzoyURZWAVlQlv-XMwdJdbf2MWzuH1ojBHDgem9fSB0";
     let plain = "https://id.example/authorize?ui=dark&response_type=code\
          &client_id=attenuo-console\
          &redirect_uri=https%3A%2F%2Fconsole.example%2Fadmin%2Fui%2Fcallback\
          &scope=openid+email&state=st&nonce=m5NLix-efQTUecYg3yB9SEE9FSHQH8R4fKYcGfvX1co\
          &code_challenge=EepjtwT-WFU84UMrXw_63-bgSwyQkHj25PGz2AdmySM\
          &code_challenge_method=S256";
-    let url = |more: &[(&str, &str)]| c.authorization_url(&d, "st", &nonce, &verifier, more);
+    let url = |more: &[(&str, &str)]| c.authorization_url(&d, "st", nonce, verifier, more);
     assert_eq!(url(&[]).as_deref(), Ok(plain));
     assert_eq!(
         url(&[("prompt", "login"), ("acr_values", "a b")]),
@@ -467,4 +443,34 @@ async fn a_fetch_that_stopped_counts_as_failed() {
     assert_eq!(idp.fetches(), 1);
     age_last_fetch(&c, Duration::from_secs(5));
     assert!(c.discovery().await.is_ok());
+}
+
+/// An answer that asks for less, or that says the endpoint failed, gives a pause: its own
+/// `Retry-After` in seconds within bounds, or ours. One about the code gives none.
+#[test]
+fn the_pause_an_answer_asks_for() {
+    let of = |status: u16, after: Option<&'static str>| {
+        let mut headers = HeaderMap::new();
+        if let Some(after) = after {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static(after));
+        }
+        pause_of(StatusCode::from_u16(status).unwrap(), &headers).map(|d| d.as_secs())
+    };
+    for (status, after, want) in [
+        (429, None, Some(5)),
+        (429, Some("17"), Some(17)),
+        (429, Some("0"), Some(1)),
+        (429, Some("86400"), Some(60)),
+        (429, Some("99999999999999999999999"), Some(5)),
+        (429, Some("-3"), Some(5)),
+        (429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), Some(5)),
+        (500, None, Some(1)),
+        (503, None, Some(1)),
+        (503, Some("9"), Some(9)),
+        (200, Some("9"), None),
+        (400, Some("9"), None),
+        (401, None, None),
+    ] {
+        assert_eq!(of(status, after), want, "{status} {after:?}");
+    }
 }

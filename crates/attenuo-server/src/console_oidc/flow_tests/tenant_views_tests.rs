@@ -1004,32 +1004,17 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
         let n = u32::try_from(n).unwrap();
         let mut state = [0u8; 32];
         state[..4].copy_from_slice(&n.to_be_bytes());
-        h.oidc
-            .sessions
-            .put_login(
-                attenuo_audit::ConsoleLogin {
-                    state_sha256: state,
-                    binding_sha256: state,
-                    client: "127.0.0.2".into(),
-                    created_at: now,
-                    expires_at: now + 600,
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        h.oidc
-            .sessions
-            .take_login(state, state, now)
-            .await
-            .unwrap()
-            .unwrap();
+        let sign_in = attenuo_audit::ConsoleSignIn {
+            state_sha256: state,
+            started_at: now,
+            counters: attenuo_audit::SignInCounters::default(),
+        };
         let mut id = state;
         id[31] = 1;
         h.oidc
             .sessions
             .finish(
-                state,
+                sign_in,
                 attenuo_audit::ConsoleSession {
                     id_sha256: id,
                     issuer: h.idp.issuer.clone(),

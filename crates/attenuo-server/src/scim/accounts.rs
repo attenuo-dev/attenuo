@@ -189,6 +189,10 @@ where
             accounts.arrival = arrival;
             accounts.place.set(Some(place));
             let done = f(&accounts);
+            // A change of an account or a group moves the counters that a console sign-in starts at.
+            if let Some(oidc) = state.console_oidc() {
+                oidc.sessions().forget_counters();
+            }
             accounts.leave_store();
             answer(done?)
         })

@@ -19,9 +19,7 @@ use attenuo_core::TenantId;
 use serde_json::{json, Map, Value};
 
 use super::outage::go_down;
-use super::{
-    elsewhere, is_refused, is_unavailable, sessions, taken_sign_in, Bed, Mark, LIMITS, NOW,
-};
+use super::{elsewhere, is_refused, is_unavailable, sessions, sign_in, Bed, Mark, LIMITS, NOW};
 use crate::factory::{Db, Factory};
 use crate::logs::logged;
 
@@ -59,9 +57,9 @@ impl Raise {
         }
     }
 
-    /// The step-up, by the callback of a sign-in of its own (`n`).
-    fn raise(&self, s: &dyn ConsoleSessionStore, n: u8) -> Result<StepUp, AuditError> {
-        let state = taken_sign_in(s, n);
+    /// The step-up, by the callback of a sign-in of its own.
+    fn raise(&self, s: &dyn ConsoleSessionStore) -> Result<StepUp, AuditError> {
+        let state = sign_in(s);
         s.console_step_up_session(
             &self.of.id_sha256,
             &state,
@@ -140,7 +138,7 @@ pub fn write_all(db: &Db, m: Mark) {
     let s = sessions(db);
     m.sign_in(db);
     let up = Raise::new(m, claims(m, "raised"));
-    let undo = raised(up.raise(s, 200));
+    let undo = raised(up.raise(s));
     assert_eq!(live(s, m).unwrap().claims, up.claims);
     assert!(up.undo(s, &undo).unwrap());
     assert_eq!(live(s, m).unwrap().claims, m.claims());
@@ -155,7 +153,7 @@ pub fn use_and_end(db: &Db, m: Mark) {
     let touched = s.console_touch_session(&id, &LIMITS, later).unwrap();
     assert_eq!(touched.unwrap().last_seen, later);
     let up = Raise::new(m, claims(m, "raised"));
-    let undo = raised(up.raise(s, 201));
+    let undo = raised(up.raise(s));
     assert!(up.undo(s, &undo).unwrap());
     let put = s.console_create_session(&another(m, 202), &LIMITS, NOW);
     assert_eq!(put.unwrap(), SessionPut::Created { ended: 0 });
@@ -197,7 +195,7 @@ on_both!(
 fn a_sign_in_or_a_step_up_with_no_key_stores_nothing(f: &dyn Factory) {
     let bed = Bed::new(f);
     let s = sessions(&bed.db);
-    let state = taken_sign_in(s, 1);
+    let state = sign_in(s);
     go_down(&bed);
     let finish = || s.console_finish_sign_in(&state, &A.session(), None, &LIMITS, NOW);
     let got = finish();
@@ -205,13 +203,13 @@ fn a_sign_in_or_a_step_up_with_no_key_stores_nothing(f: &dyn Factory) {
     let got = s.console_create_session(&B.session(), &LIMITS, NOW);
     assert!(is_unavailable(&got), "{got:?}");
     assert_eq!(bed.count("console_sessions"), "0");
-    assert_eq!(bed.count("console_logins"), "1");
+    assert_eq!(bed.count("console_used_sign_ins"), "0");
     bed.keys.no_hook();
     assert_eq!(finish().unwrap(), SessionPut::Created { ended: 0 });
 
     let before = row(&bed, A);
     let up = Raise::new(A, claims(A, "raised"));
-    let state = taken_sign_in(s, 2);
+    let state = sign_in(s);
     let id = A.session().id_sha256;
     let step_up = || s.console_step_up_session(&id, &state, &up.request(), None, &LIMITS, NOW);
     // Its session opens, but there is no key to seal with.
@@ -223,7 +221,7 @@ fn a_sign_in_or_a_step_up_with_no_key_stores_nothing(f: &dyn Factory) {
     go_down(&bed);
     assert!(is_unavailable(&step_up()));
     assert_eq!(row(&bed, A), before);
-    assert_eq!(bed.count("console_logins"), "1");
+    assert_eq!(bed.count("console_used_sign_ins"), "1");
     bed.keys.no_hook();
     let undo = raised(step_up());
     let before = row(&bed, A);
@@ -243,10 +241,10 @@ fn a_session_that_does_not_open_is_refused_and_stays_as_it_was(f: &dyn Factory) 
     A.sign_in(&bed.db);
     B.sign_in(&bed.db);
     let up = Raise::new(A, claims(A, "raised"));
-    let undo = raised(up.raise(s, 9));
+    let undo = raised(up.raise(s));
     let id = A.session().id_sha256;
     let later = NOW + LIMITS.touch_every_seconds + 1;
-    let state = taken_sign_in(s, 3);
+    let state = sign_in(s);
     let refused = |what: &str, unanswered: bool| {
         let before = row(&bed, A);
         let results = [
@@ -319,7 +317,7 @@ fn an_ended_session_is_found_and_deleted_with_no_key(f: &dyn Factory) {
             assert_eq!(got.unwrap(), None);
         }),
         Box::new(|| {
-            let state = taken_sign_in(s, 4);
+            let state = sign_in(s);
             let got = s.console_step_up_session(&id, &state, &up.request(), None, &LIMITS, ended);
             // The sign-in ended too, or the session is gone.
             assert!(matches!(got, Ok(StepUp::Gone)), "{got:?}");
@@ -351,11 +349,11 @@ fn ending_the_sessions_of_an_account_fails_when_they_cannot_all_be_found(f: &dyn
     let s = sessions(&bed.db);
     A.sign_in(&bed.db);
     B.sign_in(&bed.db);
-    taken_sign_in(s, 5);
+    let started = sign_in(s);
     go_down(&bed);
     assert!(is_unavailable(&revoke(s, A)));
     assert_eq!(bed.count("console_sessions"), "2");
-    assert_eq!(bed.count("console_logins"), "1");
+    assert_eq!(s.console_sign_in_counters().unwrap(), started.counters);
 
     let reads = AtomicUsize::new(0);
     bed.keys.on_call(move |_, call| match call {
@@ -371,9 +369,9 @@ fn ending_the_sessions_of_an_account_fails_when_they_cannot_all_be_found(f: &dyn
     let (got, log) = logged(|| revoke(s, A));
     let (ended, got) = ended_in_part(got);
     assert!(is_unavailable(&got), "{got:?}");
-    assert_eq!((ended.sessions, ended.sign_ins), (1, 1));
+    assert_eq!(ended.sessions, 1);
     assert_eq!(bed.count("console_sessions"), "1");
-    assert_eq!(bed.count("console_logins"), "0");
+    assert!(s.console_sign_in_counters().unwrap().cancelled > started.counters.cancelled);
     let line = log.lines().find(|l| l.contains("did not finish"));
     let line = line.unwrap_or_else(|| panic!("nothing is logged: {log}"));
     assert!(line.contains("ERROR") && line.contains("ended=1"), "{line}");
@@ -461,16 +459,16 @@ fn one_index_key_that_cannot_be_used_does_not_stop_the_end_of_the_sessions(f: &d
         }
         let s = sessions(&bed.db);
         under_two_keys(&bed);
-        let state = taken_sign_in(s, 5);
+        let state = sign_in(s);
         first_key(&bed, Some(fault));
         let (done, log) = logged(|| revoke(s, A).unwrap());
-        assert_eq!((done.sessions, done.sign_ins), (3, 1), "{fault:?}");
+        assert_eq!(done.sessions, 3, "{fault:?}");
         assert_eq!(stored_numbers(&bed), [11, 12, 21], "{fault:?}");
         assert!(log.contains("cannot be used"), "{log}");
         assert!(!log.contains("MARK-"), "{log}");
         first_key(&bed, None);
         let late = s.console_finish_sign_in(&state, &numbered(A, 4), None, &LIMITS, NOW);
-        assert_eq!(late.unwrap(), SessionPut::SignInGone, "{fault:?}");
+        assert_eq!(late.unwrap(), SessionPut::SignInCancelled, "{fault:?}");
         for n in [11, 12, 21] {
             let left = s.console_peek_session(&[n; 32], &LIMITS, NOW);
             assert!(left.unwrap().is_some(), "{fault:?}, {n}");
@@ -594,7 +592,7 @@ fn a_session_that_changed_after_it_was_opened_is_looked_at_again(f: &dyn Factory
         put_new(s, &new);
     }
     let stepped_up: Change = |s| {
-        raised(Raise::new(A, claims(A, "theirs")).raise(s, 40));
+        raised(Raise::new(A, claims(A, "theirs")).raise(s));
     };
     for change in [stepped_up, |s| renew(s, A)] {
         let (bed, got) = race(1, change);
@@ -788,7 +786,7 @@ fn a_session_made_while_its_account_is_ended_does_not_survive(f: &dyn Factory) {
     let bed = Bed::new(f);
     let s = sessions(&bed.db);
     A.sign_in(&bed.db);
-    let state = taken_sign_in(s, 6);
+    let state = sign_in(s);
     let sealer = bed.keys.sealer(PLATFORM);
     let other = f.open_second(&bed.db);
     bed.keys.remember(1);
@@ -809,7 +807,7 @@ fn a_session_made_while_its_account_is_ended_does_not_survive(f: &dyn Factory) {
     assert_eq!(bed.count("console_sessions"), "0");
 
     A.sign_in(&bed.db);
-    let state = taken_sign_in(s, 7);
+    let state = sign_in(s);
     let sealer = bed.keys.sealer(PLATFORM);
     let other = Arc::new(Mutex::new(Some(f.open_second(&bed.db))));
     let reads = AtomicUsize::new(0);
@@ -821,7 +819,7 @@ fn a_session_made_while_its_account_is_ended_does_not_survive(f: &dyn Factory) {
             elsewhere(move || {
                 let put =
                     sessions(&other).console_finish_sign_in(&state, &late, None, &LIMITS, NOW)?;
-                assert_eq!(put, SessionPut::SignInGone);
+                assert_eq!(put, SessionPut::SignInCancelled);
                 Ok(())
             })
             .expect("the callback");
@@ -873,19 +871,18 @@ fn a_step_up_raced_by_another_change_starts_from_that_change(f: &dyn Factory) {
     let s = sessions(&bed.db);
     A.sign_in(&bed.db);
     beside(&bed, opens_display, 1, |s, _| {
-        raised(Raise::new(A, claims(A, "theirs")).raise(s, 20));
+        raised(Raise::new(A, claims(A, "theirs")).raise(s));
     });
     let ours = Raise::new(A, claims(A, "ours"));
-    let undo = raised(ours.raise(s, 21));
+    let undo = raised(ours.raise(s));
     assert_eq!(undo.claims, claims(A, "theirs"));
     bed.keys.no_hook();
     assert_eq!(live(s, A).unwrap().claims, ours.claims);
 
     beside(&bed, opens_display, usize::MAX, |s, i| {
-        let n = u8::try_from(i).unwrap();
-        raised(Raise::new(A, claims(A, &format!("theirs-{i}"))).raise(s, 30 + n));
+        raised(Raise::new(A, claims(A, &format!("theirs-{i}"))).raise(s));
     });
-    let got = ours.raise(s, 22);
+    let got = ours.raise(s);
     assert!(matches!(got, Err(AuditError::Storage(_))), "{got:?}");
     bed.keys.no_hook();
     assert_eq!(live(s, A).unwrap().claims, claims(A, "theirs-1"));
@@ -893,7 +890,7 @@ fn a_step_up_raced_by_another_change_starts_from_that_change(f: &dyn Factory) {
     beside(&bed, opens_display, 1, |s, _| {
         assert!(s.console_delete_session(&A.session().id_sha256).unwrap());
     });
-    let got = ours.raise(s, 23);
+    let got = ours.raise(s);
     assert!(matches!(got, Ok(StepUp::Gone)), "{got:?}");
     assert_eq!(bed.count("console_sessions"), "0");
 }
@@ -909,7 +906,7 @@ fn a_touch_raced_by_a_step_up_answers_the_step_up(f: &dyn Factory) {
     };
     s.console_create_session(&old, &LIMITS, NOW).unwrap();
     beside(&bed, opens_display, 1, |s, _| {
-        raised(Raise::new(A, claims(A, "theirs")).raise(s, 20));
+        raised(Raise::new(A, claims(A, "theirs")).raise(s));
     });
     let got = s.console_touch_session(&old.id_sha256, &LIMITS, NOW);
     let got = got.unwrap().expect("the session");
@@ -927,8 +924,8 @@ fn an_undo_puts_back_only_what_the_step_up_wrote(f: &dyn Factory) {
         Raise::new(A, claims(A, "one")),
         Raise::new(A, claims(A, "two")),
     );
-    let undo_one = raised(one.raise(s, 20));
-    let undo_two = raised(two.raise(s, 21));
+    let undo_one = raised(one.raise(s));
+    let undo_two = raised(two.raise(s));
     let before = row(&bed, A);
     assert!(!one.undo(s, &undo_one).unwrap());
     assert_eq!(row(&bed, A), before, "nothing is written");
@@ -947,13 +944,13 @@ fn an_undo_raced_by_a_step_up_leaves_it(f: &dyn Factory) {
         let s = sessions(&bed.db);
         A.sign_in(&bed.db);
         let ours = Raise::new(A, claims(A, "ours"));
-        let undo = raised(ours.raise(s, 20));
+        let undo = raised(ours.raise(s));
         beside(
             &bed,
             |call| *call == Call::Prepare,
             1,
             move |s, _| {
-                raised(Raise::new(A, claims(A, theirs)).raise(s, 21));
+                raised(Raise::new(A, claims(A, theirs)).raise(s));
             },
         );
         assert_eq!(ours.undo(s, &undo).unwrap(), undone, "{theirs}");
@@ -974,7 +971,7 @@ fn an_undo_that_cannot_tell_whether_the_step_up_stands_is_an_error(f: &dyn Facto
     let s = sessions(&bed.db);
     A.sign_in(&bed.db);
     let ours = Raise::new(A, claims(A, "ours"));
-    let undo = raised(ours.raise(s, 20));
+    let undo = raised(ours.raise(s));
     let looks = Arc::new(AtomicUsize::new(0));
     {
         let looks = looks.clone();
@@ -982,10 +979,9 @@ fn an_undo_that_cannot_tell_whether_the_step_up_stands_is_an_error(f: &dyn Facto
             &bed,
             |call| *call == Call::Prepare,
             usize::MAX,
-            move |s, i| {
+            move |s, _| {
                 looks.fetch_add(1, Ordering::SeqCst);
-                let n = 30 + u8::try_from(i).unwrap();
-                raised(Raise::new(A, claims(A, "ours")).raise(s, n));
+                raised(Raise::new(A, claims(A, "ours")).raise(s));
             },
         );
     }
@@ -1017,16 +1013,13 @@ fn a_step_up_of_another_account_gets_no_key_ready(f: &dyn Factory) {
         });
     }
     let other = B.session();
-    for (n, (issuer, subject)) in [
+    for (issuer, subject) in [
         (A.session().issuer, other.subject),
         (other.issuer, A.session().subject),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let mut up = Raise::new(A, claims(A, "raised"));
         (up.of.issuer, up.of.subject) = (issuer, subject);
-        let got = up.raise(s, 40 + u8::try_from(n).unwrap());
+        let got = up.raise(s);
         assert!(matches!(got, Ok(StepUp::OtherAccount)), "{got:?}");
     }
     assert_eq!(asked.load(Ordering::SeqCst), 0);
@@ -1041,7 +1034,7 @@ fn a_dropped_key_of_the_platform_is_got_ready_again_once(f: &dyn Factory) {
     A.sign_in(&bed.db);
     let up = Raise::new(A, claims(A, "raised"));
     bed.keys.drop_ready(1);
-    let undo = raised(up.raise(s, 20));
+    let undo = raised(up.raise(s));
     bed.keys.drop_ready(1);
     assert!(up.undo(s, &undo).unwrap());
     assert_eq!(live(s, A).unwrap(), A.session());
@@ -1050,7 +1043,7 @@ fn a_dropped_key_of_the_platform_is_got_ready_again_once(f: &dyn Factory) {
     bed.keys.drop_ready(1000);
     let got = s.console_create_session(&another(A, 9), &LIMITS, NOW);
     assert!(is_unavailable(&got), "{got:?}");
-    assert!(is_unavailable(&up.raise(s, 21)));
+    assert!(is_unavailable(&up.raise(s)));
     bed.keys.drop_ready(0);
     assert_eq!(row(&bed, A), before);
     assert_eq!(bed.count("console_sessions"), "1");
@@ -1092,7 +1085,7 @@ fn an_identity_that_looks_sealed_is_not_stored_without_keys(f: &dyn Factory) {
     let before = live(s, A).unwrap();
     assert_eq!((&before.display, &before.claims), (&tag, &content));
 
-    let got = Raise::new(A, sealed_claims).raise(s, 50);
+    let got = Raise::new(A, sealed_claims).raise(s);
     assert!(is_refused(&got), "{got:?}");
     assert_eq!(live(s, A).unwrap(), before);
 }
@@ -1153,8 +1146,8 @@ fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
         max_members: 10,
     };
     let issuer = A.session().issuer;
-    let person = |m: Mark, n: u8, external_id: &str| {
-        let state = taken_sign_in(s, n);
+    let person = |m: Mark, external_id: &str| {
+        let state = sign_in(s);
         let mut session = m.session();
         session.issuer.clone_from(&issuer);
         let rule = AccountRule {
@@ -1189,8 +1182,8 @@ fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
         Ok(GroupCreate::Created { group, .. }) => group.id,
         other => panic!("{other:?}"),
     };
-    person(A, 1, "ext-a");
-    person(B, 2, "ext-b");
+    person(A, "ext-a");
+    person(B, "ext-b");
     assert_eq!(bed.count("console_sessions"), "2");
 
     go_down(&bed);
@@ -1235,9 +1228,9 @@ fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
                 .unwrap();
         }),
     ];
-    for (n, (what, end)) in (3..).zip(ends) {
+    for (what, end) in ends {
         bed.keys.no_hook();
-        person(B, n, "ext-b");
+        person(B, "ext-b");
         assert_eq!(bed.count("console_sessions"), "1", "{what}");
         go_down(&bed);
         let calls = bed.keys.calls();

@@ -127,7 +127,7 @@ pub use log::{
 #[doc(hidden)]
 pub use migrations::{
     migrate_to_for_tests, undo_console_accounts_sql, undo_console_tables_sql,
-    undo_customer_keys_sql, undo_delegated_keys_sql, undo_imported_chains_sql,
+    undo_customer_keys_sql, undo_delegated_keys_sql, undo_imported_chains_sql, undo_sign_ins_sql,
     undo_tenancy_gate_sql, undo_tenant_chains_sql, undo_tenant_column, undo_tenant_column_sql,
     undo_tenant_notify_sql, undo_tenant_prune_sql, undo_tenant_quotas_sql,
 };

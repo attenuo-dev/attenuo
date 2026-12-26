@@ -18,9 +18,9 @@ use attenuo_audit::postgres::{lead_for_tests, CommitFault, POSTGRES_SCHEMA_VERSI
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AccountBounds, AccountCreate, AccountRule, AccountUpdate, AuditError, ConsoleAccount,
-    ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, Fence, FenceScope, GroupChange, GroupCreate, JoinSettings, MemberOp,
-    NewAccount, NewGroup, PostgresLeaseStore, SessionPut, StepUp, StepUpRequest, UnknownAccounts,
+    ConsoleAccountStore, ConsoleLimits, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
+    ConsoleSignIn, Fence, FenceScope, GroupChange, GroupCreate, JoinSettings, MemberOp, NewAccount,
+    NewGroup, PostgresLeaseStore, SessionPut, StepUp, StepUpRequest, UnknownAccounts,
 };
 
 use crate::{base, drop_schema, fresh, hold, sqlstate, wait_blocked, Schema};
@@ -35,8 +35,6 @@ const LIMITS: ConsoleLimits = ConsoleLimits {
     clock_step_seconds: 60,
     max_sessions: 20,
     max_sessions_per_subject: 10,
-    max_pending_logins: 20,
-    max_pending_logins_per_client: 20,
 };
 
 const BOUNDS: AccountBounds = AccountBounds {
@@ -70,26 +68,18 @@ fn session(id: u8) -> ConsoleSession {
     }
 }
 
-/// Start a sign-in and take it; its `state`.
-fn taken(store: &PostgresLeaseStore, n: u8) -> [u8; 32] {
-    let login = ConsoleLogin {
+/// A sign-in that starts now, as its callback brings it back.
+fn started(store: &PostgresLeaseStore, n: u8) -> ConsoleSignIn {
+    ConsoleSignIn {
         state_sha256: [n; 32],
-        binding_sha256: [n; 32],
-        client: "192.0.2.1".into(),
-        created_at: NOW,
-        expires_at: NOW + 600,
-    };
-    store.console_put_login(&login, &LIMITS, NOW).unwrap();
-    store
-        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, NOW)
-        .unwrap()
-        .unwrap();
-    login.state_sha256
+        started_at: NOW,
+        counters: store.console_sign_in_counters().unwrap(),
+    }
 }
 
-fn callback(store: &PostgresLeaseStore, state: &[u8; 32], id: u8) -> SessionPut {
+fn callback(store: &PostgresLeaseStore, sign_in: &ConsoleSignIn, id: u8) -> SessionPut {
     store
-        .console_finish_sign_in(state, &session(id), Some(&RULE), &LIMITS, NOW)
+        .console_finish_sign_in(sign_in, &session(id), Some(&RULE), &LIMITS, NOW)
         .unwrap()
 }
 
@@ -259,24 +249,24 @@ fn a_callback_waits_for_a_change_and_makes_no_session() {
             Cut::RevokeAll,
             "console_groups",
             "UPDATE",
-            SessionPut::SignInGone,
+            SessionPut::SignInCancelled,
         ),
         (
             Cut::JoinSettings,
             "console_groups",
             "UPDATE",
-            SessionPut::SignInGone,
+            SessionPut::SignInCancelled,
         ),
     ] {
         let schema = Schema::new(base.clone());
         let store = &schema.admin;
         let (account, group) = ann(store);
-        let old = taken(store, 1);
+        let old = started(store, 1);
         assert!(matches!(
             callback(store, &old, 1),
             SessionPut::Created { .. }
         ));
-        let state = taken(store, 2);
+        let state = started(store, 2);
         let (ended, made, waited) = overlap(
             &schema,
             (table, event),
@@ -300,7 +290,7 @@ fn a_change_waits_for_a_callback_and_ends_its_session() {
         let schema = Schema::new(base.clone());
         let store = &schema.admin;
         let (account, group) = ann(store);
-        let state = taken(store, 1);
+        let state = started(store, 1);
         let (made, ended, waited) = overlap(
             &schema,
             ("console_sessions", "INSERT"),
@@ -322,7 +312,7 @@ fn a_step_up_and_a_change_leave_no_session() {
         return;
     };
     let claims = serde_json::Map::new();
-    let step_up = |s: &PostgresLeaseStore, state: &[u8; 32]| {
+    let step_up = |s: &PostgresLeaseStore, state: &ConsoleSignIn| {
         let up = StepUpRequest {
             issuer: ISSUER,
             subject: "sub-ann",
@@ -338,12 +328,12 @@ fn a_step_up_and_a_change_leave_no_session() {
             let schema = Schema::new(base.clone());
             let store = &schema.admin;
             let (account, group) = ann(store);
-            let state = taken(store, 1);
+            let state = started(store, 1);
             assert!(matches!(
                 callback(store, &state, 1),
                 SessionPut::Created { .. }
             ));
-            let state = taken(store, 2);
+            let state = started(store, 2);
             let (up, ended, waited) = if change_first {
                 let (ended, up, waited) = overlap(
                     &schema,
@@ -508,7 +498,7 @@ fn a_call_with_a_list_is_planned_for_that_list() {
     assert_eq!(read.members.len(), 1);
 }
 
-/// Migration 22 from version 21: the sign-ins and sessions stay, the new columns say nothing
+/// Migration 22 from version 21: the sessions stay, the new columns say nothing
 /// about them, the new tables are empty, no table is rewritten, and the store works.
 #[test]
 fn migration_22_adds_the_accounts_and_groups() {
@@ -541,8 +531,9 @@ fn migration_22_adds_the_accounts_and_groups() {
     assert_eq!(sqlstate(&err).as_deref(), Some("42P01"), "{err}");
     let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
     let files = || {
-        ["console_logins", "console_sessions"]
-            .map(|t| int(&format!("SELECT pg_relation_filenode('{s}.{t}')::bigint")))
+        int(&format!(
+            "SELECT pg_relation_filenode('{s}.console_sessions')::bigint"
+        ))
     };
     let before = files();
     let done = PostgresLeaseStore::migrate(&config).unwrap();
@@ -559,7 +550,7 @@ fn migration_22_adds_the_accounts_and_groups() {
             ))
         })
         .unwrap();
-    assert_eq!(steps, "22 23 24 25 26 27 28");
+    assert_eq!(steps, "22 23 24 25 26 27 28 29");
     assert_eq!(files(), before, "a table was rewritten");
     for t in [
         "console_accounts",
@@ -567,6 +558,7 @@ fn migration_22_adds_the_accounts_and_groups() {
         "console_group_members",
         "console_scim_state",
         "delegated_keys",
+        "console_used_sign_ins",
     ] {
         assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
     }
@@ -577,20 +569,18 @@ fn migration_22_adds_the_accounts_and_groups() {
         .unwrap()
         .unwrap();
     assert_eq!((kept.external_id, kept.client_id), (None, None));
-    // The sign-in from before the migration is older than any change after it.
-    store
-        .console_take_login(&[1; 32], &[1; 32], &LIMITS, NOW)
-        .unwrap()
-        .unwrap();
+    // The row of the sign-in from before went with its table (ADR-0050).
+    let gone = int(&format!(
+        "SELECT (to_regclass('{s}.console_logins') IS NULL)::int::bigint"
+    ));
+    assert_eq!(gone, 1);
+    let sign_in = started(&store, 1);
     let (account, group) = ann(&store);
     assert_eq!(run(Cut::TakeOut, &store, &account.id, &group), 0);
-    assert_eq!(callback(&store, &[1; 32], 4), SessionPut::SignInAgain);
+    assert_eq!(callback(&store, &sign_in, 4), SessionPut::SignInAgain);
     assert_eq!(
         store.console_revoke_all(&LIMITS, NOW).unwrap(),
-        ConsoleRevoke {
-            sessions: 1,
-            sign_ins: 0
-        }
+        ConsoleRevoke { sessions: 1 }
     );
     drop_schema(&store, &config);
     drop_schema(&admin, &admin_config);
@@ -666,8 +656,11 @@ fn a_look_up_that_has_nothing_to_write_does_not_wait_for_a_writer() {
     let schema = Schema::new(base);
     let store = &schema.admin;
     ann(store);
-    let state = taken(store, 1);
-    assert_eq!(callback(store, &state, 1), SessionPut::Created { ended: 0 });
+    let sign_in = started(store, 1);
+    assert_eq!(
+        callback(store, &sign_in, 1),
+        SessionPut::Created { ended: 0 }
+    );
     let touch = |id: u8, now| store.console_touch_session(&[id; 32], &LIMITS, now);
     let holder = schema.open(|_| {});
     std::thread::scope(|scope| {

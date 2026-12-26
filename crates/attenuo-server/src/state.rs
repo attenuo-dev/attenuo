@@ -716,7 +716,11 @@ impl AppState {
         .with_future_skew(config.token.dpop_future_skew())
         .with_nonce(config.token.dpop_nonce, &key_secret);
         let startup_kid = issuer.key_id();
+        let sign_in_key = crate::console_oidc::SignInKey::of(&issuer, &key_secret);
         let mut startup_key_uses = Vec::new();
+        if config.admin_ui.oidc.is_some() {
+            startup_key_uses.push("console sign-ins in progress ([admin_ui.oidc])");
+        }
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
             startup_key_uses.push("[token] dpop_nonce");
         }
@@ -993,12 +997,16 @@ impl AppState {
             );
         }
         metrics.watch_cluster(leadership.counters());
-        // `[admin_ui.oidc]`: console sign-in, its sign-ins and sessions in this store (platform
+        // `[admin_ui.oidc]`: console sign-in, its sessions in this store (platform
         // rows, schema 12). Experimental; the constructor logs so.
         let console_store: Arc<dyn attenuo_audit::ConsoleSessionStore> = leases.clone();
-        let console_oidc =
-            crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
-                .map(Arc::new);
+        let console_oidc = crate::console_oidc::ConsoleOidc::from_config(
+            config,
+            metrics.clone(),
+            console_store,
+            sign_in_key,
+        )?
+        .map(Arc::new);
         if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
             scim.warn_experimental();
             scim.tokens().warn_expired(clock.now_utc(), "at startup");

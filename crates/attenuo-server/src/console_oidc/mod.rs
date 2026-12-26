@@ -6,41 +6,39 @@
 //! **Experimental.** The section is accepted at start with a warning in the log; it has been
 //! tried against the test providers of this repository, Keycloak 26.8.2 and authentik
 //! 2026.11.1, not against a commercial one.
-//! Sign-ins and sessions are kept in the server's store ([`sessions`], schema 12), so they
-//! survive a restart and, on Postgres, a failover; only the leader serves the console's admin
-//! routes and these routes, and only the leader's store reads or changes a session.
+//! A sign-in in progress is kept in the browser that started it, sealed (`sign_in_cookie`,
+//! ADR-0050), and a session in the server's store ([`sessions`]), so both survive a restart and,
+//! on Postgres, a failover. Only the leader serves the console's admin routes and these routes,
+//! and only the leader's store reads or changes a session.
 //!
 //! # Routes (console listener only)
 //!
-//! - `GET /admin/ui/login` ([`login`]): makes `state` and a login secret (32 bytes each from
-//!   the operating system's generator). The login secret goes in [`LOGIN_COOKIE`] only; the
-//!   `nonce` and the PKCE verifier are derived from it ([`derived`]), so the store, which keeps
-//!   only the SHA-256 of `state` and of the login secret, cannot finish the sign-in on its own.
-//!   The sign-in is kept for [`LOGIN_TTL_SECONDS`]; one client address keeps at most
-//!   [`MAX_PENDING_LOGINS_PER_ADDRESS`] sign-ins in progress (its oldest gives way), and when
-//!   [`MAX_PENDING_LOGINS`] are in progress the oldest of the address holding the most gives
-//!   way. One whose callback is under way counts and never gives way: when only such are left at
-//!   either bound, the new sign-in is refused (`console_sign_ins_full`). Then it redirects to
-//!   the provider's `authorization_endpoint`.
-//! - `GET /admin/ui/callback` ([`callback`]): takes the sign-in by `state` and the SHA-256 of
-//!   the login cookie (once; a callback without the cookie of its `state` changes nothing in
-//!   the store), derives the verifier and the `nonce` from the cookie, redeems the code with
-//!   the verifier and the client secret, checks the ID token with the `[[idps]]` verifier
+//! - `GET /admin/ui/login` ([`login`]): writes nothing to the store. It makes 32 random bytes
+//!   and seals when the sign-in started and the store's counters then into [`LOGIN_COOKIE`],
+//!   derives `state`, `nonce` and the PKCE verifier from its key and the random bytes, and
+//!   redirects to the provider's `authorization_endpoint`. However many sign-ins are started,
+//!   none takes anything from another.
+//! - `GET /admin/ui/callback` ([`callback`]): opens the login cookie and checks, with no store
+//!   and no provider, that the sign-in started at most [`LOGIN_TTL_SECONDS`] ago and that `state`
+//!   is its own. Then it needs a place (`places`): so many callbacks ask the provider at once
+//!   and in a second, the others wait in turns by client address, and one that gets none in time
+//!   is refused (`console_sign_ins_full`) and keeps its cookie. With a place it redeems the code
+//!   with the verifier and the client secret, checks the ID token with the `[[idps]]` verifier
 //!   (`IdpRegistry`: JWKS signature and algorithm allow-list, `iss`, `aud`, `azp`, `exp`,
-//!   `iat`), then `nonce` in constant time, maps its claims to a role, makes a session and sets
-//!   [`SESSION_COOKIE`]. The take keeps the sign-in under a taken
-//!   key, and the session is made in the transaction that deletes it: a revocation in between
-//!   deleted it, and the callback then makes no session (`console_login_state_invalid`). A
-//!   callback that is refused after the take deletes the taken sign-in before it answers. All of
-//!   it is one task, which goes on when the client goes away.
+//!   `iat`), gives the place back, compares `nonce` in constant time, maps the claims to a role,
+//!   makes a session and sets [`SESSION_COOKIE`]. The transaction that makes the session marks
+//!   the sign-in as used, by the SHA-256 of `state`, and compares the store's cancel counter with
+//!   the one the sign-in started at: a second callback of the sign-in and one after a revocation
+//!   make no session (`console_login_state_invalid`). From the place on it is one task, which
+//!   goes on when the client goes away.
 //! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
 //!   cookie and answers the provider's `end_session_endpoint` when it has one. It needs no key
 //!   on an encrypted platform, so it also ends a session that cannot be opened.
 //! - `POST /admin/ui/step-up` ([`step_up`]): the CSRF rules, then a sign-in as `login` makes
-//!   one, with `prompt=login`, `max_age=0` and `acr_values` (`step_up_acr`, when set), whose
-//!   login cookie also names the session (the SHA-256 of its id) after a `.`. The store keeps
-//!   the SHA-256 of that whole value, so the session a step-up raises is fixed when it starts
-//!   and cannot be changed in the browser. Answers `{"authorization_url": ...}` for the page
+//!   one, with `prompt=login`, `max_age=0` and `acr_values` (`step_up_acr`, when set). The
+//!   sealed part of its login cookie names the session (the SHA-256 of its id), so the session a
+//!   step-up raises is fixed when it starts and cannot be changed in the browser, and such a
+//!   cookie signs nobody in. Answers `{"authorization_url": ...}` for the page
 //!   to navigate to.
 //!
 //! # Step-up ([`STEP_UP_ROUTES`])
@@ -65,15 +63,16 @@
 //! # Revocation
 //!
 //! `POST /admin/console/sessions/revoke` ([`revoke_sessions`], role `admin`, a platform
-//! route) deletes every sign-in in progress (none names its account before its callback, so
-//! every one must start again) and every session of one account, or of every account with
+//! route) cancels every sign-in in progress (none names its account before its callback, so
+//! every one must start again) and deletes every session of one account, or of every account with
 //! `{"all": true}`, from the store, where every node reads them, in one transaction, and writes
-//! an `admin.console.sessions.revoke` record.
+//! an `admin.console.sessions.revoke` record. To cancel is to add one to the store's cancel
+//! counter.
 //! On an encrypted platform the end of one account's sessions can fail after it ended some of
 //! them; it then writes the record with the reason `admin_action_unfinished`, and answers an
 //! error.
-//! A callback that took its sign-in before the revocation finds it gone when it comes to make
-//! its session, so no session of the account is left behind. For a console session it is a
+//! A callback that is under way then finds another counter when it comes to make its session, so
+//! no session of the account is left behind. For a console session it is a
 //! step-up route itself.
 //!
 //! # Where the cookies are read
@@ -118,9 +117,11 @@
 //! mappings only ([`roles`]).
 
 pub(crate) mod lookups;
+mod places;
 pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
+mod sign_in_cookie;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -143,8 +144,8 @@ use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::{ConsoleLookup, Metrics};
 use crate::oidc_client::{
-    b64, clear_cookie, cookie, cookie_bytes, derived_value, idp_warn_at, random32, set_cookie,
-    sha256, OidcClient, ProviderFault, Registration,
+    b64, clear_cookie, cookie, cookie_bytes, idp_warn_at, random32, set_cookie, sha256, OidcClient,
+    ProviderFault, Registration,
 };
 use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
 use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constant_time_eq};
@@ -152,13 +153,16 @@ use crate::routes::extract::Query;
 use crate::state::AppState;
 
 use attenuo_audit::{
-    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, JoinSettings, StepUp,
+    ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, JoinSettings, StepUp,
 };
 use attenuo_core::display_text::is_invisible;
+use places::{Held, Lane, LaneLimits, NoPlace, Place, UnderWay};
 pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
+pub use sign_in_cookie::SignInKey;
+use sign_in_cookie::{SignInCookies, SignInStart, SignInValues};
 
-/// The cookie that binds the browser that started a sign-in to it.
+/// The cookie that keeps a sign-in in progress in the browser that started it.
 pub const LOGIN_COOKIE: &str = "__Host-attenuo-login";
 /// The session cookie.
 pub const SESSION_COOKIE: &str = "__Host-attenuo-session";
@@ -166,12 +170,13 @@ pub const SESSION_COOKIE: &str = "__Host-attenuo-session";
 pub const CSRF_HEADER: &str = "x-attenuo-csrf";
 /// How long a sign-in may take, from `GET /admin/ui/login` to the callback: 10 minutes.
 pub const LOGIN_TTL_SECONDS: i64 = 600;
-/// Most sign-ins in progress at once.
-pub const MAX_PENDING_LOGINS: usize = 1024;
-/// Most sign-ins in progress started from one client address (the TCP peer's IPv4 address, or
-/// its IPv6 /64), those whose callback is under way included: one more makes that address's
-/// oldest not yet back from the provider give way.
-pub const MAX_PENDING_LOGINS_PER_ADDRESS: usize = 8;
+/// Most callbacks that ask the provider at once.
+pub const CALLBACK_PLACES: usize = 32;
+/// Most callbacks that may start to ask the provider at once after a quiet time; then
+/// `[admin_ui.oidc] sign_in_calls_per_second` of them start in a second.
+pub const CALLBACK_BURST: u32 = 32;
+/// Most callbacks that wait for a place, of all client addresses together.
+pub const MAX_WAITING_CALLBACKS: usize = 256;
 /// A session last seen, or a sign-in made, more than this many seconds after the server's
 /// clock reads now was stamped by a clock ahead of it (the clock went back, or another node's
 /// clock is ahead): the session ends and the sign-in cannot be completed.
@@ -183,8 +188,9 @@ pub const MAX_SESSIONS_PER_SUBJECT: usize = 8;
 /// `last_seen` is written at most this often.
 pub const TOUCH_EVERY_SECONDS: i64 = 60;
 
-/// Timeout of each request to the provider (discovery, token, keys).
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout of each request to the provider (discovery, token, keys). Longer in the tests of this
+/// crate, which hold the provider's answers for as long as a slow machine needs.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 /// Most values of one list claim kept with a session.
 const MAX_CLAIM_VALUES: usize = 1024;
 /// The routes of this module; `GET /admin/whoami` is the console's own.
@@ -305,6 +311,12 @@ pub struct ConsoleOidc {
     /// `[[admin_ui.oidc.roles]]` in force: from the config at start, swapped by
     /// `POST /admin/operators/reload`.
     roles: std::sync::RwLock<Arc<Vec<ConsoleRoleMapping>>>,
+    /// Makes and opens the login cookies.
+    sign_ins: SignInCookies,
+    /// The places of the callbacks that ask the provider.
+    places: Arc<Lane>,
+    /// The sign-ins a callback is completing.
+    under_way: UnderWay,
     /// [`REVOCATIONS_PER_MINUTE`] per caller.
     revocations: crate::limits::RateLimiter,
     /// `[admin_ui] allow_write`, as read at start: part of the cluster's `console_roles`
@@ -315,7 +327,7 @@ pub struct ConsoleOidc {
     scim: Option<ConsoleScim>,
 }
 
-/// The bounds of the sign-ins and sessions kept, for sessions that end after `idle_seconds`
+/// The bounds of the sessions kept, for sessions that end after `idle_seconds`
 /// unused.
 fn limits_of(idle_seconds: i64) -> ConsoleLimits {
     ConsoleLimits {
@@ -324,8 +336,6 @@ fn limits_of(idle_seconds: i64) -> ConsoleLimits {
         clock_step_seconds: CLOCK_STEP_SECONDS,
         max_sessions: MAX_SESSIONS,
         max_sessions_per_subject: MAX_SESSIONS_PER_SUBJECT,
-        max_pending_logins: MAX_PENDING_LOGINS,
-        max_pending_logins_per_client: MAX_PENDING_LOGINS_PER_ADDRESS,
     }
 }
 
@@ -337,9 +347,9 @@ pub(crate) fn limits_without_sign_in() -> ConsoleLimits {
 }
 
 impl ConsoleOidc {
-    /// Console sign-in from `config`'s `[admin_ui.oidc]`, with its sign-ins and sessions in
-    /// `store`, or `None` without the section. Reads the client secret file and logs that the
-    /// section is experimental.
+    /// Console sign-in from `config`'s `[admin_ui.oidc]`, with its sessions in `store` and its
+    /// sign-ins in progress sealed under `key`, or `None` without the section. Reads the client
+    /// secret file and logs that the section is experimental.
     ///
     /// # Errors
     ///
@@ -349,6 +359,7 @@ impl ConsoleOidc {
         config: &Config,
         metrics: Arc<Metrics>,
         store: Arc<dyn ConsoleSessionStore>,
+        key: SignInKey,
     ) -> anyhow::Result<Option<Self>> {
         let Some(section) = &config.admin_ui.oidc else {
             return Ok(None);
@@ -367,6 +378,15 @@ impl ConsoleOidc {
             .with_lookups(lookups::at_once(config))
             .with_accounts(scim.as_ref().map(|s| s.section().unknown_accounts.into()));
         metrics.console_sso_on();
+        let places = Lane::new(
+            LaneLimits {
+                places: CALLBACK_PLACES,
+                per_second: section.sign_in_calls_per_second,
+                burst: CALLBACK_BURST,
+                room: MAX_WAITING_CALLBACKS,
+            },
+            metrics.sign_in_callbacks().clone(),
+        );
         tracing::warn!(
             issuer = %section.issuer,
             "[admin_ui.oidc] console sign-in is experimental: it has been tried against test \
@@ -391,6 +411,14 @@ impl ConsoleOidc {
             )),
             verifier,
             sessions,
+            sign_ins: SignInCookies::new(
+                key,
+                &section.issuer,
+                &section.client_id,
+                &section.redirect_uri,
+            ),
+            places,
+            under_way: UnderWay::default(),
             revocations: crate::limits::RateLimiter::new(
                 REVOCATIONS_PER_MINUTE,
                 Duration::from_secs(60),
@@ -451,7 +479,7 @@ impl ConsoleOidc {
         }
     }
 
-    /// The store of sign-ins and sessions.
+    /// The store of the sessions.
     pub fn sessions(&self) -> &Sessions {
         &self.sessions
     }
@@ -587,8 +615,11 @@ fn read_client_secret(section: &ConsoleOidcSection) -> anyhow::Result<Zeroizing<
 /// provider sent is ever part of an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
-    /// No `state`, an unknown, expired or used one, or no login cookie matching it.
+    /// No login cookie, one that does not open, that is too old or whose `state` is another one,
+    /// or a sign-in that was used or cancelled.
     StateInvalid,
+    /// Another callback of the sign-in is completing it.
+    BeingCompleted,
     /// The provider answered the authorization request with `error`.
     IdpError,
     /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
@@ -602,10 +633,8 @@ enum Refusal {
     /// The sign-in's roles all come from tenant files, and such sessions hold their share of
     /// [`MAX_SESSIONS`] ([`sessions::tenant_share`]).
     TenantSessionsFull,
-    /// The client's address has [`MAX_PENDING_LOGINS_PER_ADDRESS`] sign-ins in progress, or all
-    /// together [`MAX_PENDING_LOGINS`], and every one is a callback redeeming its code: none
-    /// gives way to a new one.
-    SignInsFull,
+    /// No place to ask the provider from in time ([`places`]).
+    NoPlace(NoPlace),
     /// The provider cannot be reached, or its discovery document is refused.
     IdpUnavailable,
     /// The keys of the stored sessions cannot be used for now
@@ -640,7 +669,7 @@ enum Refusal {
 }
 
 /// The `detail` of the `503` sent while the keys of the stored sessions cannot be used: fixed.
-/// It does not say that nothing was changed: a callback has used up its sign-in.
+/// It does not say that nothing was changed: at a callback the provider has used up its code.
 const KEYS_UNAVAILABLE_DETAIL: &str = "the keys of the stored console sessions cannot be used \
      right now, so the request was not completed; a sign-in has to be started again, and a \
      session it ended stays ended; retry later";
@@ -661,13 +690,13 @@ const ENDED_WITHOUT_KEY_DETAIL: &str = "the revocation did not finish: a key of 
 impl Refusal {
     fn code(self) -> &'static str {
         match self {
-            Refusal::StateInvalid => "console_login_state_invalid",
+            Refusal::StateInvalid | Refusal::BeingCompleted => "console_login_state_invalid",
             Refusal::IdpError => "console_login_idp_error",
             Refusal::CodeRefused => "console_login_code_refused",
             Refusal::IdTokenInvalid(_) => "console_login_id_token_invalid",
             Refusal::NoRole => "console_login_no_role",
             Refusal::SessionsFull | Refusal::TenantSessionsFull => "console_sessions_full",
-            Refusal::SignInsFull => "console_sign_ins_full",
+            Refusal::NoPlace(_) => "console_sign_ins_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
             Refusal::KeysUnavailable => crate::error::ENCRYPTION_KEY_UNAVAILABLE,
             Refusal::Overloaded => crate::limits::OVERLOADED,
@@ -691,6 +720,12 @@ impl Refusal {
                 "console_login_state_invalid",
                 "the sign-in is unknown, expired or already used, or was started in another \
                  browser; sign in again",
+            ),
+            Refusal::BeingCompleted => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "console_login_state_invalid",
+                "this sign-in is being completed by another request; if the console does not \
+                 open, sign in again",
             ),
             Refusal::IdpError => ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -724,12 +759,13 @@ impl Refusal {
                 "too many console sessions of tenant roles are live (the rest of the session \
                  table is kept for the platform's own roles); try again later",
             ),
-            Refusal::SignInsFull => ApiError::new(
+            Refusal::NoPlace(NoPlace { retry_after }) => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "console_sign_ins_full",
-                "too many console sign-ins are being completed at once, from this address or in \
-                 all; try again later",
-            ),
+                "too many console sign-ins are being completed at once; reload this page in some \
+                 seconds to go on with this one",
+            )
+            .with_retry_after(retry_after),
             Refusal::IdpUnavailable => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "console_idp_unavailable",
@@ -811,9 +847,9 @@ impl From<SessionStoreError> for Refusal {
         match e {
             SessionStoreError::SessionsFull => Refusal::SessionsFull,
             SessionStoreError::TenantShareFull => Refusal::TenantSessionsFull,
-            SessionStoreError::SignInsFull => Refusal::SignInsFull,
-            // A revocation cancelled the sign-in in progress: it must start again.
-            SessionStoreError::SignInGone => Refusal::StateInvalid,
+            SessionStoreError::SignInCancelled | SessionStoreError::SignInUsed => {
+                Refusal::StateInvalid
+            }
             SessionStoreError::AccountUnknown => Refusal::AccountUnknown,
             SessionStoreError::AccountInactive => Refusal::AccountInactive,
             SessionStoreError::SignInAgain => Refusal::SignInAgain,
@@ -836,7 +872,7 @@ impl From<SessionStoreError> for Refusal {
 impl From<ProviderFault> for Refusal {
     fn from(e: ProviderFault) -> Self {
         match e {
-            ProviderFault::Unavailable => Refusal::IdpUnavailable,
+            ProviderFault::Unavailable | ProviderFault::AskLess(_) => Refusal::IdpUnavailable,
             ProviderFault::CodeRefused => Refusal::CodeRefused,
         }
     }
@@ -845,20 +881,6 @@ impl From<ProviderFault> for Refusal {
 // ---------------------------------------------------------------------------------------------
 // Cookies and tokens
 // ---------------------------------------------------------------------------------------------
-
-/// The `nonce` and the PKCE `code_verifier` of a sign-in, derived from its login secret (the
-/// login cookie's value): each the SHA-256 of a fixed label and the secret, base64url (43
-/// characters, as RFC 7636 asks of a verifier). One way, and each under its own label, so the
-/// `nonce` the provider sees and the challenge it gets give neither the secret nor the
-/// verifier. Neither is stored: the store keeps only the SHA-256 of the secret, so the
-/// database alone cannot redeem a code for a sign-in in progress.
-pub fn derived(login_secret: &str) -> (String, Zeroizing<String>) {
-    let of = |label: &[u8]| derived_value(label, login_secret);
-    (
-        of(b"attenuo console nonce v1\0"),
-        Zeroizing::new(of(b"attenuo console pkce verifier v1\0")),
-    )
-}
 
 /// The session's CSRF token: the SHA-256 of a fixed label and the session id, base64url.
 /// One way, so the token does not give the session id; the store keeps only its SHA-256.
@@ -1252,70 +1274,35 @@ pub fn routes(ctx: Ctx) -> Router {
 }
 
 /// `GET /admin/ui/login`. See the module docs.
-pub async fn login(State(ctx): State<Ctx>, req: Request) -> Response {
-    // The TCP peer the listener accepted, as the other per-address limits read it; never a
-    // header (`X-Forwarded-For` and the like play no part). Behind a proxy every sign-in has
-    // the proxy's address.
-    let peer = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|c| c.0);
-    match start_login(&ctx, crate::limits::peer_key(peer)).await {
+pub async fn login(State(ctx): State<Ctx>) -> Response {
+    match start_login(&ctx).await {
         Ok(resp) => resp,
         Err(r) => r.into_api().into_response(),
     }
 }
 
-async fn start_login(ctx: &Ctx, client: String) -> Result<Response, Refusal> {
-    let (url, binding) = begin_sign_in(ctx, client, None).await?;
+async fn start_login(ctx: &Ctx) -> Result<Response, Refusal> {
+    let (url, sealed) = begin_sign_in(ctx, None).await?;
     let location = HeaderValue::from_str(&url).map_err(|_| Refusal::IdpUnavailable)?;
     let mut resp = StatusCode::SEE_OTHER.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
     resp.headers_mut()
-        .append(header::SET_COOKIE, login_cookie(&binding));
+        .append(header::SET_COOKIE, login_cookie(&sealed));
     Ok(resp)
 }
 
-/// Keep a sign-in in progress and build the provider's authorization URL. `step_up` names the
-/// session (the SHA-256 of its id) a step-up is for: the login cookie's value is then the
-/// login secret, a `.` and that digest in base64url, and the store keeps the SHA-256 of the
-/// whole value, so the session cannot be changed after the start; the request asks the
-/// provider for a new sign-in (`prompt=login`, `max_age=0`) and `step_up_acr`. The URL and
-/// the login cookie's value.
-async fn begin_sign_in(
-    ctx: &Ctx,
-    client: String,
-    step_up: Option<[u8; 32]>,
-) -> Result<(String, String), Refusal> {
+/// Start a sign-in and build the provider's authorization URL; nothing is stored. `step_up`
+/// names the session (the SHA-256 of its id) a step-up is for: the request then asks the
+/// provider for a new sign-in (`prompt=login`, `max_age=0`) and `step_up_acr`. The URL and the
+/// login cookie's value.
+async fn begin_sign_in(ctx: &Ctx, step_up: Option<[u8; 32]>) -> Result<(String, String), Refusal> {
     let d = ctx.oidc.client.discovery().await?;
-    let state = b64(&random32());
-    let binding = match step_up {
-        None => b64(&random32()),
-        Some(session) => format!("{}.{}", b64(&random32()), b64(&session)),
-    };
-    let (nonce, verifier) = derived(&binding);
-    let now = ctx.state.now().unix_timestamp();
-    let displaced = ctx
-        .oidc
-        .sessions
-        .put_login(
-            ConsoleLogin {
-                state_sha256: sha256(state.as_bytes()),
-                binding_sha256: sha256(binding.as_bytes()),
-                client,
-                created_at: now,
-                expires_at: now + LOGIN_TTL_SECONDS,
-            },
-            now,
-        )
-        .await?;
-    if displaced > 0 {
-        tracing::info!(
-            displaced,
-            "console sign-in: older sign-ins in progress gave way (the per-address or the total \
-             bound)"
-        );
-    }
+    let counters = ctx.oidc.sessions.sign_in_counters().await?;
+    let (sealed, values) = ctx.oidc.sign_ins.start(&SignInStart {
+        started_at: ctx.state.now().unix_timestamp(),
+        counters,
+        step_up,
+    });
     let mut more = Vec::new();
     if step_up.is_some() {
         more.extend([("prompt", "login"), ("max_age", "0")]);
@@ -1323,32 +1310,33 @@ async fn begin_sign_in(
             more.push(("acr_values", acr.as_str()));
         }
     }
+    let SignInValues {
+        state,
+        nonce,
+        verifier,
+    } = &values;
     let url = ctx
         .oidc
         .client
-        .authorization_url(&d, &state, &nonce, &verifier, &more)?;
-    Ok((url, binding))
+        .authorization_url(&d, state, nonce, verifier, &more)?;
+    Ok((url, sealed))
 }
 
 /// `POST /admin/ui/step-up`: with the session cookie and the CSRF rules of [`console_auth`],
 /// start a step-up of that session (see the module docs). Answers
 /// `{"authorization_url": <url>}` and sets the login cookie; the page navigates to the URL.
 pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
-    let peer = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|c| c.0);
     let now = ctx.state.now().unix_timestamp();
     let (_, session, _) =
         match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
             Ok(s) => s,
             Err(refused) => return refused.answer,
         };
-    match begin_sign_in(&ctx, crate::limits::peer_key(peer), Some(session.id_sha256)).await {
-        Ok((url, binding)) => {
+    match begin_sign_in(&ctx, Some(session.id_sha256)).await {
+        Ok((url, sealed)) => {
             let mut resp = Json(json!({ "authorization_url": url })).into_response();
             resp.headers_mut()
-                .append(header::SET_COOKIE, login_cookie(&binding));
+                .append(header::SET_COOKIE, login_cookie(&sealed));
             resp
         }
         Err(r) => r.into_api().into_response(),
@@ -1365,85 +1353,59 @@ pub struct CallbackQuery {
     iss: Option<String>,
 }
 
-/// `GET /admin/ui/callback`. See the module docs. Every answer clears the login cookie. The work
-/// runs to its end when the client goes away, so the sign-in it took is used or deleted then too.
-pub async fn callback(
-    State(ctx): State<Ctx>,
-    headers: HeaderMap,
-    Query(q): Query<CallbackQuery>,
-) -> Response {
-    let done = to_the_end(async move { finish_login(&ctx, &headers, q).await }).await;
+/// `GET /admin/ui/callback`. See the module docs. Every answer clears the login cookie but two,
+/// which leave the sign-in as it was: no place in time, and another callback of it under way.
+/// While it waits for a place, a client that goes away gives its turn back; from the place on, the
+/// work runs to its end.
+pub async fn callback(State(ctx): State<Ctx>, req: Request) -> Response {
+    // The TCP peer the listener accepted, as the other per-address limits read it; never a
+    // header (`X-Forwarded-For` and the like play no part). Behind a proxy every callback has
+    // the proxy's address.
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let done = match Query::<CallbackQuery>::parse(req.uri().query().unwrap_or_default()) {
+        Ok(Query(q)) => finish_login(&ctx, req.headers(), q, &crate::limits::peer_key(peer)).await,
+        Err(e) => return e.into_response(),
+    };
+    let mut keep = false;
     let mut resp = match done {
         Ok(resp) => resp,
         Err(r) => {
             tracing::info!(reason = r.code(), "console sign-in refused");
+            keep = matches!(r, Refusal::NoPlace(_) | Refusal::BeingCompleted);
             r.into_api().into_response()
         }
     };
-    resp.headers_mut()
-        .append(header::SET_COOKIE, clear_login_cookie());
+    if !keep {
+        resp.headers_mut()
+            .append(header::SET_COOKIE, clear_login_cookie());
+    }
     resp
+}
+
+/// What a callback holds until it ends.
+struct InHand {
+    /// The sign-in, which no other callback completes meanwhile.
+    _sign_in: Held,
+    /// The right to ask the provider, until it answered.
+    place: Place,
 }
 
 async fn finish_login(
     ctx: &Ctx,
     headers: &HeaderMap,
     q: CallbackQuery,
-) -> Result<Response, Refusal> {
-    let sessions = &ctx.oidc.sessions;
-    let now = ctx.state.now();
-    // The take first, so that an `error` answer also uses up its sign-in. Only the browser that
-    // started the sign-in takes it: without its cookie nothing changes.
-    let state = q.state.as_deref().filter(|s| !s.is_empty());
-    let taken = match (state, cookie(headers, LOGIN_COOKIE)) {
-        (Some(state), Some(secret)) => sessions
-            .take_login(
-                sha256(state.as_bytes()),
-                sha256(secret.as_bytes()),
-                now.unix_timestamp(),
-            )
-            .await?
-            .map(|pending| (pending, secret)),
-        _ => None,
-    };
-    let Some((pending, secret)) = taken else {
-        return Err(match q.error {
-            Some(_) => Refusal::IdpError,
-            None => Refusal::StateInvalid,
-        });
-    };
-    let done = finish_taken(ctx, &pending, secret, q, now).await;
-    // Its place is free before the answer, whatever that is. A session that was made or raised
-    // took the row with it, and what is gone already is no error.
-    if let Err(e) = sessions.drop_taken_login(pending.state_sha256).await {
-        tracing::warn!(
-            error = %e,
-            "console sign-in: a sign-in that ended could not be deleted; it keeps its place \
-             until its time is over"
-        );
-    }
-    done
-}
-
-/// The rest of a callback that took its sign-in `pending` with the login cookie `secret`.
-async fn finish_taken(
-    ctx: &Ctx,
-    pending: &ConsoleLogin,
-    secret: &str,
-    q: CallbackQuery,
-    now: time::OffsetDateTime,
+    client: &str,
 ) -> Result<Response, Refusal> {
     let oidc = &ctx.oidc;
+    let opened = open_sign_in(oidc, headers, q.state.as_deref(), ctx.state.now());
     // The provider's `error` is never shown or logged: only that there was one.
     if q.error.is_some() {
         return Err(Refusal::IdpError);
     }
-    // A step-up's cookie names its session after a `.`; the digest the take compared covers it.
-    let step_up = match secret.split_once('.') {
-        None => None,
-        Some((_, session)) => Some(cookie_bytes(session).ok_or(Refusal::StateInvalid)?),
-    };
-    let (nonce, verifier) = derived(secret);
+    let (start, values) = opened.ok_or(Refusal::StateInvalid)?;
     if q.iss
         .as_deref()
         .is_some_and(|iss| iss != oidc.section.issuer)
@@ -1454,10 +1416,86 @@ async fn finish_taken(
         .code
         .filter(|c| !c.is_empty())
         .ok_or(Refusal::StateInvalid)?;
+    let sign_in = ConsoleSignIn {
+        state_sha256: sha256(values.state.as_bytes()),
+        started_at: start.started_at,
+        counters: start.counters,
+    };
+    let held = oidc
+        .under_way
+        .hold(sign_in.state_sha256)
+        .ok_or(Refusal::BeingCompleted)?;
+    let place = match oidc.places.place(client).await {
+        Ok(place) => place,
+        Err(none) => {
+            ctx.state.metrics.sign_in_callbacks().refused();
+            return Err(Refusal::NoPlace(none));
+        }
+    };
+    let hand = InHand {
+        _sign_in: held,
+        place,
+    };
+    let ctx = ctx.clone();
+    to_the_end(
+        async move { ask_and_finish(&ctx, &sign_in, start.step_up, &values, &code, hand).await },
+    )
+    .await
+}
+
+/// The sign-in of the login cookie in `headers`, when it opens, started at most
+/// [`LOGIN_TTL_SECONDS`] before `now` and not more than [`CLOCK_STEP_SECONDS`] after it, and
+/// `state` is its own.
+fn open_sign_in(
+    oidc: &ConsoleOidc,
+    headers: &HeaderMap,
+    state: Option<&str>,
+    now: time::OffsetDateTime,
+) -> Option<(SignInStart, SignInValues)> {
+    let (start, values) = oidc.sign_ins.open(cookie(headers, LOGIN_COOKIE)?)?;
+    let its_own = constant_time_eq(state?.as_bytes(), values.state.as_bytes());
+    (in_time(start.started_at, now.unix_timestamp()) && its_own).then_some((start, values))
+}
+
+/// Whether a sign-in that started at `started_at` may be completed at `now`.
+fn in_time(started_at: i64, now: i64) -> bool {
+    (-CLOCK_STEP_SECONDS..LOGIN_TTL_SECONDS).contains(&now.saturating_sub(started_at))
+}
+
+/// The rest of a callback that has a place: ask the provider, give the place back, and finish.
+async fn ask_and_finish(
+    ctx: &Ctx,
+    sign_in: &ConsoleSignIn,
+    step_up: Option<[u8; 32]>,
+    values: &SignInValues,
+    code: &str,
+    hand: InHand,
+) -> Result<Response, Refusal> {
+    let InHand { _sign_in, place } = hand;
+    let now = ctx.state.now();
+    let verified = ask_provider(&ctx.oidc, values, code, now).await;
+    drop(place);
+    finish_verified(ctx, sign_in, step_up, &verified?, &values.nonce, now).await
+}
+
+/// Redeem `code` and check the ID token: every call a callback makes to the provider.
+async fn ask_provider(
+    oidc: &ConsoleOidc,
+    values: &SignInValues,
+    code: &str,
+    now: time::OffsetDateTime,
+) -> Result<crate::idp::VerifiedAssertion, Refusal> {
     let d = oidc.client.discovery().await?;
-    let id_token = oidc.client.redeem(&d, &code, &verifier).await?;
-    let verified = oidc
-        .verifier
+    let id_token = oidc
+        .client
+        .redeem(&d, code, &values.verifier)
+        .await
+        .inspect_err(|e| {
+            if let ProviderFault::AskLess(pause) = e {
+                oidc.places.pause(*pause);
+            }
+        })?;
+    oidc.verifier
         .verify_approval(&id_token, Some(&oidc.section.client_id), "", now)
         .await
         .map_err(|e| match e {
@@ -1474,15 +1512,14 @@ async fn finish_taken(
                 warn_unusable_id_token(&REFUSED_ID_TOKEN_LOG, &oidc.section.issuer, &e);
                 Refusal::IdTokenInvalid(e.description())
             }
-        })?;
-    finish_verified(ctx, pending, step_up, &verified, &nonce, now).await
+        })
 }
 
 /// The rest of a callback, once the ID token verified: what it writes and records. No call to
 /// the provider is made from here on.
 async fn finish_verified(
     ctx: &Ctx,
-    pending: &ConsoleLogin,
+    sign_in: &ConsoleSignIn,
     step_up: Option<[u8; 32]>,
     verified: &crate::idp::VerifiedAssertion,
     nonce: &str,
@@ -1529,7 +1566,7 @@ async fn finish_verified(
         return Err(refuse(Refusal::IdTokenInvalid("nonce_mismatch")).await);
     }
     if let Some(session) = step_up {
-        return finish_step_up(ctx, session, pending, verified, operator.clone()).await;
+        return finish_step_up(ctx, session, sign_in, verified, operator.clone()).await;
     }
     // Absent, the session has none and no step-up action; present, it must be a number.
     let auth_time = match crate::idp::optional_numeric_date(claims, "auth_time") {
@@ -1584,10 +1621,11 @@ async fn finish_verified(
         client_id: Some(oidc.section.client_id.clone()),
     };
     let who = identity_of(&session, role);
-    // With the taken sign-in, in one transaction: a revocation since the take cancelled it.
+    // With the mark of the sign-in, in one transaction: a second callback, or a revocation since
+    // the start, makes no session.
     let ended = match oidc
         .sessions
-        .finish(pending.state_sha256, session, now_s, tenant_only)
+        .finish(*sign_in, session, now_s, tenant_only)
         .await
     {
         Ok(ended) => ended,
@@ -1695,22 +1733,22 @@ fn step_up_fresh(auth_time: i64, started: i64, now: i64) -> bool {
 }
 
 /// The rest of a step-up's callback, after the ID token and its `nonce` verified: the ID token
-/// must have an `auth_time` no older than the step-up's start (`pending.created_at`, with
+/// must have an `auth_time` no older than the step-up's start (`sign_in.started_at`, with
 /// [`CLOCK_STEP_SECONDS`] of leeway) and not ahead of the server's clock by more, the `acr` of
 /// `step_up_acr` when it is set, and the issuer and `sub` of `session`. Its claims are mapped to
 /// a role with the mappings in force: none ends the session ([`Refusal::StepUpNoRole`]);
 /// otherwise the session takes the new claims, role, `auth_time` and `acr` in the transaction
-/// that uses up the taken sign-in, so a lowered role is in force from the next request. Makes
+/// that marks the sign-in as used, so a lowered role is in force from the next request. Makes
 /// no new session and sets no session cookie: the browser keeps its own. Every refusal is
 /// audited (the provider's signature verified), a store fault included.
 async fn finish_step_up(
     ctx: &Ctx,
     session: [u8; 32],
-    pending: &ConsoleLogin,
+    sign_in: &ConsoleSignIn,
     verified: &crate::idp::VerifiedAssertion,
     operator: AdminIdentity,
 ) -> Result<Response, Refusal> {
-    let started = pending.created_at;
+    let started = sign_in.started_at;
     let refuse = |r: Refusal| {
         let args = json!({ "issuer": verified.issuer, "sub": verified.subject });
         let operator = operator.clone();
@@ -1767,7 +1805,7 @@ async fn finish_step_up(
         .sessions
         .step_up(
             session,
-            pending.state_sha256,
+            *sign_in,
             verified.issuer.clone(),
             verified.subject.clone(),
             auth_time,
@@ -1812,7 +1850,9 @@ async fn finish_step_up(
             );
             return Err(refuse(Refusal::StepUpNoRole).await);
         }
-        Ok(StepUp::SignInGone) => return Err(refuse(Refusal::StateInvalid).await),
+        Ok(StepUp::SignInCancelled | StepUp::SignInUsed) => {
+            return Err(refuse(Refusal::StateInvalid).await)
+        }
         Err(
             SessionStoreError::Store(detail)
             | SessionStoreError::Unreadable(detail)
@@ -2526,19 +2566,16 @@ impl RevokeBody {
 
 /// `POST /admin/console/sessions/revoke` (role `admin`): body `{"sub": "...", "issuer": "..."}`
 /// (`issuer` optional, the provider's by default) for one account, or `{"all": true}` for every
-/// account. Deletes every sign-in in progress (a sign-in
-/// does not name its account until its callback, so every one must start again) and every
-/// console session of that account, or every one, from the store, in one transaction, so every
-/// node refuses
-/// the sessions from the next request on and a callback held back from before the revocation
-/// makes no session. Writes an `admin.console.sessions.revoke` record on the platform's
+/// account. Cancels every sign-in in progress (none names its account until its callback, so
+/// every one must start again) and deletes every console session of that account, or every one,
+/// from the store, in one transaction, so every node refuses the sessions from the next request
+/// on and a sign-in started before the revocation makes no session. Writes an `admin.console.sessions.revoke` record on the platform's
 /// chain. The revocation stands even when the record cannot be written (undoing it would be the
 /// unsafe direction): the answer's `audit_id` is then `null`. One that fails after it ended some
 /// of the sessions, which only an encrypted platform does, gets its record too, with the
 /// reason `admin_action_unfinished`; when that one cannot be written it is in the server's log
 /// whole, and is counted. Answers `{"issuer", "sub",
-/// "revoked": <live sessions ended>, "sign_ins_cancelled": <sign-ins in progress deleted>,
-/// "audit_id"}`, with `"all": true` in place of `issuer` and `sub` for every account. Without
+/// "revoked": <live sessions ended>, "audit_id"}`, with `"all": true` in place of `issuer` and `sub` for every account. Without
 /// console sign-in: 404 `not_found`. For a console session this is a
 /// step-up route ([`STEP_UP_ROUTES`]). One caller (its subject, a bearer or a console session
 /// alike) makes at most [`REVOCATIONS_PER_MINUTE`] revocations a minute: each cancels every
@@ -2609,7 +2646,6 @@ pub async fn revoke_sessions(
                     issuer = %issuer,
                     sub = ?sub,
                     revoked = done.sessions,
-                    sign_ins_cancelled = done.sign_ins,
                     "{what}"
                 );
                 json!({ "issuer": issuer, "sub": sub })
@@ -2619,14 +2655,12 @@ pub async fn revoke_sessions(
                     operator = %who.name,
                     everyone = true,
                     revoked = done.sessions,
-                    sign_ins_cancelled = done.sign_ins,
                     "{what}"
                 );
                 json!({ "all": true })
             }
         };
         whose["revoked"] = json!(done.sessions);
-        whose["sign_ins_cancelled"] = json!(done.sign_ins);
         let mut arguments = whose.clone();
         if failed.is_some() {
             arguments["finished"] = false.into();

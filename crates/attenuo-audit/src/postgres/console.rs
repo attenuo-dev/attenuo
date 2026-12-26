@@ -1,67 +1,61 @@
-//! [`ConsoleSessionStore`] on Postgres: `console_logins` and `console_sessions` (schema
-//! version 12, and the columns of version 22). See [`crate::console`] for what is stored and why.
+//! [`ConsoleSessionStore`] on Postgres: `console_sessions` (schema version 12, and the columns of
+//! version 22), the marks of used sign-ins (`console_used_sign_ins`) and the cancel counter
+//! ([`SIGN_INS_SCHEMA`](crate::console::SIGN_INS_SCHEMA)). See [`crate::console`] for what is
+//! stored and why.
 //!
 //! Every write is a fenced write transaction ([`PostgresLeaseStore::write_with`]): a node that
 //! does not lead changes nothing, and its reads are fenced reads, so it answers nothing either.
-//! A put takes the advisory lock `console_logins` and a create the lock `console_sessions`
-//! first, so the caps, which are counts, hold under concurrent sign-ins: two creates of one
-//! account never both see room. A take is one statement that locks the row (`FOR UPDATE`) and
-//! moves it to its taken key, marked taken: two callbacks with one `state` meet on the row,
-//! the second waits for the first to commit and then finds nothing.
+//! A create, a callback, a step-up and a revocation take the advisory lock `console_sessions`
+//! first. So the caps, which are counts, hold under concurrent sign-ins: two creates of one
+//! account never both see room.
 //! A touch is a fenced read, and a write only when the last use is to be written or the session
 //! has ended. That write locks its row (`FOR UPDATE`), so a delete that races it either goes
 //! first (the touch finds nothing) or after (the session is gone once both returned).
 //!
-//! A take moves the row to its taken key (`UPDATE ... RETURNING`). A callback's create and a
-//! step-up delete the taken row first, and a revocation deletes every sign-in first (under the
-//! `console_logins` lock, so it waits for a put rather than meeting it row by row) and the
-//! account's sessions in a later statement. Each transaction is `READ COMMITTED`, so the two
-//! meet on the taken row: when the callback deleted it first, the revocation waits for the
-//! callback to commit, and its sessions statement, which reads after that, deletes the new
-//! session; when the revocation deleted it first, the callback waits, then finds nothing and
-//! makes no session. [`console_revoke_all`](ConsoleSessionStore::console_revoke_all) meets a
-//! callback in the same way. A callback that ends without a session deletes its taken row with
-//! one statement of its own.
+//! **A callback and a revocation.** Each transaction is `READ COMMITTED` and reads after it has
+//! the lock, so of the two one runs after the other: when the callback was first, the revocation
+//! deletes the new session; when the revocation was first, the callback reads the cancel counter
+//! it moved, and makes no session. [`console_revoke_all`](ConsoleSessionStore::console_revoke_all)
+//! meets a callback in the same way. Two callbacks of one sign-in meet on the lock too, and the
+//! second finds the mark of the first. The mark is the key of its table and the insert is what
+//! refuses, so this holds without the lock as well.
 //!
 //! **Accounts.** A write of an account or a group (`postgres/console_accounts.rs`), a callback
 //! and a step-up with an account rule all take the lock `console_sessions` first, so one of two
 //! runs after the other and sees what it committed: the account write deletes the session the
 //! callback made, or the callback finds the account blocked, or signed out after its sign-in
-//! started. A put reads the change counter without that lock. When it reads before a change
-//! commits, the sign-in is older than the change and has to start again, which is the safe side.
+//! started. A sign-in reads the counters at its start without that lock. When it reads before a
+//! change commits, the sign-in is older than the change and has to start again, which is the safe
+//! side.
 //!
 //! **No deadlock.** Every path takes its locks in one order: the advisory lock
-//! `console_sessions`, the advisory lock `console_logins`, the rows of sign-ins, of groups (by
-//! id), of accounts (by id), the row of `console_scim_state`, the rows of sessions (by
-//! `id_sha256`), and leaves out what it does not need:
+//! `console_sessions`, the marks of used sign-ins, the rows of groups (by id), of accounts (by
+//! id), the row of `console_scim_state`, the rows of sessions (by `id_sha256`), and leaves out
+//! what it does not need:
 //!
-//! - a put: `console_logins`, sign-ins (it reads the state row and locks nothing for that);
-//! - a create, a callback: `console_sessions`, the taken sign-in, sessions; its second look at
-//!   the account's cap (encrypted platform): `console_sessions`, sessions;
-//! - a step-up: `console_sessions` only with an account rule, the taken sign-in, one session;
-//! - a revocation of one account: `console_logins`, sign-ins, sessions; for each session it then
-//!   has to open to know whose it is (encrypted platform): one session;
-//! - a revocation of everyone: `console_logins`, sign-ins, groups, sessions;
+//! - the counters at a start: a read, no lock;
+//! - a create, a callback: `console_sessions`, the mark, sessions (it reads the state row and
+//!   locks nothing for that); its second look at the account's cap (encrypted platform):
+//!   `console_sessions`, sessions;
+//! - a step-up: `console_sessions`, the mark, one session;
+//! - a revocation of one account: `console_sessions`, the state row, sessions; for each session
+//!   it then has to open to know whose it is (encrypted platform): one session;
+//! - a revocation of everyone, a change of the join settings: `console_sessions`, groups, the
+//!   state row, sessions;
 //! - a write of an account or a group: `console_sessions`, groups, accounts, the state row,
 //!   sessions;
-//! - a change of the join settings: both advisory locks, sign-ins, groups, sessions, and the
-//!   state row last. That is the one place out of the order. It is safe because a running
-//!   server writes the state row only under the lock `console_sessions`, and this path holds
-//!   that lock from its start: while it runs, no other path can hold the state row;
-//! - a take, the drop of a taken sign-in: one sign-in; a touch, a logout, the undo of a step-up:
-//!   one session.
+//! - a touch, a logout, the undo of a step-up: one session.
 //!
 //! A statement that deletes several sessions of a revocation, an account, a second look or
 //! everyone comes after a `SELECT ... ORDER BY id_sha256 FOR UPDATE` of the same rows, because a
 //! `DELETE` takes its rows in an order of its own choice. A create deletes the account's oldest
-//! sessions without one: it holds the lock `console_sessions`, and a callback meets a revocation
-//! on the taken sign-in, before either has the row of a session. The cleanup of ended rows skips
+//! sessions without one: it holds the lock `console_sessions`, as a revocation does. The cleanup of ended rows skips
 //! a locked row (`SKIP LOCKED`), so it waits for nobody.
 //!
 //! [`crate::sealed_console`] seals, opens and looks up the sessions of an encrypted platform,
 //! around these transactions and never inside one. The account rule, and every write of an
 //! account or a group, uses clear columns only (`issuer`, `external_id`, the times), so a block
-//! never waits for a key. Neither advisory lock is made of an
+//! never waits for a key. The advisory lock is not made of an
 //! account's name, so `pg_locks` shows none.
 
 use tokio_postgres::Row;
@@ -69,9 +63,9 @@ use tokio_postgres::Row;
 use super::console_accounts::{lock_accounts, PgRows};
 use super::{get, limit, End, PostgresLeaseStore, Tx};
 use crate::console::{
-    check_client, digest32, raised_auth_time, same_account, session_for, taken_client,
-    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    digest32, raised_auth_time, same_account, session_for, ConsoleLimits, ConsolePrune,
+    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, SessionPut, SignInCounters,
+    SignInRefusal, StepUp, StepUpRequest, StepUpUndo,
 };
 use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
@@ -79,39 +73,63 @@ use crate::sealed_console::{self as sealed, EndIf, Ending, Found, SessionRows, S
 use crate::sealed_rows::{Ready, TenantValues};
 use crate::value_seal::ConsoleCells;
 
-/// The sign-in a take moved, from `binding_sha256, client, created_at, expires_at`.
-fn taken_row(state_sha256: &[u8; 32], r: &Row) -> Result<ConsoleLogin, AuditError> {
-    let binding: Vec<u8> = get(r, 0)?;
-    Ok(ConsoleLogin {
-        state_sha256: *state_sha256,
-        binding_sha256: digest32(&binding, "sign-in binding")?,
-        client: get(r, 1)?,
-        created_at: get(r, 2)?,
-        expires_at: get(r, 3)?,
+/// The counters; a missing row reads as zeros.
+fn counters(tx: &mut Tx<'_>) -> Result<SignInCounters, AuditError> {
+    tx.query_opt(
+        "SELECT cancel_counter, change_counter FROM console_scim_state",
+        &[],
+    )?
+    .map_or_else(
+        || Ok(SignInCounters::default()),
+        |r| {
+            Ok(SignInCounters {
+                cancelled: get(&r, 0)?,
+                changes: get(&r, 1)?,
+            })
+        },
+    )
+}
+
+/// Mark `sign_in` as used, or say why it cannot be, under the lock `console_sessions`. The insert
+/// itself refuses a second mark.
+fn use_sign_in(
+    tx: &mut Tx<'_>,
+    sign_in: &ConsoleSignIn,
+) -> Result<Result<(), SignInRefusal>, AuditError> {
+    if sign_in.counters.cancelled_at(&counters(tx)?) {
+        return Ok(Err(SignInRefusal::Cancelled));
+    }
+    let marked = tx.execute(
+        "INSERT INTO console_used_sign_ins (state_sha256, keep_until) VALUES ($1, $2) \
+         ON CONFLICT (state_sha256) DO NOTHING",
+        &[&sign_in.state_sha256.as_slice(), &sign_in.mark_until()],
+    )?;
+    Ok(if marked == 1 {
+        Ok(())
+    } else {
+        Err(SignInRefusal::Used)
     })
 }
 
-/// Delete the sign-in taken from `login_state`; the change counter when it started, or `None`
-/// when it was not there.
-fn delete_taken(tx: &mut Tx<'_>, login_state: &[u8; 32]) -> Result<Option<i64>, AuditError> {
-    let key = taken_login_key(login_state).to_vec();
-    tx.query_opt(
-        "DELETE FROM console_logins WHERE state_sha256 = $1 RETURNING started_at_change",
-        &[&key],
-    )?
-    .map(|r| get(&r, 0))
-    .transpose()
+/// Cancel every sign-in in progress, under the lock `console_sessions`: one more on the cancel
+/// counter.
+fn cancel_sign_ins(tx: &mut Tx<'_>) -> Result<(), AuditError> {
+    tx.execute(
+        "INSERT INTO console_scim_state AS s (id, cancel_counter) VALUES (1, 1) \
+         ON CONFLICT (id) DO UPDATE SET cancel_counter = s.cancel_counter + 1",
+        &[],
+    )?;
+    Ok(())
 }
 
-/// Delete every sign-in in progress, mark every group and delete every session, under the
-/// `console_logins` lock; how many sign-ins and how many live sessions there were.
+/// Cancel every sign-in in progress, mark every group and delete every session, under the lock
+/// `console_sessions`; how many live sessions there were.
 fn end_everything(
     tx: &mut Tx<'_>,
     limits: &ConsoleLimits,
     now: i64,
 ) -> Result<ConsoleRevoke, AuditError> {
     let (idle, step) = limits.cutoffs(now);
-    let sign_ins = tx.execute("DELETE FROM console_logins", &[])?;
     tx.query(
         "SELECT 1 FROM console_groups ORDER BY id COLLATE \"C\" FOR UPDATE",
         &[],
@@ -120,6 +138,7 @@ fn end_everything(
         "UPDATE console_groups SET incomplete = true WHERE NOT incomplete",
         &[],
     )?;
+    cancel_sign_ins(tx)?;
     tx.query(
         "SELECT 1 FROM console_sessions ORDER BY id_sha256 FOR UPDATE",
         &[],
@@ -132,7 +151,6 @@ fn end_everything(
     )?;
     Ok(ConsoleRevoke {
         sessions: usize::try_from(live).unwrap_or(0),
-        sign_ins: usize::try_from(sign_ins).unwrap_or(usize::MAX),
     })
 }
 
@@ -324,19 +342,13 @@ fn delete_ended_sessions(
     Ok(usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-/// Delete up to `max` sign-ins that ended at `now`, soonest end first.
-fn delete_ended_logins(
-    tx: &mut Tx<'_>,
-    limits: &ConsoleLimits,
-    now: i64,
-    max: i64,
-) -> Result<usize, AuditError> {
-    let (_, step) = limits.cutoffs(now);
+/// Delete up to `max` marks of used sign-ins whose time is over at `now`, the soonest first.
+fn delete_old_marks(tx: &mut Tx<'_>, now: i64, max: i64) -> Result<usize, AuditError> {
     let n = tx.execute(
-        "DELETE FROM console_logins WHERE state_sha256 IN (SELECT state_sha256 FROM \
-         console_logins WHERE expires_at <= $1 OR created_at > $2 \
-         ORDER BY expires_at, state_sha256 LIMIT $3 FOR UPDATE SKIP LOCKED)",
-        &[&now, &step, &max],
+        "DELETE FROM console_used_sign_ins WHERE state_sha256 IN (SELECT state_sha256 FROM \
+         console_used_sign_ins WHERE keep_until <= $1 \
+         ORDER BY keep_until, state_sha256 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        &[&now, &max],
     )?;
     Ok(usize::try_from(n).unwrap_or(usize::MAX))
 }
@@ -437,14 +449,14 @@ impl PostgresLeaseStore {
             session,
             |cells, subjects| {
                 self.write_with(|tx| {
-                    tx.lock_keys([("console_sessions", Vec::new())])?;
+                    lock_accounts(tx)?;
                     f(tx, cells, subjects)
                 })
             },
             |subjects| {
                 let per = limit(limits.max_sessions_per_subject.max(1));
                 self.write(|tx| {
-                    tx.lock_keys([("console_sessions", Vec::new())])?;
+                    lock_accounts(tx)?;
                     trim_in(tx, &session.issuer, subjects, per, &session.id_sha256)
                 })
             },
@@ -453,145 +465,8 @@ impl PostgresLeaseStore {
 }
 
 impl ConsoleSessionStore for PostgresLeaseStore {
-    fn console_put_login(
-        &self,
-        login: &ConsoleLogin,
-        limits: &ConsoleLimits,
-        now: i64,
-    ) -> Result<LoginPut, AuditError> {
-        check_client(&login.client)?;
-        let taken = taken_client(&login.client);
-        let per = limit(limits.max_pending_logins_per_client.max(1));
-        let max = limit(limits.max_pending_logins.max(1));
-        let state = login.state_sha256.to_vec();
-        let binding = login.binding_sha256.to_vec();
-        self.write_with(|tx| {
-            tx.lock_keys([("console_logins", Vec::new())])?;
-            delete_ended_logins(tx, limits, now, i64::MAX)?;
-            let mut displaced = 0usize;
-            // The client's taken sign-ins count, and never go. A take does not wait for this
-            // lock, so a row picked here may be taken before it is deleted: the delete then
-            // re-reads the row, finds its new key, and leaves it, and the count is made again.
-            loop {
-                let mine = count(
-                    tx,
-                    "SELECT count(*) FROM console_logins WHERE client IN ($1, $2)",
-                    &[&login.client, &taken],
-                )?;
-                if mine < per {
-                    break;
-                }
-                let n = tx.execute(
-                    "DELETE FROM console_logins WHERE state_sha256 IN (SELECT state_sha256 FROM \
-                     console_logins WHERE client = $1 \
-                     ORDER BY created_at, state_sha256 LIMIT $2)",
-                    &[&login.client, &(mine - per + 1)],
-                )?;
-                if n > 0 {
-                    displaced += usize::try_from(n).unwrap_or(usize::MAX);
-                    continue;
-                }
-                let open = count(
-                    tx,
-                    "SELECT count(*) FROM console_logins WHERE client = $1",
-                    &[&login.client],
-                )?;
-                if open == 0 {
-                    return Ok(End::Rollback(LoginPut::Full));
-                }
-            }
-            loop {
-                let all = count(tx, "SELECT count(*) FROM console_logins", &[])?;
-                if all < max {
-                    break;
-                }
-                let n = tx.execute(
-                    "DELETE FROM console_logins WHERE state_sha256 = (SELECT state_sha256 FROM \
-                     console_logins WHERE client = (SELECT o.client FROM console_logins o \
-                     WHERE NOT starts_with(o.client, $1) GROUP BY o.client \
-                     ORDER BY count(*) + (SELECT count(*) FROM console_logins t \
-                     WHERE t.client = $1::text || ' ' || o.client) DESC, \
-                     min(o.created_at), o.client COLLATE \"C\" LIMIT 1) \
-                     ORDER BY created_at, state_sha256 LIMIT 1)",
-                    &[&TAKEN_CLIENT],
-                )?;
-                if n > 0 {
-                    displaced += 1;
-                    continue;
-                }
-                // Nothing deleted: the row picked was taken meanwhile, or none is left to go.
-                let open = count(
-                    tx,
-                    "SELECT count(*) FROM console_logins WHERE NOT starts_with(client, $1)",
-                    &[&TAKEN_CLIENT],
-                )?;
-                if open == 0 {
-                    return Ok(End::Rollback(LoginPut::Full));
-                }
-            }
-            // The change counter of this moment: 0 while nobody was ever signed out by an
-            // account.
-            tx.execute(
-                "INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
-                 expires_at, started_at_change) VALUES ($1, $2, $3, $4, $5, \
-                 COALESCE((SELECT change_counter FROM console_scim_state), 0))",
-                &[
-                    &state,
-                    &binding,
-                    &login.client,
-                    &login.created_at,
-                    &login.expires_at,
-                ],
-            )?;
-            Ok(End::Commit(LoginPut::Kept { displaced }))
-        })
-    }
-
-    fn console_take_login(
-        &self,
-        state_sha256: &[u8; 32],
-        binding_sha256: &[u8; 32],
-        limits: &ConsoleLimits,
-        now: i64,
-    ) -> Result<Option<ConsoleLogin>, AuditError> {
-        let state = state_sha256.to_vec();
-        let binding = binding_sha256.to_vec();
-        let key = taken_login_key(state_sha256).to_vec();
-        self.write(|tx| {
-            // The row is locked by the CTE, so its address key from before the move is the one
-            // returned; a second take with the same `state` waits, then finds the new key.
-            let Some(row) = tx.query_opt(
-                "WITH old AS (SELECT state_sha256, client FROM console_logins \
-                 WHERE state_sha256 = $1 AND binding_sha256 = $4 FOR UPDATE) \
-                 UPDATE console_logins c SET state_sha256 = $2, \
-                 client = $3::text || ' ' || old.client FROM old \
-                 WHERE c.state_sha256 = old.state_sha256 \
-                 RETURNING c.binding_sha256, old.client, c.created_at, c.expires_at",
-                &[&state, &key, &TAKEN_CLIENT, &binding],
-            )?
-            else {
-                return Ok(None);
-            };
-            let l = taken_row(state_sha256, &row)?;
-            if !limits.login_live(&l, now) {
-                tx.execute(
-                    "DELETE FROM console_logins WHERE state_sha256 = $1",
-                    &[&key],
-                )?;
-                return Ok(None);
-            }
-            Ok(Some(l))
-        })
-    }
-
-    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
-        let key = taken_login_key(state_sha256).to_vec();
-        self.write(|tx| {
-            Ok(tx.execute(
-                "DELETE FROM console_logins WHERE state_sha256 = $1",
-                &[&key],
-            )? > 0)
-        })
+    fn console_sign_in_counters(&self) -> Result<SignInCounters, AuditError> {
+        self.fenced_snapshot(counters)
     }
 
     fn console_create_session(
@@ -607,7 +482,7 @@ impl ConsoleSessionStore for PostgresLeaseStore {
 
     fn console_finish_sign_in(
         &self,
-        login_state: &[u8; 32],
+        sign_in: &ConsoleSignIn,
         session: &ConsoleSession,
         rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
@@ -615,13 +490,11 @@ impl ConsoleSessionStore for PostgresLeaseStore {
     ) -> Result<SessionPut, AuditError> {
         let session = &session_for(session, rule);
         self.create(session, limits, |tx, cells, subjects| {
-            // The taken row first: a revocation meets the callback here (module docs).
-            let Some(started) = delete_taken(tx, login_state)? else {
-                return Ok(End::Rollback(SessionPut::SignInGone));
-            };
-            if let Some(refusal) =
-                check_rule(&mut PgRows(tx), &session.issuer, rule, Some(started))?
-            {
+            if let Err(refused) = use_sign_in(tx, sign_in)? {
+                return Ok(End::Rollback(refused.into()));
+            }
+            let started = Some(sign_in.counters.changes);
+            if let Some(refusal) = check_rule(&mut PgRows(tx), &session.issuer, rule, started)? {
                 // The refused sign-in is used up.
                 return Ok(End::Commit(refusal.into()));
             }
@@ -680,7 +553,7 @@ impl ConsoleSessionStore for PostgresLeaseStore {
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        login_state: &[u8; 32],
+        sign_in: &ConsoleSignIn,
         up: &StepUpRequest<'_>,
         rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
@@ -689,11 +562,9 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         let id = id_sha256.to_vec();
         sealed::step_up(self, id_sha256, up, limits, now, |known, claims| {
             self.write_with(|tx| {
-                if rule.is_some() {
-                    lock_accounts(tx)?;
-                }
-                if delete_taken(tx, login_state)?.is_none() {
-                    return Ok(End::Rollback(Some(StepUp::SignInGone)));
+                lock_accounts(tx)?;
+                if let Err(refused) = use_sign_in(tx, sign_in)? {
+                    return Ok(End::Rollback(Some(refused.into())));
                 }
                 let Some(row) = session_locked(tx, &id)? else {
                     return Ok(End::Commit(Some(StepUp::Gone)));
@@ -788,9 +659,9 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         sealed::end_account(self, of, |subjects, may_stand| {
             let done = self.write(|tx| {
                 may_stand.set(false);
-                // Every sign-in in progress first, under the put's lock (module docs).
-                tx.lock_keys([("console_logins", Vec::new())])?;
-                let sign_ins = tx.execute("DELETE FROM console_logins", &[])?;
+                // Every sign-in in progress first, under the callback's lock (module docs).
+                lock_accounts(tx)?;
+                cancel_sign_ins(tx)?;
                 lock_sessions_of(tx, issuer, subjects)?;
                 let live = match subjects {
                     [subject] => count(
@@ -814,7 +685,6 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 may_stand.set(true);
                 Ok(ConsoleRevoke {
                     sessions: usize::try_from(live).unwrap_or(0),
-                    sign_ins: usize::try_from(sign_ins).unwrap_or(usize::MAX),
                 })
             });
             // Fenced before the commit: rolled back.
@@ -831,7 +701,7 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         now: i64,
     ) -> Result<ConsoleRevoke, AuditError> {
         self.write(|tx| {
-            tx.lock_keys([("console_logins", Vec::new())])?;
+            lock_accounts(tx)?;
             end_everything(tx, limits, now)
         })
     }
@@ -843,9 +713,7 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         now: i64,
     ) -> Result<Option<ConsoleRevoke>, AuditError> {
         self.write(|tx| {
-            // One call for each lock: one call would take them by the order of their ids.
             lock_accounts(tx)?;
-            tx.lock_keys([("console_logins", Vec::new())])?;
             if stored_join_settings(tx)?.as_ref() == settings {
                 return Ok(None);
             }
@@ -887,9 +755,12 @@ impl ConsoleSessionStore for PostgresLeaseStore {
     ) -> Result<ConsolePrune, AuditError> {
         let max = limit(max_rows);
         self.write(|tx| {
-            let logins = delete_ended_logins(tx, limits, now, max)?;
+            let used_sign_ins = delete_old_marks(tx, now, max)?;
             let sessions = delete_ended_sessions(tx, limits, now, max)?;
-            Ok(ConsolePrune { logins, sessions })
+            Ok(ConsolePrune {
+                used_sign_ins,
+                sessions,
+            })
         })
     }
 }

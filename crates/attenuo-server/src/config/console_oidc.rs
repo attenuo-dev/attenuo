@@ -31,6 +31,10 @@ pub const CALLBACK_PATH: &str = "/admin/ui/callback";
 pub const MAX_IDLE_MINUTES: u64 = 24 * 60;
 /// Longest `session_max_hours`: one week.
 pub const MAX_SESSION_HOURS: u64 = 7 * 24;
+/// `sign_in_calls_per_second` when it is not set.
+pub const DEFAULT_SIGN_IN_CALLS_PER_SECOND: u32 = 3;
+/// Largest `sign_in_calls_per_second`.
+pub const MAX_SIGN_IN_CALLS_PER_SECOND: u32 = 100;
 /// Longest `step_up_max_age_seconds`: one day.
 pub const MAX_STEP_UP_SECONDS: u64 = 24 * 60 * 60;
 
@@ -128,6 +132,13 @@ pub struct ConsoleOidcSection {
     /// the provider lets show that address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_unverified_email: bool,
+    /// How many callbacks of sign-ins may start to ask the provider in a second, once a burst
+    /// of [`crate::console_oidc::CALLBACK_BURST`] is used up: 1 to
+    /// [`MAX_SIGN_IN_CALLS_PER_SECOND`], default [`DEFAULT_SIGN_IN_CALLS_PER_SECOND`]. Each
+    /// is one call to the token endpoint. Set it below what the provider allows the console's
+    /// client, or higher for a provider of your own when many people sign in at once.
+    #[serde(default = "default_sign_in_calls")]
+    pub sign_in_calls_per_second: u32,
 }
 
 /// One `[[admin_ui.oidc.roles]]` entry: an ID token whose claim `claim` is `value` (or is a
@@ -167,6 +178,9 @@ fn default_max_hours() -> u64 {
 }
 fn default_step_up() -> u64 {
     300
+}
+fn default_sign_in_calls() -> u32 {
+    DEFAULT_SIGN_IN_CALLS_PER_SECOND
 }
 fn default_true() -> bool {
     true
@@ -356,6 +370,12 @@ impl ConsoleOidcSection {
                 "[admin_ui.oidc] step_up_max_age_seconds must be 1 to {MAX_STEP_UP_SECONDS}"
             );
         }
+        if !(1..=MAX_SIGN_IN_CALLS_PER_SECOND).contains(&self.sign_in_calls_per_second) {
+            anyhow::bail!(
+                "[admin_ui.oidc] sign_in_calls_per_second must be 1 to \
+                 {MAX_SIGN_IN_CALLS_PER_SECOND}"
+            );
+        }
         if let Some(acr) = &self.step_up_acr {
             if acr.is_empty()
                 || acr.len() > MAX_ACR_BYTES
@@ -465,6 +485,7 @@ mod tests {
         assert_eq!(s.session_idle_minutes, 15);
         assert_eq!(s.session_max_hours, 8);
         assert_eq!(s.step_up_max_age_seconds, 300);
+        assert_eq!(s.sign_in_calls_per_second, 3);
         assert_eq!(s.step_up_acr, None);
         assert!(s.allow_token_login);
         assert!(s.tenant_claims.is_empty());
@@ -640,6 +661,12 @@ mod tests {
             &|s| s.step_up_max_age_seconds = 0,
             "step_up_max_age_seconds",
         );
+        for n in [0, 101] {
+            fails(
+                &|s| s.sign_in_calls_per_second = n,
+                "sign_in_calls_per_second must be 1 to 100",
+            );
+        }
         fails(
             &|s| s.step_up_acr = Some(String::new()),
             "step_up_acr must be",

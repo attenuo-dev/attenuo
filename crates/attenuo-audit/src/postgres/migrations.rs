@@ -24,12 +24,13 @@ use std::time::Duration;
 
 use super::pool::{Deadline, PgConn};
 use super::{get, Tx};
+use crate::console::SIGN_INS_SCHEMA;
 use crate::error::AuditError;
 use crate::key_rows::REPLACED_KEYS_SCHEMA;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = REPLACED_KEYS_SCHEMA;
+pub const POSTGRES_SCHEMA_VERSION: u32 = SIGN_INS_SCHEMA;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1899,6 +1900,19 @@ CREATE TABLE console_scim_state (
         AND (issuer IS NULL) = (unknown_accounts IS NULL))
 );";
 
+/// The step of [`SIGN_INS_SCHEMA`] (ADR-0050), as SQLite's: the rows of console sign-ins in
+/// progress go, and with them the sign-ins; the marks of used ones and the cancel counter come.
+/// The runtime role gets `SELECT, INSERT, UPDATE, DELETE` on the marks ([`RUNTIME_TABLES`]); the
+/// prune role nothing.
+const V_SIGN_INS: &str = "DROP TABLE console_logins;
+CREATE TABLE console_used_sign_ins (
+    state_sha256 BYTEA  PRIMARY KEY CHECK (length(state_sha256) = 32),
+    keep_until   BIGINT NOT NULL
+);
+CREATE INDEX console_used_sign_ins_until_idx ON console_used_sign_ins (keep_until);
+ALTER TABLE console_scim_state
+    ADD COLUMN cancel_counter BIGINT NOT NULL DEFAULT 0 CHECK (cancel_counter >= 0);";
+
 /// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
 /// table, empty, which no server writes yet.
 ///
@@ -2373,6 +2387,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: REPLACED_KEYS_SCHEMA,
         sql: V_REPLACED,
     },
+    Migration {
+        version: SIGN_INS_SCHEMA,
+        description: "console sign-ins without a row (ADR-0050): `console_logins` is dropped with \
+                      its rows, so a sign-in in progress has to be started again; \
+                      `console_used_sign_ins`, empty, holds the marks of used sign-ins; \
+                      `console_scim_state` gets `cancel_counter` (0); no session is read or \
+                      written",
+        // A build of the version before reads and writes the table that goes.
+        compatible_from: SIGN_INS_SCHEMA,
+        sql: V_SIGN_INS,
+    },
 ];
 
 const _: () = assert!(
@@ -2403,7 +2428,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "notice_outbox",
     "lease_prune_state",
     "lease_prune_runs",
-    "console_logins",
+    "console_used_sign_ins",
     "console_sessions",
     "console_accounts",
     "console_groups",
@@ -3682,11 +3707,11 @@ mod tests {
     /// A build of the version before does not run on version 22, where it would let a person
     /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
     /// not know, nor on 27, which has the number alone, nor on 28, with the table of what a rewrap
-    /// replaced: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
-    /// runs on each.
+    /// replaced, nor on 29, where the table it keeps the console's sign-ins in is gone: it refuses
+    /// the schema (`SchemaTooNew`), at open and at a takeover. This build runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_28() {
-        for version in [22, 23, 24, 25, 26, 27, 28] {
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_29() {
+        for version in [22, 23, 24, 25, 26, 27, 28, 29] {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));
