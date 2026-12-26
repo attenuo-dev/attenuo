@@ -2,9 +2,6 @@
 //! `mod common;`; a file uses only some of them, hence the `dead_code` allow.
 #![allow(dead_code)]
 
-#[path = "../../../attenuo-audit/tests/common/without_bounds.rs"]
-pub mod without_bounds;
-
 use std::process::Command;
 
 /// The `attenuo` binary, with the environment variables that would supply a token, a secret,

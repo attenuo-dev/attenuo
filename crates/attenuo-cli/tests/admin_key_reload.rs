@@ -4,6 +4,8 @@
 //! withdraws the delegated token keys, whatever becomes of the reload after it.
 
 mod common;
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
 
 use std::process::Output;
 

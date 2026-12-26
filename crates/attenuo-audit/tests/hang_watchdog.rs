@@ -56,7 +56,7 @@ fn goes_on_for_longer_than_the_limit() {
 }
 
 /// A test binary that opens a store of this process has `without_bounds.rs`, by its own `mod` or
-/// with the crate's `common`: without it a disk that stands still for some seconds fails its
+/// with the `common` of this crate or of the server: without it a disk that stands still for some seconds fails its
 /// tests.
 #[test]
 fn every_test_binary_that_opens_a_store_waits_without_bounds() {
@@ -85,12 +85,13 @@ fn every_test_binary_that_opens_a_store_waits_without_bounds() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let waits = text.lines().any(|l| {
-                matches!(
-                    l.trim(),
-                    "mod common;" | "pub mod common;" | "mod without_bounds;"
-                )
-            });
+            // The command line's `common` is about the binary it starts, which keeps its bounds.
+            let waits = text.contains("attenuo-audit/tests/common/mod.rs\"]")
+                || text.lines().any(|l| match l.trim() {
+                    "mod without_bounds;" => true,
+                    "mod common;" | "pub mod common;" => name != "attenuo-cli",
+                    _ => false,
+                });
             seen += usize::from(waits);
             if !waits && OPENS.iter().any(|o| text.contains(o)) {
                 without.push(path);
