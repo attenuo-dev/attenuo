@@ -9,7 +9,7 @@ State of `main` on 2026-12-22, just after 0.6.0; the row of ADR-0039 is of 2026-
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042, 0045 | 2 |
 | [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
-| [Not built](#not-built) | 0041, 0043, 0044 | 3 |
+| [Not built](#not-built) | 0041, 0043, 0044, 0050 | 4 |
 
 The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum.
 
@@ -46,6 +46,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | Two sections on main, in no release yet, both with direct signing only and not with tenancy. `[issuer.gcp_kms]` signs with a key in Google Cloud KMS; it never ran against Google. `[issuer.pkcs11]`, a key in an HSM, is built behind the feature `pkcs11`; it has been run with SoftHSM only. Delegated token keys are built for the `default` tenant, and no setting turns them on. There is no `[issuer.aws_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waited for tenancy to be on, which main has now as experimental. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
+| [0050](0050-console-sign-in-without-a-stored-start.md) | Console sign-in without a stored start | Design only, proposed on 2026-12-26. Until it is built, the server keeps a row for each sign-in in progress, with the bounds the [guide](../guides/admin-console.md#sessions) lists. |
 
 ## Keeping this page
 
