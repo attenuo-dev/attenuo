@@ -91,3 +91,5 @@ Each connection built with this ADR has a test in which the variables name a pro
 ## More Information
 
 Related: [ADR-0030](0030-upstream-credentials.md) (upstream credentials) and [ADR-0046](0046-per-user-upstream-credentials.md) (token brokers). The keys are in the [configuration reference](../reference/config.md) and the CLI's part in the [CLI reference](../reference/cli.md#global-options).
+
+2026-12-26: the audit sink (delivery and reading back), the webhooks of approvals and leases, the traces and a cloud key service at `https://localhost` are built too. Their tests are in `crates/attenuo-server/src/delivery_proxy_tests.rs`. Of the table above, the upstream without a credential is left to build.

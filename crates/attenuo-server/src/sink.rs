@@ -1392,14 +1392,17 @@ impl Drop for LanesRuntime {
 
 /// The HTTP client the lanes share, made at the first delivery of a lane.
 struct LanesClient {
+    /// Where every lane delivers: the sink's URL or S3 endpoint.
+    url: String,
     timeout: Duration,
     roots: Vec<reqwest::Certificate>,
     built: Mutex<Option<reqwest::Client>>,
 }
 
 impl LanesClient {
-    fn new(timeout: Duration, roots: &[reqwest::Certificate]) -> Self {
+    fn new(url: &str, timeout: Duration, roots: &[reqwest::Certificate]) -> Self {
         Self {
+            url: url.to_owned(),
             timeout,
             roots: roots.to_vec(),
             built: Mutex::new(None),
@@ -1414,7 +1417,7 @@ impl LanesClient {
         if let Some(c) = slot.as_ref() {
             return Ok(c.clone());
         }
-        let c = client_builder(self.timeout, &self.roots)
+        let c = client_builder(&self.url, self.timeout, &self.roots)
             .pool_max_idle_per_host(LANE_CONNECTS)
             .connector_layer(tower::limit::ConcurrencyLimitLayer::new(LANE_CONNECTS))
             // A connect whose request went on without it has no other end.
@@ -2193,7 +2196,8 @@ impl CheckpointSink {
         // The default chain's deliverer is made now. The lanes' are made later, with one HTTP
         // client for all of them, from what was read once here: the token, the credentials and
         // the CA certificates are not read again.
-        let client = LanesClient::new(timeout, &roots);
+        let to = cfg.url.as_deref().or(cfg.endpoint.as_deref());
+        let client = LanesClient::new(to.unwrap_or_default(), timeout, &roots);
         let (first, make): (Box<dyn Deliver>, MakeDeliver) = match cfg.kind {
             SinkKind::Webhook => {
                 let url = cfg.url.clone().unwrap_or_default();
@@ -2890,13 +2894,14 @@ fn sink_roots(cfg: &SinkSection) -> anyhow::Result<Vec<reqwest::Certificate>> {
     let roots = crate::idp::jwks::read_ca_pem(path).map_err(fail)?;
     // Build once here so a certificate that is not a usable trust anchor fails at start,
     // naming the file, and not as a client-build error without it.
-    sink_client(Duration::from_secs(1), &roots).map_err(|e| {
+    let endpoint = cfg.url.as_deref().or(cfg.endpoint.as_deref());
+    let to = endpoint.unwrap_or_default();
+    sink_client(to, Duration::from_secs(1), &roots).map_err(|e| {
         fail(format!(
             "a certificate cannot be used as a trust anchor ({})",
             crate::idp::jwks::error_chain(&e)
         ))
     })?;
-    let endpoint = cfg.url.as_deref().or(cfg.endpoint.as_deref());
     if endpoint.is_some_and(|u| u.starts_with("http://")) {
         tracing::warn!(
             "[audit.sink] ca_pem_path is set but the sink's URL is http://: the CA is not used \
@@ -2906,26 +2911,31 @@ fn sink_roots(cfg: &SinkSection) -> anyhow::Result<Vec<reqwest::Certificate>> {
     Ok(roots)
 }
 
-/// The HTTP client of a webhook or S3 sink: `timeout` per request, no redirects followed, and
-/// the built-in web PKI roots plus `extra_roots` (`ca_pem_path`) trusted.
+/// The HTTP client of a webhook or S3 sink for requests to the host of `url`: `timeout` per
+/// request, no redirects followed, the built-in web PKI roots plus `extra_roots`
+/// (`ca_pem_path`) trusted, and no proxy when that host is loopback.
 fn sink_client(
+    url: &str,
     timeout: Duration,
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::Result<reqwest::Client> {
-    client_builder(timeout, extra_roots).build()
+    client_builder(url, timeout, extra_roots).build()
 }
 
 /// [`sink_client`], before it is built.
 fn client_builder(
+    url: &str,
     timeout: Duration,
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
-    extra_roots.iter().fold(
-        attenuo_tls::http_client_builder(attenuo_tls::Peer::AuditSink)
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none()),
-        |b, c| b.add_root_certificate(c.clone()),
-    )
+    let builder = attenuo_tls::http_client_builder(attenuo_tls::Peer::AuditSink)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    extra_roots
+        .iter()
+        .fold(crate::config::direct_to_loopback(builder, url), |b, c| {
+            b.add_root_certificate(c.clone())
+        })
 }
 
 /// A failed request as the sink logs it: reqwest's error without the URL (its query may hold
@@ -2960,7 +2970,7 @@ impl WebhookDeliver {
         timeout: Duration,
         extra_roots: &[reqwest::Certificate],
     ) -> anyhow::Result<Self> {
-        let client = sink_client(timeout, extra_roots)?;
+        let client = sink_client(&url, timeout, extra_roots)?;
         Ok(Self {
             client,
             url,
@@ -3149,7 +3159,7 @@ impl S3Deliver {
         extra_roots: &[reqwest::Certificate],
     ) -> anyhow::Result<Self> {
         check_s3_endpoint(&endpoint).map_err(|e| anyhow::anyhow!("S3 endpoint {e}"))?;
-        let client = sink_client(timeout, extra_roots)?;
+        let client = sink_client(&endpoint, timeout, extra_roots)?;
         Ok(Self {
             client,
             endpoint: endpoint.trim_end_matches('/').to_string(),

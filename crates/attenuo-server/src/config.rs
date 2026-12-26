@@ -1019,6 +1019,8 @@ pub fn is_loopback_host(host: &str) -> bool {
     port_ok && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]")
 }
 
+pub(crate) use attenuo_kms::net::direct_to_loopback;
+
 /// Does an absolute URL name a loopback host: `localhost`, an address in `127.0.0.0/8` or
 /// `[::1]`?
 ///

@@ -56,7 +56,7 @@ pub(crate) struct Server {
 impl Server {
     /// Answers the path of an entry of `answers` with its body, or with a redirect to it when
     /// it is a string, and everything else with 502, as a proxy that reaches nothing does.
-    async fn start(answers: impl Fn(&str) -> Vec<(&'static str, Value)>) -> Self {
+    pub(crate) async fn start(answers: impl Fn(&str) -> Vec<(&'static str, Value)>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let answers = Arc::new(answers(&format!("http://127.0.0.1:{port}")));
@@ -81,6 +81,19 @@ impl Server {
                     let head = String::from_utf8_lossy(&buf).into_owned();
                     let line = head.lines().next().unwrap();
                     let (request, _) = line.rsplit_once(' ').unwrap();
+                    // The whole request is read before it is noted and answered.
+                    let body = head.lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        let found = name.eq_ignore_ascii_case("content-length");
+                        found.then(|| value.trim().parse::<usize>().unwrap())
+                    });
+                    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    while buf.len() < end + body.unwrap_or(0) {
+                        match s.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
                     notes.lock().unwrap().push(request.to_owned());
                     let target = request.split_once(' ').unwrap().1;
                     let answer = match answers.iter().find(|(path, _)| *path == target) {
@@ -112,6 +125,11 @@ impl Server {
 
     pub(crate) fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// How many requests there were since the last [`Self::seen`].
+    pub(crate) fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
     }
 
     /// The requests since the last call.

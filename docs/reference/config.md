@@ -303,7 +303,7 @@ Ships every signed checkpoint off the host as it is created (SR-21); see [Shippi
 | `initial_backoff_ms` | 500 | First retry delay; doubles per attempt up to `max_backoff_seconds`, each wait drawn between half and all of it. Failed deliveries are retried until they succeed. |
 | `max_backoff_seconds` | 60 | Longest retry delay. |
 
-`queue_capacity`, `max_lag_seconds`, `timeout_seconds`, `initial_backoff_ms` and `max_backoff_seconds` must each be at least 1. A webhook `url` and an s3 `endpoint` must start with `http://` or `https://`.
+`queue_capacity`, `max_lag_seconds`, `timeout_seconds`, `initial_backoff_ms` and `max_backoff_seconds` must each be at least 1. A webhook `url` and an s3 `endpoint` must start with `http://` or `https://`. For `url`, `reference_url` and `endpoint` alike, a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) is reached directly, never through a proxy named in `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`; any other host as these and `NO_PROXY` say ([ADR-0049](../decisions/0049-loopback-hosts-without-a-proxy.md)).
 
 A prune of the log (`[audit.retention]` below) also ships its signed anchor through the sink, in the format `attenuo-shipped-anchor-v1`: one more webhook `POST` (with `x-attenuo-anchor-through-seq` and `x-attenuo-anchor-sha256` in place of the checkpoint headers), one more line of the file (told apart by its `anchor` member), or one more S3 object, `<prefix>anchor-<through_seq, 20 digits>-<16 hex of anchor_sha256>.json`. The anchor is retried until it is delivered, like a checkpoint, and is never dropped or given up. Three things follow for what reads the sink:
 
@@ -526,7 +526,7 @@ Approvals of calls a policy gates with `@obligation("approval")` (see [Writing p
 | `max_lag_seconds` | 300 | `/readyz` shows `checks.approval_notifier: "degraded"` once the oldest undelivered notification, or the current run of failed deliveries, is older than this, or the queue is full. A degraded notifier never makes `/readyz` fail. |
 | `outbox_retention_seconds` | 604800 | How long a notification stays in the outbox table after it was delivered or given up (7 days by default). Within this window a restart never sends it again. An approval that expired longer ago than this gets no `approval.expired` notice when the server starts. |
 
-Every limit must be at least 1.
+Every limit must be at least 1. A loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) is reached directly, never through a proxy named in `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`; any other host as these and `NO_PROXY` say ([ADR-0049](../decisions/0049-loopback-hosts-without-a-proxy.md)). A tenant's webhook uses no proxy at all.
 
 **The document.** `type` (`approval.pending`, `approval.decided` or `approval.expired`), `event_id` (a UUID, the same on every retry of one notification), `approval_id`, `decision_id` (the gated decision), `chain_id`, `server`, `tool`, `call_hash` (SHA-256 over the server, tool and arguments, as in `-32008`), `subject` and `issuer` of the originating user, `agent` (the last hop's agent), `chain_depth` (hops), `requested_at`, `expires_at` (RFC 3339), `reason`, a one-line summary naming the sources of the run's untrusted results, and `binding`, the holder a request must prove to consume the approval (`{"kind": "none"}`, or `dpop` / `certificate` with the `thumbprint`, as in the [HTTP API](http-api.md#approvals)). An `approval.decided` document adds `decision` (`grant` or `decline`), `decided_by: {subject, by}` and `decided_at`. No token and no argument values are sent. The call hash of an argument with few possible values can be confirmed by guessing, so treat the receiver as able to learn what a guessable call was.
 
@@ -1287,6 +1287,8 @@ OpenTelemetry trace export over OTLP/HTTP ([observability guide](../guides/obser
 | `allow_insecure` | `false` | Accept a plain `http://` endpoint that is not loopback. |
 | `service_name` | `"attenuo-server"` | The `service.name` resource attribute. Not empty. |
 | `resource_attributes` | `{}` | More resource attributes, for example `{ "deployment.environment" = "production" }`. |
+
+A collector on a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) is reached directly, never through a proxy named in `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`; any other host as these and `NO_PROXY` say ([ADR-0049](../decisions/0049-loopback-hosts-without-a-proxy.md)).
 
 ### `[telemetry.traces]`
 
