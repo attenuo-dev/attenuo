@@ -13,7 +13,7 @@ use time::{macros::datetime, Duration, OffsetDateTime};
 
 use crate::claims::ou_sig_message;
 use crate::keys::SigningKey;
-use crate::testing::{other_s, Es256Key, P256_ORDER};
+use crate::testing::{der, other_s, Es256Key, P256_ORDER};
 use crate::{
     ApprovalGrant, Claims, Issuer, IssuerConfig, TokenError, Verifier, VerifyingKey,
     APPROVAL_TOKEN_TYPE, TOKEN_TYPE,
@@ -192,20 +192,6 @@ fn approval() -> Value {
 fn payload<T: serde::de::DeserializeOwned>(token: &str) -> T {
     let part = token.split('.').nth(1).unwrap();
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
-}
-
-/// `signature` as DER, the form of a certificate and of some key services.
-fn der(signature: &[u8]) -> Vec<u8> {
-    let integer = |value: &[u8]| {
-        let start = value.iter().position(|b| *b != 0).unwrap_or(31);
-        let mut body = value[start..].to_vec();
-        if body[0] & 0x80 != 0 {
-            body.insert(0, 0);
-        }
-        [vec![0x02, u8::try_from(body.len()).unwrap()], body].concat()
-    };
-    let body = [integer(&signature[..32]), integer(&signature[32..])].concat();
-    [vec![0x30, u8::try_from(body.len()).unwrap()], body].concat()
 }
 
 /// The same bytes in base64url with a bit set in the last character that stands for nothing.

@@ -1232,3 +1232,54 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | `crit` is not refused | the test `a_header_needs_one_alg_and_no_crit` | Rust (the SDKs say that they do not check it) |
   | `algorithms` is not applied; not checked | the tests `test_algorithms_narrows_what_is_accepted` and `test_algorithms_must_name_one_of_the_two`, and their TypeScript twins | both SDKs |
   | A `kid` that is not a string is let through | the tests `test_a_header_member_of_another_type_is_refused` and `refuses a header member of another type` | both SDKs |
+- **PR 13b, as built.** An issuer in the library can hold a P-256 key and sign tokens with it. **No server signs with ES256**: no section of the config can name such a signing key. The one thing an operator can do is list a P-256 public key in `[issuer] previous_key_paths`. ADR-0047 records [the points the ADR left open](../decisions/0047-tokens-signed-with-es256.md#step-13b-as-built-2026-12-25).
+  1. **The trait.** `ExternalSigner::public_key` gives a `VerifyingKey`, so the kind of the key is known before anything is signed. An Ed25519 signer has `sign` as before. A P-256 signer has `sign_digest`, which takes a `Sha256Digest` and not bytes, and answers an `EcdsaSignature`, which says whether it is DER or 64 bytes. Each method refuses by default, so a backend that has the wrong one signs nothing. The backends of the server changed in one line each.
+  2. **One place makes the JWS form:** `attenuo-token/src/es256.rs`. Every number has a fixed size of 32 bytes, nothing indexes past an end, and the lower `S` is taken always. The result is checked with the pinned key in `signer.rs`, as an Ed25519 signature is. An answer in no good form is the same error as one that does not verify.
+  3. **The issuer.** With a P-256 key it signs tokens, `ou_sig`, approval tokens and user statements. It needs an Ed25519 audit key, and certifies no delegated key. `Issuer::check_keys` says what is missing; the self-test, each token and `IssuerKeys::new` of the server ask it first, so the order of the calls does not matter. `trusted_public_keys`, the audit set, has a type that holds Ed25519 keys only.
+  4. **Retired keys.** `Issuer::trust_previous_key` sends a P-256 key to the tokens alone. `issuer_public_keys` has the keys of both kinds. `previous_public_keys` still has the Ed25519 ones, which may have certified a delegated key.
+  5. **The server.** Each reader of `previous_key_paths` takes a P-256 public key: a start, a keys reload, a takeover, the read of a standby, and the report of a node's files. `previous_audit_key_paths` and `private_key_pem_path` refuse one, and so does each reader when tenancy is on. The import check reads for a server with tenancy on, so it refuses as well. The digest of the keys on a cluster is made from the `kid`s, as before.
+  6. **Left for 13c.** `Issuer::secret_material` is refused for a P-256 key, whatever its signer says of itself. The setting that gives the secret in its place is part of 13c. So are the backends' own path for a digest (`external_signer/core.rs` has Ed25519 only), the text on approval tokens in the HTTP API, and the way back from direct signing to delegated keys: the library has no issuer that signs with a P-256 key while an Ed25519 key certifies the next token key.
+  7. Fuzz target: `es256_signature`. What a reader accepts and gives back, written again in the same form, has to be the input. The ECDSA vectors of Project Wycheproof go through both readers in the test `the_wycheproof_signatures_are_read`.
+  8. **With tenancy on**, which a server accepts since the switch of the [multi-tenancy plan](multi-tenancy-plan.md), the refusal is tested with server processes too: on SQLite and on Postgres, on a store that `attenuo store enable-tenancy` marked, at a start and at each keys reload (the default tenant's, a tenant's, the platform chain's). A tenant with a P-256 key in its `previous/` has no keys at a start, and the others are served.
+  9. **What a refusal says.** A private P-256 key is told apart in every form OpenSSL writes: PKCS#8, SEC 1, with the block of the curve's name before it, and with lines of text before it. A P-256 public key with a compressed point, or with the parameters of its curve in place of the name, is refused, and the message names these forms. The message for the list of the audit log says that the other list takes the key with tenancy off, since with tenancy on neither does.
+
+  Each check was taken out once, in a copy of the sources, and the test named failed:
+
+  | Taken out | Test that failed |
+  | --- | --- |
+  | `R` or `S` of zero is refused | `each_number_is_from_one_to_the_order_less_one` |
+  | `R` or `S` at or above the order is refused | `each_number_is_from_one_to_the_order_less_one` |
+  | The lower `S` is taken | `both_forms_give_one_signature_with_the_lower_s`, `every_form_of_a_good_answer_gives_the_lower_s` |
+  | DER: the tag of the sequence, its length, the tag of an integer | `a_der_signature_has_one_spelling` |
+  | DER: nothing after the integers | `a_der_signature_has_one_spelling` |
+  | DER: no zero byte that is not needed, no negative number, no 33 bytes of value | `a_der_signature_has_one_spelling` |
+  | A fixed signature has 64 bytes | `a_fixed_signature_has_64_bytes` |
+  | The digest is made once | `what_goes_with_tokens_is_signed_with_es256` |
+  | The header says `ES256` | `what_goes_with_tokens_is_signed_with_es256` |
+  | The signer is told which class a signature is of | `what_goes_with_tokens_is_signed_with_es256` |
+  | The check with the pinned key before use | `an_answer_that_does_not_verify_is_no_token` |
+  | An answer in no good form is a bad signature | `an_answer_that_does_not_verify_is_no_token` |
+  | The deadline goes to the signer; nothing is asked after it | `a_deadline_holds_for_a_digest_too` |
+  | The audit class is refused for a P-256 key | `nothing_of_the_audit_log_is_signed_with_es256` |
+  | No secret from a P-256 key, whatever the signer says | `no_secret_is_made_from_es256_signatures` |
+  | The self-test compares no signatures of a P-256 key | `the_self_test_takes_two_signatures_that_differ` |
+  | An audit key is needed; delegated tokens are refused | `keys_that_do_not_go_together_sign_nothing_in_any_order` |
+  | The self-test, a token and `use_delegated_key` ask `check_keys` | `keys_that_do_not_go_together_sign_nothing_in_any_order` |
+  | A P-256 version of an audit key is refused | `a_p256_key_is_never_a_key_of_the_audit_log` |
+  | A P-256 key is refused as a retired audit key | `a_p256_key_is_never_a_key_of_the_audit_log` |
+  | A retired P-256 key is kept for tokens, listed, and found by its `kid` | `a_retired_p256_key_verifies_tokens_only` |
+  | `x` and `y` of the JWKS entry in their places | `a_public_pem_comes_back_as_the_same_key` |
+  | Server: `IssuerKeys::new` asks `check_keys` | `a_p256_issuer_is_served_with_an_audit_key_only` |
+  | Server: P-256 keys are among the keys of the config | `a_p256_key_joins_the_jwks_and_no_audit_set` |
+  | Server: `previous_audit_key_paths` refuses one, and says why | `a_p256_key_is_refused_where_it_does_not_belong` |
+  | Server: a private P-256 key is named as one | `a_p256_key_is_refused_where_it_does_not_belong` |
+  | Server: only the block of the private key is read, not what is before it | `a_p256_key_file_with_its_parameters_is_told_apart` |
+  | Server: the message for a P-256 public key in another form | `a_p256_public_key_in_another_form_is_refused_and_says_so` |
+  | Server: the messages with tenancy on name no list that takes the key | `a_p256_key_is_refused_where_it_does_not_belong` |
+  | Server: P-256 keys are in the digest of a cluster's keys | `the_keys_digest_names_a_p256_key` |
+  | Server: a start knows the keys of `previous_key_paths` when it reads the audit list | `a_bad_audit_list_is_refused_at_a_reload_and_at_a_start` |
+  | Tenancy on: the rule itself | `a_p256_key_is_refused_where_it_does_not_belong` |
+  | Tenancy on, in a server process: the rule itself, the start, the default tenant's reload, the files of a tenant and of the platform chain | `a_server_with_tenancy_on_takes_no_p256_key_on_sqlite`, `a_server_with_tenancy_on_takes_no_p256_key_on_postgres` |
+  | Tenancy on: the reload, a node's report, what is read again at a takeover | `a_p256_key_is_refused_by_each_node_with_tenancy_on` |
+  | Tenancy on: the start; the import check, for each list; a tenant's own files | `a_p256_key_is_refused_in_each_list` |
+  | Tenancy on: a tenant with no signing key yet, in the import check and in a claim | `a_p256_key_is_refused_before_a_tenant_has_a_signing_key` |

@@ -160,6 +160,7 @@ impl PublicKey {
     }
 
     /// Parse a SubjectPublicKeyInfo `PUBLIC KEY` PEM holding an Ed25519 key.
+    #[cfg(test)]
     pub(crate) fn from_pem(pem: &str) -> Result<Self, TokenError> {
         Self::from_spki_der(&pem_decode(pem, "PUBLIC KEY")?)
     }

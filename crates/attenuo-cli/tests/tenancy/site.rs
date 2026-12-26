@@ -79,6 +79,8 @@ pub struct Site {
     tenancy: bool,
     /// The `[tenancy.imports]` lines.
     pins: String,
+    /// More lines of the `[issuer]` section.
+    pub issuer_lines: String,
     pub default_admin: String,
     pub idp: Idp,
     pub upstream: FakeMcpServer,
@@ -102,6 +104,7 @@ impl Site {
             store,
             tenancy: false,
             pins: String::new(),
+            issuer_lines: String::new(),
             default_admin: made("default-admin"),
             idp: Idp::start().await,
             upstream_task: upstream.spawn().await.unwrap(),
@@ -170,11 +173,11 @@ impl Site {
 
     /// DPoP is off: with it a node that took over serves nothing for some seconds, until no
     /// proof made before it started can be used again.
-    fn write_config(&self) {
+    pub fn write_config(&self) {
         let mut text = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
              [issuer]\nissuer = \"https://attenuo.example\"\n\
-             private_key_pem_path = {key:?}\n\
+             private_key_pem_path = {key:?}\n{lines}\
              [token]\ndpop = \"off\"\n\
              [audit]\n{db}checkpoint_every = 1\n\
              [[admin.operators]]\nname = \"platform\"\nrole = \"admin\"\nscope = \"platform\"\n\
@@ -182,6 +185,7 @@ impl Site {
              [[admin.operators]]\nname = \"ops\"\nrole = \"admin\"\ntenant = \"default\"\n\
              token_sha256 = \"{default}\"\n{sections}",
             key = self.text("issuer.pem"),
+            lines = self.issuer_lines,
             db = match self.store {
                 Store::Sqlite => format!("sqlite_path = {:?}\n", self.text("audit.sqlite")),
                 #[cfg(feature = "postgres")]

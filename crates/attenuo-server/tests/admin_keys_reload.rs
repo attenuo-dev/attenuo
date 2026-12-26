@@ -1686,8 +1686,128 @@ async fn the_signing_key_does_not_move_to_the_audit_list_unasked() {
     assert_eq!(v["audit_only_kids"], json!([k.k1]), "{v}");
 }
 
-/// What a file of the audit list is refused for, at a reload and at a start alike. The signing key
-/// may be in it, where it adds nothing.
+/// A P-256 public key in `previous_key_paths` (ADR-0047): the JWKS lists it, its tokens verify,
+/// and nothing of the audit log changes. A start on the same file does the same, and to take it out
+/// again needs no flag. The server itself goes on signing with its Ed25519 key.
+#[tokio::test]
+async fn a_p256_public_key_verifies_tokens_from_a_reload_and_from_a_start() {
+    let h = Harness::start().await;
+    let k = &h.keys;
+    let signer = Arc::new(attenuo_token::testing::Es256Signer::new());
+    let key = signer.key().public();
+    let kid = key.kid();
+    std::fs::write(h.dir.path().join("p256.pub"), key.to_public_pem()).unwrap();
+    let p256 = Issuer::with_external_signer(new_key().config().clone(), signer).unwrap();
+    let p256 = p256.with_audit_key(new_key()).unwrap();
+    let forged = {
+        let now = time::OffsetDateTime::now_utc();
+        let user = attenuo_core::OriginatingUser {
+            subject: "alice".into(),
+            issuer: "https://idp.test".into(),
+            authenticated_at: now,
+            attributes: Default::default(),
+        };
+        let all = [attenuo_core::Capability::new("github", "*")];
+        let caps = attenuo_core::CapabilitySet::from_iter(all);
+        let agent = attenuo_core::AgentId::new("planner");
+        p256.issue_root(user, agent, caps, None, now).unwrap().token
+    };
+    let own = h.root().await;
+    let document = h.get(AUDIT_KEYS).await;
+    let (status, v) = h.exchange(&forged).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let unknown = format!("token was signed with an unknown key id `{kid}`");
+    assert_eq!(v["detail"], unknown, "{v}");
+
+    let with = File {
+        previous: &["p256.pub"],
+        ..File::default()
+    };
+    h.write(&with);
+    let v = h.reload().await;
+    assert_eq!(v["changed"], true, "{v}");
+    assert_eq!(v["signing_kid"], k.k1.as_str(), "{v}");
+    assert_eq!(v["verifying_kids"], json!([k.k1, kid]), "{v}");
+    assert_eq!(v["added"], json!([kid]), "{v}");
+    assert_eq!(v["audit_only_kids"], Value::Null, "{v}");
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    let jwks = h.jwks().await;
+    assert_eq!(kids_of(&jwks), [k.k1.clone(), kid.clone()]);
+    assert_eq!(jwks["keys"][1], key.to_jwk());
+    assert_eq!(h.get(AUDIT_KEYS).await, document);
+    assert_eq!(h.get("/admin/audit/verify").await["ok"], true);
+    // The signature is taken: what is missing is the lease, which only this server gives.
+    let (_, v) = h.exchange(&forged).await;
+    assert_eq!(v["code"], "lease_unknown", "{v}");
+    assert_eq!(h.exchange(&own).await.0, StatusCode::OK);
+    assert_eq!(kid_of(&h.root().await), k.k1);
+
+    // A start on this file. Its log is another one: this server has that of the file.
+    let path = h.dir.path().join("attenuo.toml");
+    let mut config = Config::load(&path).unwrap();
+    config.audit.sqlite_path = h.dir.path().join("other.sqlite").display().to_string();
+    config.audit.sink = None;
+    config.audit.retention = Default::default();
+    let (_, started) = attenuo_server::build(&config).unwrap();
+    let keys = started.tenants().default_tenant().keys();
+    assert_eq!(keys.token_config_kids(), [k.k1.clone(), kid.clone()]);
+    assert_eq!(keys.audit_kids(), std::slice::from_ref(&k.k1));
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(keys.jwks(now).unwrap(), jwks);
+    keys.verifier.verify(&forged, now).unwrap();
+    drop((keys, started));
+
+    h.write(&File::default());
+    let v = h.reload().await;
+    assert_eq!(v["removed"], json!([kid]), "{v}");
+    let gone = format!(
+        "tokens signed by the retired kid `{kid}`, or rooted under it (ou_kid), no longer verify"
+    );
+    assert_eq!(v["warnings"], json!([gone]), "{v}");
+    assert_eq!(h.jwks_kids().await, std::slice::from_ref(&k.k1));
+    let (_, v) = h.exchange(&forged).await;
+    assert_eq!(v["detail"], unknown, "{v}");
+}
+
+/// A P-256 key is refused as the signing key and in the list for the audit log, at a reload and at
+/// a start, and each says why. So is a private one among the retired keys.
+#[tokio::test]
+async fn a_p256_key_in_another_place_is_refused_and_says_why() {
+    let h = Harness::start().await;
+    let dir = h.dir.path();
+    let public = attenuo_token::testing::Es256Key::generate().public();
+    std::fs::write(dir.join("p256.pub"), public.to_public_pem()).unwrap();
+    std::fs::write(dir.join("p256.pem"), p256_pem()).unwrap();
+    let audit = audit_list(&h, &["p256.pub"]);
+    let cases: [(&str, &[&str], &str, &str); 3] = [
+        ("p256.pem", &[], "", "holds a P-256 key"),
+        ("k1.pem", &["p256.pem"], "", "list its public half"),
+        (
+            "k1.pem",
+            &[],
+            &audit,
+            "signs tokens and never the audit log",
+        ),
+    ];
+    for (signing, previous, issuer_lines, says) in cases {
+        h.write(&File {
+            signing: Some(signing),
+            previous,
+            issuer_lines,
+            ..File::default()
+        });
+        let v = h.refused(json!({})).await;
+        assert_eq!(v["code"], "key_file_invalid", "{v}");
+        assert!(v["detail"].as_str().unwrap().contains(says), "{v}");
+        let config = Config::load(&dir.join("attenuo.toml")).unwrap();
+        let refused = attenuo_server::build(&config).map(|_| ());
+        let e = format!("{:#}", refused.expect_err("a start"));
+        assert!(e.contains(says), "{e}");
+    }
+}
+
+/// What a file of the audit list is refused for, at a reload and at a start alike, and in the same
+/// words. The signing key may be in it, where it adds nothing.
 #[tokio::test]
 async fn a_bad_audit_list_is_refused_at_a_reload_and_at_a_start() {
     let h = Harness::start().await;
@@ -1722,6 +1842,12 @@ async fn a_bad_audit_list_is_refused_at_a_reload_and_at_a_start() {
             e.contains(needle) && !e.contains("s3cr3t") && !detail.contains("s3cr3t"),
             "{e}"
         );
+        // One key in two files, in one list or in both, is named as that at a start too, and not as
+        // a key that verifies tokens for another reason.
+        for text in [detail, e.as_str()] {
+            let twice = text.contains("hold the same key");
+            assert_eq!(twice, code == "key_duplicate", "{text}");
+        }
     }
     let list = audit_list(&h, &["k1.pub"]);
     h.write(&File {

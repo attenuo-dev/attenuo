@@ -39,8 +39,8 @@ impl ExternalSigner for FailingSigner {
     fn backend(&self) -> &'static str {
         "test"
     }
-    fn public_key(&self) -> [u8; 32] {
-        self.key
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
+        attenuo_token::VerifyingKey::from_ed25519(self.key)
     }
     fn sign(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
         unreachable!("the issuer names the class");
@@ -319,8 +319,8 @@ impl ExternalSigner for SlowSigner {
     fn backend(&self) -> &'static str {
         "test"
     }
-    fn public_key(&self) -> [u8; 32] {
-        self.key
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
+        attenuo_token::VerifyingKey::from_ed25519(self.key)
     }
     fn sign(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
         self.waiting.fetch_add(1, Ordering::SeqCst);

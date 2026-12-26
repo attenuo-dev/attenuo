@@ -13,7 +13,8 @@
 //! file or held by an external signer), so a verifier needs nothing beyond the JWKS the server
 //! already publishes; or the audit key, when the issuer has one
 //! ([`crate::Issuer::with_audit_key`]), which that JWKS does not list. The keys to verify with are
-//! [`crate::Issuer::trusted_public_keys`] in both cases.
+//! [`crate::Issuer::trusted_public_keys`] in both cases. They are Ed25519 keys: with a P-256 issuer
+//! key, which signs tokens only (ADR-0047), the issuer has an audit key.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -95,9 +96,10 @@ impl DetachedSigner {
     }
 
     /// The signing key's raw 32-byte Ed25519 public key (the `x` of a JWK), to check
-    /// a signature with [`verify_detached`].
+    /// a signature with [`verify_detached`]. Empty for a P-256 issuer key without an audit key,
+    /// which signs nothing here: no signature verifies under it.
     pub fn public_key(&self) -> Vec<u8> {
-        self.key.public_key().raw().to_vec()
+        self.key.ed25519().map_or(Vec::new(), |k| k.raw().to_vec())
     }
 
     /// Sign `payload` under `context`. Returns base64url (no padding).
@@ -106,7 +108,8 @@ impl DetachedSigner {
     ///
     /// [`TokenError::Signer`] when the key is held by an external signer that gave no
     /// signature, or gave one that does not verify under the key, or when the budget of
-    /// [`DetachedSigner::within`] is spent. A file key never fails.
+    /// [`DetachedSigner::within`] is spent. A file key never fails. [`TokenError::Key`] when the
+    /// key is a P-256 issuer key, because the issuer has no audit key: the signer is not asked.
     ///
     /// # Panics
     /// Panics if `context` starts with `attenuo-ou-`: those contexts are reserved for the
@@ -165,7 +168,7 @@ mod tests {
         let key = Arc::new(IssuerKey::File(
             crate::keys::SigningKey::generate().unwrap(),
         ));
-        let raw = key.public_key().raw().to_vec();
+        let raw = key.ed25519().unwrap().raw().to_vec();
         (DetachedSigner::new(key), raw)
     }
 

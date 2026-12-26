@@ -2,7 +2,7 @@
 
 Delegation tokens for attenuo: RFC 8693-style token exchange carrying a signed delegation chain.
 
-An `Issuer` holds an Ed25519 key and mints short-lived JWTs (`alg` EdDSA, `typ` `attenuo+jwt`); a `Verifier` holds only public keys, Ed25519 or P-256 (`alg` ES256, which no issuer here signs with yet), and checks tokens strictly. The originating-user block is signed once at root issuance (`ou_sig`) and copied unchanged through every exchange, exchanges only narrow the chain, and verification takes the clock from the caller. The crate also holds DPoP proofs (RFC 9449), approval tokens and detached signatures.
+An `Issuer` holds an Ed25519 key and mints short-lived JWTs (`alg` EdDSA, `typ` `attenuo+jwt`). With an external signer its key can be a P-256 key (`alg` ES256), beside an Ed25519 key for the audit log; no attenuo server signs that way yet. A `Verifier` holds only public keys, Ed25519 or P-256, and checks tokens strictly. The originating-user block is signed once at root issuance (`ou_sig`) and copied unchanged through every exchange, exchanges only narrow the chain, and verification takes the clock from the caller. The crate also holds DPoP proofs (RFC 9449), approval tokens and detached signatures.
 
 ## In the workspace
 

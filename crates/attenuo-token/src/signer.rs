@@ -1,7 +1,6 @@
-//! External signers: the issuer's Ed25519 key held outside this process, in a KMS or an HSM
-//! (ADR-0035).
+//! External signers: the issuer key held outside this process, in a KMS or an HSM (ADR-0035).
 //!
-//! An [`ExternalSigner`] knows its public key and signs bytes. [`crate::Issuer::with_external_signer`]
+//! An [`ExternalSigner`] knows its public key and signs with the private half. [`crate::Issuer::with_external_signer`]
 //! builds an issuer on one; it then signs tokens, the originating-user block, approval tokens,
 //! statements for a token broker ([`crate::user_statement`]) and detached signatures (audit
 //! checkpoints and anchors) by asking the signer, and checks every signature it gets back
@@ -9,10 +8,21 @@
 //! with a signature that does not verify is an error ([`SignerErrorKind::BadSignature`]), never
 //! a token.
 //!
-//! The signature scheme is pure Ed25519 (RFC 8032, no pre-hash, no context), so a token or
+//! The kind of the public key says how the key signs (ADR-0047):
+//!
+//! | Key | What the signer is asked | What it answers |
+//! |---|---|---|
+//! | Ed25519 | [`ExternalSigner::sign_class`] with the message | the 64 bytes of the signature |
+//! | P-256 | [`ExternalSigner::sign_digest`] with the [`Sha256Digest`] of the message, never the message | an [`EcdsaSignature`], in DER or as `R` and `S` |
+//!
+//! With Ed25519 the scheme is the pure one (RFC 8032, no pre-hash, no context), so a token or
 //! checkpoint signed by an external signer is the same bytes a file key holding the same
 //! private key would have made, and every verifier (the server, the SDKs, `audit verify`) checks
 //! it with nothing new. The `kid` is the one of the public key, as for a file key.
+//!
+//! A P-256 key signs tokens and what goes with them, and nothing of the audit log: an issuer with
+//! one needs an Ed25519 audit key ([`crate::Issuer::with_audit_key`]). Its signature becomes the
+//! 64 bytes of a JWS here, with the lower `S`, before it is checked.
 //!
 //! Every signature has a [`SignatureClass`], which the issuer hands to the signer
 //! ([`ExternalSigner::sign_class`]), so that a signer can keep signing the audit log while it
@@ -22,10 +32,11 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::signature::{UnparsedPublicKey, ED25519};
 
 use crate::error::TokenError;
+use crate::es256::{EcdsaSignature, Sha256Digest};
 use crate::keys::{PublicKey, SigningKey};
+use crate::verifying_key::{KeyAlgorithm, VerifyingKey};
 
 /// What a signature is for. An external signer may treat the classes apart: the audit log's
 /// signatures are few and every decision depends on them, while tokens are asked for by
@@ -64,23 +75,69 @@ impl SignatureClass {
 
 /// A signer of the issuer key that lives outside this process.
 ///
-/// `sign` may block (a network call): the issuer calls it from the thread that mints the
+/// The issuer reads [`ExternalSigner::public_key`] once and then asks in the one way that is for
+/// that kind of key: an Ed25519 signer implements [`ExternalSigner::sign`] (and
+/// [`ExternalSigner::sign_class`] when it tells the classes apart), a P-256 signer implements
+/// [`ExternalSigner::sign_digest`]. The other way is never asked for, and its default answers with
+/// an error. The two take and give different types, so neither can be put in the other's place.
+///
+/// Signing may block (a network call): the issuer calls it from the thread that mints the
 /// token, so callers in an async runtime run minting on a blocking thread (the server does).
 pub trait ExternalSigner: Send + Sync {
     /// A short name of the backend, for logs and errors (`vault`, `gcp_kms`, `pkcs11`).
     fn backend(&self) -> &'static str;
 
-    /// The raw 32-byte Ed25519 public key whose private half [`ExternalSigner::sign`] uses.
-    fn public_key(&self) -> [u8; 32];
+    /// The public key whose private half signs. Its kind fixes the algorithm.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when the key the backend has is none to trust
+    /// ([`VerifyingKey::from_ed25519`], [`VerifyingKey::from_p256_point`]). No issuer is made then.
+    fn public_key(&self) -> Result<VerifyingKey, TokenError>;
 
-    /// Sign `message` with pure Ed25519 and return the 64-byte signature.
+    /// Sign `message` with pure Ed25519 and return the 64-byte signature. Every signer of an
+    /// Ed25519 key has this. The default is for a signer of another kind of key and answers
+    /// [`SignerErrorKind::BadResponse`].
     ///
     /// # Errors
     ///
     /// [`SignerError`] when no signature could be had: the backend cannot be reached, timed
     /// out, refused the credential, or answered with something that is not a signature. The
     /// caller checks the signature it gets; an implementation may check it too.
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError>;
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        let _ = message;
+        Err(SignerError::new(
+            self.backend(),
+            SignerErrorKind::BadResponse,
+            "this signer signs no messages with Ed25519; it was not asked",
+        ))
+    }
+
+    /// Sign `digest`, the SHA-256 digest of a message, with ECDSA over P-256: what an ES256
+    /// signature of the message is. Every signer of a P-256 key has this, and gives the signature
+    /// in the form its service answers with. The issuer converts it, takes the lower `S` and
+    /// checks it. The service must sign the 32 bytes as a digest, and not hash them again.
+    ///
+    /// `class` is always [`SignatureClass::Token`] today, and there is no wait past `deadline`
+    /// when there is one, as for [`ExternalSigner::sign_class`]. The default is for a signer of an
+    /// Ed25519 key and answers [`SignerErrorKind::BadResponse`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ExternalSigner::sign`].
+    fn sign_digest(
+        &self,
+        class: SignatureClass,
+        digest: &Sha256Digest,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<EcdsaSignature, SignerError> {
+        let _ = (class, digest, deadline);
+        Err(SignerError::new(
+            self.backend(),
+            SignerErrorKind::BadResponse,
+            "this signer signs no digests with P-256; it was not asked",
+        ))
+    }
 
     /// [`ExternalSigner::sign`], with no wait past `deadline`: an audit transaction gives all
     /// the signatures it makes one budget ([`crate::DetachedSigner::within`]), so that a slow
@@ -103,8 +160,9 @@ pub trait ExternalSigner: Send + Sync {
         self.sign(message)
     }
 
-    /// The signature the issuer asks for: of `class`, and with no wait past `deadline` when
-    /// there is one. This is the only signing method the issuer calls.
+    /// The signature the issuer asks an Ed25519 key for: of `class`, and with no wait past
+    /// `deadline` when there is one. This is the only method the issuer calls to sign with such a
+    /// key.
     ///
     /// The default ignores the class: [`ExternalSigner::sign_by`], or [`ExternalSigner::sign`]
     /// with no deadline. A signer that treats the classes apart overrides it, and treats what
@@ -133,6 +191,9 @@ pub trait ExternalSigner: Send + Sync {
     /// [`crate::Issuer::secret_material`] cannot be made from its signatures: the caller has to
     /// bring a secret of its own. This is a fact about the service, so a constant of the
     /// implementation, never something found out by trying.
+    ///
+    /// For a P-256 key it is not asked: ECDSA takes a random nonce, so those signatures always
+    /// count as different ones.
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -229,6 +290,11 @@ pub(crate) const SELF_TEST_CONTEXT: &str = "attenuo-signer-self-test-v1";
 /// never published: it keys the DPoP nonces and the subject digests.
 pub(crate) const SECRET_CONTEXT: &str = "attenuo-signer-secret-v1";
 
+/// Why an issuer with a P-256 key and no audit key, or such a key on its own, signs nothing.
+pub(crate) const NEEDS_AUDIT_KEY: &str =
+    "the issuer key is a P-256 key, which signs tokens and never the audit log: give the issuer \
+     an Ed25519 audit key too (Issuer::with_audit_key)";
+
 /// The issuer's signing key: a file key in memory, or an external signer and its public key.
 pub(crate) enum IssuerKey {
     /// A key read from a file or generated (the default).
@@ -236,7 +302,7 @@ pub(crate) enum IssuerKey {
     /// A key held by an external signer.
     External {
         signer: Arc<dyn ExternalSigner>,
-        public: PublicKey,
+        public: VerifyingKey,
     },
 }
 
@@ -254,19 +320,23 @@ impl std::fmt::Debug for IssuerKey {
 }
 
 impl IssuerKey {
-    /// An external key. Its public key is asked for once, here, and refused when it is weak
-    /// ([`crate::is_weak_ed25519_key`]).
+    /// An external key. Its public key is asked for once, here.
     pub(crate) fn external(signer: Arc<dyn ExternalSigner>) -> Result<Self, TokenError> {
-        let public = PublicKey::from_raw(signer.public_key())?;
+        let public = signer.public_key()?;
         Ok(Self::External { signer, public })
     }
 
     /// The public half.
-    pub(crate) fn public_key(&self) -> PublicKey {
+    pub(crate) fn public_key(&self) -> VerifyingKey {
         match self {
-            Self::File(k) => k.public_key(),
+            Self::File(k) => VerifyingKey::ed25519(k.public_key()),
             Self::External { public, .. } => public.clone(),
         }
+    }
+
+    /// The public half, when it is an Ed25519 key: the only kind that signs for the audit log.
+    pub(crate) fn ed25519(&self) -> Option<PublicKey> {
+        self.public_key().as_ed25519().cloned()
     }
 
     /// The file key, if this is one.
@@ -286,16 +356,20 @@ impl IssuerKey {
     }
 
     /// Whether one message signed twice gives the same bytes: always for a file key, as the
-    /// signer says for an external one ([`ExternalSigner::is_deterministic`]).
+    /// signer says for an external one ([`ExternalSigner::is_deterministic`]), never for a P-256
+    /// key, whatever its signer says.
     pub(crate) fn is_deterministic(&self) -> bool {
         match self {
             Self::File(_) => true,
-            Self::External { signer, .. } => signer.is_deterministic(),
+            Self::External { signer, public } => {
+                public.as_ed25519().is_some() && signer.is_deterministic()
+            }
         }
     }
 
-    /// An Ed25519 signature over `message`, of [`SignatureClass::Token`]. An external
-    /// signer's answer is checked against the public key before it is returned.
+    /// The key's signature over `message`, of [`SignatureClass::Token`]: 64 bytes, by the
+    /// algorithm of the key. An external signer's answer is checked against the public key before
+    /// it is returned.
     pub(crate) fn sign_raw(&self, message: &[u8]) -> Result<Vec<u8>, TokenError> {
         self.sign_raw_as(SignatureClass::Token, message, None)
     }
@@ -304,6 +378,9 @@ impl IssuerKey {
     /// external signer is not asked once it has passed ([`SignerErrorKind::Timeout`]), and is
     /// asked to end its wait by it ([`ExternalSigner::sign_class`]). A file key signs at once
     /// and ignores both.
+    ///
+    /// A P-256 key makes no signature of [`SignatureClass::Audit`]: nothing of the audit log, and
+    /// no certificate, is signed with ES256. Its signer is not asked.
     pub(crate) fn sign_raw_as(
         &self,
         class: SignatureClass,
@@ -313,26 +390,43 @@ impl IssuerKey {
         match self {
             Self::File(k) => Ok(k.sign_raw(message)),
             Self::External { signer, public } => {
-                let sig = match deadline {
-                    Some(d) if std::time::Instant::now() >= d => Err(SignerError::new(
-                        signer.backend(),
+                let algorithm = public.algorithm();
+                if class == SignatureClass::Audit && algorithm != KeyAlgorithm::EdDsa {
+                    return Err(TokenError::Key(NEEDS_AUDIT_KEY.into()));
+                }
+                let error = |kind, detail: &str| {
+                    TokenError::Signer(SignerError::new(signer.backend(), kind, detail))
+                };
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    return Err(error(
                         SignerErrorKind::Timeout,
                         "the signing budget of this audit signature is spent; the signer was \
                          not asked",
-                    )),
-                    deadline => signer.sign_class(class, message, deadline),
+                    ));
                 }
-                .map_err(TokenError::Signer)?;
-                if UnparsedPublicKey::new(&ED25519, public.raw())
-                    .verify(message, &sig)
-                    .is_err()
-                {
-                    return Err(TokenError::Signer(SignerError::new(
-                        signer.backend(),
+                let sig = match algorithm {
+                    KeyAlgorithm::EdDsa => signer
+                        .sign_class(class, message, deadline)
+                        .map_err(TokenError::Signer)?,
+                    KeyAlgorithm::Es256 => signer
+                        .sign_digest(class, &Sha256Digest::of(message), deadline)
+                        .map_err(TokenError::Signer)?
+                        .to_jws()
+                        .ok_or_else(|| {
+                            error(
+                                SignerErrorKind::BadSignature,
+                                "the answer is not a P-256 signature in the form of this key \
+                                 service; nothing was signed with it",
+                            )
+                        })?
+                        .to_vec(),
+                };
+                if !public.verify(message, &sig) {
+                    return Err(error(
                         SignerErrorKind::BadSignature,
                         "the signature was checked against the key's public key and refused; \
                          nothing was signed with it",
-                    )));
+                    ));
                 }
                 Ok(sig)
             }
@@ -413,6 +507,11 @@ pub(crate) mod tests {
             std::mem::take(&mut *self.classes.lock().unwrap())
         }
 
+        /// The raw public key.
+        pub(crate) fn raw(&self) -> [u8; 32] {
+            self.key.public_key().to_raw()
+        }
+
         pub(crate) fn set(&self, mode: Mode) {
             *self.mode.lock().unwrap() = mode;
         }
@@ -422,10 +521,8 @@ pub(crate) mod tests {
         fn backend(&self) -> &'static str {
             "local"
         }
-        fn public_key(&self) -> [u8; 32] {
-            let mut raw = [0; 32];
-            raw.copy_from_slice(self.key.public_key().raw());
-            raw
+        fn public_key(&self) -> Result<VerifyingKey, TokenError> {
+            Ok(VerifyingKey::ed25519(self.key.public_key()))
         }
         fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -472,8 +569,8 @@ pub(crate) mod tests {
         fn backend(&self) -> &'static str {
             "older"
         }
-        fn public_key(&self) -> [u8; 32] {
-            self.0.public_key().raw().try_into().unwrap()
+        fn public_key(&self) -> Result<VerifyingKey, TokenError> {
+            Ok(VerifyingKey::ed25519(self.0.public_key()))
         }
         fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
             self.1.lock().unwrap().push("sign");
@@ -513,7 +610,7 @@ pub(crate) mod tests {
     fn an_external_signature_is_checked_before_use() {
         let local = LocalSigner::new();
         let key = IssuerKey::external(local.clone()).unwrap();
-        assert_eq!(key.public_key(), local.key.public_key());
+        assert_eq!(key.ed25519(), Some(local.key.public_key()));
         let good = key.sign_detached(b"msg", None).unwrap();
         assert_eq!(good, local.key.sign_detached(b"msg"));
         for mode in [Mode::OtherKey, Mode::Flipped, Mode::Short] {

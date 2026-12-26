@@ -5,17 +5,19 @@
 //! token's header can only make the token fail, never choose how it is checked.
 //!
 //! [`VerifyingKey::from_jwk`] reads one key of a JWKS, and
-//! [`Verifier::from_jwks`](crate::Verifier::from_jwks) a whole one. No issuer in this crate
-//! signs with a P-256 key yet.
+//! [`Verifier::from_jwks`](crate::Verifier::from_jwks) a whole one; [`VerifyingKey::to_jwk`]
+//! writes one. An issuer signs with a P-256 key only when an external signer holds it
+//! ([`crate::signer`]).
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::agreement;
 use ring::rand::SystemRandom;
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::TokenError;
+use crate::es256::HALF_ORDER;
 use crate::keys::{kid_of_spki, pem_decode, pem_encode, PublicKey};
 
 /// The signature algorithm of a [`VerifyingKey`], fixed by the kind of the key.
@@ -54,12 +56,6 @@ const SPKI_P256_PREFIX: [u8; 26] = [
 /// Length of an uncompressed P-256 point: `04`, then the coordinates of 32 bytes each.
 const P256_POINT_LEN: usize = 65;
 
-/// The highest `S` accepted: `(n - 1) / 2`, where `n` is the order of P-256.
-const P256_HALF_ORDER: [u8; 32] = [
-    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
-];
-
 /// A public key that verifies tokens, with the one algorithm its kind has.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VerifyingKey(Kind);
@@ -85,8 +81,30 @@ impl VerifyingKey {
         Self(Kind::Ed25519(key))
     }
 
-    /// The P-256 key of an uncompressed point (`04`, `x`, `y`).
-    pub(crate) fn p256(point: &[u8]) -> Result<Self, TokenError> {
+    /// The Ed25519 key, when it is one: the only kind that signs an audit log or certifies a
+    /// delegated key.
+    pub(crate) fn as_ed25519(&self) -> Option<&PublicKey> {
+        match &self.0 {
+            Kind::Ed25519(key) => Some(key),
+            Kind::P256(_) => None,
+        }
+    }
+
+    /// The key of the raw 32 bytes of an Ed25519 public key.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when the key is weak ([`crate::is_weak_ed25519_key`]).
+    pub fn from_ed25519(raw: [u8; 32]) -> Result<Self, TokenError> {
+        PublicKey::from_raw(raw).map(Self::ed25519)
+    }
+
+    /// The P-256 key of an uncompressed point: `04`, then `x` and `y` of 32 bytes each.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when `point` has another form or is not on the curve.
+    pub fn from_p256_point(point: &[u8]) -> Result<Self, TokenError> {
         let point: [u8; P256_POINT_LEN] =
             point.try_into().ok().filter(is_on_p256).ok_or_else(|| {
                 TokenError::Key("the P-256 public key is not a point on the curve".into())
@@ -105,7 +123,7 @@ impl VerifyingKey {
     pub fn from_public_pem(pem: &str) -> Result<Self, TokenError> {
         let der = pem_decode(pem, "PUBLIC KEY")?;
         match der.strip_prefix(&SPKI_P256_PREFIX) {
-            Some(point) => Self::p256(point),
+            Some(point) => Self::from_p256_point(point),
             None => PublicKey::from_spki_der(&der).map(Self::ed25519),
         }
     }
@@ -149,10 +167,35 @@ impl VerifyingKey {
             KeyAlgorithm::EdDsa => PublicKey::from_raw(x).map(Self::ed25519),
             KeyAlgorithm::Es256 => {
                 let y = coordinate(jwk, "y")?;
-                Self::p256(&[&[0x04][..], &x, &y].concat())
+                Self::from_p256_point(&[&[0x04][..], &x, &y].concat())
             }
         }
         .map(Some)
+    }
+
+    /// The key as an entry of a JWKS, with the members in the table of [`VerifyingKey::from_jwk`]
+    /// and its [`VerifyingKey::kid`].
+    pub fn to_jwk(&self) -> Value {
+        let (alg, kid) = (self.algorithm().name(), self.kid());
+        match &self.0 {
+            Kind::Ed25519(key) => json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "alg": alg,
+                "use": "sig",
+                "kid": kid,
+                "x": URL_SAFE_NO_PAD.encode(key.raw()),
+            }),
+            Kind::P256(point) => json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "alg": alg,
+                "use": "sig",
+                "kid": kid,
+                "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
+                "y": URL_SAFE_NO_PAD.encode(&point[33..]),
+            }),
+        }
     }
 
     /// The algorithm of the key's signatures.
@@ -191,9 +234,7 @@ impl VerifyingKey {
             Kind::P256(point) => {
                 // `ring` refuses any other length, and an `R` or `S` that is zero or not below
                 // the order.
-                signature
-                    .get(32..)
-                    .is_some_and(|s| *s <= P256_HALF_ORDER[..])
+                signature.get(32..).is_some_and(|s| *s <= HALF_ORDER[..])
                     && UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
                         .verify(message, signature)
                         .is_ok()
@@ -262,13 +303,14 @@ mod tests {
         let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let (mut valid, mut high) = (0, 0);
         for group in file["testGroups"].as_array().unwrap() {
-            let key = VerifyingKey::p256(&hex(&group["publicKey"]["uncompressed"])).unwrap();
+            let key =
+                VerifyingKey::from_p256_point(&hex(&group["publicKey"]["uncompressed"])).unwrap();
             let pem = group["publicKeyPem"].as_str().unwrap();
             assert_eq!(key, VerifyingKey::from_public_pem(pem).unwrap());
             for test in group["tests"].as_array().unwrap() {
                 let signature = hex(&test["sig"]);
                 let is_valid = test["result"] == "valid";
-                let is_high = signature.len() == 64 && signature[32..] > P256_HALF_ORDER[..];
+                let is_high = signature.len() == 64 && signature[32..] > HALF_ORDER[..];
                 valid += usize::from(is_valid);
                 high += usize::from(is_valid && is_high);
                 assert_eq!(
@@ -293,7 +335,7 @@ mod tests {
         let mut double = [0; 32];
         let mut carry = 1;
         for i in (0..32).rev() {
-            let word = u16::from(P256_HALF_ORDER[i]) * 2 + carry;
+            let word = u16::from(HALF_ORDER[i]) * 2 + carry;
             double[i] = word.to_le_bytes()[0];
             carry = word >> 8;
         }
@@ -334,6 +376,12 @@ mod tests {
             assert_eq!(read, key);
             assert_eq!(read.kid(), key.kid());
             assert_eq!(key.kid().len(), 22);
+            let jwk = key.to_jwk();
+            assert_eq!(VerifyingKey::from_jwk(&jwk).unwrap(), Some(read));
+            assert_eq!(
+                (&jwk["kid"], &jwk["use"]),
+                (&json!(key.kid()), &json!("sig"))
+            );
         }
     }
 

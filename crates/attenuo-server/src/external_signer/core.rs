@@ -31,7 +31,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use attenuo_token::{ExternalSigner, SignatureClass, SignerError, SignerErrorKind};
+use attenuo_token::{
+    ExternalSigner, SignatureClass, SignerError, SignerErrorKind, TokenError, VerifyingKey,
+};
 use ring::signature::{UnparsedPublicKey, ED25519};
 
 use super::limiter::{Share, SystemTime, Time};
@@ -650,8 +652,8 @@ impl<B: Backend> ExternalSigner for Signer<B> {
         B::NAME
     }
 
-    fn public_key(&self) -> [u8; 32] {
-        self.signing_version().public_key
+    fn public_key(&self) -> Result<VerifyingKey, TokenError> {
+        VerifyingKey::from_ed25519(self.signing_version().public_key)
     }
 
     fn is_deterministic(&self) -> bool {

@@ -2,9 +2,10 @@
 //! [`DelegationChain`](attenuo_core::DelegationChain).
 //!
 //! An [`Issuer`] holds an Ed25519 key (or an [`ExternalSigner`] that holds it, ADR-0035) and
-//! mints short-lived JWTs (`alg` = EdDSA, `typ` = `attenuo+jwt`). A [`Verifier`] holds only
-//! public keys and checks tokens strictly, signed with Ed25519 or with P-256 (`alg` = ES256,
-//! [`verifying_key`], ADR-0047; no issuer here signs with P-256 yet). The guarantees are:
+//! mints short-lived JWTs (`alg` = EdDSA, `typ` = `attenuo+jwt`). An external signer may hold a
+//! P-256 key instead (`alg` = ES256, ADR-0047); the audit log then has an Ed25519 key of its own. A
+//! [`Verifier`] holds only public keys, of either kind ([`verifying_key`]), and checks tokens
+//! strictly. The guarantees are:
 //!
 //! 1. **The originating-user block is signed once.** At [`Issuer::issue_root`] the issuer signs
 //!    `iss`, the canonical JSON of the `OriginatingUser` and the root hop, domain-separated
@@ -92,6 +93,9 @@ pub mod delegation;
 pub mod detached;
 pub mod dpop;
 pub mod error;
+mod es256;
+#[cfg(test)]
+mod es256_issuer_tests;
 pub mod exchange;
 pub mod issuer;
 pub mod jose;
@@ -117,6 +121,7 @@ pub use delegation::{DelegatedKey, KeyCertificate, DELEGATION_CONTEXT};
 pub use detached::{verify_detached, DetachedSigner};
 pub use dpop::{constant_time_eq, Confirmation, DpopError, DpopKey};
 pub use error::TokenError;
+pub use es256::{EcdsaSignature, Sha256Digest};
 pub use exchange::{
     ExchangeRequest, ExchangeRequestError, ExchangeResponse, AUTHORIZATION_DETAILS_TYPE,
     TOKEN_EXCHANGE_GRANT_TYPE,

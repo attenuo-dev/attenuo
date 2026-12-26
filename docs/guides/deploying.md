@@ -491,7 +491,7 @@ The reload swaps the signing key and the verifying keys in one step. Each reques
 
 An environment variable wins over the file at a reload, as at startup. While `ATTENUO__ISSUER__PRIVATE_KEY_PEM_PATH` is set, editing `private_key_pem_path` in the file does nothing; the reload warns about it. Change the file the variable names, or unset it and restart.
 
-The reload refuses, and changes nothing, when a key file cannot be read, is not an Ed25519 key of the right kind, or holds the same key as another file. It also refuses two mistakes that are easy to make:
+The reload refuses, and changes nothing, when a key file cannot be read, has no key of the right kind (an Ed25519 key, or in `previous_key_paths` also a [P-256 public key](../reference/config.md#p-256-keys)), or holds the same key as another file. It also refuses two mistakes that are easy to make:
 
 - A new signing key without the current one in `previous_key_paths` (`keys_reload_drops_current`). That would make every live token fail at once. A place in `previous_audit_key_paths` does not help, since that list is for keys whose tokens have expired. Pass `--allow-drop-current` only for a key compromise.
 - Verifying keys that leave out a key that signed an audit checkpoint or prune anchor the log still holds (`keys_reload_drops_audit_key`). That would make `audit verify` fail. Pass `--allow-drop-audit-key` only when you accept that. On the experimental Postgres store older deliveries to `[audit.sink]` that the key signed still count ([Postgres durability](postgres-durability.md#the-rollback-reference)). The current key always signs the audit log, so dropping it always needs both flags.

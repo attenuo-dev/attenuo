@@ -47,10 +47,11 @@ pub(crate) fn load_issuer(
         }
     };
     let mut listed = Vec::new();
-    for path in &config.issuer.previous_key_paths {
+    let retired = crate::issuer_keys::RetiredKeyFiles::of(&config.issuer, tenancy);
+    for path in &retired.previous {
         let pem = std::fs::read_to_string(path)
             .with_context(|| format!("reading previous issuer key {}", path.display()))?;
-        let kid = crate::issuer_keys::previous_key_id(path, &pem)?;
+        let kid = crate::issuer_keys::previous_key_id(path, &pem, retired.takes())?;
         listed.push((kid, path.clone()));
         issuer
             .trust_previous_key(&pem)
@@ -62,7 +63,7 @@ pub(crate) fn load_issuer(
     tracing::info!(
         public_key = %issuer.public_key_pem().trim(),
         kid = %issuer.key_id(),
-        previous_keys = issuer.previous_public_keys().len(),
+        previous_keys = issuer.issuer_public_keys().len() - 1,
         previous_audit_keys = (!audit_only.is_empty()).then_some(audit_only.len()),
         "issuer public key"
     );

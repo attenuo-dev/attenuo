@@ -114,8 +114,8 @@ impl ExternalSigner for Service {
         self.backend
     }
 
-    fn public_key(&self) -> [u8; 32] {
-        self.public
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
+        attenuo_token::VerifyingKey::from_ed25519(self.public)
     }
 
     fn is_deterministic(&self) -> bool {

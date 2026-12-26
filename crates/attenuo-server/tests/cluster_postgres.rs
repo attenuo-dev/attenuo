@@ -6187,6 +6187,80 @@ async fn a_new_leader_keeps_the_old_keys_for_the_audit_log_only() {
     }
 }
 
+/// A P-256 public key in `[issuer] previous_key_paths` (ADR-0047) on a leader and its standbys. The
+/// digests of the nodes' files agree on it. The leader signs with a new key too, so a standby whose
+/// database connection is opened again reads the key files again, and one that takes over publishes it for tokens and not for the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_publishes_the_p256_key_of_its_files_for_tokens_only() {
+    let Some(mut db) =
+        Db::new("a_new_leader_publishes_the_p256_key_of_its_files_for_tokens_only").await
+    else {
+        return;
+    };
+    let (_hook, _receiver) = with_reference(&mut db).await;
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    let c = db.node("c").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(c.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    a.mint_root().await;
+    let p256 = attenuo_token::testing::Es256Key::generate().public();
+    let file = db.path("p256.pub");
+    std::fs::write(&file, p256.to_public_pem()).unwrap();
+    let path = db.path("attenuo.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let [old, new] = [db.path("k1.pem"), file].map(|f| f.display().to_string());
+    let with = format!("previous_key_paths = [{old:?}, {new:?}]\n");
+    let changed = text.replacen("k1.pem", "k2.pem", 1);
+    let changed = changed.replacen("previous_key_paths = []\n", &with, 1);
+    std::fs::write(&path, changed).unwrap();
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let [k1, k2] = ["k1.pem", "k2.pem"].map(|f| kid_of(&db, f));
+    assert_eq!(v["added"], json!([k2, p256.kid()]), "{v}");
+    a.mint_root().await;
+    let (seq, kid) = checkpoint_kids(&a).await.pop().unwrap();
+    assert_eq!(kid, k2);
+    assert!(eventually(|| delivered_in_db(&db) >= seq).await);
+
+    // Each node reads the files for its report as the reload read them.
+    for node in [&a, &b] {
+        let v = cluster(node).await;
+        assert_eq!(v["files"]["error"], Value::Null, "{v}");
+        assert_eq!(v["drift"], json!([]), "{v}");
+    }
+    let state = c.state.clone().unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        state
+            .leadership
+            .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+    })
+    .await
+    .unwrap();
+    assert!(out.is_some(), "c has a lease");
+    assert_eq!(c.try_tick().await, Ok(Role::Standby));
+
+    // `b` is the one that takes over: the timer of `c` would sometimes be first.
+    c.state().leadership.pause_ticks(true);
+    let _stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    let (_, v) = b.get("/.well-known/jwks.json").await;
+    let kids = |v: &Value| -> Vec<Value> {
+        let keys = v["keys"].as_array().unwrap_or_else(|| panic!("{v}"));
+        keys.iter().map(|k| k["kid"].clone()).collect()
+    };
+    assert_eq!(kids(&v), [json!(k2), json!(k1), json!(p256.kid())]);
+    assert_eq!(v["keys"][2], p256.to_jwk(), "{v}");
+    let (_, v) = b.get("/.well-known/attenuo-audit-keys.json").await;
+    assert_eq!(kids(&v), [json!(k2), json!(k1)]);
+    let (_, v) = b.get("/admin/audit/verify").await;
+    assert_eq!(v["ok"], true, "{v}");
+}
+
 /// Plan PR 8: what the sink delivers is kept in the database, so a new leader ships again
 /// only the newest checkpoint no node delivered, not every checkpoint at each term. `a`'s
 /// deliveries are recorded; `b` takes over (its promotion record signs no checkpoint, at

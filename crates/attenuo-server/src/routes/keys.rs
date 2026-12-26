@@ -140,8 +140,8 @@ fn audit_only_of(all: &[String], token: &[String]) -> Vec<String> {
 /// cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
-/// time limit of 10 s), holds no Ed25519
-/// key of the kind wanted, or holds the same key as another; 422 `tenant_key_shared` for a key
+/// time limit of 10 s), holds no key
+/// of the kind wanted, or holds the same key as another; 422 `tenant_key_shared` for a key
 /// that is a tenant's or the platform chain's (with tenancy on; checked under the keyring
 /// lock); 404 `tenant_unknown`
 /// for a tenant other than the default; 422 `keys_reload_drops_current`
@@ -362,7 +362,7 @@ async fn reload_from_file(
     }
 
     let current = tenant.keys();
-    let retired = RetiredKeyFiles::of(&file.issuer);
+    let retired = RetiredKeyFiles::of(&file.issuer, state.tenancy().is_some());
     // The files a keys reload reads, by name: an error about their reading says which.
     let key_files = file
         .issuer

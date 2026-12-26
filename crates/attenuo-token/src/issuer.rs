@@ -16,8 +16,11 @@ use crate::detached::DetachedSigner;
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
 use crate::keys::{PublicKey, SigningKey};
-use crate::signer::{ExternalSigner, IssuerKey, SignatureClass, SignerError, SignerErrorKind};
+use crate::signer::{
+    ExternalSigner, IssuerKey, SignatureClass, SignerError, SignerErrorKind, NEEDS_AUDIT_KEY,
+};
 use crate::verifier::Verifier;
+use crate::verifying_key::{KeyAlgorithm, VerifyingKey};
 
 /// Static configuration of an [`Issuer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +118,21 @@ pub struct IssuedToken {
 /// issuer key certified ([`Issuer::with_delegated_tokens`], [`crate::delegation`]). The audit log
 /// is signed with the issuer key, or with a key of its own ([`Issuer::with_audit_key`]).
 ///
+/// The issuer key is an Ed25519 key, or a P-256 key that an external signer holds (ADR-0047). The
+/// tokens, the approvals, the user statements and `ou_sig` have the algorithm of the key that
+/// signs them. A P-256 key signs nothing of the audit log and certifies no delegated key, so such
+/// an issuer needs an Ed25519 audit key and signs nothing before it has one
+/// ([`Issuer::check_keys`]).
+///
 /// An `Issuer` is not `Clone`. [`Issuer::without_delegated_keys`] makes the one copy there is.
 /// `Debug` shows public keys only: the issuer key, and the audit key when there is one.
 pub struct Issuer {
     pub(crate) key: Arc<IssuerKey>,
     /// Retired public keys that still verify (rotation overlap); never used to sign.
-    pub(crate) previous: Vec<PublicKey>,
-    /// Those of `previous` that verify tokens and no audit log.
-    pub(crate) tokens_only: Vec<PublicKey>,
+    pub(crate) previous: Vec<VerifyingKey>,
+    /// Those of `previous` that verify tokens and no audit log: every P-256 key, and the Ed25519
+    /// ones that were listed so.
+    pub(crate) tokens_only: Vec<VerifyingKey>,
     /// The keys that are for the audit log only.
     pub(crate) audit: AuditKeys,
     /// Which key signs the tokens, and the delegated keys that are trusted.
@@ -133,10 +143,17 @@ pub struct Issuer {
 impl std::fmt::Debug for Issuer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out = f.debug_struct("Issuer");
-        out.field("config", &self.config)
-            .field("public_key", &self.key.public_key());
-        if let Some(key) = &self.audit.key {
-            out.field("audit_key", &key.public_key());
+        out.field("config", &self.config);
+        let mut key = |name, key: &IssuerKey| {
+            let public = key.public_key();
+            match public.as_ed25519() {
+                Some(key) => out.field(name, key),
+                None => out.field(name, &public),
+            };
+        };
+        key("public_key", &self.key);
+        if let Some(audit) = &self.audit.key {
+            key("audit_key", audit);
         }
         out.finish_non_exhaustive()
     }
@@ -146,7 +163,7 @@ impl std::fmt::Debug for Issuer {
 /// [`Issuer::with_audit_key`] or [`Issuer::trust_previous_audit_key`] was called.
 #[derive(Clone, Default)]
 pub(crate) struct AuditKeys {
-    /// Signs the audit log in place of the issuer key.
+    /// Signs the audit log in place of the issuer key. An Ed25519 key, as the others are.
     key: Option<Arc<IssuerKey>>,
     /// Other versions of `key`.
     versions: Vec<PublicKey>,
@@ -165,19 +182,20 @@ impl AuditKeys {
 
     /// Does `is` hold for one of the keys?
     pub(crate) fn any(&self, is: impl Fn(&PublicKey) -> bool) -> bool {
-        self.key.as_ref().is_some_and(|k| is(&k.public_key()))
-            || self.versions.iter().any(&is)
-            || self.retired.iter().any(is)
+        let key = self.key.as_ref().and_then(|k| k.ed25519());
+        key.is_some_and(|k| is(&k)) || self.versions.iter().any(&is) || self.retired.iter().any(is)
     }
 }
 
-/// The public half of a `PRIVATE KEY` PEM, or the key of a `PUBLIC KEY` PEM.
-fn previous_public_key(pem: &str) -> Result<PublicKey, TokenError> {
-    if pem.contains("-----BEGIN PRIVATE KEY-----") {
-        Ok(SigningKey::from_pem(pem)?.public_key())
-    } else {
-        PublicKey::from_pem(pem)
-    }
+/// `key` when it may verify the audit log: an Ed25519 key.
+fn for_the_log(key: &VerifyingKey) -> Result<PublicKey, TokenError> {
+    key.as_ed25519().cloned().ok_or_else(|| {
+        TokenError::Key(format!(
+            "{} is a P-256 key, which signs tokens and never the audit log: the keys of the audit \
+             log are Ed25519 keys",
+            key.kid()
+        ))
+    })
 }
 
 impl Issuer {
@@ -214,15 +232,18 @@ impl Issuer {
 
     /// Create an issuer whose key is held by `signer` (a KMS or an HSM, ADR-0035). Every
     /// signature it makes is asked of `signer` and checked against `signer`'s public key before
-    /// it is used. The tokens are the bytes a file key holding the same private key would make.
+    /// it is used. With an Ed25519 key the tokens are the bytes a file key holding the same private
+    /// key would make. With a P-256 key they are signed with ES256, and the issuer needs an audit
+    /// key as well ([`Issuer::with_audit_key`]).
     ///
-    /// This does not call `signer`; run [`Issuer::self_test`] before putting it in service.
+    /// This asks `signer` for no signature; run [`Issuer::self_test`] before putting it in service.
     ///
     /// # Errors
     ///
-    /// [`TokenError::Key`] when the signer's public key is a point of small order or not
-    /// canonically encoded ([`crate::is_weak_ed25519_key`]): some signatures verify under such
-    /// a key for any message, so checking signatures against it would prove nothing.
+    /// [`TokenError::Key`] when the signer has no public key to trust: an Ed25519 one is a point
+    /// of small order or not canonically encoded ([`crate::is_weak_ed25519_key`]), where some
+    /// signatures verify for any message, so checking signatures against it would prove nothing;
+    /// or a P-256 one is not on the curve.
     pub fn with_external_signer(
         config: IssuerConfig,
         signer: Arc<dyn ExternalSigner>,
@@ -253,6 +274,8 @@ impl Issuer {
     ///   had an audit key beside it, is for [`Issuer::trust_previous_token_key`].
     /// - The audit key and its versions verify no token and no approval, certify no delegated key
     ///   and are none.
+    /// - They are Ed25519 keys, whatever the issuer key is. An issuer with a P-256 key needs this
+    ///   call.
     /// - [`Issuer::key_id`], [`Issuer::public_key_pem`], [`Issuer::signer_backend`],
     ///   [`Issuer::secret_material`] and [`Issuer::certify`] stay about the issuer key.
     ///
@@ -270,8 +293,8 @@ impl Issuer {
     /// [`TokenError::Key`], which names the `kid` and what is wrong with it: when the audit key
     /// or another version of it is the issuer key, a retired key of this issuer (so also another
     /// version of the issuer key), a delegated key this issuer trusts or withdrew, or an earlier
-    /// authority whose certificate this issuer took ([`Issuer::trust_delegated_key`]); when this
-    /// issuer has an audit key already; and when `audit` is more than a key and its versions:
+    /// authority whose certificate this issuer took ([`Issuer::trust_delegated_key`]); when one of
+    /// them is a P-256 key; when this issuer has an audit key already; and when `audit` is more than a key and its versions:
     /// when it has an audit key, audit-only keys or keys for tokens only itself, signs its tokens
     /// with delegated keys, or knows a delegated key. This issuer is gone then; make another one.
     pub fn with_audit_key(mut self, audit: Issuer) -> Result<Self, TokenError> {
@@ -286,22 +309,31 @@ impl Issuer {
         if audit.audit.key.is_some() || !audit.audit.retired.is_empty() {
             return refused("it comes with an audit key or audit-only keys of its own".into());
         }
+        let mut keys = Vec::with_capacity(1 + audit.previous.len());
+        for key in std::iter::once(audit.key.public_key()).chain(audit.previous) {
+            match for_the_log(&key) {
+                Ok(key) => keys.push(key),
+                Err(TokenError::Key(why)) => return refused(why),
+                Err(e) => return Err(e),
+            }
+        }
         if !audit.tokens_only.is_empty() {
             return refused("it comes with keys for tokens only".into());
         }
         if !audit.delegation.is_unused() {
             return refused("it comes with delegated token keys".into());
         }
-        for key in std::iter::once(audit.key.public_key()).chain(audit.previous.iter().cloned()) {
-            let is = if key == self.key.public_key() {
+        for key in &keys {
+            let of_tokens = VerifyingKey::ed25519(key.clone());
+            let is = if of_tokens == self.key.public_key() {
                 "the issuer key"
-            } else if self.tokens_only.contains(&key) {
+            } else if self.tokens_only.contains(&of_tokens) {
                 "a retired issuer key that is listed for tokens only"
-            } else if self.previous.contains(&key) {
+            } else if self.previous.contains(&of_tokens) {
                 "a retired issuer key, or another version of the issuer key"
-            } else if self.delegation.knows(&key) {
+            } else if self.delegation.knows(&of_tokens) {
                 "a delegated token key"
-            } else if self.delegation.was_authority(&key) {
+            } else if self.delegation.was_authority(key) {
                 "an issuer key of before, which certified a delegated token key"
             } else {
                 continue;
@@ -309,8 +341,32 @@ impl Issuer {
             return refused(format!("{} is {is}", key.kid()));
         }
         self.audit.key = Some(audit.key);
-        self.audit.versions = audit.previous;
+        self.audit.versions = keys.split_off(1);
         Ok(self)
+    }
+
+    /// Whether the keys of this issuer can do together what an issuer does. Every issuer with an
+    /// Ed25519 key passes. One with a P-256 key ([`Issuer::with_external_signer`]) signs its tokens
+    /// with that key and the audit log with another one. The calls that make it may come in any
+    /// order, so what is missing or too much is told here and not by one of them, and the issuer
+    /// signs nothing until this passes.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`], which says what to do, for an issuer with a P-256 key that has no
+    /// audit key ([`Issuer::with_audit_key`]), or that is to sign its tokens with delegated keys
+    /// ([`Issuer::with_delegated_tokens`]), which such a key never certifies.
+    pub fn check_keys(&self) -> Result<(), TokenError> {
+        if self.key.ed25519().is_some() {
+            return Ok(());
+        }
+        if !self.delegation.authority_signs() {
+            return Err(TokenError::Key(NO_AUTHORITY.into()));
+        }
+        if self.audit.key.is_none() {
+            return Err(TokenError::Key(NEEDS_AUDIT_KEY.into()));
+        }
+        Ok(())
     }
 
     /// The backend of the external signer that holds the issuer key (`vault`, `gcp_kms`,
@@ -323,8 +379,8 @@ impl Issuer {
     /// (under a reserved context, so it is no token or checkpoint), check both signatures
     /// against the public key, and check they are equal, since Ed25519 signatures are
     /// deterministic and [`Issuer::secret_material`] relies on that. For a signer that says it
-    /// is not deterministic ([`ExternalSigner::is_deterministic`]) both must verify and may
-    /// differ. A file key passes without signing anything.
+    /// is not deterministic ([`ExternalSigner::is_deterministic`]), and for every P-256 key, both
+    /// must verify and may differ. A file key passes without signing anything.
     ///
     /// An audit key ([`Issuer::with_audit_key`]) is tested in the same way after the issuer key,
     /// each with two signatures of its own over a message that names it. Those of the audit key
@@ -334,10 +390,12 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::Signer`] when a signer gives no signature, one that does not verify, or
-    /// two different ones although it says it is deterministic. For the audit key the detail
-    /// begins with `the audit key: `.
+    /// [`TokenError::Key`] when the keys do not go together ([`Issuer::check_keys`]): no signer is
+    /// asked then. [`TokenError::Signer`] when a signer gives no signature, one that does not
+    /// verify, or two different ones although it says it is deterministic. For the audit key the
+    /// detail begins with `the audit key: `.
     pub fn self_test(&self) -> Result<(), TokenError> {
+        self.check_keys()?;
         self_test(&self.key, SignatureClass::Token)?;
         let Some(audit) = &self.audit.key else {
             return Ok(());
@@ -359,8 +417,8 @@ impl Issuer {
     }
 
     /// Whether the issuer key gives the same signature for the same message every time: always for
-    /// a file key, as the signer says for an external one ([`ExternalSigner::is_deterministic`]).
-    /// When it does not, [`Issuer::secret_material`] fails and the caller needs a secret from
+    /// a file key, as the signer says for an external one ([`ExternalSigner::is_deterministic`]),
+    /// and never for a P-256 key. When it does not, [`Issuer::secret_material`] fails and the caller needs a secret from
     /// elsewhere. An audit key does not count here.
     pub fn signs_deterministically(&self) -> bool {
         self.key.is_deterministic()
@@ -404,12 +462,12 @@ impl Issuer {
     /// ([`Issuer::with_audit_key`], [`Issuer::trust_previous_audit_key`]), or is listed for tokens
     /// only ([`Issuer::trust_previous_token_key`]).
     pub fn trust_previous_public_key(&mut self, raw: [u8; 32]) -> Result<(), TokenError> {
-        self.add_previous(PublicKey::from_raw(raw)?)
+        self.add_previous(VerifyingKey::from_ed25519(raw)?)
     }
 
     /// A retired key verifies the audit chain too ([`Issuer::trusted_public_keys`]), which a
-    /// delegated key must not.
-    fn add_previous(&mut self, key: PublicKey) -> Result<(), TokenError> {
+    /// delegated key must not. A P-256 key is for tokens only, whichever call lists it.
+    fn add_previous(&mut self, key: VerifyingKey) -> Result<(), TokenError> {
         if self.delegation.knows(&key) {
             return Err(TokenError::Key(format!(
                 "{} is a delegated token key; it cannot be trusted as a retired issuer key",
@@ -419,7 +477,10 @@ impl Issuer {
         if key == self.key.public_key() {
             return Ok(());
         }
-        if self.audit.contains(&key) {
+        let Some(of_log) = key.as_ed25519() else {
+            return self.add_previous_token(key);
+        };
+        if self.audit.contains(of_log) {
             return Err(TokenError::Key(format!(
                 "{} is a key for the audit log only; it cannot be trusted as a retired issuer key",
                 key.kid()
@@ -455,15 +516,14 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::Key`] when `pem` is neither a parseable Ed25519 `PRIVATE KEY` nor a
-    /// `PUBLIC KEY` block holding an Ed25519 SubjectPublicKeyInfo; and, naming the `kid`, when the
-    /// key is the issuer key, which is no retired one and signs the log unless there is an audit
+    /// [`TokenError::Key`] when `pem` holds no key that [`Issuer::previous_key`] reads; and, naming
+    /// the `kid`, when the key is the issuer key, which is no retired one and signs the log unless there is an audit
     /// key; when it verifies the audit log, as a retired key ([`Issuer::trust_previous_key`]),
     /// as the audit key or another version of it, or as a key for the log only
     /// ([`Issuer::trust_previous_audit_key`]); and when it is a delegated key this issuer trusts
     /// or withdrew. Nothing changes then.
     pub fn trust_previous_token_key(&mut self, pem: &str) -> Result<(), TokenError> {
-        self.add_previous_token(previous_public_key(pem)?)
+        self.add_previous_token(Self::previous_key(pem)?)
     }
 
     /// [`Issuer::trust_previous_token_key`] for a raw 32-byte Ed25519 public key.
@@ -473,17 +533,17 @@ impl Issuer {
     /// [`TokenError::Key`] when the key is weak ([`crate::is_weak_ed25519_key`]), and as
     /// [`Issuer::trust_previous_token_key`].
     pub fn trust_previous_token_public_key(&mut self, raw: [u8; 32]) -> Result<(), TokenError> {
-        self.add_previous_token(PublicKey::from_raw(raw)?)
+        self.add_previous_token(VerifyingKey::from_ed25519(raw)?)
     }
 
-    fn add_previous_token(&mut self, key: PublicKey) -> Result<(), TokenError> {
+    fn add_previous_token(&mut self, key: VerifyingKey) -> Result<(), TokenError> {
         let is = if self.tokens_only.contains(&key) {
             return Ok(());
         } else if key == self.key.public_key() {
             "the issuer key"
         } else if self.previous.contains(&key) {
             "a retired issuer key, which verifies the audit log and tokens"
-        } else if self.audit.contains(&key) {
+        } else if key.as_ed25519().is_some_and(|k| self.audit.contains(k)) {
             "a key for the audit log only"
         } else if self.delegation.knows(&key) {
             "a delegated token key"
@@ -514,12 +574,13 @@ impl Issuer {
     ///
     /// [`TokenError::Key`] when `pem` is neither a parseable Ed25519 `PRIVATE KEY` nor a
     /// `PUBLIC KEY` block holding an Ed25519 SubjectPublicKeyInfo; and, naming the `kid`, when the
-    /// key was listed with this call already, is a retired key of this issuer
+    /// key is a P-256 key, which signs no audit log, was listed with this call already, is a
+    /// retired key of this issuer
     /// ([`Issuer::trust_previous_key`], [`Issuer::trust_previous_token_key`]), is a delegated key
     /// this issuer trusts or withdrew, or is an earlier authority whose certificate this issuer
     /// took ([`Issuer::trust_delegated_key`]). Nothing changes then.
     pub fn trust_previous_audit_key(&mut self, pem: &str) -> Result<(), TokenError> {
-        self.add_previous_audit(previous_public_key(pem)?)
+        self.add_previous_audit(for_the_log(&Self::previous_key(pem)?)?)
     }
 
     /// [`Issuer::trust_previous_audit_key`] for a raw 32-byte Ed25519 public key.
@@ -533,13 +594,14 @@ impl Issuer {
     }
 
     fn add_previous_audit(&mut self, key: PublicKey) -> Result<(), TokenError> {
-        let is = if self.delegation.knows(&key) {
+        let of_tokens = VerifyingKey::ed25519(key.clone());
+        let is = if self.delegation.knows(&of_tokens) {
             "a delegated token key"
         } else if self.delegation.was_authority(&key) {
             "an issuer key of before, which certified a delegated token key"
-        } else if self.tokens_only.contains(&key) {
+        } else if self.tokens_only.contains(&of_tokens) {
             "a retired issuer key that is listed for tokens only"
-        } else if self.previous.contains(&key) {
+        } else if self.previous.contains(&of_tokens) {
             "a retired issuer key, which verifies the audit log and tokens"
         } else if self.audit.retired.contains(&key) {
             "listed for the audit log already"
@@ -553,7 +615,8 @@ impl Issuer {
         )))
     }
 
-    /// The `kid` a raw 32-byte Ed25519 public key has (as [`Issuer::key_id`]).
+    /// The `kid` a raw 32-byte Ed25519 public key has (as [`Issuer::key_id`]). That of a key of any
+    /// kind is [`VerifyingKey::kid`].
     pub fn public_key_id(raw: [u8; 32]) -> String {
         PublicKey::kid_of_raw(raw)
     }
@@ -565,32 +628,61 @@ impl Issuer {
     /// signed; for a key that never did there is [`Issuer::trust_previous_token_key`]. Adding the
     /// current key again is a no-op.
     ///
+    /// A P-256 key verifies tokens and never the audit log, so for one this is the same as
+    /// [`Issuer::trust_previous_token_key`]. So such a key can be published before anything signs
+    /// with it, and stay published for as long as its tokens live.
+    ///
     /// # Errors
     ///
-    /// [`TokenError::Key`] when `pem` is neither a parseable Ed25519 `PRIVATE KEY` nor a
-    /// `PUBLIC KEY` block holding an Ed25519 SubjectPublicKeyInfo, and when it holds a
-    /// delegated key this issuer trusts or withdrew, a key for the audit log only or a key listed
-    /// for tokens only.
+    /// [`TokenError::Key`] when `pem` holds no key that [`Issuer::previous_key`] reads, and when it
+    /// holds a delegated key this issuer trusts or withdrew, a key for the audit log only or an
+    /// Ed25519 key listed for tokens only.
     pub fn trust_previous_key(&mut self, pem: &str) -> Result<(), TokenError> {
-        self.add_previous(previous_public_key(pem)?)
+        self.add_previous(Self::previous_key(pem)?)
     }
 
-    /// The raw 32-byte Ed25519 public keys of the retired keys, in the order they were added, those
+    /// The raw 32-byte public keys of the retired Ed25519 keys, in the order they were added, those
     /// listed for tokens only included. The issuer key is not among them, nor is a key for the
     /// audit log only. They are what may have certified a delegated key that is still listed
-    /// ([`Issuer::trust_delegated_key`]).
+    /// ([`Issuer::trust_delegated_key`]). A retired P-256 key certified none and is left out;
+    /// [`Issuer::issuer_public_keys`] has the keys of both kinds.
     pub fn previous_public_keys(&self) -> Vec<[u8; 32]> {
-        self.previous.iter().map(PublicKey::to_raw).collect()
+        let ed25519 = self.previous.iter().filter_map(VerifyingKey::as_ed25519);
+        ed25519.map(PublicKey::to_raw).collect()
     }
 
-    /// The `kid` a key given to [`Issuer::trust_previous_key`] (a `PUBLIC KEY` or `PRIVATE
-    /// KEY` PEM) would have, without trusting it: to find two files that hold the same key.
+    /// The issuer key, then every retired one in the order they were added, of either kind and
+    /// whatever each verifies. A key for the audit log only and a delegated one are not among them.
+    pub fn issuer_public_keys(&self) -> Vec<VerifyingKey> {
+        let own = std::iter::once(self.key.public_key());
+        own.chain(self.previous.iter().cloned()).collect()
+    }
+
+    /// The key that [`Issuer::trust_previous_key`] would trust for `pem`, without trusting it: that
+    /// of a `PUBLIC KEY` PEM, Ed25519 or P-256 ([`VerifyingKey::from_public_pem`]), or the public
+    /// half of an Ed25519 `PRIVATE KEY` PEM. A P-256 private key is not read: such a key stays in
+    /// its key service.
     ///
     /// # Errors
     ///
-    /// As [`Issuer::trust_previous_key`].
+    /// [`TokenError::Key`] when `pem` is neither.
+    pub fn previous_key(pem: &str) -> Result<VerifyingKey, TokenError> {
+        if pem.contains("-----BEGIN PRIVATE KEY-----") {
+            Ok(VerifyingKey::ed25519(
+                SigningKey::from_pem(pem)?.public_key(),
+            ))
+        } else {
+            VerifyingKey::from_public_pem(pem)
+        }
+    }
+
+    /// The `kid` of [`Issuer::previous_key`]: to find two files that hold the same key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Issuer::previous_key`].
     pub fn previous_key_id(pem: &str) -> Result<String, TokenError> {
-        Ok(previous_public_key(pem)?.kid())
+        Ok(Self::previous_key(pem)?.kid())
     }
 
     /// `kid` of the issuer key. Every token's header has it, unless a delegated key signs the
@@ -608,15 +700,17 @@ impl Issuer {
     ///   ([`Issuer::trust_previous_token_key`]);
     /// - every key for the audit log only ([`Issuer::trust_previous_audit_key`]).
     ///
-    /// A delegated key is never among them. The keys for tokens, which a JWKS endpoint publishes,
+    /// A delegated key is never among them, nor is a P-256 key, which signs no audit log. An issuer
+    /// with such a key and no audit key has no signer of the log to list. The keys for tokens, which a JWKS endpoint publishes,
     /// are [`Issuer::token_public_keys`]. They are the same keys while the issuer key signs the
     /// tokens and there is no delegated key and none for the audit log or for tokens only.
     pub fn trusted_public_keys(&self) -> Vec<(String, String)> {
-        let signer = self.audit.key.as_ref().unwrap_or(&self.key).public_key();
-        let mut keys = vec![signer];
+        let signer = self.audit.key.as_ref().unwrap_or(&self.key).ed25519();
+        let mut keys: Vec<PublicKey> = signer.into_iter().collect();
         keys.extend(self.audit.versions.iter().cloned());
-        let both = |k: &&PublicKey| !self.tokens_only.contains(k);
-        keys.extend(self.previous.iter().filter(both).cloned());
+        let both = |k: &&VerifyingKey| !self.tokens_only.contains(k);
+        let retired = self.previous.iter().filter(both);
+        keys.extend(retired.filter_map(VerifyingKey::as_ed25519).cloned());
         for key in &self.audit.retired {
             if !keys.contains(key) {
                 keys.push(key.clone());
@@ -627,7 +721,9 @@ impl Issuer {
 
     /// A cloneable handle that signs non-token payloads (audit checkpoints), domain-separated by
     /// a context string: with the audit key when there is one ([`Issuer::with_audit_key`]), else
-    /// with the issuer key, and never with a delegated one. See [`crate::detached`].
+    /// with the issuer key, and never with a delegated one. Of a P-256 issuer key without an audit
+    /// key it is a handle whose every signature is an error ([`DetachedSigner::sign`]). See
+    /// [`crate::detached`].
     pub fn detached_signer(&self) -> DetachedSigner {
         DetachedSigner::new(Arc::clone(self.audit.key.as_ref().unwrap_or(&self.key)))
     }
@@ -636,11 +732,13 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// When a delegated key signs the tokens and may not do so now ([`Delegation::signing_key`]).
+    /// When the keys do not go together ([`Issuer::check_keys`]), and when a delegated key signs the
+    /// tokens and may not do so now ([`Delegation::signing_key`]).
     pub(crate) fn token_key(
         &self,
         now: Option<OffsetDateTime>,
     ) -> Result<TokenKey<'_>, TokenError> {
+        self.check_keys()?;
         Ok(match self.delegation.signing_key(now)? {
             Some((key, verify_until)) => TokenKey::Delegated { key, verify_until },
             None => TokenKey::Authority(self),
@@ -680,7 +778,7 @@ impl Issuer {
 
     /// The public half of the issuer key as a `PUBLIC KEY` PEM, for distribution to verifiers.
     pub fn public_key_pem(&self) -> String {
-        self.key.public_key().to_pem()
+        self.key.public_key().to_public_pem()
     }
 
     /// The private half of the issuer key as a PKCS#8 `PRIVATE KEY` PEM, for persistence. Secret.
@@ -943,9 +1041,8 @@ impl Issuer {
             may_act: options.may_act.clone(),
             cnf: options.cnf.clone(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
+        let mut header = key.header();
         header.typ = Some(TOKEN_TYPE.to_owned());
-        header.kid = Some(key.kid());
         let token = key.sign_jws(&header, &claims)?;
         Ok(IssuedToken {
             token,
@@ -976,6 +1073,20 @@ impl TokenKey<'_> {
             Self::Authority(issuer) => issuer.key_id(),
             Self::Delegated { key, .. } => key.kid(),
         }
+    }
+
+    /// The header of what the key signs, without its `typ`: the key's algorithm and its `kid`.
+    pub(crate) fn header(&self) -> Header {
+        let algorithm = match self {
+            Self::Authority(issuer) => issuer.key.public_key().algorithm(),
+            Self::Delegated { .. } => KeyAlgorithm::EdDsa,
+        };
+        let mut header = Header::new(match algorithm {
+            KeyAlgorithm::EdDsa => Algorithm::EdDSA,
+            KeyAlgorithm::Es256 => Algorithm::ES256,
+        });
+        header.kid = Some(self.kid());
+        header
     }
 
     /// `expires_at`, or the time from which the key is not trusted if that is earlier.
@@ -1092,6 +1203,11 @@ fn jws_part<T: serde::Serialize + ?Sized>(v: &T) -> Result<String, TokenError> {
     Ok(URL_SAFE_NO_PAD.encode(json))
 }
 
+/// Why an issuer with a P-256 key does not sign its tokens with delegated keys.
+pub(crate) const NO_AUTHORITY: &str =
+    "the issuer key is a P-256 key, which certifies no delegated token key: sign the tokens with \
+     it directly, without Issuer::with_delegated_tokens, or use an Ed25519 issuer key";
+
 /// [`Issuer::self_test`] of one key.
 fn self_test(key: &IssuerKey, class: SignatureClass) -> Result<(), TokenError> {
     let IssuerKey::External { signer, public } = key else {
@@ -1100,7 +1216,7 @@ fn self_test(key: &IssuerKey, class: SignatureClass) -> Result<(), TokenError> {
     let message = Issuer::self_test_message(&public.kid());
     let first = key.sign_raw_as(class, &message, None)?;
     let second = key.sign_raw_as(class, &message, None)?;
-    if !signer.is_deterministic() {
+    if !key.is_deterministic() {
         return Ok(());
     }
     deterministic(signer.backend(), &first, &second)
@@ -1328,15 +1444,9 @@ mod tests {
     fn previous_raw_keys_are_trusted_once() {
         let (_, mut external, local) = pair();
         let other = LocalSigner::new();
-        external
-            .trust_previous_public_key(other.public_key())
-            .unwrap();
-        external
-            .trust_previous_public_key(other.public_key())
-            .unwrap();
-        external
-            .trust_previous_public_key(local.public_key())
-            .unwrap();
+        external.trust_previous_public_key(other.raw()).unwrap();
+        external.trust_previous_public_key(other.raw()).unwrap();
+        external.trust_previous_public_key(local.raw()).unwrap();
         let kids: Vec<String> = external
             .trusted_public_keys()
             .into_iter()
@@ -1344,7 +1454,7 @@ mod tests {
             .collect();
         assert_eq!(
             kids,
-            vec![external.key_id(), Issuer::public_key_id(other.public_key())]
+            vec![external.key_id(), Issuer::public_key_id(other.raw())]
         );
     }
 
@@ -1352,14 +1462,20 @@ mod tests {
     /// `s` = 0, which `ring` verifies for any message under that key.
     struct IdentityProbe;
 
+    impl IdentityProbe {
+        const RAW: [u8; 32] = {
+            let mut raw = [0; 32];
+            raw[0] = 1;
+            raw
+        };
+    }
+
     impl ExternalSigner for IdentityProbe {
         fn backend(&self) -> &'static str {
             "probe"
         }
-        fn public_key(&self) -> [u8; 32] {
-            let mut raw = [0; 32];
-            raw[0] = 1;
-            raw
+        fn public_key(&self) -> Result<VerifyingKey, TokenError> {
+            VerifyingKey::from_ed25519(Self::RAW)
         }
         fn sign(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
             let mut sig = vec![0; 64];
@@ -1377,7 +1493,7 @@ mod tests {
         }
         let (_, mut external, _) = pair();
         assert!(matches!(
-            external.trust_previous_public_key(IdentityProbe.public_key()),
+            external.trust_previous_public_key(IdentityProbe::RAW),
             Err(TokenError::Key(_))
         ));
     }

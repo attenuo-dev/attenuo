@@ -209,10 +209,12 @@ impl attenuo_token::ExternalSigner for Down {
         "down"
     }
 
-    fn public_key(&self) -> [u8; 32] {
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
         // The public key of RFC 8032's first test, which nothing here verifies with.
         let hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-        std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        attenuo_token::VerifyingKey::from_ed25519(std::array::from_fn(|i| {
+            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()
+        }))
     }
 
     fn sign(&self, _: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {

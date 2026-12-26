@@ -17,6 +17,8 @@ mod audit_common;
 mod common;
 #[path = "tenancy/enabled_file.rs"]
 mod enabled_file;
+#[path = "tenancy/p256_keys.rs"]
+mod p256_keys;
 #[path = "tenancy/server.rs"]
 mod server;
 #[path = "tenancy/site.rs"]

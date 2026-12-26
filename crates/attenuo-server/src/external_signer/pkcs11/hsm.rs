@@ -639,7 +639,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::external_signer::limiter::ManualTime;
-    use attenuo_token::ExternalSigner as _;
+    use attenuo_token::{ExternalSigner as _, VerifyingKey};
     use std::os::unix::fs::PermissionsExt as _;
 
     type Signs = Signer<Hsm<FakeHsm>>;
@@ -770,7 +770,8 @@ mod tests {
     fn the_hsm_signs_for_the_issuer() {
         let setup = Setup::new();
         let signer = setup.connect().unwrap();
-        assert_eq!(signer.public_key(), setup.hsm.public());
+        let public = VerifyingKey::from_ed25519(setup.hsm.public()).unwrap();
+        assert_eq!(signer.public_key().unwrap(), public);
         assert_eq!(signer.signing_version().version, "01");
         // So the self-test asks for two signatures and wants them equal.
         assert!(signer.is_deterministic());

@@ -271,3 +271,16 @@ The verifiers are built; no server signs with a P-256 key, and a server or proxy
 4. **Every part of a token has one spelling**, not only the signature: the SDKs refuse padding, other characters and unused bits in the header and the payload as well, as the Rust verifier already did.
 5. **A null `kid` in the header is no `kid`**, in all three languages. A `kid` that is not a string is refused.
 6. **A weak Ed25519 key in a JWKS is unusable in the SDKs too**, as it was in Rust and in the SDKs' checks of the audit log.
+
+### Step 13b as built, 2026-12-25
+
+An issuer in the library can sign tokens with a P-256 key that an external signer holds. No server can: no section of the config names such a signing key. `[issuer] previous_key_paths` takes a P-256 public key. The rules above left these points open:
+
+1. **The backend says which form its answer has**, DER or 64 bytes. Nothing is guessed from the bytes. The conversion is in one place in `attenuo-token` and not in each backend, as section 3 had it.
+2. **The issuer refuses at its first use, not when it is made.** The audit key is given in a call of its own, so an issuer with a P-256 key and no audit key can exist for a moment. It signs nothing, passes no self-test, and a server does not start with it.
+3. **A P-256 key never counts as deterministic**, also when its signer says so (RFC 6979). There is one rule for all of them, and a key service may change how it signs. So the secret of section 5 never comes from such a key.
+4. **A P-256 key in the list for the audit log is an error**, not a key that is left out. The operator would otherwise believe that the log is covered.
+5. **In `previous_key_paths` only the public half of a P-256 key is taken.** For an Ed25519 key either half is, because the old signing key was a file. No P-256 key of attenuo was ever in one.
+6. **With tenancy on, no list takes a P-256 key**, `previous_key_paths` included. Section 6 refuses direct signing there, and none of the rules between tenants were looked at with such keys. A later step can open it.
+7. **Every node has to run a version with this step** before the key is listed: 0.6.0 and older refuse to start or to reload with it. In section 8 that is the order of points 1 and 2 already.
+8. **A reader that does not know `kty` `EC` has to skip the key** (RFC 7517 section 5). The JWKS holds one only after the operator lists it.

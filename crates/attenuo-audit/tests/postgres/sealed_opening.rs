@@ -161,8 +161,10 @@ impl ExternalSigner for Switch {
     fn backend(&self) -> &'static str {
         "switch"
     }
-    fn public_key(&self) -> [u8; 32] {
-        self.key.public_key().as_ref().try_into().unwrap()
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
+        attenuo_token::VerifyingKey::from_ed25519(
+            self.key.public_key().as_ref().try_into().unwrap(),
+        )
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
         if self.off.load(Ordering::SeqCst) {

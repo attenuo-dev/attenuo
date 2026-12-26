@@ -342,6 +342,65 @@ fn a_key_that_cannot_be_read_is_refused() {
     }
 }
 
+/// A P-256 key is refused in each list of retired keys, as a start with tenancy on refuses it.
+#[test]
+fn a_p256_key_is_refused_in_each_list() {
+    let p256 = attenuo_token::testing::Es256Key::generate();
+    for (name, says) in [
+        ("old-2.pem", "with tenancy on, only Ed25519 keys"),
+        ("old-audit.pem", "signs tokens and never the audit log"),
+        (
+            "keys/alpha/previous/p256.pem",
+            "with tenancy on, only Ed25519 keys",
+        ),
+    ] {
+        let f = Fixture::new();
+        drop(f.start());
+        f.held().unwrap();
+        let path = f.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, p256.public().to_public_pem()).unwrap();
+        match f.held() {
+            Err(HeldKidsError::Keys(why)) => {
+                assert!(why.contains(says), "{name}: {why}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        if !name.starts_with("keys/") {
+            let refused = AppState::from_config(&f.config);
+            let e = format!("{:#}", refused.map(|_| ()).unwrap_err());
+            assert!(e.contains(says), "{name}: {e}");
+        }
+    }
+}
+
+/// The same for a tenant that has retired keys and no signing key file yet: in what is read for
+/// the tenant that is imported, and in the key a claim makes.
+#[test]
+fn a_p256_key_is_refused_before_a_tenant_has_a_signing_key() {
+    let f = Fixture::new();
+    drop(f.start());
+    let keys = f.root.join("keys");
+    std::fs::create_dir_all(keys.join("gamma/previous")).unwrap();
+    let claim = || {
+        let config = crate::state::issuer_config(&f.config).unwrap();
+        let source = KeySource::Directory(keys.clone());
+        let issuer = source.load_for_claim(&gamma(), config, &Default::default());
+        issuer.map(|i| i.issuer_public_keys().len())
+    };
+    f.held().unwrap();
+    assert_eq!(claim().unwrap(), 1);
+    let public = attenuo_token::testing::Es256Key::generate().public();
+    std::fs::write(keys.join("gamma/previous/p256.pem"), public.to_public_pem()).unwrap();
+    let says = "with tenancy on, only Ed25519 keys";
+    match f.held() {
+        Err(HeldKidsError::Keys(why)) => assert!(why.contains(says), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let e = claim().unwrap_err().to_string();
+    assert!(e.contains(says), "{e}");
+}
+
 /// A config of no server with tenancy on, or one that does not say what its keys are.
 #[test]
 fn a_config_that_does_not_name_its_keys_is_refused() {

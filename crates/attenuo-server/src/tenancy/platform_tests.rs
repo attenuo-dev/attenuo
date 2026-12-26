@@ -960,7 +960,7 @@ fn a_platform_key_whose_trust_is_refused_leaves_no_signer() {
         &other.join("signing.pem"),
         &crate::issuer_keys::RetiredKeyFiles {
             previous: vec![acme.join("signing.pem")],
-            audit: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();

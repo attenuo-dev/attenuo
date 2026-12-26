@@ -116,7 +116,7 @@ impl Key {
     fn public(&self) -> [u8; 32] {
         match self {
             Self::Pair(pair) => pair.public_key().as_ref().try_into().unwrap(),
-            Self::Hedged(signer) => signer.public_key(),
+            Self::Hedged(signer) => signer.raw_public_key(),
         }
     }
 

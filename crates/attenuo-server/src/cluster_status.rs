@@ -1509,7 +1509,7 @@ async fn config_on_disk(
         (Some(_), _) => None,
         (None, Some(signing)) => Some((
             signing.clone(),
-            crate::issuer_keys::RetiredKeyFiles::of(&file.issuer),
+            crate::issuer_keys::RetiredKeyFiles::of(&file.issuer, state.tenancy().is_some()),
         )),
         (None, None) => {
             return Err("keys: the file sets no [issuer] private_key_pem_path".into());
@@ -5752,6 +5752,25 @@ mod tests {
         assert_eq!(with_audit_key(false), sha_hex(one.as_bytes()));
         let two = format!("{named}{}", sorted(&[&version, &own]));
         assert_eq!(with_audit_key(true), sha_hex(two.as_bytes()));
+    }
+
+    /// A P-256 key of `previous_key_paths` is named in the digest among the keys that verify, so a
+    /// node whose files lack it is not taken for one that agrees.
+    #[test]
+    fn the_keys_digest_names_a_p256_key() {
+        use crate::issuer_keys::IssuerKeys;
+        let own = test_issuer();
+        let p256 = attenuo_token::testing::Es256Key::generate().public();
+        let mut with =
+            attenuo_token::Issuer::from_pem(own.config().clone(), &own.private_key_pem()).unwrap();
+        with.trust_previous_key(&p256.to_public_pem()).unwrap();
+        let mut kids = [own.key_id(), p256.kid()];
+        kids.sort();
+        let text = format!("signing {}\nverifying {}", own.key_id(), kids.join(" "));
+        let without = keys_digest(&IssuerKeys::new(own).unwrap());
+        let with = keys_digest(&IssuerKeys::new(with).unwrap());
+        assert_eq!(with, sha_hex(text.as_bytes()));
+        assert_ne!(with, without);
     }
 
     /// The file's key is held by a key service or an HSM: the report of the files does not ask

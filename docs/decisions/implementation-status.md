@@ -11,7 +11,7 @@ State of `main` on 2026-12-22, just after 0.6.0; the row of ADR-0039 is of 2026-
 | [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
 | [Not built](#not-built) | 0041, 0043, 0044, 0050 | 4 |
 
-The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum.
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24. Its first two steps are built (13a and 13b): the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, an issuer in the library can sign them with a P-256 key that an external signer holds, and a server can be given the public half of one to trust. No server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum.
 
 ## Built, with a condition the ADR sets for itself
 

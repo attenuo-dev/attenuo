@@ -4,7 +4,8 @@
 //! The issuer key of a deployment may be held by a key service that limits the size, the rate
 //! or the price of a signature. It then signs one small statement for each
 //! [`DelegatedKey`], a [`KeyCertificate`], and that key signs the tokens here. The issuer key is
-//! called the **authority** in this module.
+//! called the **authority** in this module. It is an Ed25519 key: a P-256 issuer key signs the
+//! tokens itself and certifies nothing (ADR-0047).
 //!
 //! An [`Issuer`] made to sign its tokens with delegated keys
 //! ([`Issuer::with_delegated_tokens`]) keeps two sets of public keys apart:
@@ -44,9 +45,10 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::error::TokenError;
-use crate::issuer::Issuer;
+use crate::issuer::{Issuer, NO_AUTHORITY};
 use crate::keys::PublicKey;
 use crate::signer::{SignatureClass, SignerError, SignerErrorKind};
+use crate::verifying_key::VerifyingKey;
 
 /// Domain-separation context of the statement a [`KeyCertificate`] signs. Reserved: no caller
 /// of [`crate::DetachedSigner::sign`] may use a context that starts with
@@ -308,7 +310,7 @@ pub(crate) struct Delegation {
     withdrawn: Vec<String>,
     /// The issuer key and retired ones: from when on a token each signed itself is refused
     /// ([`Issuer::trust_directly_until`]).
-    direct_until: Vec<(PublicKey, OffsetDateTime)>,
+    direct_until: Vec<(VerifyingKey, OffsetDateTime)>,
     /// The keys other than the issuer key whose certificates were taken. None of them may become
     /// a key for the audit log only.
     authorities: Vec<PublicKey>,
@@ -398,7 +400,7 @@ impl Delegation {
     }
 
     /// The end that [`Issuer::trust_directly_until`] gave `key`.
-    fn direct_until(&self, key: &PublicKey) -> Option<OffsetDateTime> {
+    fn direct_until(&self, key: &VerifyingKey) -> Option<OffsetDateTime> {
         self.direct_until
             .iter()
             .find(|(k, _)| k == key)
@@ -406,8 +408,9 @@ impl Delegation {
     }
 
     /// Is `key` a delegated key this issuer trusts, or trusted until it was withdrawn?
-    pub(crate) fn knows(&self, key: &PublicKey) -> bool {
-        self.listed.iter().any(|(k, _)| k == key) || self.withdrawn.contains(&key.kid())
+    pub(crate) fn knows(&self, key: &VerifyingKey) -> bool {
+        self.listed.iter().any(|(k, _)| Some(k) == key.as_ed25519())
+            || self.withdrawn.contains(&key.kid())
     }
 
     /// Did `key` certify a delegated key that this issuer was given, when it is not the issuer
@@ -440,6 +443,9 @@ impl Issuer {
     /// the audit log ([`Issuer::detached_signer`]), and [`Issuer::key_id`],
     /// [`Issuer::trusted_public_keys`], [`Issuer::self_test`] and [`Issuer::secret_material`]
     /// are still about it. There is no way back but to make another issuer.
+    ///
+    /// Only an Ed25519 issuer key certifies. An issuer with a P-256 key signs nothing after this
+    /// call ([`Issuer::check_keys`]).
     #[must_use]
     pub fn with_delegated_tokens(mut self) -> Self {
         if self.delegation.authority_signs() {
@@ -557,7 +563,8 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::Key`] when `tenant`, `node` or the configured issuer is empty or
+    /// [`TokenError::Key`] when the issuer key is a P-256 key, which certifies no key; when
+    /// `tenant`, `node` or the configured issuer is empty or
     /// the times are not in their order, or when the key was withdrawn (the signer is not asked
     /// then);
     /// [`TokenError::Signer`] when an external signer holds the key and gives no usable
@@ -571,7 +578,10 @@ impl Issuer {
         not_after: OffsetDateTime,
         verify_until: OffsetDateTime,
     ) -> Result<KeyCertificate, TokenError> {
-        let authority = self.key.public_key();
+        let authority = self
+            .key
+            .ed25519()
+            .ok_or_else(|| TokenError::Key(NO_AUTHORITY.into()))?;
         let mut certificate = KeyCertificate {
             iss: self.config().issuer.clone(),
             tenant: tenant.to_owned(),
@@ -606,7 +616,8 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::Key`] when this issuer signs tokens with the issuer key; when `now` is
+    /// [`TokenError::Key`] when this issuer signs tokens with the issuer key, which a P-256 key
+    /// always does; when `now` is
     /// outside the times of `certificate`; when `certificate` does not verify under this
     /// issuer's own key ([`KeyCertificate::verify`]), names another issuer or a tenant other
     /// than `tenant`, or is for another key than `key`; when the key is a retired one of this
@@ -660,6 +671,7 @@ impl Issuer {
                     .into(),
             ));
         }
+        self.check_keys()?;
         let (certified, earlier_authority) =
             self.accept(certificate, tenant, earlier_authorities)?;
         if certified.key != key.public {
@@ -727,8 +739,7 @@ impl Issuer {
     /// them is a delegated key, and nothing changes.
     pub fn withdraw_delegated_key(&mut self, kid: &str) -> Result<bool, TokenError> {
         let is = |key: &PublicKey| key.kid() == kid;
-        if is(&self.key.public_key())
-            || self.previous.iter().any(is)
+        if self.issuer_public_keys().iter().any(|k| k.kid() == kid)
             || self.audit.any(is)
             || self.delegation.authorities.iter().any(is)
         {
@@ -770,23 +781,24 @@ impl Issuer {
         self.token_keys()
             .into_iter()
             .filter(|(_, until)| until.is_none_or(|t| now < t))
-            .map(|(k, _)| (k.kid(), k.to_pem()))
+            .map(|(k, _)| (k.kid(), k.to_public_pem()))
             .collect()
     }
 
     /// The token set: each key, and the time from which it is refused if there is one.
-    pub(crate) fn token_keys(&self) -> Vec<(PublicKey, Option<OffsetDateTime>)> {
+    pub(crate) fn token_keys(&self) -> Vec<(VerifyingKey, Option<OffsetDateTime>)> {
         let mut keys = Vec::new();
         if self.delegation.authority_signs() {
             keys.push((self.key.public_key(), None));
         }
         let signing = self.delegation.key().map(|k| &k.public);
+        let signing = signing.map(|k| VerifyingKey::ed25519(k.clone()));
         let (first, others): (Vec<_>, Vec<_>) = self
             .delegation
             .listed
             .iter()
-            .map(|(k, until)| (k.clone(), Some(*until)))
-            .partition(|(k, _)| Some(k) == signing);
+            .map(|(k, until)| (VerifyingKey::ed25519(k.clone()), Some(*until)))
+            .partition(|(k, _)| Some(k) == signing.as_ref());
         keys.extend(first);
         let own = self.key.public_key();
         if let Some(until) = self.delegation.direct_until(&own) {
@@ -809,21 +821,25 @@ impl Issuer {
         tenant: &str,
         earlier_authorities: &[[u8; 32]],
     ) -> Result<(Certified, Option<PublicKey>), TokenError> {
-        let own = self.key.public_key();
-        let authority = if certificate.certified_by == own.kid() {
-            own.clone()
-        } else {
-            earlier_authorities
+        // `None` for a P-256 key, which certified none: the authority is an earlier one then.
+        let own = self.key.ed25519();
+        let authority = match &own {
+            Some(own) if certificate.certified_by == own.kid() => own.clone(),
+            _ => earlier_authorities
                 .iter()
                 .find(|raw| Self::public_key_id(**raw) == certificate.certified_by)
                 .map(|raw| PublicKey::from_raw(*raw))
-                .ok_or_else(|| refused("it was signed by an authority that is not trusted"))??
+                .ok_or_else(|| refused("it was signed by an authority that is not trusted"))??,
         };
-        if self.delegation.knows(&authority) {
+        let is_own = own.as_ref() == Some(&authority);
+        if self
+            .delegation
+            .knows(&VerifyingKey::ed25519(authority.clone()))
+        {
             return Err(refused("it was signed by a delegated key"));
         }
         // The issuer key may be listed for the audit log too, and certifies all the same.
-        if authority != own && self.audit.contains(&authority) {
+        if !is_own && self.audit.contains(&authority) {
             return Err(refused("it was signed by a key for the audit log only"));
         }
         let certified = certificate.verified(&authority)?;
@@ -833,8 +849,9 @@ impl Issuer {
         if certificate.tenant != tenant {
             return Err(refused("it is for another tenant"));
         }
-        if certified.key == own
-            || self.previous.contains(&certified.key)
+        let of_tokens = VerifyingKey::ed25519(certified.key.clone());
+        if of_tokens == self.key.public_key()
+            || self.previous.contains(&of_tokens)
             || self.audit.contains(&certified.key)
         {
             return Err(refused(
@@ -858,7 +875,7 @@ impl Issuer {
         {
             return Err(refused("its key is trusted already until another time"));
         }
-        let earlier_authority = (authority != own).then_some(authority);
+        let earlier_authority = (!is_own).then_some(authority);
         Ok((certified, earlier_authority))
     }
 }

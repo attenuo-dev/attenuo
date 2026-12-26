@@ -15,7 +15,7 @@ use std::path::Path;
 use attenuo_core::TenantId;
 
 use crate::config::{Config, IssuerSection};
-use crate::issuer_keys::{previous_key_id, read_key_file_blocking, signing_key};
+use crate::issuer_keys::{previous_key_id, read_key_file_blocking, signing_key, Takes};
 use crate::tenancy::keys::KeySource;
 
 /// Why the key ids could not be told. No text of a key file is in it, and a path under
@@ -166,9 +166,17 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
             ))
         }
     }
-    for path in previous_key_paths.iter().chain(previous_audit_key_paths) {
-        let pem = zeroize::Zeroizing::new(read_key_file_blocking(path).map_err(unread)?);
-        held.add([previous_key_id(path, &pem).map_err(unread)?], HOLDER);
+    for (paths, takes) in [
+        (previous_key_paths, Takes::TenantTokens),
+        (previous_audit_key_paths, Takes::Audit),
+    ] {
+        for path in paths {
+            let pem = zeroize::Zeroizing::new(read_key_file_blocking(path).map_err(unread)?);
+            held.add(
+                [previous_key_id(path, &pem, takes).map_err(unread)?],
+                HOLDER,
+            );
+        }
     }
     Ok(())
 }

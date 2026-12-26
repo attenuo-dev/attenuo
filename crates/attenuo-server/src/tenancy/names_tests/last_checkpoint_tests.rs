@@ -176,8 +176,8 @@ impl attenuo_token::ExternalSigner for Silent {
         "silent"
     }
 
-    fn public_key(&self) -> [u8; 32] {
-        self.public
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
+        attenuo_token::VerifyingKey::from_ed25519(self.public)
     }
 
     fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {

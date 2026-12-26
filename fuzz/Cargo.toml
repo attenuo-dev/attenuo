@@ -251,6 +251,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "es256_signature"
+path = "fuzz_targets/es256_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jwks_reader"
 path = "fuzz_targets/jwks_reader.rs"
 test = false

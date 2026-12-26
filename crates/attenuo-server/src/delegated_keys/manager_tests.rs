@@ -154,14 +154,19 @@ impl Authority {
         };
         Issuer::with_external_signer(config, self.clone()).unwrap()
     }
+
+    /// The raw public key.
+    fn raw(&self) -> [u8; 32] {
+        self.key.public_key().as_ref().try_into().unwrap()
+    }
 }
 
 impl ExternalSigner for Authority {
     fn backend(&self) -> &'static str {
         "test"
     }
-    fn public_key(&self) -> [u8; 32] {
-        self.key.public_key().as_ref().try_into().unwrap()
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
+        attenuo_token::VerifyingKey::from_ed25519(self.raw())
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
@@ -491,7 +496,7 @@ fn the_first_key_signs_at_once_and_has_a_record_and_a_row() {
     assert_eq!((rows[0].epoch, rows[0].node.as_str()), (None, "single"));
     // The record names that very certificate.
     assert_eq!(bed.records(), [digest_of(&rows[0].certificate)]);
-    certificate.verify(&bed.authority.public_key()).unwrap();
+    certificate.verify(&bed.authority.raw()).unwrap();
     assert_eq!(certificate.tenant, "default");
     let times = (certificate.not_before, certificate.not_after);
     assert_eq!(times, (T - LEAD, END));
@@ -938,7 +943,7 @@ impl Bed {
     /// A node that started with `new` for its issuer key, and that of the bed as a retired one.
     fn start_after_a_change_to(&self, new: &Arc<Authority>) -> Node {
         let mut issuer = new.issuer();
-        let raw = self.authority.public_key();
+        let raw = self.authority.raw();
         issuer.trust_previous_public_key(raw).unwrap();
         let node = self.node_of(issuer);
         node.manager.start().unwrap();
@@ -1332,7 +1337,7 @@ fn after_a_reload_the_old_key_signs_until_one_of_the_new_authority_was_listed() 
     let one = node.signer().unwrap();
     let token = node.token().unwrap().token;
     let new = Authority::new();
-    let due = node.reload(&new, &[bed.authority.public_key()]).unwrap();
+    let due = node.reload(&new, &[bed.authority.raw()]).unwrap();
     assert!(!due, "a key signs");
     assert_eq!(node.signer().unwrap(), one);
     assert!(node.verifies(&token));
@@ -1369,7 +1374,7 @@ fn a_next_key_of_the_old_authority_is_not_used_after_a_reload() {
     let before = node.listed();
     assert_eq!(before.len(), 2);
     let new = Authority::new();
-    node.reload(&new, &[bed.authority.public_key()]).unwrap();
+    node.reload(&new, &[bed.authority.raw()]).unwrap();
     assert_eq!(node.listed(), before, "both have a row");
     node.step(CHANGE - 100);
     assert_eq!(node.listed().len(), 3);
@@ -1397,7 +1402,7 @@ fn a_reload_that_drops_the_authority_takes_its_keys() {
     assert_eq!(node.listed(), [two.as_str()]);
     assert_ne!(two, one);
     // Listed again, its certificate is good for as long as it says.
-    node.reload(&new, &[bed.authority.public_key()]).unwrap();
+    node.reload(&new, &[bed.authority.raw()]).unwrap();
     assert!(node.verifies(&token));
     assert_eq!(node.signer().unwrap(), two);
 }
@@ -1437,7 +1442,7 @@ fn a_reload_refuses_a_delegated_key_among_the_retired_ones() {
     };
     assert_eq!(kid, certificate.kid);
     bed.sql(Table::Rows, "ALTER TABLE delegated_keys RENAME TO away;");
-    let retired = [Authority::new().public_key()];
+    let retired = [Authority::new().raw()];
     let refused = node.reload(&bed.authority, &retired);
     assert!(matches!(refused, Err(AdoptError::Failed(_))), "{refused:?}");
     bed.sql(Table::Rows, "ALTER TABLE away RENAME TO delegated_keys;");
@@ -1456,7 +1461,7 @@ fn a_reload_without_the_rows_keeps_the_keys_it_knows() {
     let one = node.signer().unwrap();
     bed.damaged_row(T + 9_000);
     let new = Authority::new();
-    let (due, log) = logged(|| node.reload(&new, &[bed.authority.public_key()]).unwrap());
+    let (due, log) = logged(|| node.reload(&new, &[bed.authority.raw()]).unwrap());
     assert!(!due);
     assert!(log.contains("cannot be read"), "{log}");
     assert_eq!(node.listed(), [one.as_str()]);

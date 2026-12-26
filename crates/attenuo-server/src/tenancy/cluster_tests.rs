@@ -5343,6 +5343,68 @@ fn rotate_issuer_key(db: &Db, configs: &[&str]) -> (attenuo_token::Issuer, Vec<S
     (key, before)
 }
 
+/// With tenancy on, a P-256 key in `[issuer] previous_key_paths` is refused by each reader of the
+/// file: the keys reload, a node's report, a takeover, and a node that starts. None of them
+/// changes a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_p256_key_is_refused_by_each_node_with_tenancy_on() {
+    let Some(db) = Db::new("a_p256_key_is_refused_by_each_node_with_tenancy_on").await else {
+        return;
+    };
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    let file = db.dir.path().join("p256.pub");
+    let public = attenuo_token::testing::Es256Key::generate().public();
+    std::fs::write(&file, public.to_public_pem()).unwrap();
+    let config = db.dir.path().join("attenuo.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let list = format!("[issuer]\nprevious_key_paths = [{file:?}]\n");
+    let with = before.replacen("[issuer]\n", &list, 1);
+    assert_ne!(with, before);
+    std::fs::write(&config, &with).unwrap();
+    let why = "with tenancy on, only Ed25519 keys";
+
+    let e = platform_reload_in_term(&a).await.unwrap_err();
+    assert_eq!(e.stable_code(), "key_file_invalid", "{e:?}");
+    assert!(format!("{e:?}").contains(why), "{e:?}");
+    let report = db.report_of(&b).await;
+    let error = report["files"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains(why), "{report}");
+    for when in [
+        crate::rollback::When::Takeover,
+        crate::rollback::When::Reconnect,
+    ] {
+        let e = crate::issuer_keys::read_again(b.state(), when).await;
+        let e = e.map(|_| ()).unwrap_err();
+        assert!(e.contains(why), "{when:?}: {e}");
+    }
+    let mut own = Config::load(&config).unwrap();
+    own.tenancy = Some(TenancySection {
+        enabled: true,
+        ..TenancySection::default()
+    });
+    let (limiter, metrics) = (&b.state().signature_limiter, &b.state().metrics);
+    let e = crate::issuer_load::load_issuer(&own, limiter, metrics);
+    let e = format!("{:#}", e.map(|_| ()).unwrap_err());
+    assert!(e.contains(why), "{e}");
+
+    a.state().leadership.pause_ticks(true);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None);
+    b.refused_to_lead_for(why);
+    // The files as they were: the takeover goes on.
+    std::fs::write(&config, before).unwrap();
+    assert!(b.eventually_serving().await.is_some());
+    assert_eq!(
+        b.state().tenants().default_tenant().keys().all_kids().len(),
+        1
+    );
+}
+
 /// The leader `node` records its digests in force, as after a reload.
 async fn record_in_force_on(node: &Node) {
     let state = Arc::clone(node.state());

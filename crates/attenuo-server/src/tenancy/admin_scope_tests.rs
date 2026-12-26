@@ -2880,12 +2880,24 @@ async fn the_default_keys_reload_refuses_the_platform_chains_key() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["code"], "tenant_key_shared", "{body}");
     }
+    // Nor is a P-256 key taken as a retired one, whatever the flags.
+    let p256 = dir.path().join("p256.pub");
+    let public = attenuo_token::testing::Es256Key::generate().public();
+    std::fs::write(&p256, public.to_public_pem()).unwrap();
+    platform_config_file(dir.path(), &own, "");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let list = format!("[issuer]\nprevious_key_paths = [{p256:?}]\n");
+    std::fs::write(&path, text.replacen("[issuer]\n", &list, 1)).unwrap();
+    let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "key_file_invalid", "{body}");
+    assert!(body.to_string().contains("with tenancy on"), "{body}");
     // A key of its own goes in, with its record in the default chain.
     platform_config_file(dir.path(), &own, "");
     let (status, body) = post(&app, "/admin/keys/reload", &legacy(), flags).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(tenant(&state, "default").await.keys().issuer.key_id(), kid);
-    assert_eq!(records_of(&default, "admin.keys.reload").len(), 4);
+    assert_eq!(records_of(&default, "admin.keys.reload").len(), 5);
 }
 
 /// D4 of the tenancy design: the drop flags of the default tenant's keys reload follow the

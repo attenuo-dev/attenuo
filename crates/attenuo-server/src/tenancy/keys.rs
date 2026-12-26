@@ -84,7 +84,7 @@ use attenuo_token::{Issuer, IssuerConfig};
 
 use crate::config::{Config, TenantVaultKey, VaultSignerSection};
 use crate::external_signer::limiter::Limiter;
-use crate::issuer_keys::{IssuerKeys, KeyFileError, SharedKeys};
+use crate::issuer_keys::{IssuerKeys, KeyFileError, SharedKeys, Takes};
 use crate::metrics::Metrics;
 use crate::tenancy::spec::TenantSpec;
 
@@ -550,7 +550,8 @@ impl KeySource {
         }
         let issuer = Issuer::generate(config);
         let seen = vec![(issuer.key_id(), dir.join(SIGNING_FILE))];
-        crate::issuer_keys::trust_key_pems(issuer, seen, &previous).map_err(|e| self.file_error(e))
+        crate::issuer_keys::trust_key_pems(issuer, seen, &previous, Takes::TenantTokens)
+            .map_err(|e| self.file_error(e))
     }
 
     /// `e` with every path under the keys directory shown as `<keys>/...`.
@@ -683,7 +684,7 @@ impl KeySource {
         self.same_dir(dir, &opened)?;
         previous
             .iter()
-            .map(|(path, pem)| crate::issuer_keys::previous_key_id(path, pem))
+            .map(|(path, pem)| crate::issuer_keys::previous_key_id(path, pem, Takes::TenantTokens))
             .collect::<Result<_, _>>()
             .map_err(|e| self.file_error(e))
     }
@@ -1012,7 +1013,7 @@ impl KeyFiles {
         let (path, pem) = &self.signing;
         let issuer = crate::issuer_keys::signing_key(config, path, pem)?;
         let seen = vec![(issuer.key_id(), path.clone())];
-        crate::issuer_keys::trust_key_pems(issuer, seen, &self.previous)
+        crate::issuer_keys::trust_key_pems(issuer, seen, &self.previous, Takes::TenantTokens)
     }
 }
 

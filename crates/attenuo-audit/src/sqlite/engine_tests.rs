@@ -47,9 +47,11 @@ impl attenuo_token::ExternalSigner for Switch {
     fn backend(&self) -> &'static str {
         "switch"
     }
-    fn public_key(&self) -> [u8; 32] {
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
         use ring::signature::KeyPair as _;
-        self.key.public_key().as_ref().try_into().unwrap()
+        attenuo_token::VerifyingKey::from_ed25519(
+            self.key.public_key().as_ref().try_into().unwrap(),
+        )
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
         if *self.up.lock().unwrap() {

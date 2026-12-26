@@ -26,7 +26,6 @@
 //! [`Verifier::verify_approval`] checks signature, `typ`, `iss`, `aud` and `exp`;
 //! [`ApprovalClaims::check_binding`] checks the claims against a call.
 
-use jsonwebtoken::{Algorithm, Header};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -237,9 +236,8 @@ impl Issuer {
             jti: grant.approval_id.to_owned(),
             cnf,
         };
-        let mut header = Header::new(Algorithm::EdDSA);
+        let mut header = key.header();
         header.typ = Some(APPROVAL_TOKEN_TYPE.to_owned());
-        header.kid = Some(key.kid());
         Ok(IssuedApproval {
             token: key.sign_jws(&header, &claims)?,
             expires_at,

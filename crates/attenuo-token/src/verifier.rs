@@ -8,7 +8,6 @@ use time::OffsetDateTime;
 use crate::claims::{ou_sig_message, ActClaim, Claims, OU_SIG_VERSION, TOKEN_TYPE};
 use crate::error::TokenError;
 use crate::jose::CompactJws;
-use crate::keys::PublicKey;
 use crate::verifying_key::{KeyAlgorithm, VerifyingKey};
 
 /// A successfully verified token: the chain to authorize against and the full claim set.
@@ -110,7 +109,7 @@ impl std::fmt::Debug for Verifier {
 impl Verifier {
     /// A verifier that trusts an issuer's `keys`, each until its time if it has one.
     pub(crate) fn new(
-        keys: impl IntoIterator<Item = (PublicKey, Option<OffsetDateTime>)>,
+        keys: impl IntoIterator<Item = (VerifyingKey, Option<OffsetDateTime>)>,
         issuer: String,
         audience: String,
         max_depth: usize,
@@ -118,7 +117,7 @@ impl Verifier {
         Self {
             keys: keys
                 .into_iter()
-                .map(|(key, until)| TrustedKey::new(VerifyingKey::ed25519(key), until))
+                .map(|(key, until)| TrustedKey::new(key, until))
                 .collect(),
             issuer,
             audience,

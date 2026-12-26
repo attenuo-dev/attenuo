@@ -1,6 +1,7 @@
 //! The issuer's own keys: the signing key and the verifying set, held as one snapshot
 //! ([`SharedKeys`]) that `POST /admin/keys/reload` swaps in whole, the JWK Set of the public
-//! keys (RFC 7517, OKP keys per RFC 8037) served at `GET /.well-known/jwks.json`, and the strict
+//! keys (RFC 7517; `OKP` keys per RFC 8037, and `EC` ones) served at
+//! `GET /.well-known/jwks.json`, and the strict
 //! reading of key files a reload does ([`read_key_files`]). The cache of identity-provider keys
 //! is a different module, `idp::jwks`.
 //!
@@ -29,8 +30,9 @@
 //! [`attenuo_token::delegation`]) has another set of keys for tokens than for the audit log. The JWK
 //! Set and [`IssuerKeys::verifier`] are of the first, [`IssuerKeys::audit_jwks`],
 //! [`IssuerKeys::checkpoint_keys`] and [`IssuerKeys::audit_kids`] of the second. So has an issuer
-//! with `[issuer] previous_audit_key_paths`, whose keys verify the audit log and no token. With any
-//! other issuer both are the same. A delegated key is listed until a time of its own, so the JWK
+//! with `[issuer] previous_audit_key_paths`, whose keys verify the audit log and no token, and one
+//! with a P-256 key in `previous_key_paths` (ADR-0047), which verifies tokens and no audit log.
+//! With any other issuer both are the same. A delegated key is listed until a time of its own, so the JWK
 //! Set is of a time ([`IssuerKeys::jwks`]), and so is the document with the keys of the audit log
 //! ([`IssuerKeys::audit_keys`]). What is served is made once for every second it is asked for in
 //! (`IssuerKeys::jwks_body`, `IssuerKeys::audit_keys_body`).
@@ -50,10 +52,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use attenuo_audit::CheckpointKeys;
-use attenuo_token::{Issuer, IssuerConfig, KeyCertificate, Verifier};
+use attenuo_token::{Issuer, IssuerConfig, KeyAlgorithm, KeyCertificate, Verifier, VerifyingKey};
 use axum::body::Bytes;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use base64::Engine;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
@@ -176,9 +176,10 @@ impl IssuerKeys {
     ///
     /// # Errors
     ///
-    /// When a JWK Set cannot be built from the issuer's keys, which its types do not allow in
-    /// practice.
+    /// When the keys of `issuer` do not go together ([`Issuer::check_keys`]). When a JWK Set
+    /// cannot be built from them, which their types do not allow in practice.
     pub fn new(issuer: Issuer) -> anyhow::Result<Self> {
+        issuer.check_keys()?;
         let verifier = issuer.verifier();
         let audit_jwks = jwks_from_keys(&issuer.trusted_public_keys())?;
         let checkpoint_keys = CheckpointKeys::from_jwks(&audit_jwks)?;
@@ -257,10 +258,11 @@ impl IssuerKeys {
             .map(|c| c.certified_by.as_str())
             .collect();
         let authorities: Vec<Value> = self
-            .issuer_public_keys()?
-            .into_iter()
-            .filter(|(kid, _)| certified_by.contains(kid.as_str()))
-            .map(|(kid, raw)| jwk(&kid, &raw))
+            .issuer
+            .issuer_public_keys()
+            .iter()
+            .filter(|key| certified_by.contains(key.kid().as_str()))
+            .map(VerifyingKey::to_jwk)
             .collect();
         Ok(json!({
             "format": AUDIT_KEYS_FORMAT,
@@ -277,15 +279,6 @@ impl IssuerKeys {
     /// As [`audit_keys`](Self::audit_keys).
     pub(crate) fn audit_keys_body(&self, now: OffsetDateTime) -> anyhow::Result<Bytes> {
         self.served_audit.body(now, || self.audit_keys(now))
-    }
-
-    /// The `kid` and the raw public key of the issuer key, then of each retired one of
-    /// `previous_key_paths` or of the key service.
-    fn issuer_public_keys(&self) -> anyhow::Result<Vec<(String, [u8; 32])>> {
-        let own = raw_from_pem(&self.issuer.public_key_pem())?;
-        let previous = self.issuer.previous_public_keys();
-        let of = |raw: [u8; 32]| (Issuer::public_key_id(raw), raw);
-        Ok(std::iter::once(own).chain(previous).map(of).collect())
     }
 
     /// Whether a delegated key signs or verifies a token here, whatever the time.
@@ -369,12 +362,11 @@ impl IssuerKeys {
 
     /// The `kid`s that the config trusts for tokens: the issuer key first, then the retired ones
     /// of `previous_key_paths` and of the key service. With delegated keys these are the keys
-    /// that may have certified one. A key for the audit log only is never among them.
+    /// that may have certified one, and the P-256 ones, which certify none. A key for the audit
+    /// log only is never among them.
     pub fn token_config_kids(&self) -> Vec<String> {
-        let previous = self.issuer.previous_public_keys();
-        std::iter::once(self.issuer.key_id())
-            .chain(previous.into_iter().map(Issuer::public_key_id))
-            .collect()
+        let keys = self.issuer.issuer_public_keys();
+        keys.iter().map(VerifyingKey::kid).collect()
     }
 
     /// The `kid` of every key of this issuer, whatever it is for, each once and the issuer key
@@ -609,9 +601,62 @@ const OTHER_KEY_LABELS: [&str; 5] = [
     "CERTIFICATE",
 ];
 
-/// Why `pem` holds no key the issuer takes, given that parsing it as one failed.
-fn invalid_why(pem: &str, signing: bool) -> &'static str {
+/// Which keys a list of retired keys takes, in files that hold a `PUBLIC KEY` or an Ed25519
+/// `PRIVATE KEY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// `[issuer] previous_key_paths`: a key that signed tokens, Ed25519 or P-256.
+    Tokens,
+    /// The same with tenancy on, and the `previous` directory of a tenant: Ed25519 only.
+    TenantTokens,
+    /// `[issuer] previous_audit_key_paths`: a key that signed the audit log, so an Ed25519 one.
+    Audit,
+}
+
+/// The object identifier of the curve P-256 (`prime256v1`), in DER.
+const P256_OID: [u8; 10] = [6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+
+/// Does a `PRIVATE KEY` or `EC PRIVATE KEY` block of `pem` name the curve P-256? Only the block of
+/// the key is read: OpenSSL can write others before it (`EC PARAMETERS`), and lines of text.
+fn names_p256(pem: &str) -> bool {
+    use base64::Engine as _;
+    ["PRIVATE KEY", "EC PRIVATE KEY"].into_iter().any(|label| {
+        let Some((body, _)) = pem
+            .split_once(&format!("-----BEGIN {label}-----"))
+            .and_then(|(_, rest)| rest.split_once(&format!("-----END {label}-----")))
+        else {
+            return false;
+        };
+        // Overwritten after use, and with room for all of it, so that it is never moved.
+        let mut b64 = zeroize::Zeroizing::new(String::with_capacity(body.len()));
+        b64.extend(body.chars().filter(|c| !c.is_whitespace()));
+        let der = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes());
+        der.is_ok_and(|der| {
+            let der = zeroize::Zeroizing::new(der);
+            der.windows(P256_OID.len()).any(|w| w == P256_OID)
+        })
+    })
+}
+
+/// Why `pem` holds no key the issuer takes, given that parsing it as one failed: as the signing
+/// key, or as a retired one of a list that `takes` some.
+fn invalid_why(pem: &str, takes: Option<Takes>) -> &'static str {
     let has = |label: &str| pem.contains(&format!("-----BEGIN {label}-----"));
+    let signing = takes.is_none();
+    if (has("PRIVATE KEY") || has("EC PRIVATE KEY")) && names_p256(pem) {
+        return match takes {
+            None => {
+                "holds a P-256 key, which is of another type or curve than a signing key in a \
+                 file: that is an Ed25519 key (PKCS#8 `PRIVATE KEY`)"
+            }
+            Some(Takes::Tokens) => {
+                "holds the private half of a P-256 key: list its public half (a `PUBLIC KEY` \
+                 PEM), which is all that verifying takes"
+            }
+            Some(Takes::TenantTokens) => P256_WITH_TENANCY,
+            Some(Takes::Audit) => P256_FOR_THE_LOG,
+        };
+    }
     if has("PRIVATE KEY") {
         return "holds a `PRIVATE KEY` that is not an Ed25519 PKCS#8 key (a key of another \
                 type or curve, or a damaged file)";
@@ -620,6 +665,10 @@ fn invalid_why(pem: &str, signing: bool) -> &'static str {
         return if signing {
             "holds a public key only: the signing key must be an Ed25519 private key (PKCS#8 \
              `PRIVATE KEY`)"
+        } else if takes == Some(Takes::Tokens) {
+            "holds a `PUBLIC KEY` that is not an Ed25519 or P-256 key as it is read here (a key of \
+             another type or curve, a P-256 key with a compressed point or with the parameters \
+             of its curve in place of the name, or a damaged file)"
         } else {
             "holds a `PUBLIC KEY` that is not an Ed25519 key (a key of another type or \
              curve, or a damaged file)"
@@ -652,23 +701,42 @@ fn invalid_why(pem: &str, signing: bool) -> &'static str {
 pub fn signing_key(config: IssuerConfig, path: &Path, pem: &str) -> Result<Issuer, KeyFileError> {
     Issuer::from_pem(config, pem).map_err(|e| KeyFileError::Invalid {
         path: path.to_owned(),
-        why: invalid_why(pem, true),
+        why: invalid_why(pem, None),
         cause: Some(e.to_string()),
     })
 }
 
-/// The `kid` of the retired key in `pem` (a private or a public key) of `path`.
+/// The `kid` of the retired key in `pem` (a private or a public key) of `path`, a file of a list
+/// that `takes` such keys.
 ///
 /// # Errors
 ///
-/// [`KeyFileError::Invalid`] when `pem` holds no Ed25519 key the issuer takes.
-pub fn previous_key_id(path: &Path, pem: &str) -> Result<String, KeyFileError> {
-    Issuer::previous_key_id(pem).map_err(|e| KeyFileError::Invalid {
+/// [`KeyFileError::Invalid`] when `pem` holds no key that the list takes.
+pub fn previous_key_id(path: &Path, pem: &str, takes: Takes) -> Result<String, KeyFileError> {
+    let invalid = |why, cause| KeyFileError::Invalid {
         path: path.to_owned(),
-        why: invalid_why(pem, false),
-        cause: Some(e.to_string()),
-    })
+        why,
+        cause,
+    };
+    let key = Issuer::previous_key(pem)
+        .map_err(|e| invalid(invalid_why(pem, Some(takes)), Some(e.to_string())))?;
+    match (key.algorithm(), takes) {
+        (KeyAlgorithm::Es256, Takes::TenantTokens) => Err(invalid(P256_WITH_TENANCY, None)),
+        (KeyAlgorithm::Es256, Takes::Audit) => Err(invalid(P256_FOR_THE_LOG, None)),
+        _ => Ok(key.kid()),
+    }
 }
+
+/// Why [`Takes::TenantTokens`] takes no P-256 key.
+const P256_WITH_TENANCY: &str =
+    "holds a P-256 key: with tenancy on, only Ed25519 keys can be listed as retired keys, so take \
+     this one out";
+
+/// Why [`Takes::Audit`] takes no P-256 key.
+const P256_FOR_THE_LOG: &str =
+    "holds a P-256 key, which signs tokens and never the audit log (a key of the log is an \
+     Ed25519 key, not one of another type or curve): take it out of this list. With tenancy off, \
+     [issuer] previous_key_paths takes its public half";
 
 /// The most a key file may hold. An Ed25519 PEM is under 200 bytes; this leaves room for
 /// comments and a certificate chain someone kept beside the key, and stops a reload from
@@ -738,18 +806,30 @@ async fn on_blocking_pool<T: Send + 'static>(
 /// reader of one forgets the other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetiredKeyFiles {
-    /// `previous_key_paths`: keys that verify tokens and the audit log.
+    /// `previous_key_paths`: keys that verify tokens and, but for a P-256 key, the audit log.
     pub previous: Vec<PathBuf>,
     /// `previous_audit_key_paths`: keys that verify the audit log only.
     pub audit: Vec<PathBuf>,
+    /// Whether tenancy is on. No P-256 key is taken then.
+    pub tenancy: bool,
 }
 
 impl RetiredKeyFiles {
-    /// The files `config` names.
-    pub fn of(config: &crate::config::IssuerSection) -> Self {
+    /// The files `config` names, for a server with `tenancy` on or off.
+    pub fn of(config: &crate::config::IssuerSection, tenancy: bool) -> Self {
         Self {
             previous: config.previous_key_paths.clone(),
             audit: config.previous_audit_key_paths.clone(),
+            tenancy,
+        }
+    }
+
+    /// Which keys `previous` takes.
+    pub(crate) fn takes(&self) -> Takes {
+        if self.tenancy {
+            Takes::TenantTokens
+        } else {
+            Takes::Tokens
         }
     }
 
@@ -861,7 +941,7 @@ pub(crate) async fn read_again(
         .issuer
         .config()
         .clone();
-    let retired = RetiredKeyFiles::of(&file.issuer);
+    let retired = RetiredKeyFiles::of(&file.issuer, state.tenancy().is_some());
     // The reads are named after their files, as a reload's are.
     let key_files = (file.issuer.private_key_pem_path.iter())
         .chain(retired.paths())
@@ -949,12 +1029,12 @@ fn trust_key_files(
             zeroize::Zeroizing::new(read_key_file_blocking(path)?),
         ));
     }
-    let issuer = trust_key_pems(issuer, seen, &pems)?;
+    let issuer = trust_key_pems(issuer, seen, &pems, retired.takes())?;
     if retired.audit.is_empty() {
         return Ok(issuer);
     }
     let kid_of = |(path, pem): &(PathBuf, zeroize::Zeroizing<String>)| {
-        Ok((previous_key_id(path, pem)?, path.clone()))
+        Ok((previous_key_id(path, pem, retired.takes())?, path.clone()))
     };
     let listed = pems.iter().map(kid_of).collect::<Result<_, _>>()?;
     trust_audit_key_files(issuer, listed, &retired.audit)
@@ -976,7 +1056,7 @@ pub(crate) fn trust_audit_key_files(
 ) -> Result<Issuer, KeyFileError> {
     for path in audit {
         let pem = zeroize::Zeroizing::new(read_key_file_blocking(path)?);
-        let kid = previous_key_id(path, &pem)?;
+        let kid = previous_key_id(path, &pem, Takes::Audit)?;
         if let Some((_, first)) = listed.iter().find(|(k, _)| *k == kid) {
             return Err(KeyFileError::Duplicate {
                 kid,
@@ -998,15 +1078,16 @@ pub(crate) fn trust_audit_key_files(
 }
 
 /// The retired keys of `previous`, already read (each file's path and text), added to `issuer`:
-/// they verify tokens and the audit log.
+/// they verify tokens and the audit log, but a P-256 key, where the list `takes` one, tokens only.
 pub(crate) fn trust_key_pems(
     mut issuer: Issuer,
     mut seen: Vec<(String, PathBuf)>,
     previous: &[(PathBuf, zeroize::Zeroizing<String>)],
+    takes: Takes,
 ) -> Result<Issuer, KeyFileError> {
     for (path, pem) in previous {
         let pem: &str = pem;
-        let kid = previous_key_id(path, pem)?;
+        let kid = previous_key_id(path, pem, takes)?;
         if let Some((_, first)) = seen.iter().find(|(k, _)| *k == kid) {
             return Err(KeyFileError::Duplicate {
                 kid,
@@ -1019,7 +1100,7 @@ pub(crate) fn trust_key_pems(
             .trust_previous_key(pem)
             .map_err(|e| KeyFileError::Invalid {
                 path: path.clone(),
-                why: invalid_why(pem, false),
+                why: invalid_why(pem, Some(takes)),
                 cause: Some(e.to_string()),
             })?;
         seen.push((kid, path.clone()));
@@ -1027,47 +1108,12 @@ pub(crate) fn trust_key_pems(
     Ok(issuer)
 }
 
-/// Length of an Ed25519 SubjectPublicKeyInfo DER: a 12-byte prefix plus the 32-byte key.
-const ED25519_SPKI_LEN: usize = 44;
-
-/// Decode a `PUBLIC KEY` PEM to its SPKI DER bytes.
-pub(crate) fn spki_der_from_pem(pem: &str) -> anyhow::Result<Vec<u8>> {
-    let b64: String = pem
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .map(str::trim)
-        .collect();
-    let der = STANDARD.decode(b64)?;
-    if der.len() != ED25519_SPKI_LEN {
-        anyhow::bail!("not an Ed25519 SubjectPublicKeyInfo ({} bytes)", der.len());
-    }
-    Ok(der)
-}
-
-/// The raw 32 bytes of the Ed25519 key in a `PUBLIC KEY` PEM.
-fn raw_from_pem(pem: &str) -> anyhow::Result<[u8; 32]> {
-    let der = spki_der_from_pem(pem)?;
-    Ok(der[ED25519_SPKI_LEN - 32..].try_into()?)
-}
-
-/// The JWK of the raw Ed25519 public key `raw`.
-fn jwk(kid: &str, raw: &[u8; 32]) -> Value {
-    json!({
-        "kty": "OKP",
-        "crv": "Ed25519",
-        "alg": "EdDSA",
-        "use": "sig",
-        "kid": kid,
-        "x": URL_SAFE_NO_PAD.encode(raw),
-    })
-}
-
-/// `{"keys": [ { kty: OKP, crv: Ed25519, alg: EdDSA, use: sig, kid, x } ]}` for each
-/// `(kid, PUBLIC KEY PEM)`: the signing key first, then any retired keys still trusted.
+/// `{"keys": [ ... ]}` with the [`VerifyingKey::to_jwk`] of each `(kid, PUBLIC KEY PEM)`, as the
+/// issuer lists them: the signing key first, then any retired keys still trusted.
 pub(crate) fn jwks_from_keys(keys: &[(String, String)]) -> anyhow::Result<Value> {
     let mut out = Vec::with_capacity(keys.len());
-    for (kid, pem) in keys {
-        out.push(jwk(kid, &raw_from_pem(pem)?));
+    for (_, pem) in keys {
+        out.push(VerifyingKey::from_public_pem(pem)?.to_jwk());
     }
     Ok(json!({ "keys": out }))
 }
@@ -1075,7 +1121,10 @@ pub(crate) fn jwks_from_keys(keys: &[(String, String)]) -> anyhow::Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use attenuo_token::testing::{Es256Key, Es256Signer};
     use attenuo_token::{Issuer, IssuerConfig};
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
 
     fn issuer() -> Issuer {
         Issuer::generate(IssuerConfig {
@@ -1090,8 +1139,305 @@ mod tests {
     fn retired(previous: &[PathBuf]) -> RetiredKeyFiles {
         RetiredKeyFiles {
             previous: previous.to_vec(),
-            audit: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    /// The public documents of an Ed25519 key and a retired one, to the byte: a deployment that
+    /// keeps its Ed25519 key publishes what it published before there was another kind of key.
+    #[test]
+    fn the_documents_of_ed25519_keys_are_what_they_were() {
+        let pem = |seed: u8| {
+            let head = [
+                0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+            ];
+            let body = STANDARD.encode([&head[..], &[seed; 32]].concat());
+            format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+        };
+        let mut iss = Issuer::from_pem(issuer().config().clone(), &pem(7)).unwrap();
+        iss.trust_previous_key(&pem(8)).unwrap();
+        let raw = |seed: u8| {
+            let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+            let raw: [u8; 32] = ring::signature::KeyPair::public_key(&pair)
+                .as_ref()
+                .try_into()
+                .unwrap();
+            raw
+        };
+        let entry = |seed: u8| {
+            let (kid, x) = (
+                Issuer::public_key_id(raw(seed)),
+                URL_SAFE_NO_PAD.encode(raw(seed)),
+            );
+            format!(
+                r#"{{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","kid":"{kid}","x":"{x}"}}"#
+            )
+        };
+        let list = format!("[{},{}]", entry(7), entry(8));
+        let keys = IssuerKeys::new(iss).unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(
+            keys.jwks_body(now).unwrap(),
+            format!(r#"{{"keys":{list}}}"#).as_bytes()
+        );
+        assert_eq!(
+            keys.audit_keys_body(now).unwrap(),
+            format!(r#"{{"format":"attenuo-audit-keys-v1","keys":{list},"authorities":[]}}"#)
+                .as_bytes()
+        );
+    }
+
+    /// A P-256 public key in `previous_key_paths` verifies tokens: it is in the JWK Set, after the
+    /// signing key, and in no set of the audit log.
+    #[tokio::test]
+    async fn a_p256_key_joins_the_jwks_and_no_audit_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let (own, old, p256) = (issuer(), issuer(), Es256Key::generate());
+        std::fs::write(p("own.pem"), own.private_key_pem()).unwrap();
+        std::fs::write(p("old.pub"), old.public_key_pem()).unwrap();
+        std::fs::write(p("p256.pub"), p256.public().to_public_pem()).unwrap();
+        let files = retired(&[p("p256.pub"), p("old.pub")]);
+        let read = read_key_files(own.config().clone(), &p("own.pem"), &files).await;
+        let keys = IssuerKeys::new(read.unwrap()).unwrap();
+
+        let kid = p256.public().kid();
+        let token_kids = [own.key_id(), kid.clone(), old.key_id()];
+        assert_eq!(keys.token_config_kids(), token_kids);
+        assert_eq!(keys.all_kids(), token_kids);
+        assert_eq!(keys.audit_kids(), [own.key_id(), old.key_id()]);
+        assert_eq!(kids_of(&keys.audit_jwks), keys.audit_kids());
+        assert_eq!(keys.checkpoint_keys.kids().count(), 2);
+        assert_eq!(keys.list_of(&kid), "previous_key_paths");
+
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let jwks: Value = serde_json::from_slice(&keys.jwks_body(now).unwrap()).unwrap();
+        assert_eq!(kids_of(&jwks), token_kids);
+        let coordinate = |at: usize| URL_SAFE_NO_PAD.encode(&p256.point()[at..at + 32]);
+        assert_eq!(
+            jwks["keys"][1],
+            json!({
+                "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
+                "x": coordinate(1), "y": coordinate(33),
+            })
+        );
+        let audit = keys.audit_keys(now).unwrap();
+        assert_eq!(kids_of(&audit), keys.audit_kids());
+        assert!(!audit.to_string().contains(&kid), "{audit}");
+    }
+
+    /// Where a P-256 key is refused, and what is said: as the signing key, its private half as a
+    /// retired one, in the list for the audit log, and with tenancy on.
+    #[tokio::test]
+    async fn a_p256_key_is_refused_where_it_does_not_belong() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let own = issuer();
+        std::fs::write(p("own.pem"), own.private_key_pem()).unwrap();
+        let public = Es256Key::generate().public().to_public_pem();
+        std::fs::write(p("p256.pub"), public).unwrap();
+        // The two forms OpenSSL writes a private key in: PKCS#8, and SEC 1, which is what is in it.
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let pem = |label: &str, der: &[u8]| {
+            let body = STANDARD.encode(der);
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        };
+        std::fs::write(p("p256.pem"), pem("PRIVATE KEY", pkcs8.as_ref())).unwrap();
+        let sec1 = [&[0xa0, 10][..], &P256_OID, &pkcs8.as_ref()[36..68]].concat();
+        std::fs::write(p("sec1.pem"), pem("EC PRIVATE KEY", &sec1)).unwrap();
+
+        let audit = |files: &[PathBuf]| RetiredKeyFiles {
+            audit: files.to_vec(),
+            ..Default::default()
+        };
+        let tenancy = |files: RetiredKeyFiles| RetiredKeyFiles {
+            tenancy: true,
+            ..files
+        };
+        let list = |file: &str| retired(&[p(file)]);
+        let none = retired(&[]);
+        for (signing, files, file, says) in [
+            (
+                "p256.pem",
+                none.clone(),
+                "p256.pem",
+                "that is an Ed25519 key",
+            ),
+            (
+                "sec1.pem",
+                none.clone(),
+                "sec1.pem",
+                "that is an Ed25519 key",
+            ),
+            (
+                "p256.pub",
+                none,
+                "p256.pub",
+                "must be an Ed25519 private key",
+            ),
+            (
+                "own.pem",
+                list("p256.pem"),
+                "p256.pem",
+                "list its public half",
+            ),
+            (
+                "own.pem",
+                list("sec1.pem"),
+                "sec1.pem",
+                "list its public half",
+            ),
+            (
+                "own.pem",
+                audit(&[p("p256.pub")]),
+                "p256.pub",
+                "signs tokens and never the audit log",
+            ),
+            (
+                "own.pem",
+                audit(&[p("p256.pem")]),
+                "p256.pem",
+                "signs tokens and never the audit log",
+            ),
+            (
+                "own.pem",
+                tenancy(list("p256.pub")),
+                "p256.pub",
+                "with tenancy on, only Ed25519 keys",
+            ),
+            (
+                "own.pem",
+                tenancy(list("p256.pem")),
+                "p256.pem",
+                "with tenancy on, only Ed25519 keys can be listed as retired keys, so take this",
+            ),
+            (
+                "own.pem",
+                tenancy(audit(&[p("p256.pub")])),
+                "p256.pub",
+                "take it out of this list. With tenancy off, [issuer] previous_key_paths takes",
+            ),
+        ] {
+            let e = read_key_files(own.config().clone(), &p(signing), &files).await;
+            let e = e.map(|_| ()).unwrap_err();
+            assert!(
+                matches!(&e, KeyFileError::Invalid { path, .. } if *path == p(file)),
+                "{e}"
+            );
+            assert!(e.to_string().contains(says), "{says}: {e}");
+            assert!(
+                e.to_string().contains("P-256") || says.contains("private"),
+                "{e}"
+            );
+        }
+        // A key once, also a P-256 one, and also in both lists.
+        let twice = retired(&[p("p256.pub"), p("p256.pub")]);
+        let e = read_key_files(own.config().clone(), &p("own.pem"), &twice).await;
+        assert!(matches!(e, Err(KeyFileError::Duplicate { .. })));
+        // With tenancy on, an Ed25519 key is taken as before.
+        let ed25519 = tenancy(retired(&[]));
+        assert!(
+            read_key_files(own.config().clone(), &p("own.pem"), &ed25519)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// What OpenSSL writes for a new P-256 key (`openssl ecparam -genkey`): the name of the curve in
+    /// a block of its own, then the key. And a key with lines of text before it, as `openssl pkcs12`
+    /// writes. Each is told apart like the other forms, and no line of the key is in the message.
+    #[test]
+    fn a_p256_key_file_with_its_parameters_is_told_apart() {
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let sec1 = [&[0xa0, 10][..], &P256_OID, &pkcs8.as_ref()[36..68]].concat();
+        let block = |label: &str, der: &[u8]| {
+            let body = STANDARD.encode(der);
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        };
+        let path = Path::new("k.pem");
+        let parameters = block("EC PARAMETERS", &P256_OID);
+        let attributes =
+            "Bag Attributes\n    friendlyName: tokens\nKey Attributes: <No Attributes>\n";
+        for (before, key) in [
+            (parameters.as_str(), block("EC PRIVATE KEY", &sec1)),
+            (attributes, block("PRIVATE KEY", pkcs8.as_ref())),
+        ] {
+            let file = format!("{before}{key}");
+            for (takes, says) in [
+                (Takes::Tokens, "list its public half"),
+                (Takes::TenantTokens, "with tenancy on, only Ed25519 keys"),
+                (Takes::Audit, "signs tokens and never the audit log"),
+            ] {
+                let e = previous_key_id(path, &file, takes).unwrap_err().to_string();
+                assert!(!e.contains(key.lines().nth(1).unwrap()), "{e}");
+                assert!(e.contains(says), "{takes:?}: {e}");
+            }
+            let e = signing_key(issuer().config().clone(), path, &file);
+            let e = e.map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("holds a P-256 key"), "{e}");
+        }
+    }
+
+    /// A P-256 public key that is not written with the name of the curve and the uncompressed point
+    /// is refused, and the message says which form is meant.
+    #[test]
+    fn a_p256_public_key_in_another_form_is_refused_and_says_so() {
+        // A SEQUENCE of short parts, as in a SubjectPublicKeyInfo.
+        let seq = |tag: u8, parts: &[&[u8]]| {
+            let body = parts.concat();
+            [&[tag, u8::try_from(body.len()).unwrap()][..], &body].concat()
+        };
+        let key = Es256Key::generate();
+        let point = key.point();
+        let x = &point[1..33];
+        let compressed = [&[2 + (point[64] & 1)][..], x].concat();
+        let ec: [u8; 9] = [6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+        let spki = |parameters: &[u8], point: &[u8]| {
+            let algorithm = seq(0x30, &[&ec, parameters]);
+            seq(0x30, &[&algorithm, &seq(3, &[&[0], point])])
+        };
+        let pem = |der: &[u8]| {
+            let body = STANDARD.encode(der);
+            format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
+        };
+        let path = Path::new("k.pub");
+        let id = |der: &[u8]| previous_key_id(path, &pem(der), Takes::Tokens);
+        assert_eq!(id(&spki(&P256_OID, point)).unwrap(), key.public().kid());
+        let parameters = seq(0x30, &[&[2, 1, 1], &[4, 1, 0]]);
+        for der in [spki(&P256_OID, &compressed), spki(&parameters, point)] {
+            let e = id(&der).unwrap_err().to_string();
+            assert!(e.contains("a P-256 key with a compressed point"), "{e}");
+            assert!(e.contains("in place of the name"), "{e}");
+        }
+    }
+
+    /// Keys of an issuer with a P-256 key are published once it has an audit key: its key for
+    /// tokens, the audit key for the log. Without one there are no keys to serve.
+    #[test]
+    fn a_p256_issuer_is_served_with_an_audit_key_only() {
+        let signer = Arc::new(Es256Signer::new());
+        let p256 =
+            || Issuer::with_external_signer(issuer().config().clone(), signer.clone()).unwrap();
+        let e = IssuerKeys::new(p256()).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("Ed25519 audit key"), "{e}");
+        let audit = issuer();
+        let audit_kid = audit.key_id();
+        let keys = IssuerKeys::new(p256().with_audit_key(audit).unwrap()).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let kid = signer.key().public().kid();
+        let jwks = keys.jwks(now).unwrap();
+        assert_eq!(kids_of(&jwks), std::slice::from_ref(&kid));
+        assert_eq!(jwks["keys"][0]["alg"], "ES256");
+        assert_eq!(kids_of(&keys.audit_keys(now).unwrap()), [audit_kid]);
+        assert_eq!(keys.token_config_kids(), [kid]);
     }
 
     /// Keys built without a cap mint a root token no longer than the default: the cap is the
@@ -1118,7 +1464,8 @@ mod tests {
         assert_eq!(k["kid"].as_str().unwrap().len(), 22);
         let x = URL_SAFE_NO_PAD.decode(k["x"].as_str().unwrap()).unwrap();
         assert_eq!(x.len(), 32);
-        assert_eq!(&spki_der_from_pem(&pem).unwrap()[12..], &x[..]);
+        let der = STANDARD.decode(pem.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(&der[12..], &x[..]);
         assert!(jwks_from_keys(&[(
             "k".into(),
             "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----".into()

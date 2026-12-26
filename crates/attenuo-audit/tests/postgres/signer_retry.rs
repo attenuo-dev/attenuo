@@ -115,7 +115,7 @@ impl ExternalSigner for First {
         self.under.backend()
     }
 
-    fn public_key(&self) -> [u8; 32] {
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
         self.under.public_key()
     }
 
@@ -309,7 +309,7 @@ impl ExternalSigner for Silent {
         self.under.backend()
     }
 
-    fn public_key(&self) -> [u8; 32] {
+    fn public_key(&self) -> Result<attenuo_token::VerifyingKey, attenuo_token::TokenError> {
         self.under.public_key()
     }
 

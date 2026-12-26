@@ -8,7 +8,12 @@ use crate::site::{Site, Store, ADMIN};
 
 /// A deployment with tenancy on and the tenant `acme`, used and stopped, on a SQLite file.
 pub async fn enabled() -> Site {
-    let mut site = Site::new(Store::Sqlite).await;
+    enabled_on(Store::Sqlite).await
+}
+
+/// The same on `store`.
+pub async fn enabled_on(store: Store) -> Site {
+    let mut site = Site::new(store).await;
     site.start().await.stop().await;
     site.offline(
         &[
@@ -21,7 +26,7 @@ pub async fn enabled() -> Site {
         0,
     );
     site.tenancy(true);
-    let server = site.start().await;
+    let server = site.first_start_with_tenancy().await;
     site.write_tenant("acme");
     server.reload_tenants("acme").await;
     for (base, tenant) in [("", "default"), ("/t/acme", "acme")] {

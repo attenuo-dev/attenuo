@@ -33,7 +33,6 @@
 use attenuo_core::{AgentId, ChainError, DelegationChain};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use jsonwebtoken::{Algorithm, Header};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -195,9 +194,8 @@ impl Issuer {
             sub_id,
             act,
         };
-        let mut header = Header::new(Algorithm::EdDSA);
+        let mut header = key.header();
         header.typ = Some(USER_STATEMENT_TYPE.to_owned());
-        header.kid = Some(key.kid());
         key.sign_jws(&header, &claims)
     }
 }
@@ -211,6 +209,7 @@ mod tests {
         APPROVAL_TOKEN_TYPE,
     };
     use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
+    use jsonwebtoken::Algorithm;
     use serde_json::{json, Map, Value};
     use std::sync::Arc;
     use time::{macros::datetime, Duration};
