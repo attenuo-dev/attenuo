@@ -47,7 +47,7 @@
 //! of one tenant state learn theirs as they fetch, a key URL named by a discovery document
 //! included.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::sync::Arc;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -1006,16 +1006,23 @@ impl EgressCounters {
     }
 }
 
-/// The system resolver, as a [`Resolve`]: `getaddrinfo` on the blocking pool.
+/// The system resolver, as a [`Resolve`]: `getaddrinfo` on the blocking pool. A lookup goes on
+/// when its request is gone, so it keeps the request's place (`crate::place`) until it ends.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolver;
 
 impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let place = crate::place::current();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let look_up = move || {
+                let _place = place;
+                (host.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.collect::<Vec<SocketAddr>>())
+            };
+            let addrs = tokio::task::spawn_blocking(look_up).await??;
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
@@ -1441,6 +1448,36 @@ mod tests {
 
     fn allow(entries: &[&str]) -> EgressAllow {
         EgressAllow::parse(&entries.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// A lookup that waits or runs keeps the place of its request, also when that is gone.
+    #[test]
+    fn a_name_lookup_keeps_the_place_of_its_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let place = Arc::new(());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            // The one thread of the pool is busy, so the lookup waits for it.
+            let busy = tokio::task::spawn_blocking(move || wait.recv());
+            let mut request = Box::pin(crate::place::holding(Arc::clone(&place), async {
+                SystemResolver.resolve("127.0.0.1".parse().unwrap()).await
+            }));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            drop(request);
+            assert_eq!(Arc::strong_count(&place), 2);
+            go.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            // Runs after the lookup, on the same thread.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(Arc::strong_count(&place), 1);
+            let found = SystemResolver.resolve("127.0.0.1".parse().unwrap()).await;
+            let found: Vec<SocketAddr> = found.unwrap().collect();
+            assert_eq!(found, ["127.0.0.1:0".parse().unwrap()]);
+        });
     }
 
     #[test]
