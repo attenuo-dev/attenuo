@@ -159,7 +159,7 @@ function render(root, a) {
         ['Calling hop lease', link(['lease', a.lease], mono(a.lease))],
         ['Holder', mono(holderText(a))],
         ['Labels the run carried', labels],
-        ['Arguments that matched an untrusted result', untrustedArgs(a.untrusted_args)],
+        ['Arguments that count as untrusted', untrustedArgs(a.untrusted_args)],
         ['Gated decision', link(['record', a.decision_id], mono(a.decision_id))],
         ['Created', time(a.created_at)],
         ['Expires', time(a.expires_at)],

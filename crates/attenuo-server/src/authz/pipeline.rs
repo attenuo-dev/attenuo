@@ -1,6 +1,6 @@
 //! [`Pipeline`]: the decision pipeline, steps 1 to 7 of the [module docs](super).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,7 +8,7 @@ use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChainOptions, ChangeUnit,
     ChargeOutcome, Holder, LeaseCnf, RecordedChanges, RunLabel, TenantLeaseStore, TwoStep,
 };
-use attenuo_core::fingerprint::{fingerprints, pinned_arguments, Fingerprint};
+use attenuo_core::fingerprint::{fingerprints_up_to, pinned_arguments, Fingerprint};
 use attenuo_core::limits::{
     charges_for, MAX_LIMIT, REASON_BUDGET_ERROR, REASON_BUDGET_EXHAUSTED, REASON_LIMIT_ARG_INVALID,
 };
@@ -124,8 +124,8 @@ pub struct PipelineDecision {
     pub limit: Option<LimitHit>,
     /// For an allowed call that matched limits: what it charged (the record's `budget`).
     pub charged: Option<RecordBudget>,
-    /// The arguments that matched the run's span index (the record's
-    /// `labels.untrusted_args`). Empty when none did.
+    /// The arguments that count as untrusted: they matched the run's span index, or were not
+    /// looked up (the record's `labels.untrusted_args`). Empty when none do.
     pub untrusted_args: Vec<UntrustedArg>,
     /// For a call to a destructive tool: the run's usage of it before the call, as Cedar saw
     /// it (the record's `usage`). `None` for any other tool, or when the call was decided
@@ -201,44 +201,74 @@ pub struct Pipeline {
 type AfterAppendHook = Box<dyn Fn(&PipelineDecision) + Send + Sync>;
 
 /// The lookups [`Pipeline::arg_taint`] makes for a call: one probe per distinct fingerprint of
-/// the unpinned arguments, with the arguments that carry it (SR-91).
+/// the arguments that are looked up, with those that carry it (SR-91).
 #[derive(Debug, Default)]
 pub(super) struct ArgProbes<'a> {
-    /// The distinct fingerprints, in first-seen order. Empty past [`MAX_ARG_PROBES`].
+    /// The distinct fingerprints, in first-seen order.
     pub(super) probes: Vec<Fingerprint>,
-    /// For each probe, the arguments that carry it, in argument order.
+    /// For each probe, the arguments that carry it, the one with the fewest fingerprints first.
     pub(super) owners: Vec<Vec<&'a str>>,
-    /// Every unpinned argument with at least one fingerprint, in argument order.
+    /// Every unpinned argument with at least one fingerprint, or text that was not read, looked
+    /// up or not, in argument order.
     pub(super) fingerprinted: Vec<&'a str>,
-    /// `(argument, fingerprint)` pairs over all unpinned arguments, duplicates included.
+    /// Those that are not looked up, in argument order: too large, or without room in the
+    /// bound of the call. Never clean: nothing is known of them.
+    pub(super) too_large: Vec<&'a str>,
+    /// `(argument, fingerprint)` pairs of the arguments that are looked up, a fingerprint that
+    /// two arguments share counted twice. At most [`MAX_ARG_PROBES`].
     pub(super) pairs: usize,
 }
 
-/// The probes of `call`'s arguments not in `pinned`. Once the pairs pass [`MAX_ARG_PROBES`]
-/// nothing more is kept for lookup (the caller then looks nothing up). The remaining
-/// arguments are still fingerprinted, in full, to learn which of them have a fingerprint, so
-/// the fail-closed answer names each of them: the bound limits the lookups and what they
-/// return, not the fingerprinting, whose cost is that of the request body (each value at
-/// most [`MAX_FINGERPRINTS_PER_VALUE`] fingerprints from its first [`MAX_TEXT_BYTES`]; SR-99).
+/// The probes of `call`'s arguments not in `pinned`.
 ///
-/// [`MAX_FINGERPRINTS_PER_VALUE`]: attenuo_core::fingerprint::MAX_FINGERPRINTS_PER_VALUE
-/// [`MAX_TEXT_BYTES`]: attenuo_core::fingerprint::MAX_TEXT_BYTES
+/// Each argument is fingerprinted up to [`MAX_ARG_PROBES`]. One that has more, or text past
+/// what is read of a value ([`fingerprints_up_to`]), is not looked up. The others are taken
+/// from the one with the fewest fingerprints to the one with the most, at equal numbers in the
+/// order of their names, while their sum stays within [`MAX_ARG_PROBES`]; from the first that
+/// does not fit on, none is looked up. So the choice does not depend on the order the arguments
+/// come in, and a short argument is looked up beside a long one.
+///
+/// The bound limits the lookups and what they return, not the fingerprinting, whose cost is
+/// that of the request body (SR-99); the fingerprints kept meanwhile are those of the arguments
+/// that can still fit.
 pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> ArgProbes<'a> {
     let mut out = ArgProbes::default();
-    let mut slot: HashMap<Fingerprint, usize> = HashMap::new();
+    let mut fit: BTreeMap<(usize, &str), Vec<Fingerprint>> = BTreeMap::new();
+    // The first argument, in the order above, that has no room. None after it has.
+    let mut full: Option<(usize, &str)> = None;
     for (name, value) in &call.arguments {
         if pinned.contains(name) {
             continue;
         }
-        let fps = fingerprints(value);
-        if fps.is_empty() {
+        let taken = fingerprints_up_to(value, MAX_ARG_PROBES);
+        if taken.cut {
+            out.fingerprinted.push(name);
+            out.too_large.push(name);
+            continue;
+        }
+        if taken.list.is_empty() {
             continue;
         }
         out.fingerprinted.push(name);
-        out.pairs = out.pairs.saturating_add(fps.len());
-        if out.pairs > MAX_ARG_PROBES {
+        let rank = (taken.list.len(), name.as_str());
+        if full.is_some_and(|f| rank > f) {
+            out.too_large.push(name);
             continue;
         }
+        out.pairs += rank.0;
+        fit.insert(rank, taken.list);
+        while out.pairs > MAX_ARG_PROBES {
+            let Some((last, _)) = fit.pop_last() else {
+                break;
+            };
+            out.pairs -= last.0;
+            out.too_large.push(last.1);
+            full = Some(last);
+        }
+    }
+    out.too_large.sort_unstable();
+    let mut slot: HashMap<Fingerprint, usize> = HashMap::new();
+    for ((_, name), fps) in fit {
         for f in fps {
             let i = *slot.entry(f).or_insert_with(|| {
                 out.probes.push(f);
@@ -248,11 +278,31 @@ pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> A
             out.owners[i].push(name);
         }
     }
-    if out.pairs > MAX_ARG_PROBES {
-        out.probes.clear();
-        out.owners.clear();
-    }
     out
+}
+
+/// The entries of `found` a decision carries, at most [`MAX_UNTRUSTED_ARG_ENTRIES`], in the order
+/// of `found`: first the arguments that were not looked up, then an entry of each other argument
+/// before a second one of any, so that an argument with many matches keeps no other one out.
+fn shown_args(found: BTreeSet<UntrustedArg>) -> Vec<UntrustedArg> {
+    if found.len() <= MAX_UNTRUSTED_ARG_ENTRIES {
+        return found.into_iter().collect();
+    }
+    let mut ranked: Vec<((bool, usize), UntrustedArg)> = Vec::with_capacity(found.len());
+    let mut nth = 0;
+    for entry in found {
+        // The entries of an argument stand together.
+        nth = match ranked.last() {
+            Some((_, last)) if last.arg == entry.arg => nth + 1,
+            _ => 0,
+        };
+        ranked.push(((entry.kind != UntrustedKind::Unreadable, nth), entry));
+    }
+    ranked.sort();
+    ranked.truncate(MAX_UNTRUSTED_ARG_ENTRIES);
+    let mut shown: Vec<_> = ranked.into_iter().map(|(_, entry)| entry).collect();
+    shown.sort();
+    shown
 }
 
 /// How many locks `Pipeline::run_guard` spreads runs over. Two runs that share one only
@@ -1881,16 +1931,17 @@ impl Pipeline {
     /// URL copied from a result, for example); otherwise nothing matches. Arguments pinned by an
     /// `equals` or `one_of` constraint of a hop that permits the call are skipped (the pin
     /// exemption). Every other argument is fingerprinted as results are
-    /// ([`attenuo_core::fingerprint::fingerprints`]) and looked up in the run's span index.
+    /// ([`fingerprints_up_to`]) and looked up in the run's span index.
     ///
     /// A fingerprint that several arguments carry is looked up once and reported for each of
     /// them. The store returns at most [`MAX_SEQS_PER_PROBE`] results per fingerprint, lowest
     /// `seq` first.
     ///
-    /// Fails closed: when the index cannot be read, or the arguments carry more than
-    /// [`MAX_ARG_PROBES`] fingerprints in all (no lookup is then made), every unpinned
-    /// argument that has a fingerprint counts as untrusted, with kind `unreadable` and no
-    /// `seq`, and the diagnostics say why.
+    /// Fails closed. At most [`MAX_ARG_PROBES`] fingerprints are looked up for one call, those
+    /// of the arguments with the fewest first; an argument that does not fit whole, or has more
+    /// than that alone, is not looked up and counts as untrusted, with kind `unreadable` and no
+    /// `seq`. When the index cannot be read, every unpinned argument that has a fingerprint
+    /// counts so. The diagnostics say why.
     ///
     /// Empty for a call that has a name over [`attenuo_policy::MAX_ARGUMENT_NAME_BYTES`], which
     /// the engine denies for that alone.
@@ -1919,11 +1970,9 @@ impl Pipeline {
             probes,
             owners,
             fingerprinted,
-            pairs,
+            too_large,
+            pairs: _,
         } = arg_probes(call, &pinned);
-        if fingerprinted.is_empty() {
-            return ArgTaint::default();
-        }
         let unreadable = |args: &[&str]| -> BTreeSet<UntrustedArg> {
             args.iter()
                 .map(|arg| UntrustedArg {
@@ -1933,50 +1982,43 @@ impl Pipeline {
                 })
                 .collect()
         };
-        let (found, error) = if pairs > MAX_ARG_PROBES {
-            // Fail closed without a lookup, as for an unreadable index.
+        let mut found = unreadable(&too_large);
+        let mut error = None;
+        if !too_large.is_empty() {
             tracing::warn!(
-                fingerprints = pairs,
+                arguments = too_large.len(),
                 bound = MAX_ARG_PROBES,
-                "too many argument fingerprints; treating the arguments as untrusted"
+                "arguments too large to match with untrusted results; treating them as untrusted"
             );
-            (
-                unreadable(&fingerprinted),
-                Some(format!(
-                    "arguments carry more than {MAX_ARG_PROBES} fingerprints; unpinned \
-                     arguments treated as untrusted"
-                )),
-            )
-        } else {
+            error = Some(format!(
+                "arguments too large to match with untrusted results (at most {MAX_ARG_PROBES} \
+                 fingerprints for a call), treated as untrusted: {}",
+                too_large.len()
+            ));
+        }
+        if !probes.is_empty() {
             match self.leases.find_spans(&LeaseId::new(chain_id), &probes) {
-                Ok(hits) => (
-                    hits.iter()
-                        .flat_map(|h| {
-                            let kind = probes[h.probe].kind.into();
-                            owners[h.probe].iter().map(move |arg| UntrustedArg {
-                                arg: arg.to_string(),
-                                seq: Some(h.seq),
-                                kind,
-                            })
-                        })
-                        .collect::<BTreeSet<_>>(),
-                    None,
-                ),
+                Ok(hits) => found.extend(hits.iter().flat_map(|h| {
+                    let kind = probes[h.probe].kind.into();
+                    owners[h.probe].iter().map(move |arg| UntrustedArg {
+                        arg: arg.to_string(),
+                        seq: Some(h.seq),
+                        kind,
+                    })
+                })),
                 Err(e) => {
                     tracing::error!(error = %e, "span index unreadable; treating the arguments as untrusted");
-                    (
-                        unreadable(&fingerprinted),
-                        Some(format!(
-                            "span index unreadable, unpinned arguments treated as untrusted: {}",
-                            told(&e)
-                        )),
-                    )
+                    found = unreadable(&fingerprinted);
+                    error = Some(format!(
+                        "span index unreadable, unpinned arguments treated as untrusted: {}",
+                        told(&e)
+                    ));
                 }
             }
-        };
+        }
         ArgTaint {
             context: ArgLabels::from_args(found.iter().map(|u| u.arg.clone())),
-            record: found.into_iter().take(MAX_UNTRUSTED_ARG_ENTRIES).collect(),
+            record: shown_args(found),
             error,
         }
     }

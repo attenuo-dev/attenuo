@@ -28,9 +28,10 @@
 //!    every argument not pinned by an `equals` or `one_of` constraint is fingerprinted and
 //!    looked up in the run's span index (`RunState::find_spans`), once per distinct
 //!    fingerprint and with at most [`attenuo_audit::MAX_SEQS_PER_PROBE`] results each; the
-//!    hits are `context.untrusted_args` and the record's `labels.untrusted_args`. An
-//!    unreadable index, or arguments that carry more than [`MAX_ARG_PROBES`] fingerprints in
-//!    all (then nothing is looked up), makes every unpinned argument untrusted (SR-91).
+//!    hits are `context.untrusted_args` and the record's `labels.untrusted_args`. At most
+//!    [`MAX_ARG_PROBES`] fingerprints are looked up for a call, those of the arguments with the
+//!    fewest first; an argument that does not fit counts as untrusted, and an unreadable index
+//!    makes every unpinned argument untrusted (SR-91).
 //! 3. **Approval.** A granted, unexpired approval for this call (same run, same calling hop's
 //!    lease, same call hash) whose holder binding the request proves (the DPoP key or TLS
 //!    client certificate of the request that asked for it, if any; ADR-0027) is taken from the

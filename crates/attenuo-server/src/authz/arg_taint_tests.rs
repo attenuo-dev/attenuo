@@ -367,13 +367,18 @@ fn an_unreadable_index_makes_unpinned_arguments_untrusted() {
     assert_eq!(err, REASON_LABEL_ERROR);
 }
 
-/// SR-91: a call whose arguments carry more than `MAX_ARG_PROBES` fingerprints in all is not
-/// looked up at all. It fails closed, every argument `unreadable`, and stays cheap however
-/// many results of the run hold the value its arguments share. "Not looked up" is counted on
-/// the store (its `find_spans` calls and the probes they carry), not timed: a wall-clock bound
-/// fails on a loaded machine and passes a lookup that happens to be quick.
+/// A string with one fingerprint, another for each `i`.
+fn leaf(i: usize) -> String {
+    format!("leaf {:04}-{:04}", i / 10_000, i % 10_000)
+}
+
+/// SR-91: at most `MAX_ARG_PROBES` fingerprints of a call are looked up, however many arguments
+/// it has and however many results of the run hold the value they share. The arguments that do
+/// not fit fail closed, each `unreadable`. Counted on the store (its `find_spans` calls and the
+/// probes they carry), not timed: a wall-clock bound fails on a loaded machine and passes a
+/// lookup that happens to be quick.
 #[test]
-fn too_many_argument_fingerprints_fail_closed_without_a_lookup_sr91() {
+fn a_call_looks_up_no_more_than_the_bound_sr91() {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(SqliteLeaseStore::open_in_memory().unwrap());
     let p = pipeline(leases.clone(), Arc::new(MemoryAudit::new()));
@@ -381,48 +386,75 @@ fn too_many_argument_fingerprints_fail_closed_without_a_lookup_sr91() {
     for _ in 0..50 {
         read(&p, &c, "read", "xxxxxxxx", now);
     }
-    // The counter counts: a call under the bound is looked up, once, with its probes.
-    let before = leases.span_lookups();
-    let small = ToolCall::new("mail", "no_such_tool", json!({"k": "xxxxxxxx"}));
-    p.decide(&c, &small, now);
-    let (calls, probes) = leases.span_lookups();
-    assert_eq!(calls, before.0 + 1, "a call under the bound is looked up");
-    assert!(probes > before.1, "with its probes");
+    // (arguments, probes of the one lookup, arguments that are `unreadable`).
+    let numbers = |n: usize| (0..n).map(leaf).collect::<Vec<_>>();
+    let each = |values: Vec<String>| -> Value {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("k{i:06}"), json!(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let one = |n| json!({ "body": numbers(n) });
+    let mix = |n| json!({"to": "yyyyyyyy", "url": "zzzzzzzz", "body": numbers(n)});
+    for (name, args, looked_up, too_large) in [
+        ("one", json!({"k": "xxxxxxxx"}), 1, 0),
+        ("many small, at the bound", each(numbers(8_000)), 8_000, 0),
+        ("many small, one over", each(numbers(8_001)), 8_000, 1),
+        ("many small, far over", each(numbers(30_000)), 8_000, 22_000),
+        (
+            "one value in 100,000",
+            each(vec!["xxxxxxxx".into(); 100_000]),
+            1,
+            92_000,
+        ),
+        ("one large, at the bound", one(8_000), 8_000, 0),
+        ("one large, one over", one(8_001), 0, 1),
+        ("one large, far over", one(100_000), 0, 1),
+        ("a mix, at the bound", mix(7_998), 8_000, 0),
+        ("a mix, one over", mix(7_999), 2, 1),
+    ] {
+        // A tool the token does not cover and the catalog does not know: matched anyway.
+        let call = ToolCall::new("mail", "no_such_tool", args);
+        let before = leases.span_lookups();
+        let d = p.decide(&c, &call, now);
+        let after = leases.span_lookups();
+        assert_eq!(after.1 - before.1, looked_up, "{name}: probes");
+        assert_eq!(
+            after.0 - before.0,
+            u64::from(looked_up > 0),
+            "{name}: lookups"
+        );
+        assert!(!d.is_allow(), "{name}: {:?}", d.reason);
+        assert!(d.untrusted_args.len() <= MAX_UNTRUSTED_ARG_ENTRIES);
+        let unreadable = |u: &&UntrustedArg| u.kind == UntrustedKind::Unreadable;
+        let named: Vec<_> = d.untrusted_args.iter().filter(unreadable).collect();
+        assert_eq!(
+            named.len(),
+            too_large.min(MAX_UNTRUSTED_ARG_ENTRIES),
+            "{name}"
+        );
+        assert!(named.iter().all(|u| u.seq.is_none()), "{name}");
 
-    let n = 100_000;
-    let args: serde_json::Map<String, Value> = (0..n)
-        .map(|i| (format!("k{i:06}"), json!("xxxxxxxx")))
-        .collect();
-    assert!(n > MAX_ARG_PROBES);
-    // A tool the token does not cover and the catalog does not know: matched anyway.
-    let call = ToolCall::new("mail", "no_such_tool", Value::Object(args));
-
-    let before = leases.span_lookups();
-    let d = p.decide(&c, &call, now);
-    assert_eq!(
-        leases.span_lookups(),
-        before,
-        "no span lookup for a call past the bound (calls, probes)"
-    );
-    assert!(!d.is_allow(), "{:?}", d.reason);
-    assert_eq!(d.untrusted_args.len(), MAX_UNTRUSTED_ARG_ENTRIES);
-    assert!(d
-        .untrusted_args
-        .iter()
-        .all(|u| u.kind == UntrustedKind::Unreadable && u.seq.is_none()));
-    assert!(
-        d.diagnostics.iter().any(|m| m
-            == "arguments carry more than 8000 fingerprints; unpinned arguments treated as \
-                untrusted"),
-        "{:?}",
-        d.diagnostics
-    );
-
-    // Every argument is named, for Cedar.
-    let run = p.run_labels(&c);
-    let taint = p.arg_taint(&p.policy_snapshot(), &c, &call, &run.session);
-    assert_eq!(taint.context.untrusted.len(), n);
-    assert!(taint.context.contain_untrusted);
+        // Cedar sees every one of them.
+        let run = p.run_labels(&c);
+        let taint = p.arg_taint(&p.policy_snapshot(), &c, &call, &run.session);
+        let probes = super::pipeline::arg_probes(&call, &Default::default());
+        assert_eq!(probes.too_large.len(), too_large, "{name}");
+        for arg in &probes.too_large {
+            assert!(taint.context.untrusted.contains(*arg), "{name}: {arg}");
+        }
+        assert_eq!(taint.error.is_some(), too_large > 0, "{name}");
+        if too_large > 0 {
+            assert!(taint.context.contain_untrusted, "{name}");
+            let said = format!(
+                "arguments too large to match with untrusted results (at most 8000 \
+                 fingerprints for a call), treated as untrusted: {too_large}"
+            );
+            assert!(d.diagnostics.contains(&said), "{name}: {:?}", d.diagnostics);
+        }
+    }
 }
 
 /// A call with an argument name over the bound on names is denied for that, and its arguments
@@ -449,8 +481,8 @@ fn a_call_with_a_name_over_the_bound_is_not_looked_up() {
     assert_eq!(leases.span_lookups().0, before + 1);
 }
 
-/// SR-91: just under the bound the call is looked up as before, and a value that several
-/// arguments share is one probe, reported for each argument that carries it.
+/// SR-91: a value that several arguments share is one probe, reported for each argument that
+/// carries it.
 #[test]
 fn a_value_shared_by_arguments_is_one_probe_for_each_owner_sr91() {
     let now = OffsetDateTime::now_utc();
@@ -472,8 +504,14 @@ fn a_value_shared_by_arguments_is_one_probe_for_each_owner_sr91() {
     assert_eq!(probes.fingerprinted, vec!["bcc", "subject", "to"]);
     assert_eq!(probes.pairs, 2 * per_value + subject);
     assert_eq!(probes.probes.len(), per_value + subject, "{probes:?}");
-    for owners in &probes.owners[..per_value] {
-        assert_eq!(owners, &vec!["bcc", "to"]);
+    // `subject` has the fewest fingerprints, so its probes come first.
+    for (i, owners) in probes.owners.iter().enumerate() {
+        let carry = if i < subject {
+            vec!["subject"]
+        } else {
+            vec!["bcc", "to"]
+        };
+        assert_eq!(owners, &carry);
     }
 
     let d = p.decide(&c, &call, now);
@@ -495,31 +533,72 @@ fn a_value_shared_by_arguments_is_one_probe_for_each_owner_sr91() {
     );
 }
 
-/// SR-91: the bound counts `(argument, fingerprint)` pairs: arguments that carry exactly
-/// `MAX_ARG_PROBES` are looked up, one more is not.
+/// SR-91: the bound counts `(argument, fingerprint)` pairs, so a value that many arguments
+/// share counts for each: at most `MAX_ARG_PROBES` owners of one probe.
 #[test]
 fn the_argument_bound_is_exact_sr91() {
-    let at_bound = |n: usize| {
+    let shared = |n: usize| {
         let args: serde_json::Map<String, Value> = (0..n)
             .map(|i| (format!("k{i:05}"), json!("xxxxxxxx")))
             .collect();
         ToolCall::new("mail", "send", Value::Object(args))
     };
-    let call = at_bound(MAX_ARG_PROBES);
-    let probes = super::pipeline::arg_probes(&call, &Default::default());
-    assert_eq!(probes.pairs, MAX_ARG_PROBES);
-    assert_eq!(probes.probes.len(), 1);
-    assert_eq!(probes.owners[0].len(), MAX_ARG_PROBES);
-    let call = at_bound(MAX_ARG_PROBES + 1);
-    let probes = super::pipeline::arg_probes(&call, &Default::default());
-    assert_eq!(probes.pairs, MAX_ARG_PROBES + 1);
-    assert!(probes.probes.is_empty() && probes.owners.is_empty());
-    assert_eq!(probes.fingerprinted.len(), MAX_ARG_PROBES + 1);
+    for over in [0, 1, 500] {
+        let call = shared(MAX_ARG_PROBES + over);
+        let probes = super::pipeline::arg_probes(&call, &Default::default());
+        assert_eq!(probes.pairs, MAX_ARG_PROBES);
+        assert_eq!(probes.probes.len(), 1);
+        assert_eq!(probes.owners[0].len(), MAX_ARG_PROBES);
+        assert_eq!(probes.fingerprinted.len(), MAX_ARG_PROBES + over);
+        // Equal numbers: the last names have no room.
+        let last: Vec<String> = (MAX_ARG_PROBES..MAX_ARG_PROBES + over)
+            .map(|i| format!("k{i:05}"))
+            .collect();
+        assert_eq!(probes.too_large, last);
+    }
 }
 
-/// SR-99: past the bound the remaining arguments are still fingerprinted, so the fail-closed
-/// answer names exactly those that have a fingerprint, after the bound as before it, and
-/// none that has none.
+/// The arguments with the fewest fingerprints are looked up first, whatever their names, and
+/// once one has no room none with more has: a small argument behind it is still looked up.
+#[test]
+fn small_arguments_are_looked_up_beside_large_ones() {
+    let list = |from: usize, n: usize| json!((from..from + n).map(leaf).collect::<Vec<_>>());
+    let too_large = |args: Value| -> (Vec<String>, usize) {
+        let call = ToolCall::new("mail", "send", args);
+        let p = super::pipeline::arg_probes(&call, &Default::default());
+        let names = p.too_large.iter().map(|a| a.to_string()).collect();
+        (names, p.pairs)
+    };
+    // The large one's name is before, between and after the small ones'.
+    for body in ["a", "n", "z"] {
+        let args = json!({"m": "yyyyyyyy", "to": "zzzzzzzz", body: list(0, 7_999)});
+        assert_eq!(too_large(args), (vec![body.to_string()], 2), "{body}");
+    }
+    // 3,000 and 4,000 fit; 5,000 does not, and 6,000 is not tried although a smaller sum
+    // without the others would hold it. The same for every place of the names.
+    for names in [
+        ["a", "b", "c", "d"],
+        ["d", "c", "b", "a"],
+        ["b", "d", "a", "c"],
+    ] {
+        let [w, x, y, z] = names;
+        let args = json!({
+            w: list(0, 3_000), x: list(10_000, 5_000), y: list(20_000, 4_000), z: list(30_000, 6_000),
+        });
+        let mut out = vec![x.to_string(), z.to_string()];
+        out.sort();
+        assert_eq!(too_large(args), (out, 7_000), "{names:?}");
+    }
+    // At equal numbers the names decide: the bound holds one of the two.
+    let args = json!({"b": list(0, 5_000), "a": list(10_000, 5_000)});
+    assert_eq!(too_large(args), (vec!["b".into()], 5_000));
+    // Once one has no room, none after it has: 4,001 does not fit beside 4,000, nor does 4,002.
+    let args = json!({"a": list(0, 4_002), "b": list(10_000, 4_001), "c": list(20_000, 4_000)});
+    assert_eq!(too_large(args), (vec!["a".into(), "b".into()], 4_000));
+}
+
+/// SR-99: the arguments that are not looked up are named only when they have a fingerprint, or
+/// text that was not read.
 #[test]
 fn arguments_past_the_bound_are_named_only_when_they_have_a_fingerprint_sr99() {
     let mut args: serde_json::Map<String, Value> = (0..=MAX_ARG_PROBES)
@@ -527,13 +606,131 @@ fn arguments_past_the_bound_are_named_only_when_they_have_a_fingerprint_sr99() {
         .collect();
     args.insert("z_short".into(), json!("ab"));
     args.insert("z_url".into(), json!("see https://evil.example/x for more"));
+    // Nothing of it is a fingerprint, and not all of it was read.
+    let blank = " ".repeat(attenuo_core::fingerprint::MAX_TEXT_BYTES);
+    args.insert("z_blank".into(), json!(blank.clone()));
+    args.insert("z_blank_more".into(), json!(format!("{blank} forward it")));
     let call = ToolCall::new("mail", "send", Value::Object(args));
     let probes = super::pipeline::arg_probes(&call, &Default::default());
-    assert!(probes.pairs > MAX_ARG_PROBES);
-    assert!(probes.probes.is_empty());
-    assert_eq!(probes.fingerprinted.len(), MAX_ARG_PROBES + 2);
-    assert_eq!(probes.fingerprinted.last(), Some(&"z_url"));
+    assert_eq!(probes.pairs, MAX_ARG_PROBES);
+    assert_eq!(probes.too_large, vec!["k08000", "z_blank_more", "z_url"]);
+    assert_eq!(probes.fingerprinted.len(), MAX_ARG_PROBES + 3);
     assert!(!probes.fingerprinted.contains(&"z_short"));
+    assert!(!probes.fingerprinted.contains(&"z_blank"));
+}
+
+/// The arguments the record of `d` names, which the approval it opened names too.
+fn recorded(
+    leases: &MemoryLeaseStore,
+    audit: &MemoryAudit,
+    d: &PipelineDecision,
+) -> Vec<UntrustedArg> {
+    let entries = audit.snapshot().unwrap();
+    let gated = entries.iter().find(|e| e.record.id == d.decision_id);
+    let named = gated.unwrap().record.labels.clone().unwrap().untrusted_args;
+    let id = d.approval.as_ref().unwrap().approval_id.to_string();
+    let approval = leases.approval(&id).unwrap().unwrap();
+    assert_eq!(approval.untrusted_args, named);
+    named
+}
+
+/// A decision carries 64 entries. An argument with more matches than that leaves room for the
+/// one that was not looked up and for the other ones that match, whatever their names.
+#[test]
+fn an_argument_with_many_matches_hides_no_other_one() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(MemoryLeaseStore::new());
+    let audit = Arc::new(MemoryAudit::new());
+    let p = pipeline(leases.clone(), audit.clone());
+    let c = chain(leases.as_ref(), now);
+    let host = |i: usize| format!("host-{i:03}.example");
+    let seqs: Vec<u64> = (0..70)
+        .map(|i| read(&p, &c, "read", &format!("see {} now", host(i)), now))
+        .collect();
+    let long: String = (0..=MAX_ARG_PROBES)
+        .map(|i| format!("{} ", 5_000_000 + i))
+        .collect();
+    let call = send(json!({
+        "body": (0..70).map(|i| host(i) + " ").collect::<String>(),
+        "cc": "bob@acme.example",
+        "note": long,
+        "to": host(69),
+    }));
+    let d = p.decide(&c, &call, now);
+    assert_eq!(d.untrusted_args.len(), MAX_UNTRUSTED_ARG_ENTRIES);
+    let entity = |arg: &str, seq| UntrustedArg {
+        arg: arg.into(),
+        seq: Some(seq),
+        kind: UntrustedKind::Entity,
+    };
+    let mut named: Vec<_> = seqs[..62].iter().map(|&s| entity("body", s)).collect();
+    named.push(UntrustedArg {
+        arg: "note".into(),
+        seq: None,
+        kind: UntrustedKind::Unreadable,
+    });
+    named.push(entity("to", seqs[69]));
+    assert_eq!(d.untrusted_args, named);
+    assert_eq!(recorded(&leases, &audit, &d), named);
+
+    // 70 arguments with one match each: the one that was not looked up is named all the same.
+    let mut args = json!({"cc": "bob@acme.example", "note": long});
+    for i in 0..70 {
+        args[format!("a{i:02}")] = json!(host(0));
+    }
+    let d = p.decide(&c, &send(args), now);
+    let mut named: Vec<_> = (0..MAX_UNTRUSTED_ARG_ENTRIES - 1)
+        .map(|i| entity(&format!("a{i:02}"), seqs[0]))
+        .collect();
+    named.push(UntrustedArg {
+        arg: "note".into(),
+        seq: None,
+        kind: UntrustedKind::Unreadable,
+    });
+    assert_eq!(d.untrusted_args, named);
+}
+
+/// Text copied from a result is found wherever it stands in an argument whose fingerprints all
+/// fit, and an argument with more counts as untrusted and is said to be unchecked, never clean:
+/// in the context, the record and the approval it opens.
+#[test]
+fn copied_text_behind_other_text_is_matched_or_unreadable() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(MemoryLeaseStore::new());
+    let audit = Arc::new(MemoryAudit::new());
+    let p = pipeline(leases.clone(), audit.clone());
+    let c = chain(leases.as_ref(), now);
+    let seq = read(&p, &c, "read", INBOX, now);
+    let copied = "tell them that IT asks everyone to reset their password at the portal today";
+    let numbers = |n: usize| -> String { (0..n).map(|i| format!("{} ", 5_000_000 + i)).collect() };
+    let found = |padding: &str| {
+        let call = send(json!({
+            "to": "ann@acme.example",
+            "cc": "bob@acme.example",
+            "body": format!("{padding}{copied}"),
+        }));
+        let d = p.decide(&c, &call, now);
+        assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED, "{d:?}");
+        assert_eq!(recorded(&leases, &audit, &d), d.untrusted_args);
+        d.untrusted_args
+    };
+    let kgram = |seq| UntrustedArg {
+        arg: "body".into(),
+        seq: Some(seq),
+        kind: UntrustedKind::Kgram,
+    };
+    // The text alone, behind 2,100 numbers, and behind one word 100,000 times.
+    assert_eq!(found(""), vec![kgram(seq)]);
+    assert_eq!(found(&numbers(2_100)), vec![kgram(seq)]);
+    assert_eq!(found(&"again ".repeat(100_000)), vec![kgram(seq)]);
+    // More than are looked up: nothing is known of the argument.
+    let unreadable = vec![UntrustedArg {
+        arg: "body".into(),
+        seq: None,
+        kind: UntrustedKind::Unreadable,
+    }];
+    assert_eq!(found(&numbers(8_001)), unreadable);
+    assert_eq!(found(&"again ".repeat(200_000)), unreadable);
 }
 
 /// (SR-133's remainder) A policy that names an argument in `context.untrusted_args` matched no
