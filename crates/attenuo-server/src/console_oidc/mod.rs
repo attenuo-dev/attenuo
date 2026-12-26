@@ -298,7 +298,7 @@ pub struct ConsoleOidc {
     section: ConsoleOidcSection,
     checked: CheckedOidc,
     /// The console as a client of the provider.
-    client: OidcClient,
+    client: Arc<OidcClient>,
     /// The `[[idps]]` verifier with the provider as its only entry: the ID token checks.
     verifier: IdpRegistry,
     sessions: Sessions,
@@ -377,7 +377,7 @@ impl ConsoleOidc {
             roles: std::sync::RwLock::new(Arc::new(section.roles.clone())),
             section: section.clone(),
             checked,
-            client: OidcClient::new(
+            client: Arc::new(OidcClient::new(
                 "console sign-in",
                 &IDP_LOG,
                 Registration {
@@ -388,7 +388,7 @@ impl ConsoleOidc {
                 },
                 client_secret,
                 http,
-            ),
+            )),
             verifier,
             sessions,
             revocations: crate::limits::RateLimiter::new(
