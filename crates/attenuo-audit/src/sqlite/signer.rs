@@ -211,6 +211,8 @@ impl PassError {
 /// What the passes and the callers that wait on them share.
 #[derive(Debug, Default)]
 struct Flags {
+    /// Tests: how long a caller waits for a pass, in place of [`SIGNING_BUDGET`].
+    caller_wait: Option<Duration>,
     /// A pass is asked for.
     wake: bool,
     /// The store is being dropped: one last pass, then exit.
@@ -473,6 +475,20 @@ impl SignerState {
     /// What the commits of `tenant`'s chain handed over.
     fn handed_chain(&self, tenant: &TenantId) -> crate::chain_book::Handed {
         self.flags().chains.handed(tenant)
+    }
+
+    /// Tests: a caller waits at most `wait` for its pass (`Duration::MAX`: without an end). How
+    /// long one signature may take stays.
+    #[cfg(test)]
+    pub(super) fn set_caller_wait(&self, wait: Duration) {
+        self.flags().caller_wait = Some(wait);
+    }
+
+    /// Until when a caller that starts to wait now does so: [`SIGNING_BUDGET`] from now.
+    pub(super) fn caller_deadline(&self) -> Instant {
+        const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
+        let wait = self.flags().caller_wait.unwrap_or(SIGNING_BUDGET);
+        Instant::now() + wait.min(FAR)
     }
 
     /// Tests: serve at most `cap` tenant chains a pass.

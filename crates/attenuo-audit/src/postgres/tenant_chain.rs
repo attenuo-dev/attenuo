@@ -1737,7 +1737,7 @@ impl AuditChainsIn for PostgresAudit {
             .inner
             .shares
             .hold_with_keys(&chain, opts.slack, asks, || sealing.item(&chain, record))?;
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         let mut out = chain_engine::append_batch(
             vec![record],
             &[opts.slack],
@@ -1877,7 +1877,7 @@ impl AuditChainsIn for PostgresAudit {
             }
             trust::Stored::Empty => {}
         }
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_chains_pass(std::slice::from_ref(tenant), deadline, Some(now))?;
         self.chain_checkpoint_covering(tenant, head)?
             .ok_or_else(|| {
@@ -1925,7 +1925,7 @@ impl AuditChainsIn for PostgresAudit {
         if self.inner.checkpointing.is_none() {
             return Ok(());
         }
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_chains_pass(std::slice::from_ref(tenant), deadline, None)
     }
 
@@ -1986,7 +1986,7 @@ impl AuditChainsIn for PostgresAudit {
         if self.inner.checkpointing.is_none() {
             return Err(AuditError::NoCheckpointSigner);
         }
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
     }
@@ -1997,7 +1997,7 @@ impl AuditChainsIn for PostgresAudit {
         now: OffsetDateTime,
     ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
         tenants.iter().try_for_each(|t| tenant_chain(t).map(drop))?;
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         crate::chains::checkpoint_heads(tenants, self.heads_need()?, |owed| {
             if self.inner.checkpointing.is_none() {
                 return Ok(owed

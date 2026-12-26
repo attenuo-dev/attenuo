@@ -128,6 +128,46 @@ impl ExternalSigner for First {
     }
 }
 
+/// The database holds up the pass that was asked for: with the key in order, the caller is told
+/// at the end of its wait that nothing was signed in time. The pass goes on, and its checkpoint is
+/// stored once the database lets it. A caller that waits longer has it, however long that takes.
+#[test]
+fn a_pass_the_database_holds_up_ends_its_callers_wait_and_is_still_done() {
+    let Some(schema) =
+        ready("a_pass_the_database_holds_up_ends_its_callers_wait_and_is_still_done")
+    else {
+        return;
+    };
+    let own = issuer();
+    let a = t("acme");
+    // The checkpoints can be read, and none can be stored.
+    let hold = || "LOCK TABLE tenant_checkpoints IN EXCLUSIVE MODE".to_owned();
+    let log = with_key(&schema, &own, &a).with_signer_wait(Duration::from_millis(200));
+    std::thread::scope(|s| {
+        write(&log, &a, 0..1);
+        let held = crate::hold(s, &schema.admin, hold(), true);
+        let r = log.chain_checkpoint_signed(&a, now());
+        let Err(AuditError::Signer(e)) = &r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(e.kind, attenuo_token::SignerErrorKind::Timeout);
+        assert!(e.to_string().contains("within the signing budget"), "{e}");
+        assert!(seqs(&log, &a).is_empty());
+        held.finish();
+        assert!(eventually(|| seqs(&log, &a) == [1]));
+        assert!(eventually(|| log.signer_state() == (false, None)));
+    });
+    let log = log.with_signer_wait(Duration::MAX);
+    std::thread::scope(|s| {
+        write(&log, &a, 1..2);
+        let held = crate::hold(s, &schema.admin, hold(), true);
+        let caller = s.spawn(|| log.chain_checkpoint_signed(&a, now()));
+        assert!(crate::wait_blocked(&schema.admin, held.pid, 1, || caller.is_finished()));
+        held.finish();
+        assert_eq!(caller.join().unwrap().unwrap().seq, 2);
+    });
+}
+
 /// The key of `a-down` goes while the pass that left it out signs for `d-good`, and that pass
 /// fails at nothing. The signer looks again all the same, and counts as failing no more.
 #[test]

@@ -909,8 +909,11 @@ fn a_healthy_signer_keeps_the_tail_near_every_under_load() {
     let log = Arc::new(
         SqliteAudit::open(dir.path().join("load.sqlite"))
             .unwrap()
-            .with_checkpointing(issuer.detached_signer(), every),
+            .with_checkpointing(issuer.detached_signer(), every)
+            // A disk that stands still for a while is no fault of the writer or the signer.
+            .with_append_limits(super::log::DEFAULT_APPEND_QUEUE, Duration::MAX),
     );
+    log.inner.signer.set_caller_wait(Duration::MAX);
     log.start_checkpoint_signer();
     let (threads, per) = (8_i64, 2500_i64);
     let barrier = Arc::new(std::sync::Barrier::new(8));
@@ -3029,6 +3032,8 @@ fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
     failed(late, Timeout);
     assert!(ran < 20, "{ran} passes while the chain waits");
     s.sealer.hang(false);
+    // This wait has to end with an answer, however long the disk takes.
+    s.log.inner.signer.set_caller_wait(Duration::MAX);
     assert_eq!(s.ask().unwrap().seq, 7);
 }
 

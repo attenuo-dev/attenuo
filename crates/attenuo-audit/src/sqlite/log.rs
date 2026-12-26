@@ -1223,7 +1223,7 @@ impl Inner {
     ) -> std::time::Instant {
         let by = deadline
             .get()
-            .unwrap_or_else(|| std::time::Instant::now() + SIGNING_BUDGET);
+            .unwrap_or_else(|| self.signer.caller_deadline());
         deadline.set(Some(by));
         by
     }
@@ -2526,7 +2526,7 @@ impl AuditLog for SqliteAudit {
         };
         // Asked of the signer, which signs the head it reads then (this one or a later one),
         // with `now`; waited for within the signing budget, holding no lock.
-        let deadline = std::time::Instant::now() + SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_pass(deadline, Some(now))?;
         let conn = self.inner.conn.lock()?;
         let signed = conn
@@ -3240,7 +3240,7 @@ impl SqliteAudit {
         if self.inner.checkpointing.is_none() {
             return Ok(());
         }
-        self.request_pass(std::time::Instant::now() + SIGNING_BUDGET, None)
+        self.request_pass(self.inner.signer.caller_deadline(), None)
     }
 
     /// Start the signer's thread once, after noting the head it counts from (see

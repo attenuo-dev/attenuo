@@ -208,6 +208,8 @@ struct Flags {
     chains: ChainBook<PassError>,
     /// Tests: the wait before a failed pass is tried again, in place of [`RETRY_EVERY`].
     retry_every: Option<Duration>,
+    /// Tests: how long a caller waits for a pass, in place of [`SIGNING_BUDGET`].
+    caller_wait: Option<Duration>,
 }
 
 /// What a handle handed over to the signer: read in one piece before a snapshot starts.
@@ -427,6 +429,24 @@ impl SignerState {
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn set_retry_every(&self, every: Duration) {
         self.flags().retry_every = Some(every);
+    }
+
+    /// Tests: a caller waits at most `wait` for its pass. How long one signature may take stays.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_caller_wait(&self, wait: Duration) {
+        self.flags().caller_wait = Some(wait);
+    }
+
+    /// How long a caller waits for a pass: [`SIGNING_BUDGET`].
+    pub(super) fn caller_wait(&self) -> Duration {
+        self.flags().caller_wait.unwrap_or(SIGNING_BUDGET)
+    }
+
+    /// Until when a caller that starts to wait now does so.
+    pub(super) fn caller_deadline(&self) -> Instant {
+        // A test's wait can be without an end (`Duration::MAX`): far off then.
+        const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
+        Instant::now() + self.caller_wait().min(FAR)
     }
 
     /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each chain

@@ -698,7 +698,7 @@ impl SqliteAudit {
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
-            let deadline = std::time::Instant::now() + super::SIGNING_BUDGET;
+            let deadline = self.inner.signer.caller_deadline();
             let _ = self.request_pass(deadline, None);
             let conn = self.read_conn()?;
             outcome.checkpoint_after = checkpoint_at(&conn, prepared.entry.seq)?;
