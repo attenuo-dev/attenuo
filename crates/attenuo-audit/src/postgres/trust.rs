@@ -2790,7 +2790,8 @@ mod tests {
         ),
         (
             "postgres/signer.rs",
-            "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed",
+            "attenuo-audit: the checkpoint signer recovered; the checkpoints owed are signed, \
+             except those of a tenant whose chain has no key now",
         ),
         // The store's tenancy state: whether the platform chain was pruned past a seq, by its
         // newest anchor's `through_seq`, so that a prune past the enable records keeps the

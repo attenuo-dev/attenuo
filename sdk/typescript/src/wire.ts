@@ -70,6 +70,17 @@ export function normalizeBase(url: string): string {
   return base;
 }
 
+/**
+ * `value` as one percent-encoded URL path segment. The empty name, `.` and `..` throw
+ * `TypeError`: URL normalization removes the last two even when encoded (SR-31).
+ */
+export function pathSegment(value: string, what: string): string {
+  if (value === "" || value === "." || value === "..") {
+    throw new TypeError(`${what} must be a non-empty name, got ${JSON.stringify(value)}`);
+  }
+  return encodeURIComponent(value);
+}
+
 // --- results ----------------------------------------------------------------------------------
 
 /** Result of `renew`. */
@@ -867,7 +878,9 @@ export function rpcRequest(method: string, params: Json, id: number): Json {
 
 /**
  * Is `msg` a response to request `requestId`? With `nullError`, an error may also carry a null
- * id; a stream passes `false`, as a null-id error there does not end the call. The id matches
+ * id, or none: a refusal of the proxy's, or an error of the upstream's, which the proxy records
+ * before it relays it, as any other text of the upstream's. A stream passes `false`, as a
+ * null-id error there does not end the call. The id matches
  * as the proxy matches it: as a number (`1.0` is `1` once parsed); a boolean or a string never
  * does.
  */
@@ -903,8 +916,8 @@ export function parseRpcAnswer(
 
 /**
  * The JSON-RPC response in a plain JSON or `text/event-stream` body: with `requestId`, only a
- * response to that request (an error may also carry a null id). An upstream can answer under
- * another id; the proxy records no tool result for such a message, so taking it as the call's
+ * response to that request (an error may also carry a null id, or none). An upstream can answer
+ * under another id; the proxy records no tool result for such a message, so taking it as the call's
  * answer would hand over text that was never labelled.
  */
 export function parseRpcBody(text: string, sse: boolean, requestId?: number): Json | undefined {

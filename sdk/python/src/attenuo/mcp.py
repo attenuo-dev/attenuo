@@ -15,14 +15,15 @@ from typing import Any
 
 import httpx
 
-from ._wire import MCP_ACCEPT, bearer, normalize_base
+from ._wire import MCP_ACCEPT, bearer, normalize_base, path_segment
 from .dpop import DpopKey, NonceCache
 from .token import Token
 
 
 def mcp_url(server_url: str, server: str) -> str:
-    """The MCP endpoint for upstream ``server``: ``http://host:8080/mcp/github``."""
-    return f"{normalize_base(server_url)}/mcp/{server}"
+    """The MCP endpoint for upstream ``server``: ``http://host:8080/mcp/github``. The name is one
+    percent-encoded path segment; ``""``, ``"."`` and ``".."`` raise :class:`ValueError`."""
+    return f"{normalize_base(server_url)}/mcp/{path_segment(server, 'server')}"
 
 
 def mcp_headers(

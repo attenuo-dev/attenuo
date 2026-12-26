@@ -12,8 +12,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use super::approvals::{
-    approval_from_row, approval_in, approvals_for_call, approvals_of_run, pending_of_run,
-    pending_of_tenant, APPROVAL_COLUMNS, APPROVAL_COLUMN_COUNT,
+    approval_from_row, approval_in, approvals_for_call, approvals_of_run, count_of_pending,
+    count_of_run, list_of_pending, list_of_run, list_of_slice, pending_of_run, pending_of_tenant,
+    slice_floor, Listed, APPROVAL_COLUMNS,
 };
 use super::budgets::{counter_in, prune_windows_in, refund_in, window_in};
 use super::connection::{
@@ -50,6 +51,23 @@ use crate::store::{
 };
 use crate::value_seal::{LeaseUser, LeaseUserCells, ValueWriter};
 use crate::window::{UserKey, WindowPrune};
+
+/// How many rows of the approvals table, of every tenant, one slice of the approvals listing
+/// passes with the connection's lock held ([`SqliteLeaseStore::list_in_slices`]). More than a
+/// page (`GET /admin/approvals` asks for at most 501), so that a tenant with most of the rows
+/// gets its page from one slice or a few.
+const LISTING_SLICE_ROWS: i64 = 1_000;
+
+/// The most rows the approvals listing reads and sorts through an index under one hold of the
+/// connection's lock: the approvals of one run, or a tenant's in state `pending`. Neither has a
+/// cap of its own: a run's decided and expired approvals, and those a tenant let expire, stay
+/// until the run-state prune. With more, the listing walks the table in slices.
+const LISTING_INDEX_ROWS: i64 = 2_000;
+
+/// How long that walk waits, with the lock released, before its next slice. The lock is not
+/// fair: a thread that takes it again at once gets it before a waiting one has woken up, slice
+/// after slice, and yielding does not change that.
+const LISTING_SLICE_PAUSE: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// Lease registry in SQLite.
 ///
@@ -99,6 +117,10 @@ pub struct SqliteLeaseStore {
     /// Tests: run once by `take_approval` after its read, with no lock held.
     #[cfg(any(test, feature = "testing"))]
     after_approval_read: AfterRead,
+    /// Tests: run once by `approvals` after a slice of its walk, with no lock of the store
+    /// held.
+    #[cfg(any(test, feature = "testing"))]
+    between_listing_slices: AfterRead,
     /// The file a span-count comparison reads on a read-only connection of its own (a store
     /// on a file in WAL mode); `None` for an in-memory database or another journal mode, where
     /// the comparison runs on `conn`.
@@ -356,6 +378,8 @@ impl SqliteLeaseStore {
             probe: None,
             #[cfg(any(test, feature = "testing"))]
             after_approval_read: AfterRead::default(),
+            #[cfg(any(test, feature = "testing"))]
+            between_listing_slices: AfterRead::default(),
             count_check_file,
             #[cfg(any(test, feature = "testing"))]
             during_count_check: AfterRead::default(),
@@ -2296,6 +2320,93 @@ impl SqliteLeaseStore {
         approvals_of_run(&conn, tenant.as_str(), chain_id, state)
     }
 
+    /// [`ApprovalStoreIn::approvals`], as stored: by an index when it has at most `index_rows`
+    /// rows to read ([`list_by_index`](Self::list_by_index)), else in slices of the table.
+    pub(super) fn list_approvals(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        before: i64,
+        limit: usize,
+        index_rows: i64,
+    ) -> Result<Vec<Listed>, AuditError> {
+        let by_index = self.list_by_index(tenant, chain_id, state, before, limit, index_rows)?;
+        if let Some(rows) = by_index {
+            return Ok(rows);
+        }
+        self.list_in_slices(tenant, chain_id, state, before, limit, LISTING_SLICE_ROWS)
+    }
+
+    /// The listing of one run or of a tenant's pending approvals through its index. `None`
+    /// when the run or the pending set has more than `index_rows` rows, and for any other
+    /// list. The rows are counted, no further than one past `index_rows`, and read in one hold
+    /// of the lock, so no more are read than were counted.
+    fn list_by_index(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        before: i64,
+        limit: usize,
+        index_rows: i64,
+    ) -> Result<Option<Vec<Listed>>, AuditError> {
+        let t = tenant.as_str();
+        let limit = super::usize_to_i64(limit);
+        let most = index_rows.saturating_add(1);
+        if let Some(chain_id) = chain_id {
+            let conn = self.conn.lock()?;
+            if count_of_run(&conn, chain_id, most)? <= index_rows {
+                return list_of_run(&conn, t, chain_id, state, before, limit).map(Some);
+            }
+        } else if state == Some(ApprovalState::Pending) {
+            let conn = self.conn.lock()?;
+            if count_of_pending(&conn, t, most)? <= index_rows {
+                return list_of_pending(&conn, t, before, limit).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The listing of a tenant's approvals, of the run `chain_id` and in `state` when given, with
+    /// no index: the table's b-tree from `before` down, `slice` rows at a time, whoever's they
+    /// are, until `limit` are found or the table ends. Each slice takes the connection's lock on
+    /// its own, so other work on the store runs between slices, however many rows of other
+    /// tenants the walk passes. An approval created meanwhile is positioned above everything
+    /// still to be read, so it is not listed; one removed meanwhile moves no other. Each row is
+    /// in the state it had when its slice was read.
+    pub(super) fn list_in_slices(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        mut before: i64,
+        limit: usize,
+        slice: i64,
+    ) -> Result<Vec<Listed>, AuditError> {
+        let t = tenant.as_str();
+        let mut out = Vec::new();
+        while out.len() < limit {
+            {
+                let conn = self.conn.lock()?;
+                let Some(floor) = slice_floor(&conn, before, slice)? else {
+                    break;
+                };
+                let left = super::usize_to_i64(limit - out.len());
+                out.extend(list_of_slice(
+                    &conn, t, chain_id, state, before, floor, left,
+                )?);
+                before = floor;
+            }
+            #[cfg(any(test, feature = "testing"))]
+            self.run_between_listing_slices()?;
+            if out.len() < limit {
+                std::thread::sleep(LISTING_SLICE_PAUSE);
+            }
+        }
+        Ok(out)
+    }
+
     /// [`ApprovalStore::create_approval`] in one transaction.
     fn create_once(
         &self,
@@ -2481,36 +2592,14 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         before: Option<u64>,
         limit: usize,
     ) -> Result<Vec<(u64, Approval)>, AuditError> {
-        let t = tenant.as_str();
-        let mut positions = Vec::new();
-        let mut found = Vec::new();
-        {
-            let conn = self.conn.lock()?;
-            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            // The position is the `position` column (schema version 2), an `INTEGER PRIMARY KEY
-            // AUTOINCREMENT`: it follows insertion order, which is creation order, a row keeps it
-            // (it is the rowid, which `VACUUM` keeps for such a column), and SQLite never gives it
-            // again, even after the newest rows are deleted. A bound is always passed, so the scan
-            // is a range of the table's b-tree from `before` down, however deep the page is.
-            let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
-                 WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
-                 AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4"
-            ))?;
-            let mut rows = stmt.query(params![
-                chain_id.map(|c| c.0.as_str()),
-                state.as_ref().map(ApprovalState::as_str),
-                before,
-                limit,
-                t
-            ])?;
-            while let Some(r) = rows.next()? {
-                let pos: i64 = r.get(APPROVAL_COLUMN_COUNT)?;
-                positions.push(u64::try_from(pos).unwrap_or(0));
-                found.push(approval_from_row(r)?);
-            }
-        }
+        // The position is the `position` column (schema version 2), an `INTEGER PRIMARY KEY
+        // AUTOINCREMENT`: it follows insertion order, which is creation order, a row keeps it
+        // (it is the rowid, which `VACUUM` keeps for such a column), and SQLite never gives it
+        // again, even after the newest rows are deleted. A bound is always passed.
+        let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
+        let rows =
+            self.list_approvals(tenant, chain_id, state, before, limit, LISTING_INDEX_ROWS)?;
+        let (positions, found): (Vec<u64>, Vec<ApprovalRow>) = rows.into_iter().unzip();
         let found = open_all(found, || self.values(tenant))?;
         Ok(positions.into_iter().zip(found).collect())
     }
@@ -3109,6 +3198,18 @@ impl SqliteLeaseStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 
+    /// Run `f` once, in the next [`approvals`](ApprovalStore::approvals) that walks the table,
+    /// after its first slice, with no lock of this store held (`f` may set the hook again, for
+    /// the slice after it). For tests.
+    #[doc(hidden)]
+    pub fn after_next_listing_slice(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .between_listing_slices
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
     /// Run `f` once, in the next [`span_count_mismatches`](RunState::span_count_mismatches),
     /// inside its read and before the comparison: on a file store with no lock of this store
     /// held, in memory with the connection's lock held. For tests.
@@ -3198,6 +3299,14 @@ impl SqliteLeaseStore {
 
     fn run_before_register(&self) -> Result<(), AuditError> {
         let hook = self.before_register.0.lock()?.take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok(())
+    }
+
+    fn run_between_listing_slices(&self) -> Result<(), AuditError> {
+        let hook = self.between_listing_slices.0.lock()?.take();
         if let Some(f) = hook {
             f();
         }

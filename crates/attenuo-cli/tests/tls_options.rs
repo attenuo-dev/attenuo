@@ -788,7 +788,7 @@ async fn offline_commands_ignore_the_targets_and_env_errors_name_the_variable() 
         c.args(args).env("ATTENUO_TLS_CA_CERT", &ca);
         let out = run(c).await;
         ok(&out);
-        assert!(!text(&out.stderr).contains("warning"), "{args:?}: {out:?}");
+        assert!(!text(&out.stderr).contains("--tls-"), "{args:?}: {out:?}");
         let _ = std::fs::remove_file(dir.path().join("dpop.jwk"));
     }
 

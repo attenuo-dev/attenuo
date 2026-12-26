@@ -150,8 +150,10 @@
 //!   `Last-Event-ID`) the proxy did not see the requests, so a response there whose `result`
 //!   holds a list array is filtered by its shape ([`filter::list_kinds_by_shape`]), answers to
 //!   allowed calls are labelled ([`label`]), and everything else is relayed event by event and
-//!   re-checked. A `GET` answered with anything but SSE is relayed as is (MCP allows only SSE
-//!   or `405`). The client's replies to server requests are forwarded after a lease check, not
+//!   re-checked. An error answer to a `GET` (such as `405`, from an upstream with no
+//!   listen stream) keeps its status; of its body only requests and notifications of the
+//!   upstream's own are relayed, once recorded. A success answer to a `GET` that is not SSE is
+//!   a `502`. The client's replies to server requests are forwarded after a lease check, not
 //!   authorized.
 //! - Authentication is performed per HTTP request; there is no caching of resolved chains.
 //!
