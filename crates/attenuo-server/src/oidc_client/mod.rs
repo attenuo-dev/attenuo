@@ -63,7 +63,7 @@ pub(crate) struct OidcClient {
     client_secret: Zeroizing<String>,
     redirect_uri: String,
     scopes: Vec<String>,
-    http: reqwest::Client,
+    http: jwks::FetchClient,
     /// The discovery document as last fetched, `None` before the first sign-in.
     discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
 }
@@ -76,7 +76,7 @@ impl OidcClient {
         log: &'static LogLimit,
         registration: Registration,
         client_secret: Zeroizing<String>,
-        http: reqwest::Client,
+        http: jwks::FetchClient,
     ) -> Self {
         let Registration {
             issuer,

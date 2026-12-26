@@ -54,8 +54,57 @@ pub(crate) const MAX_JWKS_KEYS: usize = 32;
 /// Minimum time between two refetches triggered by an unknown `kid`.
 pub(crate) const UNKNOWN_KID_REFETCH_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// The HTTP client for key fetches: `timeout` per request, no redirects followed (S-8), and
-/// the name `localhost` connected to `127.0.0.1` or `[::1]` without asking the resolver.
+/// The HTTP client for key fetches ([`fetch_client`]), and for the requests of a sign-in to the
+/// provider whose keys are fetched ([`crate::oidc_client`]).
+///
+/// It chooses by the URL of each request, since a discovered URL can name another host than
+/// the one it was discovered at: a loopback host is reached directly, never through a proxy
+/// that `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` names, and any other host as these and
+/// `NO_PROXY` say. A tenant's client uses no proxy at all.
+#[derive(Clone, Debug)]
+pub(crate) struct FetchClient {
+    /// For a loopback host: without the environment's proxies.
+    direct: reqwest::Client,
+    /// For every other host.
+    other: reqwest::Client,
+}
+
+impl FetchClient {
+    /// The two clients, each made by `build` from a [`fetch_client_builder`].
+    fn new<E>(
+        timeout: Duration,
+        build: impl Fn(reqwest::ClientBuilder) -> Result<reqwest::Client, E>,
+    ) -> Result<Self, E> {
+        let other = build(fetch_client_builder(timeout))?;
+        let direct = if build_egress().is_some() {
+            // A tenant's: no proxy already, so one client does for both.
+            other.clone()
+        } else {
+            build(fetch_client_builder(timeout).no_proxy())?
+        };
+        Ok(Self { direct, other })
+    }
+
+    fn for_url(&self, url: &str) -> &reqwest::Client {
+        if crate::config::url_host_is_loopback(url) {
+            &self.direct
+        } else {
+            &self.other
+        }
+    }
+
+    pub(crate) fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.for_url(url).get(url)
+    }
+
+    pub(crate) fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.for_url(url).post(url)
+    }
+}
+
+/// The HTTP client for key fetches: `timeout` per request, no redirects followed (S-8), the
+/// name `localhost` connected to `127.0.0.1` or `[::1]` without asking the resolver, and no
+/// proxy for a loopback host ([`FetchClient`]).
 ///
 /// [`check_fetch_url`] accepts plain `http://` for `localhost` because it is this machine.
 /// The system resolver need not agree: on a host whose `/etc/hosts` has no `localhost` line,
@@ -74,13 +123,13 @@ pub(crate) const UNKNOWN_KID_REFETCH_COOLDOWN: Duration = Duration::from_secs(30
 pub(crate) fn fetch_client(
     timeout: Duration,
     extra_roots: &[reqwest::Certificate],
-) -> reqwest::Result<reqwest::Client> {
-    extra_roots
-        .iter()
-        .fold(fetch_client_builder(timeout), |b, c| {
-            b.add_root_certificate(c.clone())
-        })
-        .build()
+) -> reqwest::Result<FetchClient> {
+    FetchClient::new(timeout, |b| {
+        extra_roots
+            .iter()
+            .fold(b, |b, c| b.add_root_certificate(c.clone()))
+            .build()
+    })
 }
 
 /// [`fetch_client`] that trusts `roots` and nothing else: not the built-in web PKI roots.
@@ -98,16 +147,14 @@ pub(crate) fn fetch_client(
 pub(crate) fn fetch_client_only(
     timeout: Duration,
     roots: &[rustls::pki_types::CertificateDer<'static>],
-) -> Result<reqwest::Client, String> {
+) -> Result<FetchClient, String> {
     let store = only_roots(roots)?;
     let config = rustls::ClientConfig::builder_with_provider(attenuo_tls::outgoing_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("the TLS configuration cannot be made ({e})"))?
         .with_root_certificates(store)
         .with_no_client_auth();
-    fetch_client_builder(timeout)
-        .use_preconfigured_tls(config)
-        .build()
+    FetchClient::new(timeout, |b| b.use_preconfigured_tls(config.clone()).build())
         .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))
 }
 
@@ -123,13 +170,14 @@ pub(crate) fn fetch_client_only(
 pub(crate) fn fetch_client_with_tls(
     timeout: Duration,
     config: rustls::ClientConfig,
-) -> Result<reqwest::Client, String> {
-    fetch_client_builder(timeout)
-        .use_preconfigured_tls(config)
-        .https_only(true)
-        .pool_max_idle_per_host(0)
-        .build()
-        .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))
+) -> Result<FetchClient, String> {
+    FetchClient::new(timeout, |b| {
+        b.use_preconfigured_tls(config.clone())
+            .https_only(true)
+            .pool_max_idle_per_host(0)
+            .build()
+    })
+    .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))
 }
 
 /// The root store of [`fetch_client_only`]: `roots`, and nothing else.
@@ -203,10 +251,10 @@ fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
 ///
 /// A message, without the entry's name (callers give it), naming the path and the problem.
 pub(crate) fn entry_client(
-    shared: &reqwest::Client,
+    shared: &FetchClient,
     ca_pem_path: Option<&std::path::Path>,
     timeout: Duration,
-) -> Result<reqwest::Client, String> {
+) -> Result<FetchClient, String> {
     entry_client_and_ca_digest(shared, ca_pem_path, timeout).map(|(client, _)| client)
 }
 
@@ -217,10 +265,10 @@ pub(crate) fn entry_client(
 ///
 /// As [`entry_client`].
 pub(crate) fn entry_client_and_ca_digest(
-    shared: &reqwest::Client,
+    shared: &FetchClient,
     ca_pem_path: Option<&std::path::Path>,
     timeout: Duration,
-) -> Result<(reqwest::Client, Option<String>), String> {
+) -> Result<(FetchClient, Option<String>), String> {
     use sha2::{Digest, Sha256};
     let Some(path) = ca_pem_path else {
         return Ok((shared.clone(), None));
@@ -496,7 +544,7 @@ type FakeFetch<K> = Arc<
 >;
 
 struct Inner<K> {
-    client: reqwest::Client,
+    client: FetchClient,
     issuer: String,
     configured_url: Option<String>,
     ttl: Duration,
@@ -532,7 +580,7 @@ pub(crate) struct JwksCache<K = CachedKey> {
 
 impl JwksCache<CachedKey> {
     pub(crate) fn new(
-        client: reqwest::Client,
+        client: FetchClient,
         issuer: String,
         jwks_url: Option<String>,
         ttl: Duration,
@@ -563,7 +611,7 @@ impl<K: Clone + Send + Sync + 'static> JwksCache<K> {
     /// `parse`. With `jwks_url` unset the URL is discovered at `label`, which is then the
     /// issuer.
     pub(crate) fn with_parser(
-        client: reqwest::Client,
+        client: FetchClient,
         label: String,
         jwks_url: Option<String>,
         ttl: Duration,
@@ -879,7 +927,7 @@ impl<K> Inner<K> {
 /// A message for the log that names the URL (user info in it replaced by `***`) and the
 /// cause. Never an HTTP answer (SR-17).
 pub(crate) async fn fetch_json(
-    client: &reqwest::Client,
+    client: &FetchClient,
     url: &str,
     max_bytes: usize,
 ) -> Result<Value, String> {
@@ -2018,7 +2066,7 @@ mod tests {
             })
         });
         let mut cache = JwksCache::with_parser(
-            reqwest::Client::new(),
+            fetch_client(Duration::from_secs(1), &[]).unwrap(),
             "scripted".into(),
             Some("https://keys.invalid/jwks".into()),
             ttl,
@@ -2302,7 +2350,7 @@ mod tests {
         assert!(e.contains("larger than 1 MiB"), "{e}");
         // Some settings trust the file's CAs and no built-in one: the text fits both.
         assert!(!e.contains("built-in"), "{e}");
-        let shared = reqwest::Client::new();
+        let shared = fetch_client(Duration::from_secs(1), &[]).unwrap();
         let e = entry_client(&shared, Some(&path), Duration::from_secs(1)).unwrap_err();
         assert!(
             e.contains("ca.pem") && e.contains("larger than 1 MiB"),
