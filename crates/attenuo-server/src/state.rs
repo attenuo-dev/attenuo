@@ -3211,32 +3211,48 @@ fn read_lanes_anchors(sink: &crate::sink::CheckpointSink, audit: &Arc<dyn AuditS
         };
         // The keys of the default chain, which is not asked about.
         let none = attenuo_audit::CheckpointKeys::default();
-        // A name that is no chain's fails for its own lane only: the others are read without it.
-        let named: Vec<Result<_, String>> = tenants
-            .iter()
-            .map(|t| attenuo_audit::stored_chain_tenant(t).map_err(|e| e.to_string()))
-            .collect();
-        let chains: Vec<_> = named.iter().filter_map(|n| n.clone().ok()).collect();
-        let read = attenuo_audit::BackgroundJob::Delivery
-            .run(|| audit.chains_owed(&chains, &none))
-            .map_err(|e| e.to_string());
-        let mut owed = read.map(Vec::into_iter);
-        named
-            .into_iter()
-            .map(|n| {
-                n?;
-                match &mut owed {
-                    Ok(owed) => match owed.next() {
-                        Some(Ok(of)) => Ok(of.anchors.into_iter().map(|a| a.anchor).collect()),
-                        Some(Err(e)) => Err(e.to_string()),
-                        None => Err("the read gave no answer for this chain".into()),
-                    },
-                    // None of them was read: each lane asks again.
-                    Err(e) => Err(e.clone()),
-                }
-            })
-            .collect()
+        lanes_owed(tenants, |chains| {
+            let owed = attenuo_audit::BackgroundJob::Delivery
+                .run(|| audit.chains_owed(chains, &none))
+                .map_err(|e| e.to_string())?;
+            Ok(owed
+                .into_iter()
+                .map(|of| of.map_err(|e| e.to_string()))
+                .collect())
+        })
     });
+}
+
+/// The anchors each of `tenants`' chains is owed, in that order. `read` is asked once, for the
+/// names that are a chain's, and answers for each of them in their order, or fails for all. A
+/// name that is no chain's fails for its own lane only: the others are read without it.
+fn lanes_owed(
+    tenants: &[String],
+    read: impl FnOnce(
+        &[attenuo_core::tenant::TenantId],
+    ) -> Result<Vec<Result<attenuo_audit::ChainOwed, String>>, String>,
+) -> Vec<Result<Vec<attenuo_audit::Anchor>, String>> {
+    let named: Vec<Result<_, String>> = tenants
+        .iter()
+        .map(|t| attenuo_audit::stored_chain_tenant(t).map_err(|e| e.to_string()))
+        .collect();
+    let chains: Vec<_> = named.iter().filter_map(|n| n.clone().ok()).collect();
+    let mut owed = read(&chains).map(Vec::into_iter);
+    named
+        .into_iter()
+        .map(|n| {
+            n?;
+            match &mut owed {
+                Ok(owed) => match owed.next() {
+                    Some(Ok(of)) => Ok(of.anchors.into_iter().map(|a| a.anchor).collect()),
+                    Some(Err(e)) => Err(e),
+                    None => Err("the read gave no answer for this chain".into()),
+                },
+                // None of them was read: each lane asks again.
+                Err(e) => Err(e.clone()),
+            }
+        })
+        .collect()
 }
 
 /// `[audit.sink]` on a node with a leader lease: the queue delivers only in the term the node
@@ -4442,6 +4458,37 @@ fn watch_signer<A: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One read is for the chains of many lanes. A name that is no chain's is refused for its
+    /// own lane and left out of the read; each other lane gets the answer for its own chain.
+    #[test]
+    fn a_name_that_is_no_chains_fails_the_read_of_its_own_lane_only() {
+        let tenants = ["acme", "No Chain!", "beta", "gamma"].map(String::from);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let got = lanes_owed(&tenants, |chains| {
+            asked
+                .borrow_mut()
+                .extend(chains.iter().map(ToString::to_string));
+            Ok(vec![
+                Ok(attenuo_audit::ChainOwed::default()),
+                Err("beta cannot be read".into()),
+            ])
+        });
+        assert_eq!(*asked.borrow(), ["acme", "beta", "gamma"]);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], Ok(Vec::new()));
+        assert!(got[1].is_err(), "{:?}", got[1]);
+        assert_eq!(got[2], Err("beta cannot be read".into()));
+        // An answer too short is no "nothing owed".
+        assert_eq!(got[3], Err("the read gave no answer for this chain".into()));
+
+        // A read that failed as a whole says nothing of any chain: each lane asks again.
+        let got = lanes_owed(&tenants, |_| Err("no connection".into()));
+        assert_eq!(got[0], Err("no connection".into()));
+        assert!(got[1].is_err());
+        assert_ne!(got[1], Err("no connection".into()));
+        assert_eq!(got[2], Err("no connection".into()));
+    }
 
     /// A prune of the default chain that commits while a new term reads what is owed: when the
     /// checkpoint of its record is among it, its anchor is too, and goes first.
