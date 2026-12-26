@@ -67,13 +67,23 @@ pub(crate) fn scrub(tenancy: &Tenancy, text: &str) -> String {
     text.replace(&dir, "<tenants>")
 }
 
-/// One tenant's entry; with `ready` (its readiness, `null` when not served) when given.
+/// What `GET /admin/tenants` looks at for its answer, by tenant; the answer of a reload has none.
+struct LookedAt {
+    /// The readiness of each tenant served.
+    ready: std::collections::BTreeMap<String, Value>,
+    /// Whether the files of each tenant are at another place than the last reading recorded
+    /// ([`places_moved`]).
+    moved: std::collections::BTreeMap<String, bool>,
+}
+
+/// One tenant's entry; with `ready` (its readiness, `null` when not served) and `files_moved`
+/// (`null` when not known) when `looked_at` is given.
 fn entry_json(
     tenancy: &Tenancy,
     key: &TenantFileKey,
     name: &str,
     e: &TenantEntry,
-    ready: Option<Value>,
+    looked_at: Option<&LookedAt>,
 ) -> Value {
     let spec = e.spec.as_deref();
     let shown = spec.map(|s| s.shown(key));
@@ -88,8 +98,9 @@ fn entry_json(
         "last_error": e.last_error.as_deref().map(|t| scrub(tenancy, t)),
         "console_roles_refused": spec.and_then(|s| s.console_roles_refused.clone()),
     });
-    if let Some(ready) = ready {
-        entry["ready"] = ready;
+    if let Some(of) = looked_at {
+        entry["ready"] = json!(of.ready.get(name));
+        entry["files_moved"] = json!(of.moved.get(name));
     }
     entry
 }
@@ -98,17 +109,14 @@ fn tenants_json(
     tenancy: &Tenancy,
     key: &TenantFileKey,
     tenants: &Tenants,
-    ready: Option<&std::collections::BTreeMap<String, Value>>,
+    looked_at: Option<&LookedAt>,
 ) -> Value {
     json!({
         "scanned_at": time_text(tenants.scanned_at),
         "tenants": tenants
             .entries
             .iter()
-            .map(|(n, e)| {
-                let r = ready.map(|r| r.get(n).cloned().unwrap_or(Value::Null));
-                entry_json(tenancy, key, n, e, r)
-            })
+            .map(|(n, e)| entry_json(tenancy, key, n, e, looked_at))
             .collect::<Vec<_>>(),
         "refused_entries": tenants
             .refused
@@ -118,12 +126,53 @@ fn tenants_json(
     })
 }
 
+/// The name of the read of [`places_moved`].
+const PLACES: &str = "the places of the tenants' files, for their list";
+
+/// Whether the files of each of `tenants` are at another place now than when it was loaded
+/// ([`crate::tenancy::spec::TenantSpec::moved`]), by name, without those that cannot tell: a
+/// tenant that is not loaded, or whose `tenant.toml` is another one or cannot be followed to its
+/// files. Links are followed, and no file but each `tenant.toml` is read. One read for all, within
+/// [`LIST_READS_DEADLINE`](crate::tenancy::readiness::LIST_READS_DEADLINE): when it is late, none
+/// is there.
+async fn places_moved(
+    state: &Arc<AppState>,
+    tenancy: &Arc<Tenancy>,
+    tenants: &Arc<Tenants>,
+) -> std::collections::BTreeMap<String, bool> {
+    let (reader, tenancy, tenants) = (Arc::clone(state), Arc::clone(tenancy), Arc::clone(tenants));
+    let look = move |_: &AppState| {
+        let moved = |(name, e): (&String, &TenantEntry)| {
+            let spec = e.spec.as_ref()?;
+            let now = crate::tenancy::spec::places_now(tenancy.directory(), &spec.id).ok()?;
+            Some((name.clone(), spec.moved(&now)?))
+        };
+        tenants.entries.iter().filter_map(moved).collect()
+    };
+    let limit = crate::tenancy::readiness::LIST_READS_DEADLINE;
+    let read = async move { reader.blocking(look).await };
+    #[cfg(test)]
+    let read = {
+        let held = crate::read_limits_tests::held(state, PLACES);
+        async move {
+            held.await;
+            read.await
+        }
+    };
+    let found = state.reload_reads.within(PLACES, limit, read).await;
+    found.unwrap_or_else(|why| {
+        tracing::warn!(reason = %why, "where the tenants' files are now is not known");
+        std::collections::BTreeMap::new()
+    })
+}
+
 /// `GET /admin/tenants` (role `admin`): every tenant other than the default as loaded last,
 /// with whether it is loaded and enabled, the digest of its files, each file by name with its
 /// digest, when it was loaded, why its last reading was refused, and for a tenant served
 /// (loaded and enabled) its readiness (`ready`, as `GET /t/{tenant}/admin/readyz` answers it,
-/// [`crate::tenancy::readiness`]; `null` for a tenant not served); and the entries of the
-/// directory that are not tenant directories.
+/// [`crate::tenancy::readiness`]; `null` for a tenant not served), and whether its files are at
+/// another place now than that load recorded (`files_moved`, [`places_moved`]; `null` when it
+/// cannot be told); and the entries of the directory that are not tenant directories.
 ///
 /// # Errors
 ///
@@ -179,13 +228,17 @@ pub(crate) async fn list_tenants(
     #[cfg(not(test))]
     let total = crate::tenancy::readiness::LIST_READS_DEADLINE;
     let deadline = tokio::time::Instant::now() + total;
-    let mut heads = std::collections::BTreeMap::new();
-    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, reads.join_next()).await {
-        if let Ok((name, head)) = done {
-            heads.insert(name, head);
+    let read_heads = async {
+        let mut heads = std::collections::BTreeMap::new();
+        while let Ok(Some(done)) = tokio::time::timeout_at(deadline, reads.join_next()).await {
+            if let Ok((name, head)) = done {
+                heads.insert(name, head);
+            }
         }
-    }
-    reads.abort_all();
+        reads.abort_all();
+        heads
+    };
+    let (mut heads, moved) = tokio::join!(read_heads, places_moved(&state, tenancy, &tenants));
     let ready: std::collections::BTreeMap<String, Value> = served
         .into_iter()
         .filter(|n| attenuo_core::TenantId::parse(n).is_ok())
@@ -201,7 +254,7 @@ pub(crate) async fn list_tenants(
         tenancy,
         file_key(&state)?,
         &tenants,
-        Some(&ready),
+        Some(&LookedAt { ready, moved }),
     )))
 }
 
