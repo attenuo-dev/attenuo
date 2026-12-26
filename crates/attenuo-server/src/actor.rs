@@ -297,13 +297,14 @@ impl ActorTrustRegistry {
         let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
         for cfg in entries {
             let entry = build_entry(cfg, &client)?;
+            let shown = crate::idp::jwks::url_for_log(&entry.label);
             if out.iter().any(|e| {
                 e.config.issuer == entry.config.issuer && e.trust_domain == entry.trust_domain
             }) {
-                anyhow::bail!("[[actor_trust]] `{}` is listed twice", entry.label);
+                anyhow::bail!("[[actor_trust]] `{shown}` is listed twice");
             }
             if !quiet {
-                tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
+                tracing::info!(trust = %shown, algs = ?cfg.allowed_algs, "trusted actor token issuer");
             }
             out.push(entry);
         }
@@ -422,7 +423,8 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
         (Some(i), None) => i.clone(),
         (None, None) => "(unnamed)".into(),
     };
-    let fail = |msg: &str| anyhow::anyhow!("[[actor_trust]] `{label}`: {msg}");
+    let shown = crate::idp::jwks::url_for_log(&label);
+    let fail = |msg: &str| anyhow::anyhow!("[[actor_trust]] `{shown}`: {msg}");
     if cfg.audience.is_empty() {
         return Err(fail("audience must not be empty"));
     }
@@ -451,7 +453,12 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
             ))
         }
     };
-    crate::idp::jwks::check_fetch_url(&url).map_err(|e| fail(&format!("key URL {url:?}: {e}")))?;
+    crate::idp::jwks::check_fetch_url(&url).map_err(|e| {
+        fail(&format!(
+            "key URL {:?}: {e}",
+            crate::idp::jwks::url_for_log(&url)
+        ))
+    })?;
     let trust_domain = match &cfg.spiffe_trust_domain {
         Some(td) => {
             let td = td.to_ascii_lowercase();
@@ -879,6 +886,11 @@ mod tests {
                 assert!(err.contains("must be https://"), "{bad}: {err}");
                 assert!(err.contains(bad), "{bad}: {err}");
             }
+        }
+        for cfg in [generic, spiffe].map(|c: fn(&str) -> _| c("https://u:s3cret@wl.example/k")) {
+            let err = ActorTrustRegistry::from_config(&[cfg]).err().unwrap();
+            let want = "key URL \"https://***@wl.example/k\": carries user info";
+            assert!(err.to_string().contains(want), "{err}");
         }
     }
 

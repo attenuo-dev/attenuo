@@ -588,8 +588,12 @@ pub(crate) fn read_bootstrap(path: &Path) -> Result<(Arc<Roots>, String), String
                 .0
         }
     };
-    let doc: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "not a JSON document (a SPIFFE bundle, as `spire-server bundle show -format spiffe` prints it)".to_owned())?;
+    let doc = crate::idp::jwks::key_document(&bytes).map_err(|e| {
+        format!(
+            "not a JSON document in which each member stands once (a SPIFFE bundle, as \
+             `spire-server bundle show -format spiffe` prints it): {e}"
+        )
+    })?;
     let (_, roots) = bundle_roots(&doc)?;
     Ok((roots, hex::encode(Sha256::digest(&bytes))))
 }
@@ -718,8 +722,8 @@ fn judge_state(
     };
     #[cfg(unix)]
     owner_and_mode(read.uid, rustix::process::geteuid().as_raw(), read.mode)?;
-    let doc: Value =
-        serde_json::from_slice(&read.bytes).map_err(|_| "not a JSON document".to_owned())?;
+    let doc = crate::idp::jwks::key_document(&read.bytes)
+        .map_err(|e| format!("not a JSON document in which each member stands once: {e}"))?;
     let Some(obj) = doc.as_object() else {
         return Err("not a JSON object".into());
     };
@@ -2123,6 +2127,35 @@ mod tests {
         assert_eq!(std::fs::read(files.state_path()).unwrap(), fresh);
     }
 
+    /// A write of the state file that waits for the one before it, which a disk can hold up for
+    /// as long as it likes, keeps no place of the request whose fetch it follows.
+    #[tokio::test]
+    async fn a_write_of_the_state_file_that_waits_keeps_no_place() {
+        let r1 = TestCa::new("root 1");
+        let endpoint = TestEndpoint::start(r1.svid(|_| {}), &doc(&[&r1], 1)).await;
+        let files = Files::new(&[&r1]);
+        let clock = attenuo_core::ManualClock::new();
+        let source = source(&clock, &endpoint.url(), &files).unwrap();
+        let state = source.inner.endpoint.as_ref().unwrap();
+        let write_before = state.write_lock.lock().await;
+        let place = Arc::new(());
+        let request = source.bundle(now(&clock), |_| true);
+        crate::place::holding(Arc::clone(&place), request)
+            .await
+            .unwrap();
+        let given_back = async {
+            while Arc::strong_count(&place) > 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), given_back)
+            .await
+            .expect("the place is given back while the write waits");
+        assert!(matches!(state_of(&files, &source), Ok(StateRead::Missing)));
+        drop(write_before);
+        assert!(state_roots(&files, &source, &sha(&[&r1])).await);
+    }
+
     #[tokio::test]
     async fn a_replaced_source_writes_the_state_file_no_more() {
         let (r1, r2, r3) = (
@@ -2223,8 +2256,16 @@ mod tests {
             o.insert("attenuo_spiffe_bundle_state".into(), 1.into());
             o.remove("bootstrap_sha256");
         });
+        // The good file, with the first member of its bundle there twice.
+        let twice = |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let (from, to) = ("\"bundle\": {", "\"bundle\": {\"keys\": [],");
+            assert!(text.contains(from), "{text}");
+            text.replacen(from, to, 1).into_bytes()
+        };
         for (bytes, want) in [
             (b"not json".to_vec(), "not a JSON document"),
+            (twice(&good(&key, TD, ENDPOINT_ID)), "duplicate member"),
             (b"[]".to_vec(), "not a JSON object"),
             (
                 member(&|o| {
@@ -2306,6 +2347,7 @@ mod tests {
         );
         for (bytes, want) in [
             (b"{".to_vec(), "not a JSON document"),
+            (br#"{"keys": [], "keys": []}"#.to_vec(), "duplicate member"),
             (br#"{"keys": []}"#.to_vec(), "no x509-svid key"),
         ] {
             std::fs::write(files.bootstrap_path(), bytes).unwrap();

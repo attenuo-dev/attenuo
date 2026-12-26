@@ -286,6 +286,180 @@ fn policy_screen_hides_everything_for_a_user_attribute_of_the_wrong_type() {
     assert_eq!(screen(&e, &c, &["read_file"]), vec![HIDE]);
 }
 
+/// One list is screened as far as the bound of a decision goes. The tools beyond it stay listed,
+/// and the next lists of the chain go on with them until all are screened.
+#[test]
+fn a_list_that_costs_more_than_the_bound_is_screened_in_parts() {
+    let tools: Vec<String> = (0..60).map(|i| format!("tool_{i}")).collect();
+    let mut c = chain(1, None, &["github"]);
+    let groups: Vec<String> = (0..400).map(|i| format!("group-{i}")).collect();
+    c.originating_user.attributes = BTreeMap::from([("groups".into(), json!(groups))]);
+    // Each policy reads the groups and none lets a call through. The session id is read too, so
+    // each tool that is hidden is screened twice.
+    let reads: String = (0..100)
+        .map(|i| {
+            format!(
+                "@id(\"p{i}\") permit(principal, action, resource) when {{ \
+                 context.originating_user.attributes has groups && \
+                 context.originating_user.attributes.groups.contains(\"g{i}\") }};\n"
+            )
+        })
+        .collect();
+    let session = "@id(\"s\") forbid(principal, action, resource) when \
+                   { context has session_id && context.session_id == \"x\" };";
+    let engine = |policies: &str| {
+        PolicyEngineBuilder::new()
+            .with_unknown_tools(UnknownTools::Allow)
+            .with_user_attr("groups", ArgType::Set(Box::new(ArgType::String)))
+            .with_policies_str(policies)
+            .build()
+            .unwrap()
+    };
+    let e = engine(&(reads + session));
+    let each = 2 * attenuo_policy::bench_support::screen_cost(&e, &c, "github", "tool_10");
+    let fit = usize::try_from(attenuo_policy::MAX_POLICY_COST / each).unwrap();
+    assert!((3..30).contains(&fit), "{fit}");
+    let hidden = |verdicts: &[ListScreen]| verdicts.iter().filter(|v| **v == HIDE).count();
+    // The names differ by a byte, so the last tool that fits may be one more or less.
+    let near = |n: usize, want: usize| n + 1 >= want && n <= want + 1;
+
+    let uncached = e.screen_tools_uncached(&c, "github", &tools);
+    let first = e.screen_tools(&c, "github", &tools);
+    assert_eq!(first, uncached);
+    let n = hidden(&first);
+    assert!(near(n, fit), "{n} {fit}");
+    assert!(first[..n].iter().all(|v| *v == HIDE));
+    assert!(first[n..].iter().all(|v| v.keeps()));
+    assert_eq!(e.screened_tools(), n);
+    let second = e.screen_tools(&c, "github", &tools);
+    assert!(near(hidden(&second), 2 * fit), "{}", hidden(&second));
+    let lists = (0..60).find(|_| hidden(&e.screen_tools(&c, "github", &tools)) == tools.len());
+    assert!(lists.is_some());
+
+    // With an ordinary user the whole list fits at once.
+    c.originating_user.attributes = BTreeMap::from([("groups".into(), json!(["group-1"]))]);
+    assert_eq!(hidden(&e.screen_tools(&c, "github", &tools)), tools.len());
+}
+
+/// A tool that alone costs more than the bound stays listed.
+#[test]
+fn a_tool_that_costs_more_than_the_bound_is_kept() {
+    let like = format!(
+        "context.originating_user.issuer like \"*{}b*\"",
+        "a".repeat(15_000)
+    );
+    let policy = format!("@id(\"p\") permit(principal, action, resource) when {{ {like} }};");
+    let e = engine_with(&policy, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    assert_eq!(e.screen_tool(&c, "github", "read_file"), HIDE);
+    c.originating_user.issuer = "a".repeat(100_000);
+    assert_eq!(e.screen_tool(&c, "github", "read_file"), ListScreen::Keep);
+}
+
+/// The screen of a list stops at the first tool it has no room for, and the next one goes on
+/// there. A tool that no list has room for does not stop it.
+#[test]
+fn a_full_list_stops_at_the_first_tool_without_room() {
+    let like = |a: usize| {
+        format!(
+            "context.originating_user.issuer like \"*{}b*\"",
+            "a".repeat(a)
+        )
+    };
+    let policies = format!(
+        "@id(\"one\") permit(principal, action == Action::\"github/read_file\", resource) when {{ {} }};\n\
+         @id(\"two\") permit(principal, action == Action::\"github/update_issue\", resource) when {{ {} }};\n\
+         @id(\"no\") permit(principal, action == Action::\"github/delete_repo\", resource) when {{ {} }};",
+        like(4_000),
+        like(4_000),
+        like(15_000),
+    );
+    let e = engine_with(&policies, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    c.originating_user.issuer = "a".repeat(100_000);
+    let cost = |tool| attenuo_policy::bench_support::screen_cost(&e, &c, "github", tool);
+    let max = attenuo_policy::MAX_POLICY_COST;
+    assert!(
+        cost("delete_repo") > max
+            && cost("read_file") < max
+            && cost("read_file") + cost("update_issue") > max
+    );
+    assert!(
+        cost("read_file") + cost("small") < max,
+        "small fits beside read_file"
+    );
+    let keep = ListScreen::Keep;
+    let list = ["delete_repo", "read_file", "update_issue", "small"];
+    assert_eq!(screen(&e, &c, &list), vec![keep, HIDE, keep, keep]);
+    assert_eq!(e.screened_tools(), 2);
+    assert_eq!(
+        e.screen_tools(&c, "github", &list.map(String::from)),
+        vec![keep, HIDE, HIDE, HIDE]
+    );
+    assert_eq!(e.screened_tools(), 4);
+}
+
+/// A tool that is evaluated twice, with a session id and without one, has no room in any list when
+/// both together have none.
+#[test]
+fn a_tool_that_fits_only_once_of_twice_does_not_stop_the_list() {
+    let policies = format!(
+        "@id(\"big\") permit(principal, action == Action::\"github/read_file\", resource) when \
+         {{ context.originating_user.issuer like \"*{}b*\" }};\n\
+         @id(\"s\") forbid(principal, action, resource) when {{ context has session_id }};",
+        "a".repeat(4_000)
+    );
+    let e = engine_with(&policies, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    c.originating_user.issuer = "a".repeat(100_000);
+    let once = attenuo_policy::bench_support::screen_cost(&e, &c, "github", "read_file");
+    let max = attenuo_policy::MAX_POLICY_COST;
+    assert!(once < max && 2 * once > max, "{once}");
+    let list = ["read_file", "small"];
+    assert_eq!(screen(&e, &c, &list), vec![ListScreen::Keep, HIDE]);
+    assert_eq!(e.screened_tools(), 2);
+}
+
+/// The claims of a user are in the context and in the user's entity: what is nested in them adds
+/// to the cost of a tool more than its size.
+#[test]
+fn nested_claims_make_a_tool_cost_more() {
+    let e = engine_with(DEFAULT_POLICIES, UnknownTools::Allow);
+    let cost = |claims: serde_json::Value| {
+        let mut c = chain(1, None, &["github"]);
+        c.originating_user.attributes = serde_json::from_value(claims).unwrap();
+        attenuo_policy::bench_support::screen_cost(&e, &c, "github", "read_file")
+    };
+    // Of 194 and of 193, with one list, and with a list and an object.
+    let flat = cost(json!({"a": ["x", "x"]}));
+    let nested = cost(json!({"a": [{"x": 1}]}));
+    assert!(nested - flat >= 2 * 192 * 6 - 1_000, "{flat} {nested}");
+}
+
+/// Counting what a tool costs is counted too, also when the tool is then not evaluated.
+#[test]
+fn a_long_list_is_counted_in_parts() {
+    let like = format!(
+        "context.originating_user.issuer like \"*{}b*\"",
+        "a".repeat(15_000)
+    );
+    let others =
+        "forbid(principal, action == Action::\"github/read_file\", resource);\n".repeat(3_000);
+    let policies = format!("permit(principal, action, resource) when {{ {like} }};\n{others}");
+    let e = engine_with(&policies, UnknownTools::Allow);
+    let mut c = chain(1, None, &["github"]);
+    c.originating_user.issuer = "a".repeat(100_000);
+    let tools: Vec<String> = (0..5_000).map(|i| format!("tool_{i}")).collect();
+    assert!(e
+        .screen_tools(&c, "github", &tools)
+        .iter()
+        .all(|v| v.keeps()));
+    let first = e.screened_tools();
+    assert!((2_000..4_000).contains(&first), "{first}");
+    e.screen_tools(&c, "github", &tools);
+    assert_eq!(e.screened_tools(), tools.len());
+}
+
 #[test]
 fn a_reload_bumps_the_generation_and_empties_the_memo() {
     let mut e = starter("");

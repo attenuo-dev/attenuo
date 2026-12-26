@@ -2217,6 +2217,31 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
         .contains("attenuo_console_token_logins_total 0\n"));
 }
 
+/// What a route writes to its end keeps the place of its request when the client goes away.
+#[tokio::test]
+async fn work_that_goes_to_its_end_keeps_the_place_of_its_request() {
+    let place = Arc::new(());
+    let (began, begins) = tokio::sync::oneshot::channel::<()>();
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let work = super::to_the_end(async move {
+        began.send(()).unwrap();
+        let _ = wait.await;
+    });
+    let request = tokio::spawn(crate::place::holding(Arc::clone(&place), work));
+    begins.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(Arc::strong_count(&place), 2);
+    go.send(()).unwrap();
+    let given_back = async {
+        while Arc::strong_count(&place) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let in_time = Duration::from_secs(20);
+    tokio::time::timeout(in_time, given_back).await.unwrap();
+}
+
 mod email_tests;
 mod scim_tests;
 mod step_up_tests;
