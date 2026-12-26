@@ -121,9 +121,9 @@
 //!
 //! Not authorized per call (forwarded after authentication and a lease check):
 //! `initialize`, `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
-//! `prompts/list`, `resources/unsubscribe`, `logging/setLevel`, and every `notifications/*`. A
-//! message with no `method` (a client response to a server request) is forwarded after the
-//! lease check. A failed lease check of any of them is recorded as a `deny` under the method's
+//! `prompts/list`, `resources/unsubscribe`, `logging/setLevel`, and every `notifications/*` (one
+//! with an `id` that is not `null` is refused as malformed). A message with no `method` (a client
+//! response to a server request) is forwarded after the lease check. A failed lease check of any of them is recorded as a `deny` under the method's
 //! name (or `http.POST`, `http.GET`, `http.DELETE`), at most once per delegation chain, name
 //! and reason per [`ProxyConfig::record_window`]; later refusals in the window are
 //! still refused, name the window's record, and are counted

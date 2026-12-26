@@ -21,8 +21,8 @@
  * Global `fetch` cannot take a CA or a client certificate, so with these options requests go
  * through `node:https`, loaded with `process.getBuiltinModule` (Node 20.16 or later) only when an
  * option is given: the SDK imports no Node module at its top level and still loads elsewhere.
- * `node:https` does not use `HTTP_PROXY` or `HTTPS_PROXY`: with these options the client always
- * connects directly.
+ * They go through an agent of the client's own, which uses no proxy variable: an `https://`
+ * request with these options always connects directly.
  */
 
 import type * as FsModule from "node:fs";

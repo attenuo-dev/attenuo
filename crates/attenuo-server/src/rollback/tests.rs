@@ -887,8 +887,9 @@ fn the_chains_of_a_run_share_the_time_to_wait_for_the_sink() {
             true,
         )]
     };
-    let mut judge =
-        |time: &mut Reads, page: &[Due]| check.judge_page(When::Takeover, 1, page, time, &mut held);
+    let mut judge = |time: &mut Reads, page: &[Due]| {
+        check.judge_page(When::Takeover, 1, page, time, &mut held, &mut Vec::new())
+    };
     assert_eq!(judge(&mut time, &page("acme")), Ok(()));
     let left = time.judged;
     assert!(left <= Duration::from_millis(2700), "{left:?}");
@@ -2539,21 +2540,17 @@ fn a_page_that_cannot_be_read_passes_no_chain() {
     );
 }
 
+/// What `f` answers, and the lines it logs.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let lines = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    let out = tracing::subscriber::with_default(lines.subscriber(), f);
+    (out, lines.lines("").join("\n"))
+}
+
 /// Where no reference is required, a default chain whose newest checkpoint in the sink does not
 /// verify is checked by the database alone, and the log says so; where one is, the run fails.
 #[test]
 fn a_default_chain_that_does_not_verify_in_the_sink_is_logged() {
-    #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Lines {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let test = "a_default_chain_that_does_not_verify_in_the_sink_is_logged";
     let Some(mut bed) = Bed::new(test) else {
         return;
@@ -2569,19 +2566,9 @@ fn a_default_chain_that_does_not_verify_in_the_sink_is_logged() {
                 .collect(),
             ..Sink::default()
         };
-        let lines = Lines::default();
-        let to = lines.clone();
-        let log = tracing_subscriber::fmt()
-            .with_writer(move || to.clone())
-            .finish();
-        let out = tracing::subscriber::with_default(log, || {
-            bed.check(sink, required, &[]).run(When::Start)
-        });
-        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        (
-            out,
-            logged.contains("checked by what the database holds alone"),
-        )
+        let (out, said) = logged(|| bed.check(sink, required, &[]).run(When::Start));
+        let line = "checked by what the database holds alone";
+        (out, said.matches(line).count() == 1)
     };
     assert_eq!(run(Some(foreign.clone()), false), (Ok(None), true));
     assert_eq!(run(None, false), (Ok(None), false));
@@ -3386,4 +3373,218 @@ fn an_old_ceiling_by_the_dropped_key_keeps_no_chain_under_the_older_keys() {
             "{old_ceiling}: {out:?}"
         );
     }
+}
+
+/// The chains with no key while the sink holds a checkpoint of them, each told by what its tenant
+/// is: those that are disabled, removed or retired in one line and one series, any other as an
+/// error of its own in the other series. No chain is left out of both.
+#[test]
+fn chains_with_no_key_are_told_by_what_their_tenant_is() {
+    let test = "chains_with_no_key_are_told_by_what_their_tenant_is";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let names = [
+        "behind", "disabled", "enabled", "gone", "refused", "retired", "taken", "unknown",
+    ];
+    let mut holds = BTreeMap::new();
+    for name in names {
+        bed.key(name);
+        let cp = bed.write(name, 2);
+        bed.delivered(name, &cp);
+        holds.insert(name.to_owned(), cp);
+        crate::state::close_chain_on(&*bed.audit, name);
+    }
+    // The sink holds a checkpoint of `behind` that the database does not reach, and one of
+    // `absent`, of which the database holds nothing.
+    holds.insert("behind".to_owned(), bed.lost("behind", 3, "behind"));
+    bed.key("absent");
+    holds.insert("absent".to_owned(), bed.lost("absent", 0, "absent"));
+    crate::state::close_chain_on(&*bed.audit, "absent");
+    // Those this node knows as not meant to be served (`crate::tenancy::at_rest`).
+    let at_rest = ["absent", "behind", "disabled", "gone", "retired", "taken"];
+    // The tenants an error names, those the one line names, and the two series.
+    let told = |f: &dyn Fn(&FullCheck), knows: bool| {
+        let sink = Sink {
+            holds: holds.clone(),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, true, &["absent"]).holding(true);
+        if knows {
+            check.resting_by(Arc::new(move |t| at_rest.contains(&t.as_str())));
+        }
+        let ((), text) = logged(|| f(&check));
+        let error = |n: &&str| {
+            let line = format!("tenant={n} ");
+            text.lines()
+                .any(|l| l.contains(" ERROR ") && l.contains(&line))
+        };
+        let every = ["absent"].into_iter().chain(names);
+        let errors: Vec<&str> = every.filter(error).collect();
+        let mut at_rest = text
+            .lines()
+            .filter(|l| l.contains("did not compare the chains"));
+        let line = at_rest.next().map(|l| {
+            assert!(l.contains(" INFO "), "{l}");
+            l.split("tenants=").nth(1).unwrap().to_owned()
+        });
+        assert_eq!(at_rest.next(), None, "{text}");
+        let counters = &check.facts.1;
+        let unjudged = counters.rollback_unjudged.load(Ordering::Relaxed);
+        let unserved = counters.rollback_unserved.load(Ordering::Relaxed);
+        (
+            errors.join(" "),
+            line.unwrap_or_default(),
+            unjudged,
+            unserved,
+        )
+    };
+    let want = (
+        "absent behind enabled refused unknown".to_owned(),
+        "disabled, gone, retired, taken".to_owned(),
+        5,
+        4,
+    );
+    for when in [When::Start, When::Reconnect] {
+        let run = |check: &FullCheck| assert_eq!(check.run(when), Ok(None));
+        assert_eq!(told(&run, true), want, "{when:?}");
+    }
+    // A takeover's run leaves them to be told after its reload, once.
+    let run = |check: &FullCheck| {
+        check.keep_keyless();
+        assert_eq!(check.run(When::Takeover), Ok(None));
+    };
+    assert_eq!(told(&run, true), (String::new(), String::new(), 0, 0));
+    // One whose takeover ended before the run did tells them itself.
+    let late = |check: &FullCheck| {
+        check.keep_keyless();
+        check.tell_keyless();
+        assert_eq!(check.run(When::Takeover), Ok(None));
+    };
+    assert_eq!(told(&late, true), want);
+    let twice = |check: &FullCheck| {
+        check.keep_keyless();
+        assert_eq!(check.run(When::Takeover), Ok(None));
+        check.tell_keyless();
+        check.tell_keyless();
+    };
+    assert_eq!(told(&twice, true), want);
+    // A run at a reconnect beside the takeover tells its own, and leaves those of the takeover.
+    let beside = |check: &FullCheck| {
+        check.keep_keyless();
+        assert_eq!(check.run(When::Takeover), Ok(None));
+        assert_eq!(check.run(When::Reconnect), Ok(None));
+        let counted = || check.facts.1.rollback_unjudged.load(Ordering::Relaxed);
+        assert_eq!(counted(), 5);
+        check.resting_by(Arc::new(|_| false));
+        check.tell_keyless();
+        assert_eq!(counted(), 5 + 9);
+    };
+    told(&beside, true);
+    // A chain that got keys since is told all the same until it was judged under them.
+    let keyed = |judged: bool| {
+        let bed = &bed;
+        move |check: &FullCheck| {
+            let key = &bed.keys["enabled"];
+            if !judged {
+                // Judged before the run that passed it with no key.
+                assert_eq!(check.judge_tenant(&t("enabled"), &uncapped(key)), Ok(()));
+            }
+            check.keep_keyless();
+            assert_eq!(check.run(When::Takeover), Ok(None));
+            if judged {
+                assert_eq!(check.judge_tenant(&t("enabled"), &uncapped(key)), Ok(()));
+            }
+            let signer = Some(key.detached_signer());
+            bed.audit.chain_set_signer(&t("enabled"), signer).unwrap();
+            check.tell_keyless();
+            crate::state::close_chain_on(&*bed.audit, "enabled");
+        }
+    };
+    assert_eq!(told(&keyed(false), true), want);
+    let but_one = (
+        "absent behind refused unknown".to_owned(),
+        want.1.clone(),
+        4,
+        4,
+    );
+    assert_eq!(told(&keyed(true), true), but_one);
+    // One judged by then whose keys were taken away again is told.
+    let taken = |check: &FullCheck| {
+        check.keep_keyless();
+        assert_eq!(check.run(When::Takeover), Ok(None));
+        let keys = uncapped(&bed.keys["enabled"]);
+        assert_eq!(check.judge_tenant(&t("enabled"), &keys), Ok(()));
+        check.tell_keyless();
+    };
+    assert_eq!(told(&taken, true), want);
+
+    // With nothing to tell them apart by, each is an error.
+    let run = |check: &FullCheck| assert_eq!(check.run(When::Start), Ok(None));
+    let every = format!("absent {}", names.join(" "));
+    assert_eq!(told(&run, false), (every, String::new(), 9, 0));
+
+    // A run that fails tells those it passed before, and its answer is kept before that.
+    bed.key("zeta");
+    let mut holds = holds.clone();
+    bed.write("zeta", 1);
+    holds.insert("zeta".to_owned(), bed.lost("zeta", 5, "zeta"));
+    let sink = Sink {
+        holds,
+        ..Sink::default()
+    };
+    let check = Arc::new(bed.check(sink, true, &[]).holding(true));
+    let weak = Arc::downgrade(&check);
+    check.resting_by(Arc::new(move |_| {
+        let facts = &weak.upgrade().unwrap().facts;
+        assert!(
+            facts.lock().rollback.is_some(),
+            "the rollback is kept first"
+        );
+        true
+    }));
+    let unserved = || check.facts.1.rollback_unserved.load(Ordering::Relaxed);
+    let out = check.run(When::Reconnect);
+    assert!(matches!(out, Err(RollbackVerdict::Rollback(_))), "{out:?}");
+    assert_eq!(unserved(), 7);
+    check.keep_keyless();
+    let out = check.run(When::Takeover);
+    assert!(matches!(out, Err(RollbackVerdict::Rollback(_))), "{out:?}");
+    assert_eq!(unserved(), 7);
+    check.tell_keyless();
+    assert_eq!(unserved(), 14);
+}
+
+/// A chain that loses its keys while a run asks the sink again, whose second answer is an older
+/// checkpoint: it is told by the higher one, which the database does not reach.
+#[test]
+fn an_older_second_answer_does_not_hide_the_first() {
+    let Some(mut bed) = Bed::new("an_older_second_answer_does_not_hide_the_first") else {
+        return;
+    };
+    bed.key("acme");
+    bed.key("beta");
+    let own = bed.write("acme", 2);
+    let first = Mutex::new(Some(bed.lost("acme", 5, "beta")));
+    let audit = Arc::clone(&bed.audit);
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), own)]),
+        on_read: Some(Box::new(move |asked: &str| {
+            let first = (asked == "acme").then(|| first.lock().unwrap().take());
+            let first = first.flatten()?;
+            close(&audit, "acme");
+            Some(first)
+        })),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &[]).holding(true);
+    check.resting_by(Arc::new(|_| true));
+    let (out, said) = logged(|| check.run(When::Reconnect));
+    assert_eq!(out, Ok(None));
+    let line = "seq=5 in_database=false";
+    assert_eq!(said.matches(line).count(), 1, "{said}");
+    let counted = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+    let counters = &check.facts.1;
+    assert_eq!(counted(&counters.rollback_unjudged), 1);
+    assert_eq!(counted(&counters.rollback_unserved), 0);
 }
