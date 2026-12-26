@@ -411,7 +411,10 @@ impl ActorTrustRegistry {
     }
 }
 
-fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Result<Entry> {
+fn build_entry(
+    cfg: &ActorTrustConfig,
+    client: &crate::idp::jwks::FetchClient,
+) -> anyhow::Result<Entry> {
     let nonempty = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
     let label = match (&cfg.issuer, &cfg.spiffe_trust_domain) {
         (_, Some(td)) => format!("spiffe://{}", td.to_ascii_lowercase()),
@@ -759,7 +762,11 @@ mod tests {
     }
 
     fn entry(cfg: ActorTrustConfig) -> Entry {
-        build_entry(&cfg, &reqwest::Client::new()).unwrap()
+        build_entry(
+            &cfg,
+            &crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[]).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]

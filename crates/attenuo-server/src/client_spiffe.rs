@@ -472,7 +472,7 @@ pub(crate) struct Inner {
     /// The `https_spiffe` profile's settings and endpoint trust (ADR-0034); `None` for
     /// `https_web`.
     pub(crate) endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
-    pub(crate) client: reqwest::Client,
+    pub(crate) client: crate::idp::jwks::FetchClient,
     /// `[tenancy] egress_allow`, for a source made for a tenant
     /// (`crate::idp::jwks::with_egress`): the URL is checked against it before each fetch.
     egress: Option<crate::tenancy::egress::ClientEgress>,
@@ -556,7 +556,7 @@ impl BundleSource {
         ca_pem_path: Option<PathBuf>,
         ca_pem_sha256: Option<String>,
         endpoint: Option<crate::client_spiffe_endpoint::Endpoint>,
-        client: reqwest::Client,
+        client: crate::idp::jwks::FetchClient,
         clock: Arc<dyn attenuo_core::Clock>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
     ) -> Self {
@@ -1039,7 +1039,7 @@ pub(crate) enum Profile<'a> {
 pub(crate) struct Sources {
     list: Vec<BundleSource>,
     /// One HTTP client for the sources without an endpoint CA file, made on first need.
-    shared_client: Option<reqwest::Client>,
+    shared_client: Option<crate::idp::jwks::FetchClient>,
     clock: Arc<dyn attenuo_core::Clock>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     /// The `[[actor_trust]]` bundle URLs (normalised) and their trust domains: a URL that one
@@ -1243,7 +1243,7 @@ impl Sources {
 
 /// The HTTP client of a bundle endpoint without `tls_client_spiffe_bundle_ca_pem_path`: the
 /// built-in web PKI roots. With the file, [`crate::idp::jwks::fetch_client_only`].
-fn web_pki_client() -> reqwest::Result<reqwest::Client> {
+fn web_pki_client() -> reqwest::Result<crate::idp::jwks::FetchClient> {
     crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[])
 }
 
@@ -1415,7 +1415,7 @@ mod tests {
             None,
             None,
             None,
-            reqwest::Client::new(),
+            web_pki_client().unwrap(),
             clock,
             None,
         )
@@ -1814,7 +1814,7 @@ mod tests {
             None,
             None,
             None,
-            reqwest::Client::new(),
+            web_pki_client().unwrap(),
             clock.clone(),
             None,
         );
@@ -2032,7 +2032,7 @@ mod tests {
                 .unwrap();
             (s.inner.client.clone(), s.inner.url.clone())
         };
-        let get = |(client, url): (reqwest::Client, String)| async move {
+        let get = |(client, url): (crate::idp::jwks::FetchClient, String)| async move {
             crate::idp::jwks::fetch_json(&client, &url, 1 << 20).await
         };
         let web_no_file = client(web_port, None);

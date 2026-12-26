@@ -1065,7 +1065,7 @@ pub(crate) fn client(
     id: &str,
     trust: Arc<Trust>,
     clock: Arc<dyn attenuo_core::Clock>,
-) -> Result<reqwest::Client, String> {
+) -> Result<crate::idp::jwks::FetchClient, String> {
     let verifier = Arc::new(SvidVerifier {
         id: id.to_owned(),
         trust,

@@ -1072,6 +1072,9 @@ pub(crate) fn stops_the_decoding(value: &Value) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod fetch_proxy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::IdJagCeilingConfig;

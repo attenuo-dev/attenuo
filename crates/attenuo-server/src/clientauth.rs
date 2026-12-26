@@ -887,7 +887,7 @@ impl Clients {
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
         // One HTTP client for every entry with `jwks_url` and no `ca_pem_path`, made only
         // when there is one.
-        let mut shared_client: Option<reqwest::Client> = None;
+        let mut shared_client: Option<crate::idp::jwks::FetchClient> = None;
         let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
         let mut cert_index: HashMap<[u8; 32], usize> = HashMap::new();
         // The `jwks_url` of each entry with `tls_client_cert_from_jwks`, normalised.
@@ -2550,7 +2550,7 @@ fn client_spiffe_settings(
 fn remote_keys(
     section: &str,
     a: &AgentConfig,
-    shared: &mut Option<reqwest::Client>,
+    shared: &mut Option<crate::idp::jwks::FetchClient>,
 ) -> anyhow::Result<Option<(JwksCache<ClientKey>, Option<String>)>> {
     let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
     let Some(url) = &a.jwks_url else {

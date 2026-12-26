@@ -2,13 +2,13 @@
 
 Some ADRs are built, in full or in part, while their status still says `proposed`. This page says, for each ADR that is `proposed`, how much of it the code does. It changes no status: the maintainer accepts an ADR by editing its front matter ([process](README.md#process)).
 
-State of `main` on 2026-12-22, just after 0.6.0; the row of ADR-0039 is of 2026-12-25. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
+State of `main` on 2026-12-22, just after 0.6.0; the rows of ADR-0039 and ADR-0049 are of 2026-12-25. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
 
 | Group | ADRs | Count |
 | --- | --- | --- |
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042, 0045 | 2 |
-| [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
+| [Partly built](#partly-built) | 0037, 0039, 0040, 0046, 0049 | 5 |
 | [Not built](#not-built) | 0041, 0043, 0044, 0050 | 4 |
 
 The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum.
@@ -38,6 +38,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. Multi-tenancy, experimental, on main and not in a release yet: `attenuo store enable-tenancy`, a server with `[tenancy] enabled = true`, and `attenuo tenant import` ([guide](../guides/turning-tenancy-on.md)). | The places where the build differs from the ADR are in its [amendment of 2026-12-25](0039-multi-tenancy-and-console-sso.md#amendment-2026-12-25-as-built-at-the-step-that-turns-tenancy-on). The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say what is not built. For console sign-in, `client_key_path` is refused as not supported yet. |
 | [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. The [guide](../guides/encrypting-stored-data.md) is written ahead of it. |
 | [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. A tenant's file can have it too, with tenancy on. | The second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
+| [0049](0049-loopback-hosts-without-a-proxy.md) | A loopback host is reached without a proxy | The CLI, the Python SDK, the server's key fetches and the sign-in to the console. Upstreams with a credential, Vault and token brokers did it before. | Audit sinks, webhooks, traces and a cloud key service at `https://localhost`; then upstreams without a credential, once the ADR is accepted. |
 
 ## Not built
 

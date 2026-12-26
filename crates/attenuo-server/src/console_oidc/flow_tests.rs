@@ -76,6 +76,8 @@ struct Knobs {
     end_session: bool,
     /// The token endpoint answers 400 `server_error` to everything.
     token_error: bool,
+    /// The token endpoint answers 307 with this `Location` to everything.
+    token_redirect: Option<String>,
     /// Sign the ID token with a key that is not in the JWKS (same `kid`).
     other_key: bool,
     /// Sign the ID token with HS256 (an algorithm the allow-list refuses).
@@ -222,6 +224,9 @@ async fn token(
     if s.knobs.lock().unwrap().token_error {
         return bad("server_error");
     }
+    if let Some(to) = s.knobs.lock().unwrap().token_redirect.clone() {
+        return (AxStatus::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
+    }
     let want = format!(
         "Basic {}",
         STANDARD.encode(format!("{CLIENT_ID}:{}", s.secret))
@@ -353,6 +358,8 @@ struct Started {
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // The browser's side reaches the test's servers directly.
+        .no_proxy()
         .build()
         .unwrap()
 }
@@ -1188,6 +1195,31 @@ fn the_unusable_id_token_warning_is_bounded_and_names_no_subject() {
         "https://other.example",
         &IntakeError::SubjectInvalid("empty"),
     ));
+}
+
+/// A whole sign-in at a provider on loopback, with a proxy named by the environment: the
+/// discovery document, the code with the client secret, and the key set reach the provider and
+/// nothing reaches the proxy. A redirect of the token endpoint is not followed.
+#[tokio::test]
+async fn a_provider_on_loopback_is_reached_directly() {
+    use crate::idp::fetch_proxy_tests::{alone, proxy};
+    if !alone(module_path!(), "a_provider_on_loopback_is_reached_directly") {
+        return;
+    }
+    let proxy = proxy().await;
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    assert_eq!(h.whoami(&session).await.0, StatusCode::OK);
+    assert_eq!(h.idp.token_calls(), 1);
+    assert_eq!(proxy.seen(), [""; 0]);
+
+    for to in ["http://other.test/token", "https://other.test/token"] {
+        h.idp.knobs(|k| k.token_redirect = Some(to.into()));
+        let (_, code, _) = h.sign_in_refused().await;
+        assert_eq!(code, "console_idp_unavailable", "{to}");
+        assert_eq!(proxy.seen(), [""; 0], "{to}");
+    }
+    assert_eq!(h.idp.token_calls(), 3);
 }
 
 #[tokio::test]
