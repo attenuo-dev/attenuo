@@ -2148,7 +2148,7 @@ impl SinkHandle {
     /// from a full queue ([`QueueItem::keep`]). True when it was queued now.
     ///
     /// When it returns the anchor is in the queue, or was delivered: a call that finds it
-    /// pending waits until the one that marked it has queued it ([`AnchorTracking::lock`]).
+    /// pending waits until the one that marked it has queued it (`AnchorTracking::lock`).
     pub fn push_anchor(&self, a: &Anchor) -> bool {
         let mut sets = self.anchors.lock();
         let key = anchor_key(a);
