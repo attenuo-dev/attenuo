@@ -3,6 +3,7 @@
 //! forwarding of everything else.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,9 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    chain_names_too_long, client_envelope_problem, label_stream, strip_to_envelope, AwaitedCall,
-    AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller, MessageOrigin,
-    PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
+    chain_names_too_long, client_envelope_problem, is_labelled_method, label_stream,
+    strip_to_envelope, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused,
+    Labeller, MessageOrigin, PendingResult, ResultScope, MAX_AWAITED_CHAIN_BYTES,
     MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
@@ -313,15 +314,19 @@ fn message_origin(
 }
 
 /// The labeller of a body that answers no request (the answer to a `DELETE`, an error answer
-/// to a `GET`): it records only the messages the upstream sends on its own, for `origin`.
+/// to a `GET`): it records only the messages the upstream sends on its own, for `origin`, and
+/// drops the errors with a null or missing id ([`Labeller::dropping_errors_without_id`]).
 fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
     let none = Arc::new(BodyAnswers::post(Vec::new(), Vec::new(), Vec::new()));
-    Labeller::new(state.authorizer.clone(), none).with_origin(origin.clone())
+    Labeller::new(state.authorizer.clone(), none)
+        .with_origin(origin.clone())
+        .dropping_errors_without_id()
 }
 
 /// The filter of a body that answers no request: the answer to a `DELETE`, or an error
 /// answer to a `GET`. Every response in it with a non-null id is dropped and counted
-/// ([`BodyAnswers::admit`]), the stream-end shape disowned.
+/// ([`BodyAnswers::admit`]), the stream-end shape disowned. An error with a null or missing id
+/// is left for the labeller ([`origin_labeller`]), which drops it.
 fn answer_free(
     authorizer: Arc<dyn Authorizer>,
     logs: Arc<LogWindow>,
@@ -2121,8 +2126,12 @@ async fn passthrough_request(
                 // alone: an answer to it here is dropped.
                 let scope = ResultScope::new(&server, session_id.as_deref(), &chain);
                 let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scope));
-                let labeller = Labeller::new(state.authorizer.clone(), answers.clone())
+                let mut labeller = Labeller::new(state.authorizer.clone(), answers.clone())
                     .with_origin(origin.clone());
+                if !resp.status().is_success() {
+                    // An error, not the listen stream: its status is the answer.
+                    labeller = labeller.dropping_errors_without_id();
+                }
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone())
@@ -2834,7 +2843,7 @@ async fn handle_post_inner(
     // awaited, as the record of the answer names them: worked out once, for a request that
     // may be such a call. In a session they are bounded: a call whose chain names more is
     // refused here, whenever it is sent with this token.
-    let is_call = |m: &Value| method_of(m).is_some_and(|x| LABELLED_METHODS.contains(&x));
+    let is_call = |m: &Value| method_of(m).is_some_and(is_labelled_method);
     let names = asking
         .iter()
         .any(|m| is_call(m))
@@ -3143,6 +3152,7 @@ async fn handle_post_inner(
                 &lists,
                 labeller.as_ref(),
                 is_batch,
+                session_id.is_some(),
                 deadline,
             )
             .await
@@ -3612,7 +3622,9 @@ async fn screen_message(
             id: id.clone(),
             call: call.clone(),
         });
-        if LABELLED_METHODS.contains(&method.as_str()) && is_request(&msg) {
+        // Every request that reaches this line was decided, so its answer is labelled
+        // whatever its method is (`label::is_labelled_method`).
+        if is_request(&msg) {
             out.results.push(PendingResult {
                 id,
                 call,
@@ -3899,12 +3911,18 @@ async fn buffer_and_rewrite(
     lists: &Arc<BodyAnswers>,
     labeller: Option<&Labeller>,
     is_batch: bool,
+    in_session: bool,
     deadline: tokio::time::Instant,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
+    // The upstream's `404` to a session stays one when its body is empty, too large, not JSON
+    // or left with nothing, so the binding ends ([`forget_lost_session`]) and the client opens
+    // a new session. A body that holds the upstream's credential is a `502` at any status.
+    let session_lost = status == StatusCode::NOT_FOUND && in_session;
     let bytes = match read_upstream_body(resp, state.max_upstream_body, deadline).await {
         Ok(b) => b,
+        Err(UpstreamBodyError::TooLarge) if session_lost => return session_unknown(),
         Err(UpstreamBodyError::TooLarge) => {
             return upstream_body_too_large(state.max_upstream_body)
         }
@@ -3924,6 +3942,7 @@ async fn buffer_and_rewrite(
     }
     let mut value: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
+        Err(_) if session_lost => return session_unknown(),
         // An empty body answers nothing, so it hides nothing either: relayed as it is when no
         // call or list of this request awaits an answer in it (SR-85 reads the bodies of
         // requests that only might hold an earlier call's answer).
@@ -3977,6 +3996,7 @@ async fn buffer_and_rewrite(
     // were empty: the request's own calls fail closed, the proxy's own replies are the answer,
     // and an error status stays without the body.
     let nothing_left = || match labeller {
+        _ if session_lost => session_unknown(),
         Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
         _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
         _ if !status.is_success() => build_response(status, &headers, Body::empty()),
@@ -4035,7 +4055,8 @@ async fn buffer_and_rewrite(
     // The answers admitted are relayed now (those the proxy replaced are spent already).
     lists.commit();
     if value.is_null() {
-        // Only messages the upstream sent on its own were left, and none could be labelled.
+        // Only messages the upstream sent on its own, or errors with no id, were left, and none
+        // could be labelled.
         return nothing_left();
     }
 
@@ -4165,7 +4186,9 @@ fn stream_response(
         let labeller = origin_labeller(state, origin);
         match guard {
             Some(guard) => Body::from_stream(guard_stream(
-                label_stream(scan_events(framed, echo), labeller),
+                scan_events(framed, echo, |events| {
+                    Box::pin(label_stream(events, labeller))
+                }),
                 guard,
                 true,
             )),
@@ -4218,15 +4241,16 @@ where
         strike: labeller.clone(),
         ..e
     });
-    let events = scan_events(events, echo);
-    let events: Events = match screen {
-        Some(s) => Box::pin(screen_stream(events, s)),
-        None => events,
-    };
-    let events: Events = match labeller {
-        Some(l) => Box::pin(label_stream(events, l)),
-        None => events,
-    };
+    let events = scan_events(events, echo, |events| {
+        let events: Events = match screen {
+            Some(s) => Box::pin(screen_stream(events, s)),
+            None => events,
+        };
+        match labeller {
+            Some(l) => Box::pin(label_stream(events, l)),
+            None => events,
+        }
+    });
     let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
     let body = Body::from_stream(guard_stream(prelude.chain(events), guard, true));
     build_response(status, &headers, body)
@@ -4280,29 +4304,46 @@ struct EchoCheck {
     strike: Option<Labeller>,
 }
 
-/// `events` with [`EchoCheck`] applied: the first chunk that holds the secret is replaced by
-/// one JSON-RPC error event ([`secret_echo_error`]), and the stream ends there: the upstream's
-/// body is dropped with the cut, whether or not it would send more. Without a check, `events`
-/// as they are.
-fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
+/// `events` with [`EchoCheck`] applied, then `relay` (the screen and the labeller): the first
+/// chunk that holds the secret is replaced by one JSON-RPC error event ([`secret_echo_error`]),
+/// and the stream ends there: the upstream's body is dropped with the cut, whether or not it
+/// would send more. The error is the proxy's own, so it is put after `relay`: the labeller
+/// records only what the upstream sent. Without a check, `relay` over `events` as they are.
+fn scan_events(
+    events: Events,
+    echo: Option<EchoCheck>,
+    relay: impl FnOnce(Events) -> Events,
+) -> Events {
     let Some(echo) = echo else {
-        return events;
+        return relay(events);
     };
-    let scanned = futures_util::stream::unfold(Some((events, echo)), |state| async move {
-        let (mut events, echo) = state?;
-        match events.next().await? {
-            Ok(chunk) if echo.sender.echoes_secret(&chunk) => {
-                if let Some(l) = &echo.strike {
-                    l.cut();
+    let found = Arc::new(AtomicBool::new(false));
+    let cut = found.clone();
+    let scanned = futures_util::stream::unfold(Some((events, echo)), move |state| {
+        let cut = cut.clone();
+        async move {
+            let (mut events, echo) = state?;
+            match events.next().await? {
+                Ok(chunk) if echo.sender.echoes_secret(&chunk) => {
+                    if let Some(l) = &echo.strike {
+                        l.cut();
+                    }
+                    report_secret_echo(&echo.server, echo.authorizer.as_ref());
+                    cut.store(true, Ordering::SeqCst);
+                    None
                 }
-                report_secret_echo(&echo.server, echo.authorizer.as_ref());
-                let error = crate::sse::message_event(&secret_echo_error());
-                Some((Ok(Bytes::from(error)), None))
+                item => Some((item, Some((events, echo)))),
             }
-            item => Some((item, Some((events, echo)))),
         }
     });
-    Box::pin(scanned.fuse())
+    // Asked once `relay` has ended, so after the cut if there was one.
+    let error = futures_util::stream::once(async move {
+        found
+            .load(Ordering::SeqCst)
+            .then(|| Ok(Bytes::from(crate::sse::message_event(&secret_echo_error()))))
+    })
+    .filter_map(std::future::ready);
+    Box::pin(relay(Box::pin(scanned.fuse())).chain(error))
 }
 
 /// Log and count an upstream answer withheld because it holds one of the secrets searched for

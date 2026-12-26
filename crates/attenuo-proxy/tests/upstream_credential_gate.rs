@@ -528,8 +528,7 @@ async fn call_through(
 }
 
 /// A plain JSON answer the proxy neither filters nor labels (here to `ping`; the same path
-/// serves `initialize`, notifications, client replies and decided methods outside the
-/// labelled ones, such as `resources/subscribe`) is read whole and searched for an
+/// serves `initialize`, notifications and client replies) is read whole and searched for an
 /// upstream with a credential.
 #[tokio::test]
 async fn an_unlabelled_or_plain_answer_that_echoes_the_secret_is_withheld() {

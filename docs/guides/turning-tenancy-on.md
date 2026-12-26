@@ -357,6 +357,7 @@ A takeover asks for the same few signatures at any number of tenants, and for tw
 - **Every platform key stays for good.** Keep each old one in `platform/previous/`. Without the first key no server starts (`platform_key_mismatch`), and without a later one the platform chain no longer verifies.
 - **An issuer key in Google Cloud KMS or in an HSM does not work with tenancy yet.** The start refuses `[issuer.gcp_kms]` and `[issuer.pkcs11]`.
 - **On Postgres a retired tenant name cannot be served again** with the commands of this release. Retire a name only when you are done with it.
+- **A name whose audit chain was never signed cannot be served again after a retire,** on SQLite neither. That is the case for a tenant you disable within its first minutes, before its first checkpoint. Ask for a checkpoint of its chain before you disable it ([how](../reference/http-api.md#tenant-names)).
 - **All tenants with keys in Vault share one `[issuer.vault] max_signatures_per_second`,** when you set it. Allow at least one signature a second for each of them, on top of the audit log's part. With less, some tenants may have no keys after a start or a takeover, until you reload the tenants. The reload's `warnings` name the lowest limit that is enough ([reference](../reference/config.md#tenancyvault)).
 - **The Helm chart has no values for tenancy.** Mount the tenants' files and the keys yourself (`extraVolumes`), below the root of a volume and not at `platform` itself ([the rules](../reference/config.md#tenancyvaultplatform)).
 

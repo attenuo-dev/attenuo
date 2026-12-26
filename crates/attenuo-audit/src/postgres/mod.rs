@@ -1170,6 +1170,21 @@ pub(crate) fn retryable(e: &AuditError) -> bool {
     })
 }
 
+/// Whether `e` says that the database holds what the store cannot have written
+/// ([`AuditError::is_damage`]): the server calls a table or an index corrupt, or a value that was
+/// read has another type than the store's column, or is null.
+pub(crate) fn says_damage(e: &crate::error::DatabaseError) -> bool {
+    if let Some(s) = e.downcast_ref::<ServerError>() {
+        return s.code() == SqlState::DATA_CORRUPTED.code()
+            || s.code() == SqlState::INDEX_CORRUPTED.code();
+    }
+    use std::error::Error as _;
+    use tokio_postgres::types::{WasNull, WrongType};
+    let read = e.downcast_ref::<tokio_postgres::Error>();
+    read.and_then(|e| e.source())
+        .is_some_and(|why| why.is::<WasNull>() || why.is::<WrongType>())
+}
+
 /// Whether the server's error `e` means that it took the transaction back: an `ERROR` with one of
 /// the codes of [`log::rolled_back`].
 pub(crate) fn rolled_back(e: &crate::error::DatabaseError) -> bool {
