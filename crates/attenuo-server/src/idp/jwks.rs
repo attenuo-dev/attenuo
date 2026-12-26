@@ -24,7 +24,10 @@
 //! accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`), for local
 //! development and tests ([`check_fetch_url`]). Redirects are never followed: a 3xx answer
 //! fails the fetch and names the `Location`, so a redirect cannot move a fetch from https to
-//! http or to another host. Configure the final URL instead.
+//! http or to another host. Configure the final URL instead. A URL holds no user info
+//! (`user:password@`): a key fetch sends no credential. Only an answer with status 200 counts,
+//! and a document in which an object has a member twice is refused, whatever the member: two
+//! readers of such a document may take two different key sets from it.
 //!
 //! Trust: a key URL's certificate is checked against the web PKI roots built in (the
 //! `webpki-roots` set), plus, for an entry that sets `ca_pem_path`, the CA certificates in that
@@ -347,17 +350,21 @@ fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
 }
 
 /// Is `url` acceptable for a key fetch (S-8)? `https://` with a host, or `http://` with a
-/// loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) for local development and tests.
+/// loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) for local development and tests; and
+/// with no user info.
 /// [`fetch_client`] connects `localhost` to the loopback addresses itself, so the name cannot
 /// be resolved elsewhere (SR-107).
 ///
 /// # Errors
 ///
-/// A message saying why not, without the URL (callers name it).
+/// A message saying why not, without the URL (callers name it, with [`url_for_log`]).
 pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("not a URL ({e})"))?;
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err("the URL has no host".into());
+    }
+    if has_user_info(&parsed) {
+        return Err("carries user info (user:password@); remove it".into());
     }
     match parsed.scheme() {
         "https" => Ok(()),
@@ -367,7 +374,7 @@ pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
                        such as 127.0.0.1 or localhost, for local development)"
                 .into(),
         ),
-        other => Err(format!("must be https://, not {other}://")),
+        other => Err(format!("must be https://, not {}://", truncated(other, 20))),
     }
 }
 
@@ -378,17 +385,36 @@ pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
 /// causes of its failure carry none.
 pub(crate) use attenuo_kms::net::error_chain;
 
-/// `url` as the fetch error names it: a password in its user info is replaced by `***`, so
-/// a `https://user:secret@host/jwks` cannot put the secret in the log.
+/// Does `url` have a name or a password in front of its host?
+pub(crate) fn has_user_info(url: &reqwest::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// `url` as an error names it: its user info, name and password, is replaced by `***`, so a
+/// `https://user:secret@host/jwks` cannot put the secret in the log. Of a text with an `@` that
+/// is no URL, or a URL with no host (`user:secret@host/jwks`), nothing is shown. One of more
+/// than [`MAX_URL_SHOWN`] bytes is cut there: a discovery document can name any.
 pub(crate) fn url_for_log(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut u) if u.password().is_some() => {
-            let _ = u.set_password(Some("***"));
+    let mut shown = match reqwest::Url::parse(url) {
+        Ok(mut u) if has_user_info(&u) => {
+            let _ = u.set_username("***");
+            let _ = u.set_password(None);
             u.to_string()
         }
+        Ok(u) if u.has_host() => url.to_owned(),
+        _ if url.contains('@') => "***".to_owned(),
         _ => url.to_owned(),
+    };
+    if shown.len() > MAX_URL_SHOWN {
+        shown.truncate(truncated(&shown, MAX_URL_SHOWN).len());
+        shown.push_str("...");
     }
+    shown
 }
+
+/// The most bytes [`url_for_log`] shows of a URL, and a fetch error of why a set of keys is
+/// refused.
+const MAX_URL_SHOWN: usize = 500;
 
 /// Why no key could be found.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -694,19 +720,20 @@ struct StartFetch<K> {
 }
 
 impl<K: Send + Sync + 'static> StartFetch<K> {
-    /// Run the fetch in a task of its own. The state lock must not be held: if the runtime is
-    /// shutting down, the task is dropped here, and its guard takes the lock.
+    /// Run the fetch in a task of its own, with the place of the request that starts it
+    /// ([`crate::place`]): it goes on when that is gone. The state lock must not be held: if the
+    /// runtime is shutting down, the task is dropped here, and its guard takes the lock.
     fn spawn(self) {
         let Self { discovered, guard } = self;
         #[cfg(test)]
         let inner = guard.0.as_ref().map(|(inner, _)| Arc::clone(inner));
-        let _task = tokio::spawn(async move {
+        let _task = tokio::spawn(crate::place::along(async move {
             let Some((inner, _)) = guard.0.as_ref() else {
                 return;
             };
             let outcome = inner.fetch(discovered).await;
             guard.finish(outcome);
-        });
+        }));
         #[cfg(test)]
         if let Some(inner) = inner {
             inner.lock().task = Some(_task.abort_handle());
@@ -800,8 +827,11 @@ impl<K> Inner<K> {
             (None, None) => self.discover().await?,
         };
         let doc = self.get_json(&uri).await?;
-        let keys = (self.parse)(&doc, &self.issuer)
-            .map_err(|e| JwksError::Unavailable(format!("{}: {e}", url_for_log(&uri))))?;
+        // The error can quote the document, a `kid` for one.
+        let keys = (self.parse)(&doc, &self.issuer).map_err(|e| {
+            let e = truncated(&e, MAX_URL_SHOWN);
+            JwksError::Unavailable(format!("{}: {e}", url_for_log(&uri)))
+        })?;
         Ok((self.configured_url.is_none().then_some(uri), keys))
     }
 
@@ -838,14 +868,15 @@ impl<K> Inner<K> {
 }
 
 /// `GET url` with `client` (a [`fetch_client`]) under the key-fetch rules (S-8): the URL must
-/// pass [`check_fetch_url`], a redirect fails the fetch, any status but 2xx fails it, and a
+/// pass [`check_fetch_url`], a redirect fails the fetch, any status but 200 fails it, and a
 /// body over `max_bytes` (by `Content-Length` or as it arrives) fails it before it is read
-/// whole. The body must be JSON. The timeout is the client's. Also the fetch of the SPIFFE
+/// whole. The body must be JSON in which no object has a member twice
+/// ([`attenuo_audit::strict_json`]). The timeout is the client's. Also the fetch of the SPIFFE
 /// bundles of `[[agents]]` and `[[peps]]` entries ([`crate::client_spiffe`]).
 ///
 /// # Errors
 ///
-/// A message for the log that names the URL (a password in it replaced by `***`) and the
+/// A message for the log that names the URL (user info in it replaced by `***`) and the
 /// cause. Never an HTTP answer (SR-17).
 pub(crate) async fn fetch_json(
     client: &reqwest::Client,
@@ -869,15 +900,15 @@ pub(crate) async fn fetch_json(
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .map_or("(no Location)", |l| truncated(l, MAX_LOCATION_SHOWN));
+            .map_or("(no Location)", |l| truncated(l, MAX_ANSWER_SHOWN));
         return Err(fail(format!(
             "answered with a redirect (HTTP {} to {location:?}); redirects are not \
              followed for key fetches, configure the final https:// URL",
             resp.status()
         )));
     }
-    if !resp.status().is_success() {
-        return Err(fail(format!("HTTP {}", resp.status())));
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(fail(format!("HTTP {}, not 200", resp.status().as_u16())));
     }
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(fail("document too large".into()));
@@ -889,11 +920,24 @@ pub(crate) async fn fetch_json(
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|e| fail(e.to_string()))
+    key_document(&body).map_err(fail)
 }
 
-/// The most bytes of a redirect's `Location` a fetch error shows.
-const MAX_LOCATION_SHOWN: usize = 200;
+/// `bytes` as one JSON document in which no object has a member twice: how a key document or a
+/// SPIFFE bundle is read, fetched or from a file.
+///
+/// # Errors
+///
+/// What is wrong, cut to a length for a log line: it can quote a member name of the document.
+pub(crate) fn key_document(bytes: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    attenuo_audit::strict_json(text)
+        .map_err(|e| truncated(&e.to_string(), MAX_ANSWER_SHOWN).to_owned())
+}
+
+/// The most bytes of the endpoint's own text a fetch error shows: a redirect's `Location`, or
+/// what is wrong with the document.
+const MAX_ANSWER_SHOWN: usize = 200;
 
 /// `s` cut to at most `max` bytes, at a character boundary.
 fn truncated(s: &str, max: usize) -> &str {
@@ -1384,6 +1428,10 @@ mod tests {
             "http://10.0.0.5/jwks",
             "http://localhost.idp.example/jwks",
             "http://127.0.0.1@idp.example/jwks",
+            "https://user:pw@idp.example/jwks",
+            "https://user@idp.example/jwks",
+            "https://:pw@idp.example/jwks",
+            "http://user:pw@127.0.0.1:9000/jwks",
             "ftp://idp.example/jwks",
             "file:///etc/jwks.json",
             "idp.example/jwks",
@@ -1554,7 +1602,114 @@ mod tests {
         }
     }
 
-    /// A long `Location` is shown cut to its first [`MAX_LOCATION_SHOWN`] bytes, escaped.
+    /// One fetch of `body`, answered with `status`.
+    async fn fetched(status: u16, body: &str) -> Result<Value, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let body = body.to_owned();
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || async move {
+                (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = fetch_client(Duration::from_secs(5), &[]).unwrap();
+        fetch_json(&client, &url, MAX_JWKS_BYTES).bounded().await
+    }
+
+    /// Only a `200` answers a key fetch, whatever the body of another status holds.
+    #[tokio::test]
+    async fn a_key_document_counts_only_with_status_200() {
+        let doc = json!({"keys": [ed_jwk("a")]}).to_string();
+        assert!(fetched(200, &doc).await.is_ok());
+        for status in [201, 202, 203, 206, 299, 400, 404, 500, 503] {
+            let err = fetched(status, &doc).await.unwrap_err();
+            assert!(err.contains(&format!("HTTP {status}, not 200")), "{err}");
+        }
+    }
+
+    /// A document in which an object has a member twice is refused, at any depth: a key set, a
+    /// key, or a discovery document.
+    #[tokio::test]
+    async fn a_key_document_with_a_member_twice_is_refused() {
+        let (a, b) = (ed_jwk("a"), ed_jwk("b"));
+        for doc in [
+            format!(r#"{{"keys":[{a}],"keys":[{b}]}}"#),
+            format!(r#"{{"keys":[{a}],"\u006beys":[{b}]}}"#),
+            r#"{"keys":[{"kty":"OKP","kid":"a","kid":"b"}]}"#.to_owned(),
+            r#"{"issuer":"i","jwks_uri":"https://a.example","jwks_uri":"https://b.example"}"#
+                .to_owned(),
+        ] {
+            assert!(fetched(200, &doc).await.is_err(), "{doc}");
+        }
+        let not_utf8 = b"{\"keys\":[],\"x\":\"\xff\"}";
+        assert!(key_document(not_utf8).is_err());
+        // The error quotes the name, but not all of a long one.
+        let long = "k".repeat(10_000);
+        let e = fetched(200, &format!(r#"{{"{long}":1,"{long}":2}}"#))
+            .await
+            .unwrap_err();
+        assert!(e.contains("kkkk") && e.len() < 400, "{e}");
+        // The same name in two objects is no such case.
+        assert!(fetched(200, &format!(r#"{{"keys":[{a},{b}]}}"#))
+            .await
+            .is_ok());
+        for doc in ["", "nonsense", "{} {}"] {
+            assert!(fetched(200, doc).await.is_err(), "{doc:?}");
+        }
+    }
+
+    /// Why a set of keys is refused can quote the set, and is cut.
+    #[tokio::test]
+    async fn a_long_reason_for_a_refused_key_set_is_cut() {
+        let refused = JwksCache::<CachedKey>::with_parser(
+            fetch_client(Duration::from_secs(5), &[]).unwrap(),
+            "i".into(),
+            Some(key_server().await + "/jwks"),
+            Duration::from_secs(300),
+            FailurePolicy::default(),
+            |_, _| Err(format!("kid {} is bad", "k".repeat(10_000))),
+        );
+        let Err(JwksError::Unavailable(msg)) = refused.find(None, |_| Ok(None::<()>)).await else {
+            panic!("the set is refused");
+        };
+        assert!(
+            msg.contains("kid kkk") && msg.len() < 2 * MAX_URL_SHOWN,
+            "{msg}"
+        );
+    }
+
+    /// A `jwks_uri` with user info, learnt from a discovery document, is not fetched.
+    #[tokio::test]
+    async fn a_discovered_key_url_with_user_info_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let doc = json!({"issuer": issuer, "jwks_uri": format!("http://u:s3cret@{addr}/jwks")});
+        let keys = json!({"keys": [ed_jwk("a")]});
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(|| async move { axum::Json(doc) }),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get(|| async move { axum::Json(keys) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let Err(JwksError::Unavailable(msg)) = cache(&issuer, None)
+            .key_for(Some("a"), Algorithm::EdDSA)
+            .bounded()
+            .await
+        else {
+            panic!("the key URL must be refused");
+        };
+        assert!(msg.contains("carries user info"), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+    }
+
+    /// A long `Location` is shown cut to its first [`MAX_ANSWER_SHOWN`] bytes, escaped.
     #[tokio::test]
     async fn a_long_redirect_location_is_cut_in_the_message() {
         let base = key_server().await;
@@ -1566,7 +1721,7 @@ mod tests {
         assert!(!msg.contains("tail"), "{msg}");
         let shown = msg.split(" to ").nth(1).unwrap();
         // The escapes add to the bytes shown, at most one per byte.
-        assert!(shown.len() < 2 * MAX_LOCATION_SHOWN + 20, "{msg}");
+        assert!(shown.len() < 2 * MAX_ANSWER_SHOWN + 20, "{msg}");
         assert!(msg.len() < 600, "{msg}");
         assert_eq!(truncated("aé", 2), "a");
         assert_eq!(truncated("ab", 200), "ab");
@@ -1635,11 +1790,30 @@ mod tests {
     }
 
     #[test]
-    fn a_password_in_a_key_url_is_not_logged() {
-        assert_eq!(
-            url_for_log("https://keys:s3cret@idp.example/jwks"),
-            "https://keys:***@idp.example/jwks"
-        );
+    fn user_info_in_a_key_url_is_not_logged() {
+        for url in [
+            "https://keys:s3cret@idp.example/jwks",
+            "https://s3cret@idp.example/jwks",
+            "https://:s3cret@idp.example/jwks",
+        ] {
+            assert_eq!(url_for_log(url), "https://***@idp.example/jwks", "{url}");
+            let err = check_fetch_url(url).unwrap_err();
+            assert!(err.contains("carries user info"), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        for no_url in [
+            "https://keys:s3cret@idp .example/",
+            "keys:s3cret@idp.example/jwks",
+            "s3cret@idp.example",
+        ] {
+            assert_eq!(url_for_log(no_url), "***", "{no_url}");
+        }
+        let long = format!("https://idp.example/{}", "k".repeat(10_000));
+        assert_eq!(url_for_log(&long), format!("{}...", &long[..MAX_URL_SHOWN]));
+        let e = check_fetch_url(&format!("{}://h/", "s".repeat(10_000))).unwrap_err();
+        assert!(e.contains("not sss") && e.len() < 100, "{e}");
+        assert_eq!(url_for_log("urn:example:idp"), "urn:example:idp");
+        assert_eq!(url_for_log("https://a.example/@b"), "https://a.example/@b");
         assert_eq!(
             url_for_log("https://idp.example/jwks?x=1"),
             "https://idp.example/jwks?x=1"
@@ -1652,18 +1826,16 @@ mod tests {
     async fn a_failed_fetch_names_the_transport_cause() {
         let closed = attenuo_proxy::testing::refused_addr();
         let port = closed.addr.port();
-        let Err(JwksError::Unavailable(msg)) = cache(
-            "i",
-            Some(format!("http://keys:s3cret@127.0.0.1:{port}/jwks")),
-        )
-        .key_for(Some("a"), Algorithm::EdDSA)
-        .bounded()
-        .await
+        let Err(JwksError::Unavailable(msg)) =
+            cache("i", Some(format!("http://127.0.0.1:{port}/jwks")))
+                .key_for(Some("a"), Algorithm::EdDSA)
+                .bounded()
+                .await
         else {
             panic!("the fetch must fail");
         };
         assert!(
-            msg.starts_with(&format!("http://keys:***@127.0.0.1:{port}/jwks: ")),
+            msg.starts_with(&format!("http://127.0.0.1:{port}/jwks: ")),
             "{msg}"
         );
         assert!(msg.contains("error sending request"), "{msg}");
@@ -1671,7 +1843,6 @@ mod tests {
             msg.len() > msg.find("error sending request").unwrap() + 22,
             "no cause: {msg}"
         );
-        assert!(!msg.contains("s3cret"), "{msg}");
         // reqwest's own copy of the URL is left out: the URL is named once.
         assert_eq!(msg.matches("127.0.0.1").count(), 1, "{msg}");
     }
@@ -2046,6 +2217,34 @@ mod tests {
         steps.send(keys(&["a"])).unwrap();
         assert_eq!(lookup(&cache, "a").await, Ok("a"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A fetch keeps the place of the request that started it until it ends, also when that
+    /// request is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_fetch_keeps_the_place_of_the_request_that_started_it() {
+        let (cache, calls, steps) = scripted(Duration::from_secs(300), FailurePolicy::default());
+        let cache = Arc::new(cache);
+        steps.send(Step::Hang).unwrap();
+        let place = Arc::new(());
+        let request = {
+            let (cache, place) = (Arc::clone(&cache), Arc::clone(&place));
+            tokio::spawn(crate::place::holding(place, async move {
+                lookup(&cache, "a").await
+            }))
+        };
+        calls_reach(&calls, 1).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&place), 2);
+        fetch_task(&cache).await.abort();
+        async {
+            while Arc::strong_count(&place) > 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        .bounded()
+        .await;
     }
 
     /// A fetch started while the runtime shuts down: tokio drops the new task where it is

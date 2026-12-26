@@ -388,6 +388,8 @@ async fn check_reports_issues_with_line_and_column_and_swaps_nothing() {
     assert_eq!(v["sha256"], sha256_hex(POLICY));
     assert_eq!(v["differs_from_loaded"], false);
     assert_eq!(v["issues"], json!([]));
+    assert_eq!(v["heaviest_policy"]["policy_id"], "no_secrets");
+    assert!(v["heaviest_policy"]["units_per_byte"].as_u64().unwrap() > 0);
 
     std::fs::write(&h.policy_path, BROKEN).unwrap();
     let head = h.audit_head().await;

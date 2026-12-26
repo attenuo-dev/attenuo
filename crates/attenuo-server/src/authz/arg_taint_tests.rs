@@ -425,6 +425,30 @@ fn too_many_argument_fingerprints_fail_closed_without_a_lookup_sr91() {
     assert!(taint.context.contain_untrusted);
 }
 
+/// A call with an argument name over the bound on names is denied for that, and its arguments
+/// are not looked up; with a name at the bound they are.
+#[test]
+fn a_call_with_a_name_over_the_bound_is_not_looked_up() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(SqliteLeaseStore::open_in_memory().unwrap());
+    let p = pipeline(leases.clone(), Arc::new(MemoryAudit::new()));
+    let c = chain(leases.as_ref(), now);
+    read(&p, &c, "read", INBOX, now);
+    let named = |bytes: usize| send(json!({ "n".repeat(bytes): "mallory@evil.example" }));
+    let bound = attenuo_policy::MAX_ARGUMENT_NAME_BYTES;
+
+    let (before, _) = leases.span_lookups();
+    let d = p.decide(&c, &named(bound), now);
+    assert_ne!(d.reason, attenuo_policy::REASON_ARGUMENT_NAME_TOO_LONG);
+    assert_eq!(d.untrusted_args.len(), 1, "{:?}", d.reason);
+    assert_eq!(leases.span_lookups().0, before + 1);
+
+    let d = p.decide(&c, &named(bound + 1), now);
+    assert_eq!(d.reason, attenuo_policy::REASON_ARGUMENT_NAME_TOO_LONG);
+    assert_eq!(d.untrusted_args, vec![]);
+    assert_eq!(leases.span_lookups().0, before + 1);
+}
+
 /// SR-91: just under the bound the call is looked up as before, and a value that several
 /// arguments share is one probe, reported for each argument that carries it.
 #[test]

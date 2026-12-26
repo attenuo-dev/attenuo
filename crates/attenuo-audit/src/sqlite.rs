@@ -25,6 +25,7 @@ mod approvals;
 mod backup;
 mod budgets;
 mod compact;
+mod conn_lock;
 mod connection;
 mod console;
 mod console_accounts;
