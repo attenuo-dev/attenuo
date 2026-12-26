@@ -911,6 +911,7 @@ fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
     let text = edited(c, files);
     let options = VerifyOptions {
         allow_unsigned_tail: c.allow_unsigned_tail,
+        ..Default::default()
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("export.jsonl");
@@ -996,6 +997,7 @@ fn set_verdict(s: &Set, files: &BTreeMap<&str, String>) -> (Vec<Value>, Vec<Link
         .map(|(c, e)| {
             let options = VerifyOptions {
                 allow_unsigned_tail: c.allow_unsigned_tail,
+                ..Default::default()
             };
             let r = verify_export_with(e, &keys(), options).unwrap().report;
             json!({"ok": r.ok, "first_bad_seq": r.first_bad_seq})
@@ -1584,6 +1586,7 @@ fn made_up_file() -> String {
             }
             let options = VerifyOptions {
                 allow_unsigned_tail: true,
+                ..Default::default()
             };
             let reports: Vec<Value> = exports
                 .iter()
@@ -1954,6 +1957,7 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
         let whole = json!({"header": header, "entries": entries, "checkpoints": []});
         let options = VerifyOptions {
             allow_unsigned_tail: true,
+            ..Default::default()
         };
         verify_export_with(&parse_export(&whole.to_string())?, &keys(), options)
     };
@@ -2192,6 +2196,7 @@ fn a_record_id_of_a_sealed_entry_is_on_one_entry_of_all_the_files() {
         let export = parse_export(&log.export(from, to, None, &[to])).unwrap();
         let options = VerifyOptions {
             allow_unsigned_tail: true,
+            ..Default::default()
         };
         let r = verify_export_in(&log.chain, &export, &keys(), options).unwrap();
         (export, r.report.first_bad_seq)

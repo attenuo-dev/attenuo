@@ -588,8 +588,12 @@ pub(crate) fn read_bootstrap(path: &Path) -> Result<(Arc<Roots>, String), String
                 .0
         }
     };
-    let doc: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "not a JSON document (a SPIFFE bundle, as `spire-server bundle show -format spiffe` prints it)".to_owned())?;
+    let doc = crate::idp::jwks::key_document(&bytes).map_err(|e| {
+        format!(
+            "not a JSON document in which each member stands once (a SPIFFE bundle, as \
+             `spire-server bundle show -format spiffe` prints it): {e}"
+        )
+    })?;
     let (_, roots) = bundle_roots(&doc)?;
     Ok((roots, hex::encode(Sha256::digest(&bytes))))
 }
@@ -718,8 +722,8 @@ fn judge_state(
     };
     #[cfg(unix)]
     owner_and_mode(read.uid, rustix::process::geteuid().as_raw(), read.mode)?;
-    let doc: Value =
-        serde_json::from_slice(&read.bytes).map_err(|_| "not a JSON document".to_owned())?;
+    let doc = crate::idp::jwks::key_document(&read.bytes)
+        .map_err(|e| format!("not a JSON document in which each member stands once: {e}"))?;
     let Some(obj) = doc.as_object() else {
         return Err("not a JSON object".into());
     };
@@ -2223,8 +2227,16 @@ mod tests {
             o.insert("attenuo_spiffe_bundle_state".into(), 1.into());
             o.remove("bootstrap_sha256");
         });
+        // The good file, with the first member of its bundle there twice.
+        let twice = |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let (from, to) = ("\"bundle\": {", "\"bundle\": {\"keys\": [],");
+            assert!(text.contains(from), "{text}");
+            text.replacen(from, to, 1).into_bytes()
+        };
         for (bytes, want) in [
             (b"not json".to_vec(), "not a JSON document"),
+            (twice(&good(&key, TD, ENDPOINT_ID)), "duplicate member"),
             (b"[]".to_vec(), "not a JSON object"),
             (
                 member(&|o| {
@@ -2306,6 +2318,7 @@ mod tests {
         );
         for (bytes, want) in [
             (b"{".to_vec(), "not a JSON document"),
+            (br#"{"keys": [], "keys": []}"#.to_vec(), "duplicate member"),
             (br#"{"keys": []}"#.to_vec(), "no x509-svid key"),
         ] {
             std::fs::write(files.bootstrap_path(), bytes).unwrap();
