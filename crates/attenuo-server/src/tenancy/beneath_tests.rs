@@ -67,6 +67,7 @@ fn a_path_leads_where_its_links_do() {
         .link("a/b/far", "../../a/./b//file")
         .link("abs", t.acme("a/b/file"))
         .link("absdir", t.acme("a"))
+        .link("a/b/absup", t.acme("top"))
         .link("whole", t.acme(""))
         .link("chain", "rel")
         .link("dir", "a/b");
@@ -78,6 +79,7 @@ fn a_path_leads_where_its_links_do() {
         ("a/b/far", "a/b/file"),
         ("abs", "a/b/file"),
         ("absdir/b/file", "a/b/file"),
+        ("a/b/absup", "top"),
         ("a/b/../../top", "top"),
         ("whole/whole/top", "top"),
         ("chain", "a/b/file"),
@@ -177,11 +179,12 @@ fn links_depth_and_names_are_bounded() {
     let e = t.leads(&deep(MAX_DEPTH + 1)).unwrap_err();
     assert_eq!(e, "it is more than 32 directories deep");
 
-    // Each time the link is met its target is walked again.
-    t.link("long", format!("{}d", "d/../".repeat(600)));
+    // Each time the link is met its target is walked again: 401 names, and the two of the path.
+    // A target has at most 1023 bytes on macOS.
+    t.link("long", format!("{}d", "d/../".repeat(200)));
     let long = |n: usize| t.leads(&format!("{}file", "long/../".repeat(n)));
-    assert_eq!(long(3), Ok(("file".into(), Kind::File)));
-    let e = long(4).unwrap_err();
+    assert_eq!(long(10), Ok(("file".into(), Kind::File)));
+    let e = long(11).unwrap_err();
     assert_eq!(e, "it leads through more than 4096 names");
     // A path as long as a tenant's file may be is refused at the bound, not once it is taken in.
     let e = t.leads(&"d/".repeat(8 << 20)).unwrap_err();
@@ -453,6 +456,7 @@ fn a_file_is_written_and_renamed_in_the_open_directory() {
 mod against_the_system {
     use super::*;
     use proptest::prelude::*;
+    use std::os::unix::fs::MetadataExt as _;
 
     const NAMES: [&str; 4] = ["a", "b", "c", "d"];
 
@@ -479,12 +483,24 @@ mod against_the_system {
         ]
     }
 
+    fn id(meta: &std::fs::Metadata) -> FileId {
+        (meta.dev(), meta.ino())
+    }
+
+    /// Whether the system stopped at a number of links that is lower than [`MAX_LINKS`].
+    fn fewer_links(e: &std::io::Error) -> bool {
+        cfg!(not(target_os = "linux")) && e.raw_os_error() == Some(Errno::LOOP.raw_os_error())
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
 
         /// On a tree nobody changes, a path leads where the system says it does when that is
         /// beneath the root, and nowhere when the system finds nothing or it is outside. The one
         /// difference: a path that goes out and comes back is refused.
+        ///
+        /// The system is the kernel, asked what is at the path, and not `canonicalize`: the C
+        /// library of macOS takes `..` off the text, also behind a file.
         #[test]
         fn a_path_leads_where_the_system_says(
             tree in proptest::collection::vec((path(3), made()), 1..14),
@@ -507,14 +523,20 @@ mod against_the_system {
                     Made::Absolute(to) => symlink(t.acme(to), &at),
                 };
             }
-            let base = t.acme("");
-            let base = base.components().as_path();
             for path in &asked {
-                let system = std::fs::canonicalize(t.acme(path));
+                let system = std::fs::metadata(t.acme(path));
                 match t.root().resolve(Path::new(path)) {
                     Ok((place, kind)) => {
+                        // macOS follows 32 links, Linux as many as `beneath`.
+                        if matches!(&system, Err(e) if fewer_links(e)) {
+                            continue;
+                        }
                         let system = system.unwrap();
-                        prop_assert_eq!(&base.join(&place), &system, "{}", path);
+                        let found = t.acme(place.to_str().unwrap());
+                        let found = found.components().as_path();
+                        prop_assert_eq!(id(&std::fs::metadata(found).unwrap()), id(&system), "{}", path);
+                        // Nothing is left to follow in a place.
+                        prop_assert_eq!(&std::fs::canonicalize(found).unwrap(), found, "{}", path);
                         prop_assert_eq!(kind == Kind::Dir, system.is_dir());
                     }
                     Err(NotBeneath::Outside) => {}
