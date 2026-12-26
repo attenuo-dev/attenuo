@@ -633,7 +633,7 @@ With the Postgres store the same holds for the database in place of the file: st
 
 - The error log says `a checkpoint is owed at an audit row that does not hold together; it is not signed`, with the seq and a fixed text for what is wrong (never the row's content), `audit_checkpoint_signer_failing` is 1, and `audit_checkpoint_refused_rows_total` goes up by one.
 - When the bad row is a multiple of `checkpoint_every` below the head, the next attempt signs the head instead, so checkpoints go on and the failing gauge goes back to 0. The bad row stays bad: `attenuo audit verify` reports it, and no checkpoint ever signed it.
-- When the bad row is the head itself, every attempt fails. Appends go on until the log reaches its bound of unsigned entries (the head moves past the bad row, and the signer then signs the new head); if it is already at the bound, every call is refused (`audit_error`) and nothing can move the head.
+- When the bad row is the head itself, every attempt fails (for a tenant's chain that owes no checkpoint at a boundary, only an attempt that was asked for, by the checkpoint timer for one, so there the gauge can go back to 0 between two of them). Appends go on until the log reaches its bound of unsigned entries (the head moves past the bad row, and the signer then signs the new head); if it is already at the bound, every call is refused (`audit_error`) and nothing can move the head.
 
 Either way, a bad row means someone or something wrote to the database file: keep a copy, run `attenuo audit verify`, and compare with what the sink shipped. To get the server going again when the head row is bad, stop it, restore the database from the last good backup, and start it: the start signs what is owed, with no append needed.
 

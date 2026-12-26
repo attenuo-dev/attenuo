@@ -489,6 +489,25 @@ impl AuditError {
         }
     }
 
+    /// Whether this says that what the store holds is damaged or was changed by another program,
+    /// where a read finds so before it can check a row: a value of another type or form than the
+    /// store writes, a chain this build does not serve, or a file or table the database itself
+    /// calls corrupt. A later try finds the same, unlike after a fault of the database.
+    pub(crate) fn is_damage(&self) -> bool {
+        match self {
+            Self::Corrupt { .. } | Self::ChainNotServed(_) => true,
+            Self::Serde(_) | Self::TimeParse(_) => true,
+            Self::Database(e) => {
+                #[cfg(feature = "postgres")]
+                if crate::postgres::says_damage(e) {
+                    return true;
+                }
+                crate::sqlite::says_damage(e)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the store refused the record for its content before writing anything
     /// ([`AuditError::Unstorable`]): the store itself is fine.
     pub fn is_unstorable(&self) -> bool {
@@ -617,5 +636,58 @@ mod tests {
         let gone = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "gone");
         let gone = AuditError::Database(DatabaseError::new("postgres", gone));
         assert!(!gone.says_nothing_was_written());
+    }
+    /// What says that the stored log is damaged, and what a fault of the database says.
+    #[test]
+    fn a_fault_of_the_database_is_no_damage() {
+        use rusqlite::{ffi, types::Type, Error as E};
+        let sqlite = |e: E| AuditError::Database(DatabaseError::new("sqlite", e));
+        let code = |c| sqlite(E::SqliteFailure(ffi::Error::new(c), None));
+        let time = time::OffsetDateTime::parse(
+            "yesterday",
+            &time::format_description::well_known::Rfc3339,
+        );
+        let json = serde_json::from_str::<u8>("{");
+        let corrupt = AuditError::Corrupt {
+            seq: 3,
+            detail: "bad".into(),
+        };
+        for e in [
+            corrupt,
+            AuditError::ChainNotServed("acme".into()),
+            AuditError::TimeParse(time.unwrap_err()),
+            AuditError::Serde(json.unwrap_err()),
+            sqlite(E::InvalidColumnType(4, "reason".into(), Type::Blob)),
+            sqlite(E::IntegralValueOutOfRange(0, -1)),
+            code(ffi::SQLITE_CORRUPT),
+            code(ffi::SQLITE_NOTADB),
+        ] {
+            assert!(e.is_damage(), "{e}");
+        }
+        for e in [
+            code(ffi::SQLITE_BUSY),
+            code(ffi::SQLITE_FULL),
+            code(ffi::SQLITE_IOERR),
+            AuditError::Storage("the audit log is closed".into()),
+            AuditError::Poisoned,
+            AuditError::NoCheckpointSigner,
+        ] {
+            assert!(!e.is_damage(), "{e}");
+        }
+    }
+
+    /// The same for the codes of a Postgres server.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_postgres_server_names_damage_by_its_code() {
+        use crate::postgres::ServerError;
+        let damage = |code: &str| {
+            let e = ServerError::for_tests("ERROR", code, "m");
+            AuditError::Database(DatabaseError::new("postgres", e)).is_damage()
+        };
+        assert!(damage("XX001") && damage("XX002"));
+        for code in ["XX000", "57P01", "40001", "55P03", "53300", "42P01"] {
+            assert!(!damage(code), "{code}");
+        }
     }
 }
