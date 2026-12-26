@@ -28,13 +28,17 @@
 //! 3. `alg` must be in that IdP's `allowed_algs` (asymmetric only).
 //! 4. The key is looked up by `kid` in the IdP's cached JWKS ([`jwks::JwksCache`]), refetching
 //!    once on an unknown `kid`.
-//! 5. Signature, then `iss` (exact), `aud` (string or array containing the expected value),
-//!    `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
+//! 5. Signature, then what the payload says the credential is ([`check_payload_kind`]): one with an
+//!    `events` member, and an ID token whose `token_use` or `typ` claim names another kind, are
+//!    refused (`typ_mismatch`). Then `iss` (exact), `aud` (string or array containing the expected
+//!    value), `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
 //!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty, and within the rules of
-//!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no
-//!    white space at either end; `invalid_subject` otherwise).
+//!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no white
+//!    space at either end; `invalid_subject` otherwise).
 //! 6. For an ID-JAG only: `aud` must be a string or a one-element array, and with
 //!    `[[idps]] tenant` set, `tenant` must equal it (draft -06 §4.4.1).
+//! 7. For an ID token only: every claim that `[[idps]] id_token_required_claims` lists is
+//!    present and not null (`missing_claim`).
 //!
 //! The intake handler then reads the ID-JAG's own claims ([`claims::map_id_jag`]: `client_id`
 //! and `jti` required, and a `cnf` with exactly one of `jkt` and `x5t#S256` if bound,
@@ -81,6 +85,7 @@ use time::OffsetDateTime;
 
 use crate::config::{IdpConfig, IdpCredential};
 use crate::error::ApiError;
+use crate::replay::{KeyDigest, Marker, UsedAt};
 use jwks::{JwksCache, JwksError};
 
 /// RFC 8693 §3 token type of an OIDC ID token.
@@ -133,6 +138,10 @@ pub enum IntakeError {
     UnsupportedAlg(String),
     #[error("JWT typ {0:?} does not match the subject_token_type")]
     TypMismatch(Option<String>),
+    /// The payload says the credential is of another kind ([`check_payload_kind`]). Its sub-code
+    /// is `typ_mismatch`, as for a header `typ` that says so.
+    #[error("the credential's `{0}` claim says it is another kind of token")]
+    ClaimsNameAnotherKind(&'static str),
     #[error("issuer `{0}` is not a trusted [[idps]] entry")]
     UntrustedIssuer(String),
     #[error("the [[idps]] entry of `{issuer}` does not accept {kind} credentials (credentials)")]
@@ -151,6 +160,10 @@ pub enum IntakeError {
     NotYetValid,
     #[error("required claim `{0}` is missing or has the wrong type")]
     MissingClaim(&'static str),
+    /// An ID token without a claim its entry's `id_token_required_claims` lists. Its sub-code is
+    /// `missing_claim`.
+    #[error("claim `{0}` (id_token_required_claims) is missing or null")]
+    MissingRequiredClaim(String),
     #[error("the credential was not issued to client `{0}`: aud/azp name another client")]
     CredentialAudienceMismatch(String),
     #[error("ID-JAG client_id `{assertion}` does not match the authenticated client `{client}`")]
@@ -215,7 +228,7 @@ impl IntakeError {
         match self {
             IntakeError::Malformed(_) | IntakeError::CritHeader(_) => "malformed_token",
             IntakeError::UnsupportedAlg(_) => "unsupported_alg",
-            IntakeError::TypMismatch(_) => "typ_mismatch",
+            IntakeError::TypMismatch(_) | IntakeError::ClaimsNameAnotherKind(_) => "typ_mismatch",
             IntakeError::UntrustedIssuer(_) => "untrusted_issuer",
             IntakeError::KindNotAccepted { .. } => "credential_type_not_accepted",
             IntakeError::MissingKid => "missing_kid",
@@ -224,7 +237,7 @@ impl IntakeError {
             IntakeError::AudienceMismatch(_) => "audience_mismatch",
             IntakeError::Expired => "expired",
             IntakeError::NotYetValid => "not_yet_valid",
-            IntakeError::MissingClaim(_) => "missing_claim",
+            IntakeError::MissingClaim(_) | IntakeError::MissingRequiredClaim(_) => "missing_claim",
             IntakeError::CredentialAudienceMismatch(_) => "credential_audience_mismatch",
             IntakeError::ClientIdMismatch { .. } => "client_id_mismatch",
             IntakeError::TenantMismatch(_) => "tenant_mismatch",
@@ -335,30 +348,28 @@ pub struct VerifiedAssertion {
     /// `[[idps]] clock_skew_seconds` of the issuer: the credential is accepted until
     /// `expires_at` plus this.
     pub clock_skew_seconds: u64,
+    /// The key that verified the signature.
+    pub(crate) key: KeyDigest,
 }
 
 impl VerifiedAssertion {
-    /// The key under which the credential is used once: (`iss`, `jti`), or, when it has no
-    /// `jti`, the SHA-256 of its JWS signing input (`header.payload`).
-    ///
-    /// Not of the whole credential: ECDSA signatures are malleable (`(r, s)` and `(r, n - s)`
-    /// both verify), so a hash over the signature would let one ES256/ES384 ID token be
-    /// re-encoded into a "new" credential and redeemed twice (SR-29). The signing input is
-    /// exactly what the signature covers, so it cannot change without failing verification.
-    pub fn replay_key(&self, credential: &str) -> String {
-        use sha2::{Digest, Sha256};
-        match self.claims.get("jti").and_then(Value::as_str) {
-            Some(jti) if !jti.is_empty() => format!("idp\n{}\n{jti}", self.issuer),
-            _ => {
-                let signing_input = credential
-                    .trim()
-                    .rsplit_once('.')
-                    .map_or(credential, |(input, _signature)| input);
-                format!(
-                    "idp-sha256\n{}",
-                    hex::encode(Sha256::digest(signing_input.as_bytes()))
-                )
-            }
+    /// The markers with which the credential is used once at `at`, all recorded together
+    /// (`crate::replay`): an ID-JAG names one tenant's issuer URL as its audience and has one;
+    /// an ID token may be valid at two tenants and has a second one with tenancy on.
+    pub(crate) fn markers(&self, credential: &str, at: UsedAt<'_>) -> Vec<Marker> {
+        let jti = self.claims.get("jti").and_then(Value::as_str);
+        let used = crate::replay::Credential {
+            kind: "idp",
+            issuer: &self.issuer,
+            jti: jti.filter(|j| !j.is_empty()),
+            jws: credential,
+            key: self.key,
+            expires_at: self.expires_at,
+            clock_skew_seconds: self.clock_skew_seconds,
+        };
+        match self.kind {
+            CredentialKind::IdToken => used.markers_at(at),
+            CredentialKind::IdJag => vec![used.marker_at(at.tenant)],
         }
     }
 }
@@ -401,6 +412,8 @@ impl IdpRegistry {
             if cfg.issuer.is_empty() {
                 anyhow::bail!("[[idps]]: issuer must not be empty");
             }
+            // How the messages name the entry: an issuer can be a URL with user info.
+            let shown = jwks::url_for_log(&cfg.issuer);
             if !quiet {
                 log_warnings_of(None, cfg);
             }
@@ -408,23 +421,22 @@ impl IdpRegistry {
                 .iter()
                 .any(|t: &TrustedIdp| t.config.issuer == cfg.issuer)
             {
-                anyhow::bail!("[[idps]]: issuer `{}` is listed twice", cfg.issuer);
+                anyhow::bail!("[[idps]]: issuer `{shown}` is listed twice");
             }
             if cfg.allowed_algs.is_empty() {
-                anyhow::bail!("[[idps]] `{}`: allowed_algs is empty", cfg.issuer);
+                anyhow::bail!("[[idps]] `{shown}`: allowed_algs is empty");
             }
             let algs = cfg
                 .allowed_algs
                 .iter()
                 .map(|a| parse_asymmetric_alg(a))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
+                .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             // An empty tenant would look set and could match no real ID-JAG (or one with an
             // empty `tenant` claim): a mistake in the file, so refuse it at startup.
             if cfg.tenant.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 anyhow::bail!(
-                    "[[idps]] `{}`: tenant is empty; remove the line or name a tenant",
-                    cfg.issuer
+                    "[[idps]] `{shown}`: tenant is empty; remove the line or name a tenant"
                 );
             }
             let ceiling = cfg
@@ -432,21 +444,23 @@ impl IdpRegistry {
                 .as_ref()
                 .map(ceiling::IdJagCeiling::from_config)
                 .transpose()
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
+                .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             // A name that is not a kind was refused by the parser; an empty list would refuse
             // every credential of this issuer, which is a mistake in the file (SR-122).
             if cfg.credentials.is_empty() {
                 anyhow::bail!(
-                    "[[idps]] `{}`: credentials is empty; list \"id_token\", \"id-jag\" or both, \
-                     or remove the line to accept both",
-                    cfg.issuer
+                    "[[idps]] `{shown}`: credentials is empty; list \"id_token\", \"id-jag\" or both, \
+                     or remove the line to accept both"
                 );
             }
+            check_required_claims(&cfg.id_token_required_claims).map_err(|e| {
+                anyhow::anyhow!(
+                    "[[idps]] `{}`: id_token_required_claims {e}",
+                    jwks::url_for_log(&cfg.issuer)
+                )
+            })?;
             if cfg.jwks_ttl_seconds == 0 {
-                anyhow::bail!(
-                    "[[idps]] `{}`: jwks_ttl_seconds must be positive",
-                    cfg.issuer
-                );
+                anyhow::bail!("[[idps]] `{shown}`: jwks_ttl_seconds must be positive");
             }
             // S-8: the key source is https (or http on loopback). Without jwks_url the keys
             // are found by discovery at the issuer, so the issuer is the URL checked.
@@ -457,10 +471,14 @@ impl IdpRegistry {
                     cfg.issuer.as_str(),
                 ),
             };
-            jwks::check_fetch_url(source)
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {key} {source:?}: {e}", cfg.issuer))?;
+            jwks::check_fetch_url(source).map_err(|e| {
+                anyhow::anyhow!(
+                    "[[idps]] `{shown}`: {key} {:?}: {e}",
+                    jwks::url_for_log(source)
+                )
+            })?;
             let client = jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
-                .map_err(|e| anyhow::anyhow!("[[idps]] `{}`: {e}", cfg.issuer))?;
+                .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             let jwks = JwksCache::new(
                 client,
                 cfg.issuer.clone(),
@@ -468,7 +486,7 @@ impl IdpRegistry {
                 Duration::from_secs(cfg.jwks_ttl_seconds),
             );
             if !quiet {
-                tracing::info!(issuer = %cfg.issuer, algs = ?cfg.allowed_algs, "trusted IdP");
+                tracing::info!(issuer = %shown, algs = ?cfg.allowed_algs, "trusted IdP");
             }
             out.push(TrustedIdp {
                 config: cfg.clone(),
@@ -613,8 +631,11 @@ impl IdpRegistry {
             })?
             .claims;
 
+        check_payload_kind(kind, &claims)?;
+
         // SR-37: an ID token is for one client, and the presenter must be that client. The
-        // check comes first so its sub-code is the one a replayed-by-another-agent token gets.
+        // check comes before the other claims' so its sub-code is the one a
+        // replayed-by-another-agent token gets.
         let client_id = match client {
             ClientId::Agent(agent) => client_id_for(&idp.config, agent),
             ClientId::Fixed(c) => c.to_owned(),
@@ -639,6 +660,13 @@ impl IdpRegistry {
         if kind == CredentialKind::IdJag {
             check_id_jag(&claims, &idp.config, expected_aud)?;
         }
+        if kind == CredentialKind::IdToken {
+            for name in &idp.config.id_token_required_claims {
+                if claims.get(name).is_none_or(Value::is_null) {
+                    return Err(IntakeError::MissingRequiredClaim(name.clone()));
+                }
+            }
+        }
         // `check_claims` required a numeric `exp`; read it the same way (a JSON float is a
         // valid NumericDate, and `as_i64` alone would turn it into 0).
         let expires_at = numeric_date(&claims, "exp").unwrap_or(0);
@@ -650,6 +678,7 @@ impl IdpRegistry {
             attribute_claims: idp.config.attribute_claims.clone(),
             expires_at,
             clock_skew_seconds: idp.config.clock_skew_seconds,
+            key: KeyDigest::of(&key),
         })
     }
 }
@@ -706,7 +735,7 @@ fn log_warnings_of(tenant: Option<&str>, cfg: &IdpConfig) {
     if !cfg.audience.is_empty() {
         tracing::warn!(
             tenant,
-            issuer = %cfg.issuer,
+            issuer = %jwks::url_for_log(&cfg.issuer),
             "[[idps]] audience is no longer used for ID tokens (SR-37); \
              use client_ids = {{ <agent> = \"<client id at the IdP>\" }}"
         );
@@ -728,7 +757,7 @@ fn ceiling_bypass_warning(cfg: &IdpConfig) -> Option<String> {
             "[[idps]] `{}`: [idps.id_jag_ceiling] does not apply to ID tokens, and this entry \
              accepts them: an agent that can present this issuer's ID tokens gets its root grant \
              without the ceiling. Set credentials = [\"id-jag\"] to accept ID-JAGs only (SR-122)",
-            cfg.issuer
+            jwks::url_for_log(&cfg.issuer)
         )
     })
 }
@@ -745,7 +774,7 @@ fn unverified_email_warning(cfg: &IdpConfig) -> Option<String> {
              providers an address the provider did not verify is text the account chose. Add \
              \"email_verified\" to attribute_claims and check it in any policy that reads \
              `email`, or drop \"email\"",
-            cfg.issuer
+            jwks::url_for_log(&cfg.issuer)
         )
     })
 }
@@ -813,6 +842,76 @@ pub(crate) fn names_another_kind(typ: &str, expected: Option<&str>) -> bool {
         .iter()
         .chain(FOREIGN_TYPS)
         .any(|t| Some(*t) != expected && typ_is(typ, t))
+}
+
+/// Values of an ID token's payload claims that say it is another kind of token, as providers
+/// document them for the tokens they sign with the same key and the same header `typ`. A value
+/// that is not listed says nothing: providers write many.
+const FOREIGN_CLAIM_VALUES: &[(&str, &[&str])] = &[
+    ("token_use", &["access"]),
+    (
+        "typ",
+        &[
+            "Bearer",
+            "DPoP",
+            "Refresh",
+            "Offline",
+            "Logout",
+            "Serialized-ID",
+            "at+jwt",
+            "logout+jwt",
+        ],
+    ),
+];
+
+/// Refuse a credential whose payload says it is something else. A security event token
+/// (RFC 8417), and so a back-channel logout token, has an `events` member; no ID token or ID-JAG
+/// has one. An ID token is also refused when a claim has one of the values of
+/// [`FOREIGN_CLAIM_VALUES`], compared as a header `typ` is ([`typ_is`]).
+fn check_payload_kind(
+    kind: CredentialKind,
+    claims: &Map<String, Value>,
+) -> Result<(), IntakeError> {
+    if claims.contains_key("events") {
+        return Err(IntakeError::ClaimsNameAnotherKind("events"));
+    }
+    if kind != CredentialKind::IdToken {
+        return Ok(());
+    }
+    for (claim, values) in FOREIGN_CLAIM_VALUES {
+        let said = claims.get(*claim).and_then(Value::as_str);
+        if said.is_some_and(|v| values.iter().any(|f| typ_is(v, f))) {
+            return Err(IntakeError::ClaimsNameAnotherKind(claim));
+        }
+    }
+    Ok(())
+}
+
+/// The most names `[[idps]] id_token_required_claims` may list, and the most bytes of each.
+const MAX_REQUIRED_CLAIMS: usize = 16;
+const MAX_CLAIM_NAME_BYTES: usize = 128;
+
+/// The rules of `[[idps]] id_token_required_claims`: at most 16 names of 1 to 128 bytes, no name
+/// twice. A name with white space at an end is refused as a mistake: no ID token would have it.
+fn check_required_claims(names: &[String]) -> Result<(), String> {
+    if names.len() > MAX_REQUIRED_CLAIMS {
+        return Err(format!(
+            "lists {} names; at most {MAX_REQUIRED_CLAIMS} are allowed",
+            names.len()
+        ));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || name.len() > MAX_CLAIM_NAME_BYTES || name.trim() != name {
+            return Err(format!(
+                "has the name {name:?}; a name has 1 to {MAX_CLAIM_NAME_BYTES} bytes and no white \
+                 space at an end"
+            ));
+        }
+        if names[..i].contains(name) {
+            return Err(format!("lists {name:?} twice"));
+        }
+    }
+    Ok(())
 }
 
 type JsonObject = Map<String, Value>;
@@ -1154,6 +1253,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         assert!(IdpRegistry::from_config(std::slice::from_ref(&cfg), "me").is_err());
@@ -1179,6 +1279,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         for ok in [None, Some("acme")] {
@@ -1191,6 +1292,48 @@ mod tests {
                 .to_string();
             assert!(err.contains("tenant is empty"), "{err}");
         }
+    }
+
+    /// `id_token_required_claims` is a short list of claim names, each once.
+    #[test]
+    fn the_required_claims_of_an_entry_are_checked_at_start() {
+        let load_as = |issuer: &str, names: Vec<String>| {
+            let keys = "https://idp.example/jwks";
+            let entry = format!("issuer = \"{issuer}\"\njwks_url = \"{keys}\"\n");
+            let mut cfg: IdpConfig = toml::from_str(&entry).unwrap();
+            assert!(cfg.id_token_required_claims.is_empty());
+            cfg.id_token_required_claims = names;
+            IdpRegistry::from_config(&[cfg], "https://attenuo.example")
+                .map(drop)
+                .map_err(|e| e.to_string())
+        };
+        let load = |names| load_as("https://idp.example", names);
+        let many = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        load(vec!["nonce".into(), "at hash".into()]).unwrap();
+        load(many(16)).unwrap();
+        load(vec!["n".repeat(128)]).unwrap();
+        for (names, why) in [
+            (many(17), "at most 16"),
+            (vec![String::new()], "a name has 1 to 128 bytes"),
+            (vec!["n".repeat(129)], "a name has 1 to 128 bytes"),
+            (vec![" nonce".into()], "no white space at an end"),
+            (vec!["nonce".into(), "a".into(), "nonce".into()], "twice"),
+        ] {
+            let e = load(names).unwrap_err();
+            assert!(
+                e.contains("https://idp.example")
+                    && e.contains("id_token_required_claims")
+                    && e.contains(why),
+                "{e}"
+            );
+        }
+        // The message shows no password of an issuer that is a URL with user info.
+        let e = load_as("https://u:s3cret@idp.example", many(17)).unwrap_err();
+        assert!(
+            e.contains("@idp.example") && e.contains("at most 16"),
+            "{e}"
+        );
+        assert!(!e.contains("s3cret"), "{e}");
     }
 
     /// A bad `[idps.id_jag_ceiling]` refuses to start, naming the entry.
@@ -1209,6 +1352,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: Some(toml::from_str(ceiling).unwrap()),
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         let reg =
@@ -1436,6 +1580,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         for ok in [
@@ -1453,13 +1598,44 @@ mod tests {
                 "jwks_url",
             ),
             (idp("idp", None), "issuer"),
+            (
+                idp("https://u:s3cret@idp.example", None),
+                "\"https://***@idp.example/\": carries user info",
+            ),
+            (
+                idp(
+                    "https://idp.example",
+                    Some("https://u:s3cret@idp.example/jwks"),
+                ),
+                "jwks_url \"https://***@idp.example/jwks\": carries user info",
+            ),
         ] {
             let err = IdpRegistry::from_config(std::slice::from_ref(&bad), "me")
                 .err()
                 .expect("must refuse")
                 .to_string();
             assert!(err.contains(named), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
         }
+        // Nor do the warnings of the entry, which come before the refusal.
+        let mut warned = idp("https://u:s3cret@idp.example", None);
+        warned.audience = "a".into();
+        warned.attribute_claims = vec!["email".into()];
+        warned.id_jag_ceiling = Some(serde_json::from_value(json!({})).unwrap());
+        let (_, log) = logged(|| IdpRegistry::from_config(std::slice::from_ref(&warned), "me"));
+        assert_eq!(log.matches("https://***@idp.example/").count(), 3, "{log}");
+        assert!(!log.contains("s3cret"), "{log}");
+        // An issuer that is not fetched is a name, compared with `iss`.
+        let named = idp(
+            "https://u:s3cret@idp.example",
+            Some("https://idp.example/jwks"),
+        );
+        let (built, log) = logged(|| IdpRegistry::from_config(std::slice::from_ref(&named), "me"));
+        built.unwrap();
+        assert!(
+            log.contains("trusted IdP") && !log.contains("s3cret"),
+            "{log}"
+        );
     }
 
     /// R3 of the Workload Authorization Grant design (ADR-0042): a WAG is never an ID token,
@@ -1484,6 +1660,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         };
         let reg = IdpRegistry::from_config(&[cfg], "https://attenuo.example").unwrap();
@@ -1617,25 +1794,81 @@ mod tests {
         assert_eq!(peek("!.!.!").unwrap_err().description(), "malformed_token");
     }
 
-    /// SR-29: without `jti`, the replay key covers what the signature covers and nothing else.
+    /// The exact bytes of the keys: markers stored by a build before tenants keep counting.
     #[test]
-    fn replay_key_ignores_the_signature_encoding() {
-        let v = |claims: Value| VerifiedAssertion {
-            kind: CredentialKind::IdToken,
+    fn the_keys_of_a_credential_name_its_tenant_or_its_signing_input() {
+        use attenuo_core::TenantId;
+        let v = |kind, claims: Value| VerifiedAssertion {
+            kind,
             issuer: "https://idp".into(),
             subject: "alice".into(),
             claims: claims.as_object().unwrap().clone(),
             attribute_claims: vec![],
-            expires_at: 0,
-            clock_skew_seconds: 0,
+            expires_at: 1_000,
+            clock_skew_seconds: 60,
+            key: KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         };
-        let no_jti = v(json!({}));
+        let (default, acme) = (TenantId::default_tenant(), TenantId::parse("acme").unwrap());
+        let at = |tenant, tenancy| UsedAt { tenant, tenancy };
+        // SHA-256 of `h.p`.
+        let digest = "51d8565d6e5e78f1d0ca89a5b420e30f5b1c6bb75f5453abe42f6c448fac999b";
+        let digest_key = format!("idp-sha256\n{digest}");
+        let acmes_digest_key = format!("tenant-idp-sha256\n[\"acme\",\"{digest}\"]");
+        let first_key = "idp\nhttps://idp\nj1";
+        let acmes_key = "tenant-idp\n[\"acme\",\"https://idp\",\"j1\"]";
+
+        // The entry's own marker is kept for its skew, the one every tenant looks at for the
+        // longest that an entry may have.
+        let marker = |key: &str, until: i64| (key.to_owned(), until);
+        let (first, acmes) = (marker(first_key, 1_060), marker(acmes_key, 1_060));
+
+        let id_token = v(CredentialKind::IdToken, json!({"jti": "j1"}));
+        let shared = id_token.markers("h.p.s", at(&default, true)).remove(1);
+        assert!(shared.0.starts_with("idp-signed\n"), "{shared:?}");
+        assert_eq!(shared.1, 1_600);
         assert_eq!(
-            no_jti.replay_key("h.p.sig-one"),
-            no_jti.replay_key("h.p.sig-two")
+            id_token.markers("h.p.s", at(&default, false)),
+            std::slice::from_ref(&first)
         );
-        assert_ne!(no_jti.replay_key("h.p.s"), no_jti.replay_key("h.q.s"));
-        let with_jti = v(json!({"jti": "j1"}));
-        assert_eq!(with_jti.replay_key("a.b.c"), "idp\nhttps://idp\nj1");
+        assert_eq!(
+            id_token.markers("h.p.s", at(&default, true)),
+            [first.clone(), shared.clone()]
+        );
+        assert_eq!(
+            id_token.markers(" h.p.another-signature ", at(&acme, true)),
+            [acmes.clone(), shared.clone()]
+        );
+        let id_jag = v(CredentialKind::IdJag, json!({"jti": "j1"}));
+        assert_eq!(id_jag.markers("h.p.s", at(&default, true)), [first]);
+        assert_eq!(
+            id_jag.markers("h.p.s", at(&acme, true)),
+            std::slice::from_ref(&acmes)
+        );
+        // SR-29: without a `jti`, what the signature covers and nothing else.
+        for claims in [json!({}), json!({"jti": ""})] {
+            let no_jti = v(CredentialKind::IdToken, claims);
+            for (tenant, tenancy, own) in [
+                (&default, false, &digest_key),
+                (&default, true, &digest_key),
+                (&acme, true, &acmes_digest_key),
+            ] {
+                let mut all = vec![marker(own, 1_060), shared.clone()];
+                all.truncate(if tenancy { 2 } else { 1 });
+                for jws in ["h.p.sig-one", "h.p.sig-two"] {
+                    assert_eq!(no_jti.markers(jws, at(tenant, tenancy)), all);
+                }
+                let others = no_jti.markers("h.q.s", at(tenant, tenancy));
+                for (other, same) in others.iter().zip(&all) {
+                    assert_ne!(other, same);
+                }
+            }
+        }
+        // Another key that verified the same text: the tenant's own marker is the same, the one
+        // every tenant looks at is not.
+        let mut by_another = id_token;
+        by_another.key = KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[2; 32]));
+        let markers = by_another.markers("h.p.s", at(&acme, true));
+        assert_eq!(markers[0], acmes);
+        assert_ne!(markers[1], shared);
     }
 }

@@ -26,6 +26,8 @@ fn allowing(upstream: UpstreamConfig) -> UpstreamConfig {
 }
 
 struct Harness {
+    /// Unused by a harness on another upstream ([`harness_on`]).
+    upstream: FakeMcpServer,
     _upstream_task: Spawned,
     proxy: Spawned,
     authorizer: Arc<StaticAuthorizer>,
@@ -33,8 +35,16 @@ struct Harness {
 
 impl Harness {
     async fn start(upstream: FakeMcpServer) -> Self {
+        Self::start_with(upstream, |config| config).await
+    }
+
+    async fn start_with(
+        upstream: FakeMcpServer,
+        with: impl FnOnce(ProxyConfig) -> ProxyConfig,
+    ) -> Self {
         let upstream_task = upstream.spawn().await.unwrap();
-        let chain = test_chain("user:a", "agent:a", [Capability::new("s", "read_*")]);
+        let caps = ["read_*", "resources/subscribe"].map(|tool| Capability::new("s", tool));
+        let chain = test_chain("user:a", "agent:a", caps);
         let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
         let config = ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -43,10 +53,11 @@ impl Harness {
                 upstream_task.url("/mcp"),
             ))],
         );
-        let proxy = spawn_router(router(config, authorizer.clone()))
+        let proxy = spawn_router(router(with(config), authorizer.clone()))
             .await
             .unwrap();
         Self {
+            upstream,
             _upstream_task: upstream_task,
             proxy,
             authorizer,
@@ -501,6 +512,7 @@ async fn harness_on(up: Spawned) -> Harness {
         .await
         .unwrap();
     Harness {
+        upstream: FakeMcpServer::new(&[]),
         _upstream_task: up,
         proxy,
         authorizer,
@@ -731,4 +743,676 @@ async fn a_delete_or_get_error_body_the_proxy_cannot_read_is_not_relayed() {
         assert!(text.is_empty(), "{method}: {text}");
         assert!(h.authorizer.recorded_messages().is_empty(), "{method}");
     }
+}
+
+/// An error answer with `id` null, or with none, that holds `text`.
+fn error_without_id(text: &str, null: bool) -> Value {
+    let mut v = json!({"jsonrpc": "2.0",
+                       "error": {"code": -32600, "message": text, "data": {"hint": text}}});
+    if null {
+        v["id"] = Value::Null;
+    }
+    v
+}
+
+/// Responses with a null or missing id that the proxy relays, each holding `text`: an error in
+/// each spelling, and a message with a null id whose `method` is no string.
+fn without_id(text: &str) -> Vec<Value> {
+    vec![
+        error_without_id(text, true),
+        error_without_id(text, false),
+        json!({"jsonrpc": "2.0", "error": text}),
+        json!({"jsonrpc": "2.0", "id": null, "method": 5, "params": {"data": text}}),
+        json!({"jsonrpc": "2.0", "id": null, "method": null, "params": {"data": text},
+               "error": {"code": 1, "message": "m"}}),
+    ]
+}
+
+/// The one message recorded is `sent`, whole, under the shared name, for the chain of the
+/// request whose body carried it.
+fn assert_recorded_whole(h: &Harness, sent: &Value, what: &str) {
+    let recorded = h.authorizer.recorded_messages();
+    assert_eq!(recorded.len(), 1, "{what}: {recorded:?}");
+    assert_eq!(recorded[0].message.server, "s", "{what}");
+    assert_eq!(recorded[0].message.tool, OTHER_METHOD, "{what}");
+    assert_eq!(
+        recorded[0].message.chain.originating_subject, "user:a",
+        "{what}"
+    );
+    assert_eq!(&recorded[0].value, sent, "{what}");
+}
+
+#[tokio::test]
+async fn a_response_without_an_id_is_recorded_before_it_is_relayed() {
+    for sent in without_id("from the upstream") {
+        for media in ["application/json", "text/event-stream"] {
+            let what = format!("{media} {sent}");
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            let body = if media == "application/json" {
+                sent.to_string()
+            } else {
+                sse(std::slice::from_ref(&sent))
+            };
+            upstream.set_answer("tools/call", Some((media, &body)));
+            let h = Harness::start(upstream).await;
+            let out = h.post(None, call(1)).await;
+            assert_eq!(out, vec![sent.clone()], "{what}");
+            assert_recorded_whole(&h, &sent, &what);
+            // It answers no call, so it is not recorded as the call's result.
+            assert!(h.authorizer.recorded_results().is_empty(), "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_response_without_an_id_that_cannot_be_recorded_is_withheld() {
+    for sent in without_id("withheld-text") {
+        for media in ["application/json", "text/event-stream"] {
+            let what = format!("{media} {sent}");
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            let body = if media == "application/json" {
+                sent.to_string()
+            } else {
+                sse(std::slice::from_ref(&sent))
+            };
+            upstream.set_answer("tools/call", Some((media, &body)));
+            let h = Harness::start(upstream).await;
+            h.authorizer.fail_messages(OTHER_METHOD, true);
+            let out = h.post(None, call(1)).await;
+            let text = serde_json::to_string(&out).unwrap();
+            assert!(!text.contains("withheld-text"), "{what}: {text}");
+            assert_recorded_whole(&h, &sent, &what);
+            if media == "application/json" {
+                // Nothing is left of the body: the call gets the proxy's own error.
+                assert_eq!(out.len(), 1, "{what}: {text}");
+                assert_eq!(out[0]["id"], 1, "{what}: {text}");
+                assert_eq!(out[0]["error"]["data"]["reason"], "label_error", "{what}");
+            } else {
+                assert!(out.is_empty(), "{what}: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_error_without_an_id_beside_the_result_is_recorded_on_its_own() {
+    for null in [true, false] {
+        let error = error_without_id("beside the result", null);
+        let bodies = [
+            (
+                "application/json",
+                json!([error.clone(), result(1)]).to_string(),
+            ),
+            ("text/event-stream", sse(&[error.clone(), result(1)])),
+            // The error after the answer, and both in one event.
+            ("text/event-stream", sse(&[result(1), error.clone()])),
+            (
+                "text/event-stream",
+                sse(&[json!([error.clone(), result(1)])]),
+            ),
+        ];
+        for (media, body) in bodies {
+            for fail in [false, true] {
+                let what = format!("fail={fail} {body}");
+                let upstream = FakeMcpServer::new(&["read_file"]);
+                upstream.set_answer("tools/call", Some((media, &body)));
+                let h = Harness::start(upstream).await;
+                h.authorizer.fail_messages(OTHER_METHOD, fail);
+                let out = h.post(None, call(1)).await;
+                assert!(out.contains(&result(1)), "{what}: {out:?}");
+                assert_eq!(out.contains(&error), !fail, "{what}: {out:?}");
+                assert_eq!(out.len(), if fail { 1 } else { 2 }, "{what}: {out:?}");
+                assert_recorded_whole(&h, &error, &what);
+                assert_eq!(h.authorizer.recorded_results().len(), 1, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_listen_stream_records_an_error_without_an_id() {
+    for null in [true, false] {
+        for fail in [false, true] {
+            let what = format!("null={null} fail={fail}");
+            let error = error_without_id("on the listen stream", null);
+            let h = Harness::start(
+                FakeMcpServer::new(&["read_file"])
+                    .with_listen_messages(vec![error.clone(), note("last")]),
+            )
+            .await;
+            let sid = h.initialize().await;
+            h.authorizer.fail_messages(OTHER_METHOD, fail);
+            let mut resp = h
+                .request(reqwest::Method::GET, Some(&sid))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let got = read_until(&mut resp, "last").await;
+            assert_eq!(got.contains(&error), !fail, "{what}: {got:?}");
+            let recorded = h.authorizer.recorded_messages();
+            assert_eq!(
+                recorded_methods(&h.authorizer),
+                vec![OTHER_METHOD, "notifications/message"],
+                "{what}"
+            );
+            assert_eq!(recorded[0].value, error, "{what}");
+            assert_eq!(
+                recorded[0].message.session_id.as_deref(),
+                Some(sid.as_str())
+            );
+        }
+    }
+}
+
+/// The answer to a `DELETE` and an error answer to a `GET` say what they say by their status:
+/// an error with no id in their body, as many servers put in a plain `405`, is dropped. It is
+/// neither relayed nor recorded, so it taints nothing, and what stands beside it is handled as
+/// ever.
+#[tokio::test]
+async fn an_error_without_an_id_in_a_delete_or_a_get_error_answer_is_dropped() {
+    for (method, status) in [
+        (reqwest::Method::DELETE, 200),
+        (reqwest::Method::DELETE, 405),
+        (reqwest::Method::GET, 405),
+        (reqwest::Method::GET, 500),
+    ] {
+        for media in ["application/json", "text/event-stream"] {
+            for null in [true, false] {
+                for beside in [false, true] {
+                    let what = format!("{method} {status} {media} null={null} beside={beside}");
+                    let error = error_without_id("no-id-error", null);
+                    let mut sent = vec![error];
+                    if beside {
+                        sent.push(note("beside"));
+                    }
+                    let body = match (media, beside) {
+                        ("text/event-stream", _) => sse(&sent),
+                        (_, true) => Value::Array(sent).to_string(),
+                        (_, false) => sent[0].to_string(),
+                    };
+                    let h = harness_on(answers(status, media, body).await).await;
+                    let sid = h.initialize().await;
+                    let resp = h.request(method.clone(), Some(&sid)).send().await.unwrap();
+                    assert_eq!(resp.status().as_u16(), status, "{what}");
+                    let text = resp.text().await.unwrap();
+                    assert!(!text.contains("no-id-error"), "{what}: {text}");
+                    assert_eq!(text.contains("beside"), beside, "{what}: {text}");
+                    let recorded: &[&str] = if beside {
+                        &["notifications/message"]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(recorded_methods(&h.authorizer), recorded, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The answer to a request the proxy does not decide is not recorded, but an error with no id
+/// in its place is.
+#[tokio::test]
+async fn an_error_without_an_id_that_answers_an_undecided_request_is_recorded() {
+    for media in ["application/json", "text/event-stream"] {
+        for null in [true, false] {
+            for fail in [false, true] {
+                let what = format!("{media} null={null} fail={fail}");
+                let error = error_without_id("to a ping", null);
+                let body = if media == "application/json" {
+                    error.to_string()
+                } else {
+                    sse(std::slice::from_ref(&error))
+                };
+                let upstream = FakeMcpServer::new(&["read_file"]);
+                upstream.set_answer("ping", Some((media, &body)));
+                let h = Harness::start(upstream).await;
+                h.authorizer.fail_messages(OTHER_METHOD, fail);
+                let resp = h
+                    .request(reqwest::Method::POST, None)
+                    .json(&json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+                    .send()
+                    .await
+                    .unwrap();
+                let withheld = fail && media == "application/json";
+                assert_eq!(resp.status(), if withheld { 502 } else { 200 }, "{what}");
+                let text = resp.text().await.unwrap();
+                assert_eq!(text.contains("to a ping"), !fail, "{what}: {text}");
+                assert_recorded_whole(&h, &error, &what);
+            }
+        }
+    }
+}
+
+/// The error of an upstream that lost the session, `404` with no id: recorded and relayed with
+/// its status. When it cannot be recorded the client still gets a `404`, the proxy's own, so it
+/// opens a new session, and the binding of the old one ends.
+#[tokio::test]
+async fn a_lost_session_stays_a_404_when_its_error_cannot_be_recorded() {
+    for fail in [false, true] {
+        let error = error_without_id("no such session", true);
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        let h = Harness::start(upstream.clone()).await;
+        let sid = h.initialize().await;
+        h.authorizer.fail_messages(OTHER_METHOD, fail);
+        upstream.lose_session_once("application/json", &error.to_string());
+        let send = || {
+            h.request(reqwest::Method::POST, Some(&sid))
+                .json(&call(1))
+                .send()
+        };
+        let resp = send().await.unwrap();
+        assert_eq!(resp.status(), 404, "fail={fail}");
+        let text = resp.text().await.unwrap();
+        assert_eq!(text.contains("no such session"), !fail, "{text}");
+        assert_eq!(text.contains("session_unknown"), fail, "{text}");
+        assert_recorded_whole(&h, &error, &format!("fail={fail}"));
+        // The proxy knows the session no more.
+        let resp = send().await.unwrap();
+        assert_eq!(resp.status(), 404, "fail={fail}");
+        assert!(resp.text().await.unwrap().contains("session_unknown"));
+    }
+}
+
+/// The JSON body of a `404` to a session that the proxy cannot read, or that has nothing it may
+/// relay: the client gets the proxy's own `404`, whatever it asked, and the binding ends.
+#[tokio::test]
+async fn a_lost_session_stays_a_404_when_its_json_body_cannot_be_relayed() {
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe",
+                           "params": {"uri": "read_a"}});
+    // A batch whose second call the proxy denies: its own reply is not sent after the `404`.
+    let mut denied = call(2);
+    denied["params"]["name"] = json!("delete_file");
+    let batch = json!([call(1), denied]);
+    let too_large = json!({"jsonrpc": "2.0", "id": 1, "result": {"t": "x".repeat(5000)}});
+    let bodies = [
+        String::new(),
+        "not JSON".to_owned(),
+        too_large.to_string(),
+        json!({"jsonrpc": "2.0", "id": 9, "result": {}}).to_string(),
+    ];
+    for request in [&call(1), &subscribe, &ping, &batch] {
+        for body in &bodies {
+            let what = format!("{request}: {:.60}", body);
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            let h = Harness::start_with(upstream.clone(), |c| c.with_max_upstream_body_bytes(4096))
+                .await;
+            let sid = h.initialize().await;
+            upstream.lose_session_once("application/json", body);
+            for _ in 0..2 {
+                let resp = h
+                    .request(reqwest::Method::POST, Some(&sid))
+                    .json(request)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 404, "{what}");
+                let body: Value = resp.json().await.unwrap();
+                assert_eq!(body["error"]["data"]["code"], "session_unknown", "{what}");
+            }
+        }
+    }
+}
+
+/// A `404` to a request without a session id is no lost session: a call whose answer is
+/// withheld gets `label_error`, and another request the status alone.
+#[tokio::test]
+async fn a_404_without_a_session_is_not_answered_as_a_lost_session() {
+    use axum::http::{header, StatusCode};
+    let error = error_without_id("no such page", true);
+    let body = error.to_string();
+    let post = move || {
+        let body = body.clone();
+        async move {
+            let json = [(header::CONTENT_TYPE, "application/json")];
+            (StatusCode::NOT_FOUND, json, body)
+        }
+    };
+    let up = axum::Router::new().route("/mcp", axum::routing::post(post));
+    let h = harness_on(spawn_router(up).await.unwrap()).await;
+    h.authorizer.fail_messages(OTHER_METHOD, true);
+    let send = |body: Value| h.request(reqwest::Method::POST, None).json(&body).send();
+    let resp = send(call(1)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("label_error"));
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let resp = send(ping).await.unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.text().await.unwrap(), "");
+}
+
+/// An answer that also has `params`, or a `method` that is no string, is recorded whole: the
+/// client gets those members too.
+#[tokio::test]
+async fn an_answer_with_another_member_of_the_envelope_is_recorded_whole() {
+    for (member, value) in [
+        ("params", json!({"t": "text"})),
+        ("method", json!(["text"])),
+    ] {
+        for media in ["application/json", "text/event-stream"] {
+            let mut answer = result(1);
+            answer[member] = value.clone();
+            let body = if media == "application/json" {
+                answer.to_string()
+            } else {
+                sse(std::slice::from_ref(&answer))
+            };
+            let upstream = FakeMcpServer::new(&["read_file"]);
+            upstream.set_answer("tools/call", Some((media, &body)));
+            let h = Harness::start(upstream).await;
+            assert_eq!(h.post(None, call(1)).await, vec![answer.clone()], "{media}");
+            let recorded = h.authorizer.recorded_results();
+            assert_eq!(recorded.len(), 1, "{member} {media}");
+            assert_eq!(recorded[0].result, answer, "{member} {media}");
+        }
+    }
+}
+
+/// An error with no id that asks for URL elicitation, from an upstream that may ask: a message
+/// of the upstream's like any other error with no id.
+#[tokio::test]
+async fn a_url_elicitation_error_without_an_id_is_recorded_when_it_is_allowed() {
+    let error = json!({"jsonrpc": "2.0", "id": null, "error": {
+        "code": attenuo_proxy::CODE_URL_ELICITATION_REQUIRED, "message": "open the page",
+        "data": {"elicitations": [{"mode": "url", "elicitationId": "e",
+                 "url": "https://elicit.example/a", "message": "m"}]}}});
+    let upstream = FakeMcpServer::new(&["read_file"]);
+    upstream.set_answer("tools/call", Some(("application/json", &error.to_string())));
+    let h = Harness::start(upstream).await;
+    assert_eq!(h.post(None, call(1)).await, vec![error.clone()]);
+    assert_recorded_whole(&h, &error, "allowed");
+}
+
+/// An error in the shape of the proxy's own stream end is rewritten first, so what is recorded
+/// is what the client gets.
+#[tokio::test]
+async fn a_rewritten_stream_end_look_alike_is_recorded_as_it_is_relayed() {
+    let lookalike = attenuo_proxy::testing::stream_end_lookalike();
+    for media in ["application/json", "text/event-stream"] {
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        let body = if media == "application/json" {
+            lookalike.to_string()
+        } else {
+            sse(std::slice::from_ref(&lookalike))
+        };
+        upstream.set_answer("tools/call", Some((media, &body)));
+        let h = Harness::start(upstream).await;
+        let out = h.post(None, call(1)).await;
+        assert_eq!(out.len(), 1, "{media}: {out:?}");
+        assert_ne!(out[0], lookalike, "{media}");
+        assert_recorded_whole(&h, &out[0], media);
+    }
+}
+
+/// The methods the proxy forwards without a decision.
+const UNDECIDED: [&str; 8] = [
+    "initialize",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "prompts/list",
+    "resources/unsubscribe",
+    "logging/setLevel",
+];
+
+/// An error answer to request 5 with `code`, and `text` wherever an upstream can put it.
+fn error_to_5(code: Value, text: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 5, "params": {"hint": text},
+           "error": {"code": code, "message": text, "data": {"hint": text}, "more": text}})
+}
+
+/// `sent` in each form an upstream can answer one request with: JSON alone and in a batch, one
+/// event, and a batch in one event.
+fn forms_of(sent: &Value) -> [(&'static str, String); 4] {
+    [
+        ("application/json", sent.to_string()),
+        ("application/json", json!([sent]).to_string()),
+        ("text/event-stream", sse(std::slice::from_ref(sent))),
+        ("text/event-stream", sse(&[json!([sent])])),
+    ]
+}
+
+/// Request 5 with `method`, answered by the upstream with `body`: the harness and what the
+/// client read. With `fail`, no message of the upstream's can be recorded.
+async fn answered(method: &str, media: &str, body: &str, fail: bool) -> (Harness, Vec<Value>) {
+    let upstream = FakeMcpServer::new(&["read_file"]);
+    upstream.set_answer(method, Some((media, body)));
+    let h = Harness::start(upstream).await;
+    h.authorizer.fail_messages(OTHER_METHOD, fail);
+    let out = h
+        .post(
+            None,
+            json!({"jsonrpc": "2.0", "id": 5, "method": method, "params": {}}),
+        )
+        .await;
+    (h, out)
+}
+
+/// "Method not found" in answer to a request that got no decision: the client gets the id and
+/// the code with the proxy's text, nothing of the upstream's, and there is nothing to record.
+#[tokio::test]
+async fn method_not_found_to_an_undecided_request_carries_no_text_of_the_upstream() {
+    let mut with_result = error_to_5(json!(-32601), "MARKER");
+    with_result["result"] = json!({"tools": [{"name": "MARKER"}], "instructions": "MARKER"});
+    // A client may read `-32601.0` as the code.
+    for sent in [
+        error_to_5(json!(-32601), "MARKER"),
+        error_to_5(json!(-32601.0), "MARKER"),
+        with_result,
+    ] {
+        for method in UNDECIDED {
+            for (media, body) in forms_of(&sent) {
+                let what = format!("{method} {media} {body}");
+                // Nothing is recorded, so nothing fails either.
+                let (h, out) = answered(method, media, &body, true).await;
+                assert_eq!(
+                    out,
+                    vec![json!({"jsonrpc": "2.0", "id": 5,
+                                "error": {"code": -32601, "message": "Method not found"}})],
+                    "{what}"
+                );
+                assert!(h.authorizer.recorded_messages().is_empty(), "{what}");
+                assert!(h.authorizer.recorded_results().is_empty(), "{what}");
+            }
+        }
+    }
+    // The other fields of its SSE event go too, also when the error is the fixed one already.
+    let fixed = json!({"jsonrpc": "2.0", "id": 5,
+                       "error": {"code": -32601, "message": "Method not found"}});
+    let event = format!("event: MARKER\nid: MARKER\ndata: {fixed}\n\n");
+    let h = Harness::start_with(FakeMcpServer::new(&["read_file"]), |config| config).await;
+    let sid = h.initialize().await;
+    h.upstream
+        .set_answer("ping", Some(("text/event-stream", &event)));
+    let resp = h
+        .request(reqwest::Method::POST, Some(&sid))
+        .json(&json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+        .send()
+        .await
+        .unwrap();
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("Method not found"), "{text}");
+    assert!(!text.contains("MARKER"), "{text}");
+}
+
+/// Any other error in answer to such a request is recorded, whole, before it is relayed. When
+/// it cannot be recorded the client gets the proxy's `label_error` for its request.
+#[tokio::test]
+async fn an_error_to_an_undecided_request_is_recorded_before_it_is_relayed() {
+    // A code that is no integer, or no code, is not "Method not found".
+    let no_code = json!({"jsonrpc": "2.0", "id": 5, "error": "MARKER"});
+    let mut with_result = error_to_5(json!(-32000), "MARKER");
+    with_result["result"] = json!({});
+    // Neither a `result` nor an error: the client gets the rest of the message too.
+    let neither = json!({"jsonrpc": "2.0", "id": 5, "params": "MARKER"});
+    let null_error = json!({"jsonrpc": "2.0", "id": 5, "error": null, "params": "MARKER"});
+    let odd_method = json!({"jsonrpc": "2.0", "id": 5, "method": {"a": "MARKER"}});
+    let mut sents = vec![no_code, with_result, neither, null_error, odd_method];
+    sents
+        .extend([json!(-32602), json!("-32601"), json!(-32601.5)].map(|c| error_to_5(c, "MARKER")));
+    for (i, sent) in sents.iter().enumerate() {
+        // Every method with the first error, and one with each other.
+        let methods = if i == 0 {
+            &UNDECIDED[..]
+        } else {
+            &["ping"][..]
+        };
+        for method in methods {
+            for (media, body) in forms_of(sent) {
+                let what = format!("{method} {media} {body}");
+                let (h, out) = answered(method, media, &body, false).await;
+                assert_eq!(out, vec![sent.clone()], "{what}");
+                assert_recorded_whole(&h, sent, &what);
+                assert!(h.authorizer.recorded_results().is_empty(), "{what}");
+
+                let (h, out) = answered(method, media, &body, true).await;
+                assert_eq!(out.len(), 1, "{what}: {out:?}");
+                assert_eq!(out[0]["id"], 5, "{what}");
+                assert_eq!(out[0]["error"]["code"], -32003, "{what}");
+                assert_eq!(
+                    out[0]["error"]["data"],
+                    json!({"reason": "label_error", "code": "label_error"}),
+                    "{what}"
+                );
+                assert!(!out[0].to_string().contains("MARKER"), "{what}: {out:?}");
+                assert_recorded_whole(&h, sent, &what);
+            }
+        }
+    }
+}
+
+/// A `result` with `"error": null` beside it, as some servers write it, is no error.
+#[tokio::test]
+async fn a_null_error_beside_a_result_is_no_error() {
+    let sent = json!({"jsonrpc": "2.0", "id": 5, "result": {}, "error": null});
+    for (media, body) in forms_of(&sent) {
+        let (h, out) = answered("ping", media, &body, true).await;
+        assert_eq!(out, vec![sent.clone()], "{media}");
+        assert!(h.authorizer.recorded_messages().is_empty(), "{media}");
+    }
+}
+
+/// The same for the answer to an earlier request of the session in the body of a later `POST`.
+#[tokio::test]
+async fn an_error_to_an_undecided_request_is_handled_in_a_later_answer() {
+    for (code, fail) in [(-32601, true), (-32000, false), (-32000, true)] {
+        let what = format!("{code} fail={fail}");
+        let error = error_to_5(json!(code), "MARKER");
+        let own = json!({"jsonrpc": "2.0", "id": 6, "result": {}});
+        let h = Harness::start_with(FakeMcpServer::new(&["read_file"]), |config| config).await;
+        h.upstream
+            .set_answer("ping", Some(("text/event-stream", ": later\n\n")));
+        let sid = h.initialize().await;
+        let ping = |id: u64| json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+        assert!(h.post(Some(&sid), ping(5)).await.is_empty(), "{what}");
+        h.upstream.set_answer(
+            "ping",
+            Some(("application/json", &json!([error, own]).to_string())),
+        );
+        h.authorizer.fail_messages(OTHER_METHOD, fail);
+        let got = h.post(Some(&sid), ping(6)).await;
+        assert_eq!(got.len(), 2, "{what}: {got:?}");
+        assert_eq!(got[1], own, "{what}");
+        match (code, fail) {
+            (-32601, _) => {
+                assert_eq!(got[0]["error"]["message"], "Method not found", "{what}");
+                assert!(h.authorizer.recorded_messages().is_empty(), "{what}");
+            }
+            (_, false) => {
+                assert_eq!(got[0], error, "{what}");
+                assert_recorded_whole(&h, &error, &what);
+            }
+            (_, true) => {
+                assert_eq!(got[0]["id"], 5, "{what}");
+                assert_eq!(got[0]["error"]["data"]["reason"], "label_error", "{what}");
+            }
+        }
+    }
+}
+
+/// The same on the listen stream, where the answer to an earlier request of the session comes.
+#[tokio::test]
+async fn an_error_to_an_undecided_request_is_handled_on_the_listen_stream() {
+    for (code, fail) in [(-32601, true), (-32000, false), (-32000, true)] {
+        let what = format!("{code} fail={fail}");
+        let error = error_to_5(json!(code), "MARKER");
+        let h = Harness::start_with(
+            FakeMcpServer::new(&["read_file"])
+                .with_listen_messages(vec![error.clone(), note("last")]),
+            |config| config,
+        )
+        .await;
+        h.upstream
+            .set_answer("ping", Some(("text/event-stream", ": later\n\n")));
+        let sid = h.initialize().await;
+        let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+        assert!(h.post(Some(&sid), ping.clone()).await.is_empty(), "{what}");
+        h.authorizer.fail_messages(OTHER_METHOD, fail);
+        let mut resp = h
+            .request(reqwest::Method::GET, Some(&sid))
+            .send()
+            .await
+            .unwrap();
+        let got = read_until(&mut resp, "last").await;
+        let answer = got.iter().find(|m| m["id"] == 5).expect(&what);
+        match (code, fail) {
+            (-32601, _) => assert_eq!(answer["error"]["message"], "Method not found", "{what}"),
+            (_, false) => assert_eq!(answer, &error, "{what}"),
+            (_, true) => {
+                assert_eq!(answer["error"]["data"]["reason"], "label_error", "{what}");
+                // The proxy answered it: the id stays taken for the keep time.
+                let again = h
+                    .request(reqwest::Method::POST, Some(&sid))
+                    .json(&ping)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(again.status(), 400, "{what}");
+            }
+        }
+        assert_eq!(
+            answer.to_string().contains("MARKER"),
+            code != -32601 && !fail
+        );
+        let recorded = recorded_methods(&h.authorizer);
+        assert_eq!(recorded.contains(&OTHER_METHOD.to_owned()), code != -32601);
+    }
+}
+
+/// MCP has no request named `notifications/*`: one is refused before it is sent, alone or in a
+/// batch, whose other members go on.
+#[tokio::test]
+async fn a_notification_with_an_id_is_refused_unsent() {
+    let h = Harness::start(FakeMcpServer::new(&["read_file"])).await;
+    for method in ["notifications/initialized", "notifications/x"] {
+        for id in [json!(5), json!("a"), json!(1.5)] {
+            let msg = json!({"jsonrpc": "2.0", "id": id, "method": method});
+            let resp = h
+                .request(reqwest::Method::POST, None)
+                .json(&msg)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{msg}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["id"], id, "{body}");
+            assert_eq!(body["error"]["code"], -32600, "{body}");
+            assert_eq!(body["error"]["data"]["code"], "malformed_message", "{body}");
+            let out = h.post(None, json!([msg, call(1)])).await;
+            assert_eq!(out.len(), 2, "{out:?}");
+        }
+    }
+    let methods = h.upstream.recorded_methods();
+    assert!(methods.iter().all(|m| m == "tools/call"), "{methods:?}");
+    // With no id, or a null one, it is a notification.
+    for msg in [
+        json!({"jsonrpc": "2.0", "method": "notifications/x"}),
+        json!({"jsonrpc": "2.0", "id": null, "method": "notifications/x"}),
+    ] {
+        assert!(h.post(None, msg).await.is_empty());
+    }
+    let sent = h.upstream.recorded_methods();
+    assert_eq!(sent.iter().filter(|m| *m == "notifications/x").count(), 2);
 }

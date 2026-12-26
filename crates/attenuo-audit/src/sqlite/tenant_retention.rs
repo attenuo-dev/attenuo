@@ -474,7 +474,10 @@ impl TenantRetention<'_> {
                 p.clone(),
             );
         }
+        let mut hold = None;
         if done.as_ref().is_ok_and(|d| d.created.is_some()) {
+            // Before a pass can read the prune record, as in a prune of the default chain.
+            hold = Some(inner.signer.hold_hooks(chain, prepared.entry.seq));
             // The prune record is the chain's head, written by this store; its "before"
             // checkpoint covers rows it checked in this transaction.
             inner.signer.hand_off_chain(tenant, p.clone(), None);
@@ -482,8 +485,16 @@ impl TenantRetention<'_> {
             inner.single.committed_chain(tenant, p);
         }
         drop(conn);
+        #[cfg(test)]
+        audit.run_prune_committed_hook();
         let pruned = done?;
         // After the synced commit: the hooks only queue. Both name the tenant.
+        // The hooks of an earlier prune of this chain go first, its anchor too: its hold is at
+        // its record, at or below the head this prune began from, and this prune's own is one
+        // past that head.
+        if pruned.created.is_some() || pruned.created_before.is_some() {
+            inner.signer.wait_for_prune_hooks(chain, prepared.head);
+        }
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
                 super::signer::run_hook(&inner.signer, "checkpoint", cp.seq, || hook(cp));
@@ -495,6 +506,7 @@ impl TenantRetention<'_> {
                 super::signer::run_hook(&inner.signer, "anchor", seq, || hook(anchor));
             }
         }
+        drop(hold);
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.

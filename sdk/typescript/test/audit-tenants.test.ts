@@ -114,6 +114,7 @@ describe("the shared verdicts", () => {
       const opts: VerifyExportOptions = {
         checkpointPublicKeys: jwks(...(c.keys as string[])),
         allowUnsignedTail: c.allow_unsigned_tail as boolean,
+        allowEmpty: c.allow_empty as boolean,
       };
       if (c.chain === "platform") opts.platform = true;
       else if (c.chain !== null) opts.tenant = c.chain as string;

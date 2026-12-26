@@ -1234,6 +1234,68 @@ async fn an_answer_in_another_requests_open_body_is_recorded_and_not_passed_on()
     }
 }
 
+/// The `tool_result` records of messages the upstream sent on its own under no known method.
+async fn other_messages(s: &Setup) -> usize {
+    let mut c = attenuo();
+    c.env("ATTENUO_ADMIN_TOKEN", &s.admin)
+        .args(["--server", &s.url, "--json", "audit", "tail", "-n", "1000"]);
+    ok(&run(c).await)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| {
+            e["record"]["kind"] == "tool_result"
+                && e["record"]["tool"] == attenuo_core::OTHER_METHOD
+        })
+        .count()
+}
+
+/// Through a real attenuo server: the MCP server answers a call with an error that has a null
+/// id, or none. The client gets it as the call's answer, and the server recorded it first. One
+/// the server cannot record (here past the run's budget of such messages) never reaches the
+/// client: the call gets an error of attenuo's, or its own result when that came too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_without_an_id_is_recorded_before_the_client_gets_it() {
+    let error = json!({"code": -32600, "message": "text-of-the-mcp-server"});
+    let null_id = json!({"jsonrpc": "2.0", "id": null, "error": error});
+    let no_id = json!({"jsonrpc": "2.0", "error": error});
+    let result = json!({"jsonrpc": "2.0", "id": 7, "result": {
+        "content": [{"type": "text", "text": "the file"}], "isError": false}});
+    let (json, sse) = ("application/json", "text/event-stream");
+    for (media, body) in [
+        (json, null_id.to_string()),
+        (json, no_id.to_string()),
+        (sse, format!("data: {null_id}\n\n")),
+        (sse, format!("data: {no_id}\n\n")),
+        (sse, format!("data: {null_id}\n\ndata: {result}\n\n")),
+    ] {
+        let s = setup(FakeMcpServer::new(&["read_file"]), |cfg| {
+            cfg.limits.upstream_messages_per_minute = 1;
+        })
+        .await;
+        let script = mint_script(s.tmp.path(), false);
+        let mut c = Connector::spawn(connect_with_script(&s, &script));
+        c.initialize().await;
+        s.fake.set_answer("tools/call", Some((media, &body)));
+        let v = c.call(json!(7), "read_file").await;
+        assert_eq!(v["error"], error, "{body}: {v}");
+        assert_eq!(other_messages(&s).await, 1, "{body}");
+
+        let v = c.call(json!(7), "read_file").await;
+        assert!(
+            !v.to_string().contains("text-of-the-mcp-server"),
+            "{body}: {v}"
+        );
+        if body.contains("the file") {
+            assert_eq!(v["result"], result["result"], "{body}: {v}");
+        } else {
+            assert!(v["error"].is_object(), "{body}: {v}");
+        }
+        assert_eq!(other_messages(&s).await, 1, "{body}");
+        let (code, _, stderr) = c.finish().await;
+        assert_eq!(code, Some(0), "{body}: {stderr}");
+    }
+}
+
 /// The answer to a request carries the request's own response and, before it, the server's
 /// requests and notifications: those are passed on. A response to any other id (or with a
 /// `method` that is not a string, which a client may read as a response) is not.

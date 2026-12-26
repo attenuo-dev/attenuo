@@ -401,9 +401,11 @@ pub struct TenantRegistry {
     /// reload, a tenant's keys reload, the default tenant's keys reload, a takeover's re-read
     /// and its put-back) from its last check to its swap: a key is checked against the keys of
     /// every other owner as they are when it goes in force, never against ones that change
-    /// meanwhile. Nothing that can wait on a tenant's chain (an append, which waits at the
-    /// chain's bound for the signing budget) runs under it, so one tenant cannot hold the
-    /// others' changes off: a tenant's keys reload writes its records outside it.
+    /// meanwhile. No append to a tenant's chain, which waits at the chain's bound for the signing
+    /// budget, runs under it, so one tenant cannot hold the others' changes off: a tenant's keys
+    /// reload writes its records outside it. A tenants reload waits under it once, for one signing
+    /// budget at most, for the last checkpoints of the tenants it takes out
+    /// ([`crate::tenancy::last_checkpoints`]).
     ///
     /// The lock order, each taken only while the ones before it may be held and never the other
     /// way round:
@@ -505,6 +507,15 @@ pub struct TenantRegistry {
     /// drops what was taken out, before it does.
     #[cfg(test)]
     pub(crate) taken_out_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: called with the name of a step that commits, right before it asks whether the
+    /// tenant's state is still in force
+    /// ([`require_in_force_to_commit`](crate::tenancy::require_in_force_to_commit)).
+    #[cfg(test)]
+    pub(crate) commit_hook: std::sync::Mutex<Option<BuildHook>>,
+    /// Tests: the step that commits which is refused as if the tenant's state had been replaced:
+    /// for a state that no reload replaces.
+    #[cfg(test)]
+    pub(crate) replaced_at: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// Tests: the hook of [`TenantRegistry::build_hook`].
@@ -631,6 +642,10 @@ impl TenantRegistry {
             builds: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             taken_out_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            commit_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            replaced_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -915,6 +930,22 @@ impl TenantRegistry {
         self.reloads.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Tests: call [`TenantRegistry::commit_hook`], when set, with `step`. Whether the step is
+    /// refused as if the state had been replaced ([`TenantRegistry::replaced_at`]).
+    #[cfg(test)]
+    pub(crate) fn run_commit_hook(&self, step: &str) -> bool {
+        let hook = self
+            .commit_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(step);
+        }
+        let replaced = self.replaced_at.lock();
+        *replaced.unwrap_or_else(PoisonError::into_inner) == Some(step)
+    }
+
     /// Tests: call [`TenantRegistry::build_hook`], when set, with `at`.
     #[cfg(test)]
     pub(crate) fn run_build_hook(&self, at: &str) {
@@ -1127,6 +1158,14 @@ impl TenantRegistry {
         Arc::new(move || crate::tenancy::registered(&others.snapshot()))
     }
 
+    /// Whether this node knows a tenant as one not meant to be served, asked of the tenants in
+    /// force at each call (`crate::rollback::FullCheck::resting_by`).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn at_rest_check(&self) -> crate::rollback::RestingNow {
+        let others = Arc::clone(&self.others);
+        Arc::new(move |t| crate::tenancy::at_rest(&others.snapshot(), t.as_str()))
+    }
+
     /// Put `tenants` in force in place of the others; returns what it replaces.
     pub(crate) fn replace_others(
         &self,
@@ -1323,6 +1362,10 @@ mod tests {
         // route (`POST /admin/tenants/{tenant}/retire`) for a tenant that is disabled or has
         // no directory, so has no `TenantState`.
         "tenancy/names.rs",
+        // The last checkpoints of the tenants that a tenants reload takes out: the reload, a
+        // platform route, calls it for tenants whose routes are gone, never for the tenant of a
+        // request.
+        "tenancy/last_checkpoints.rs",
         // The imports of the store: the last step of a takeover takes the keys of a tenant whose
         // import does not agree with its marker out of the keyring. No handler calls it for the
         // tenant of a request.
@@ -1446,6 +1489,9 @@ mod tests {
         // store's import markers and writes a tenant's import records, before the tenant has
         // keys or a `TenantState`.
         "tenancy/admin.rs",
+        // The last checkpoints of the tenants a tenants reload takes out: asked of the store for
+        // chains whose tenants are not served any more, so have no `TenantState`.
+        "tenancy/last_checkpoints.rs",
         // The imports of the store: read and finished by a start, a takeover and the reloads,
         // for tenants that have no keys yet.
         "tenancy/imports.rs",

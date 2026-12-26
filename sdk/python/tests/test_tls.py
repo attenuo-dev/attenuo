@@ -5,6 +5,7 @@ Each test makes its certificates and starts its own HTTPS servers on ports the k
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -12,7 +13,9 @@ import socket
 import sys
 import threading
 import warnings
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -26,6 +29,8 @@ from attenuo import (
     Capability,
     Client,
     TransportError,
+    discover_resource,
+    discover_resource_async,
 )
 from attenuo import _wire as w
 from attenuo._tls import MAX_CA_BYTES, TlsSettings
@@ -504,7 +509,9 @@ def test_lone_cr_line_ends_and_non_ascii_space_are_refused(
 
 
 class ConnectProxy:
-    """A local HTTP CONNECT proxy that records the targets it tunnels to."""
+    """A local HTTP CONNECT proxy that records the targets it tunnels to. Every name it is asked
+    for is this machine: the client reaches a loopback host without a proxy, so a test gives its
+    servers names that only the proxy knows."""
 
     def __init__(self) -> None:
         self.targets: list[str] = []
@@ -536,8 +543,8 @@ class ConnectProxy:
             head += chunk
         target = head.split(b" ")[1].decode()
         self.targets.append(target)
-        host, port = target.rsplit(":", 1)
-        up = socket.create_connection((host, int(port)))
+        port = target.rsplit(":", 1)[1]
+        up = socket.create_connection(("127.0.0.1", int(port)))
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
 
         def pipe(a: socket.socket, b: socket.socket) -> None:
@@ -558,9 +565,15 @@ class ConnectProxy:
         self.sock.close()
 
 
+@pytest.mark.parametrize("kind", [Client, AsyncClient])
 @pytest.mark.parametrize("var", ["HTTPS_PROXY", "ALL_PROXY"])
 def test_through_a_connect_proxy_only_the_server_tunnel_carries_the_certificate(
-    tmp_path: Path, ca: Ca, client_cert: ClientCert, monkeypatch: pytest.MonkeyPatch, var: str
+    tmp_path: Path,
+    ca: Ca,
+    client_cert: ClientCert,
+    monkeypatch: pytest.MonkeyPatch,
+    var: str,
+    kind: type[Client | AsyncClient],
 ) -> None:
     for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
@@ -570,18 +583,82 @@ def test_through_a_connect_proxy_only_the_server_tunnel_carries_the_certificate(
     crt, key = client_cert.write(tmp_path, "planner")
     try:
         with (
-            tls_server(ca, tmp_path, client_ca=client_cert.pem) as server,
-            tls_server(ca, tmp_path, client_ca=client_cert.pem) as elsewhere,
+            tls_server(ca, tmp_path, ["server.test"], client_ca=client_cert.pem) as server,
+            tls_server(ca, tmp_path, ["elsewhere.test"], client_ca=client_cert.pem) as elsewhere,
+            tls_server(ca, tmp_path, client_ca=client_cert.pem) as here,
         ):
-            with Client(
-                server.url, tls_ca_cert=ca_file, tls_client_cert=crt, tls_client_key=key
-            ) as c:
-                c._http.get("/healthz").raise_for_status()
-                c._http.get(f"{elsewhere.url}/healthz").raise_for_status()
+            server_url = server.url.replace("127.0.0.1", "server.test")
+            elsewhere_url = elsewhere.url.replace("127.0.0.1", "elsewhere.test")
+            c = kind(server_url, tls_ca_cert=ca_file, tls_client_cert=crt, tls_client_key=key)
+
+            async def get() -> None:
+                for url in ("/healthz", f"{elsewhere_url}/healthz", f"{here.url}/healthz"):
+                    resp = c._http.get(url)
+                    (resp if isinstance(resp, httpx.Response) else await resp).raise_for_status()
+                if isinstance(c, AsyncClient):
+                    await c.aclose()
+                else:
+                    c.close()
+
+            asyncio.run(get())
             assert server.seen[0]["peer_cert"] == client_cert.der
             assert elsewhere.seen[0]["peer_cert"] is None
-            # Both went through the proxy.
-            ports = {t.rsplit(":", 1)[1] for t in proxy.targets}
-            assert ports == {server.url.rsplit(":", 1)[1], elsewhere.url.rsplit(":", 1)[1]}
+            assert here.seen[0]["peer_cert"] is None
+            # Both went through the proxy, and the one on a loopback address did not.
+            assert {f"https://{t}" for t in proxy.targets} == {server_url, elsewhere_url}
     finally:
         proxy.close()
+
+
+# -- the method of httpx that the choice for each request rests on --
+
+
+@pytest.mark.parametrize("without", [httpx.Client, httpx.AsyncClient])
+def test_an_httpx_without_the_method_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ca: Ca,
+    client_cert: ClientCert,
+    without: type,
+) -> None:
+    """``_transport_for_url`` is private to ``httpx``. Without it nothing would keep a loopback
+    server off a proxy, nor a client certificate to one origin, so making a client is an
+    error, whatever its options."""
+    url = "https://server.test"
+    resource = f"{url}/mcp/files"
+    crt, key = client_cert.write(tmp_path, "planner")
+    with_ca: dict[str, Any] = {"tls_ca_cert": write(tmp_path / "ca.pem", ca.pem)}
+    with_cert: dict[str, Any] = {**with_ca, "tls_client_cert": crt, "tls_client_key": key}
+    makers: list[Callable[[], object]] = [
+        lambda: Client(url),
+        lambda: Client(url, **with_ca),
+        lambda: Client(url, **with_cert),
+        lambda: AsyncClient(url),
+        lambda: AsyncClient(url, **with_ca),
+        lambda: AsyncClient(url, **with_cert),
+        lambda: AdminClient(url, "t"),
+        lambda: AdminClient(url, "t", **with_ca),
+        lambda: AsyncAdminClient(url, "t"),
+        lambda: AsyncAdminClient(url, "t", **with_ca),
+        lambda: discover_resource(resource),
+        lambda: asyncio.run(discover_resource_async(resource)),
+    ]
+    monkeypatch.delattr(without, "_transport_for_url")
+    for make in makers:
+        with pytest.raises(RuntimeError, match="does not support httpx"):
+            make()
+
+
+def test_an_httpx_whose_classes_were_replaced_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ca: Ca, client_cert: ClientCert
+) -> None:
+    """Tracing libraries put a subclass in the place of ``httpx.Client``: it has the method by
+    inheritance."""
+    crt, key = client_cert.write(tmp_path, "planner")
+    ca_file = write(tmp_path / "ca.pem", ca.pem)
+    monkeypatch.setattr(httpx, "Client", type("Traced", (httpx.Client,), {}))
+    monkeypatch.setattr(httpx, "AsyncClient", type("AsyncTraced", (httpx.AsyncClient,), {}))
+    url = "https://server.test"
+    Client(url).close()
+    Client(url, tls_ca_cert=ca_file, tls_client_cert=crt, tls_client_key=key).close()
+    asyncio.run(AsyncClient(url).aclose())

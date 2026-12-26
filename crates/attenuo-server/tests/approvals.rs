@@ -12,7 +12,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use attenuo_core::{ManualClock, ToolCall};
+use attenuo_core::{Clock, ManualClock, ToolCall};
 use attenuo_policy::ToolAttrs;
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::UpstreamConfig;
@@ -110,6 +110,19 @@ impl FakeIdp {
     fn id_token(&self, sub: &str) -> String {
         self.id_token_for(sub, CLIENT_AUD)
     }
+
+    /// As [`id_token`](Self::id_token), with the members of `more` in the payload.
+    fn id_token_with(&self, sub: &str, more: Value) -> String {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut claims = json!({
+            "iss": self.issuer, "aud": CLIENT_AUD, "sub": sub,
+            "iat": now, "exp": now + 300, "jti": uuid::Uuid::new_v4().to_string(),
+        });
+        for (name, value) in more.as_object().unwrap() {
+            claims[name] = value.clone();
+        }
+        self.key.sign(Some("JWT"), &claims)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -195,6 +208,7 @@ impl Harness {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: [("planner".to_string(), CLIENT_AUD.to_string())].into(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         tweak(&mut cfg);
@@ -669,6 +683,44 @@ async fn only_the_originating_users_fresh_id_token_approves() {
         .user_decide(&g2.approval_id, &h.idp.id_token("alice"), "maybe")
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The ID token of an approval is held to the rules of an ID token at `POST /token`: a payload
+/// that names another kind is refused, and so is one without a claim that the issuer's entry
+/// requires. A refused token decides nothing.
+#[tokio::test]
+async fn an_approval_id_token_follows_the_id_token_rules() {
+    let h = Harness::start_with(|cfg| {
+        cfg.idps[0].id_token_required_claims = vec!["nonce".into()];
+    })
+    .await;
+    let token = h.root().await;
+    h.taint(&token).await;
+    let g = h.gated(&token, "alice/site").await;
+    let signed = |more: Value| h.idp.id_token_with("alice", more);
+    for (more, code) in [
+        (json!({"nonce": "n1", "events": {}}), "typ_mismatch"),
+        (json!({"nonce": "n1", "typ": "Bearer"}), "typ_mismatch"),
+        (
+            json!({"nonce": "n1", "token_use": "access"}),
+            "typ_mismatch",
+        ),
+        (json!({}), "missing_claim"),
+        (json!({"nonce": null}), "missing_claim"),
+    ] {
+        let id_token = signed(more.clone());
+        let (status, v) = h.user_decide(&g.approval_id, &id_token, "grant").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{more}: {v}");
+        assert_eq!(v["error"], "invalid_token", "{more}: {v}");
+        assert_eq!(v["error_description"], code, "{more}: {v}");
+    }
+    let shown = h
+        .admin_get(&format!("/admin/approvals/{}", g.approval_id))
+        .await;
+    assert_eq!(shown["state"], "pending");
+    let id_token = signed(json!({"nonce": "n1", "typ": "ID"}));
+    let (status, v) = h.user_decide(&g.approval_id, &id_token, "grant").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
 }
 
 /// An approval token or a delegation token of a second issuer is not the user's ID token, nor
@@ -2146,10 +2198,15 @@ async fn a_declined_call_is_not_asked_for_again_inside_the_window_adr0029() {
     let other = h.gated(&token, "alice/other").await;
     assert_ne!(other.approval_id, first);
 
-    // One second before the end, still blocked; at the end, gated again.
-    h.clock.advance(std::time::Duration::from_secs(BLOCK - 1));
+    // Shortly before the end, still blocked; at the end, gated again. The server's clock is the
+    // system's plus what the test adds, so it also moves while the test runs: each step is what
+    // is left on that clock when it is taken, not a number of seconds counted from the decline.
+    let until = decided_at + time::Duration::seconds(BLOCK as i64);
+    let left = || std::time::Duration::try_from(until - h.clock.now_utc()).unwrap_or_default();
+    h.clock
+        .advance(left().saturating_sub(std::time::Duration::from_secs(5)));
     expect_declined(&h.delete(&token, "alice/site").await, &first);
-    h.clock.advance(std::time::Duration::from_secs(1));
+    h.clock.advance(left());
     let after = h.gated(&token, "alice/site").await;
     assert_ne!(after.approval_id, first);
     // A grant of the new approval lets the call through once.

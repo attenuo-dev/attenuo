@@ -199,7 +199,8 @@ async fn a_407_on_the_way_is_a_502_too() {
 }
 
 /// A `403` is the upstream's answer to a request it could authenticate: relayed, as before,
-/// without its challenge.
+/// without its challenge. The error in it has no id, so of the answer to a `GET` or a `DELETE`,
+/// which carry no request, only the status is relayed.
 #[tokio::test]
 async fn an_upstream_403_is_still_relayed_without_its_challenge() {
     let up = refusing(StatusCode::FORBIDDEN, "application/json").await;
@@ -215,7 +216,8 @@ async fn an_upstream_403_is_still_relayed_without_its_challenge() {
         let resp = send(&proxy, method.clone(), None, body).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
         assert!(resp.headers().get(header::WWW_AUTHENTICATE).is_none());
-        assert!(resp.text().await.unwrap().contains(MARKER), "{method}");
+        let text = resp.text().await.unwrap();
+        assert_eq!(text.contains(MARKER), method == Method::POST, "{method}");
     }
 }
 

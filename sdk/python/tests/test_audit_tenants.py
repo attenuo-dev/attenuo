@@ -94,7 +94,10 @@ def test_the_shared_verdicts_hold_every_case() -> None:
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
 def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any]) -> None:
     text = lines(case["file"], *map(tuple, case["replace"]), drop=tuple(case["drop_lines"]))
-    options: dict[str, Any] = {"allow_unsigned_tail": case["allow_unsigned_tail"]}
+    options: dict[str, Any] = {
+        "allow_unsigned_tail": case["allow_unsigned_tail"],
+        "allow_empty": case["allow_empty"],
+    }
     if case["chain"] == "platform":
         options["platform"] = True
     elif case["chain"] is not None:

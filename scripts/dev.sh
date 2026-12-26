@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Local pre-push checks: fmt, clippy, tests, and the four scripted demos.
+# Local pre-push checks: fmt, clippy, tests, and the scripted demos.
 #
-#   scripts/dev.sh            # everything
+#   scripts/dev.sh            # pre-push checks
 #   scripts/dev.sh fmt|clippy|test|demo|guide|walkthrough|snippets|policy|docs|deny|links|fuzz|lean   # one step
 #
 # Mirrors .github/workflows/ci.yml. Steps whose tool is not installed (cargo-deny, Lean) are

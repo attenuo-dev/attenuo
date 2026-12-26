@@ -563,8 +563,7 @@ fn entries_digest(entries: &BTreeMap<String, String>) -> String {
 
 /// `names` as a log line or a refusal shows them: the first [`SHOWN_NAMES`], and how many more
 /// there are.
-#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-fn shown(names: &[String]) -> String {
+pub(crate) fn shown(names: &[String]) -> String {
     let more = names.len().saturating_sub(SHOWN_NAMES);
     let first = names[..names.len() - more].join(", ");
     if more == 0 {
@@ -1984,6 +1983,36 @@ async fn rollback_checks(state: &Arc<AppState>) -> Result<Value, String> {
     }
 }
 
+/// Tells the chains that a takeover's full rollback check passed with no key
+/// (`crate::rollback::FullCheck::tell_keyless`) when it is dropped. The node may have waited as a
+/// standby since before a tenant was added, disabled or enabled, so the takeover drops it after
+/// its reload, which has read the tenants and their keys. A takeover that ends before drops it as
+/// it ends. When its time ran out during the check, that run tells the chains as it ends
+/// (or leaves them to the next takeover, if that one has begun).
+pub(crate) struct KeylessToTell(
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))] Arc<AppState>,
+);
+
+impl KeylessToTell {
+    /// Made before the check: a run that finds none waiting tells its chains itself.
+    pub(crate) fn new(state: &Arc<AppState>) -> Self {
+        #[cfg(feature = "postgres")]
+        if let Some(check) = state.leadership.full_check() {
+            check.keep_keyless();
+        }
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for KeylessToTell {
+    fn drop(&mut self) {
+        #[cfg(feature = "postgres")]
+        if let Some(check) = self.0.leadership.full_check() {
+            check.tell_keyless();
+        }
+    }
+}
+
 /// How a record held back during a takeover is written once the promotion record is in,
 /// where the takeover has no cluster tables (on Postgres it goes into the promotion record).
 pub(crate) enum Held {
@@ -2082,6 +2111,12 @@ pub(crate) fn hold(
             None
         }
     }
+}
+
+/// Whether this task is a step of a takeover, of the attempt that runs or of one cut off.
+pub(crate) fn in_takeover() -> bool {
+    let scope = crate::cluster::Scope::current();
+    matches!(scope, Some(crate::cluster::Scope::Takeover { .. }))
 }
 
 /// Whether a record made now is held back for a takeover's promotion record ([`hold`]): a

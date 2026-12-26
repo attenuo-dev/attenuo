@@ -19,7 +19,7 @@ Open an issue for anything bigger than a small fix so the approach can be agreed
 
 ## Running the checks locally
 
-CI runs exactly these. Run them before pushing.
+Run these workspace checks before pushing. CI also runs checks for specific changes.
 
 ```sh
 cargo fmt --all -- --check
@@ -29,7 +29,9 @@ cargo deny check          # cargo install cargo-deny
 cargo audit               # cargo install cargo-audit (optional locally; CI runs it)
 ```
 
-`scripts/dev.sh` runs fmt, clippy, the tests and the three scripted demos (the GitHub leak demo, the multi-hop delegation demo and the IdP exchange demo) in one go (`scripts/dev.sh policy docs links deny` runs the other CI steps). The `justfile` has the same targets if you use [just](https://github.com/casey/just): `just dev`, `just ci`, `just demo`, `just policy`. `scripts/gen-admin-token.sh` prints a random admin token for a local server config.
+`scripts/dev.sh` runs fmt, clippy, the workspace tests and the [scripted demos](examples/README.md). Run `scripts/dev.sh demo` for just the demos, or run one directly, for example `bash examples/wag-demo/run.sh`. Each demo starts its own local servers and exits nonzero if a step fails.
+
+If you use [just](https://github.com/casey/just), `just dev` and `just demo` call the same script. `just ci` includes the demos and additional checks such as `just policy`. Without just, run `scripts/dev.sh policy docs links deny` for the policy, rustdoc, link and dependency checks. `scripts/gen-admin-token.sh` prints a random admin token for a local server config.
 
 `scripts/check-getting-started.sh` (`scripts/dev.sh guide`, `just guide`, and the `getting-started` CI job) runs every `sh` block of [the getting-started guide](docs/guides/getting-started.md) in order, in one shell with a scratch `HOME` and free ports, and fails when a command fails or its output differs from the `text` or `json` block that follows it (times, UUIDs and key ids are masked). It reads the commands from the guide, so when you change a command or an output there, run it. A few blocks carry an HTML comment on the line before the fence (`<!-- check: build -->`, `<!-- check: background -->`, `<!-- check: exit 2 -->`, `<!-- check: skip REASON -->` for a block that needs Docker, the network or a long build) that says how to run them; the header of `scripts/check-doc-commands.sh`, which does the work, explains each. It takes a few seconds after the build. The same check runs [the walkthrough](docs/guides/walkthrough.md): `scripts/check-doc-commands.sh docs/guides/walkthrough.md` (`scripts/dev.sh walkthrough`, `just walkthrough`, the same CI job), which prints every skipped block with its reason. When you change a command or an output there, run it.
 
@@ -169,6 +171,8 @@ Maintainers only. Versions follow [SemVer 2.0](https://semver.org/). Pre-1.0, a 
 4. Crate publishing to crates.io is manual until the public API settles; the plan is to adopt release-plz once it does.
 
 ### Release tooling
+
+Three images that build the release image are pinned by version and digest, and Dependabot does not update them: the Dockerfile frontend (`# syntax=` in `Dockerfile`), and the QEMU and BuildKit images in `.github/workflows/release.yml`. Look up the newest of each before a release; the comments beside them say how.
 
 The Python package that PyPI receives is built only with the tools in `sdk/python/release-requirements.txt`: `build`, `twine` and the build backend `hatchling` with their dependencies, each pinned to a version and its sha256 hashes. `.github/workflows/release-packages.yml` installs the file with `pip install --require-hashes --only-binary :all:` into a fresh venv and runs `python -m build --no-isolation`, so nothing is resolved from the index at release time (SR-83). The file is compiled from `sdk/python/release-requirements.in` for Python 3.12 on Linux, the workflow's interpreter and runner. The hashes cover every wheel and sdist PyPI has for each pinned version; the set of packages is the one Linux needs (Windows-only dependencies of `twine` are left out).
 

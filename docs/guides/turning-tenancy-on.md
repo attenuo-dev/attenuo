@@ -28,6 +28,7 @@ Have these ready:
 
 - **A maintenance window.** The store serves nothing from step 2 to step 6. `store enable-tenancy` reads the whole audit log since its last prune, once for the dry run and once for the real run. The dry run shows how long that takes on your store.
 - **`[server] public_url`.** Each tenant's issuer URL is `<public_url>/t/<tenant>`. Choose a URL that stays: tokens carry it. `[issuer] issuer` must not be `<public_url>/t` or lie under it; the start is refused then. If you have to change it for that, the `iss` of the default tenant's tokens changes with it, and so does the `aud` its clients put in their assertions.
+- **A clock skew of 600 seconds at most.** `clock_skew_seconds` of every `[[idps]]` entry; a longer one refuses the start.
 - **Two directories**, neither inside the other: one for the tenants' files and one for their keys. Or, in place of the second, keys in Vault ([below](#keys-in-vault)).
 - **A scope for each operator.** Every `[[admin.operators]]` entry needs `scope = "platform"` or `tenant = "default"` ([reference](../reference/config.md#with-tenancy-on)).
 - **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) or `[issuer.pkcs11]` (an HSM) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
@@ -357,7 +358,7 @@ A takeover asks for the same few signatures at any number of tenants, and for tw
 - **Every platform key stays for good.** Keep each old one in `platform/previous/`. Without the first key no server starts (`platform_key_mismatch`), and without a later one the platform chain no longer verifies.
 - **An issuer key in Google Cloud KMS or in an HSM does not work with tenancy yet.** The start refuses `[issuer.gcp_kms]` and `[issuer.pkcs11]`.
 - **On Postgres a retired tenant name cannot be served again** with the commands of this release. Retire a name only when you are done with it.
-- **A name whose audit chain was never signed cannot be served again after a retire,** on SQLite neither. That is the case for a tenant you disable within its first minutes, before its first checkpoint. Ask for a checkpoint of its chain before you disable it ([how](../reference/http-api.md#tenant-names)).
+- **A name whose audit chain was never signed cannot be served again after a retire,** on SQLite neither. The tenants reload that takes a tenant out has its chain signed first. When that fails, the reload's `warnings` name the tenant. The retire of a chain that nothing signed is refused until you accept it ([how](../reference/http-api.md#tenant-names)).
 - **All tenants with keys in Vault share one `[issuer.vault] max_signatures_per_second`,** when you set it. Allow at least one signature a second for each of them, on top of the audit log's part. With less, some tenants may have no keys after a start or a takeover, until you reload the tenants. The reload's `warnings` name the lowest limit that is enough ([reference](../reference/config.md#tenancyvault)).
 - **The Helm chart has no values for tenancy.** Mount the tenants' files and the keys yourself (`extraVolumes`), below the root of a volume and not at `platform` itself ([the rules](../reference/config.md#tenancyvaultplatform)).
 

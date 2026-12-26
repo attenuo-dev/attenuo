@@ -151,7 +151,8 @@ chmod 600 "$DIR/attenuo.toml"
 
 SERVER_PID=""
 start_server() { # <bin dir> <name>
-  "$1/attenuo-server" --config "$DIR/attenuo.toml" >"$WORK/server-$2.log" 2>&1 &
+  # The schema version and migration are logged at info, even if the caller only wants errors.
+  RUST_LOG=info "$1/attenuo-server" --config "$DIR/attenuo.toml" >"$WORK/server-$2.log" 2>&1 &
   SERVER_PID=$!
   PIDS+=("$SERVER_PID")
   # A server started right after another one on the same file holds /readyz at 503 for up to
@@ -212,8 +213,9 @@ t0="$(date +%s.%N)"
 start_server "$BIN_DIR" new || fail "the new server did not start"
 t1="$(date +%s.%N)"
 awk -v a="$t0" -v b="$t1" 'BEGIN { printf "from start to ready (migration and restart fence): %.1f s\n", b - a }'
-NEW_VERSION="$(grep -oE 'schema_version=[0-9]+' "$WORK/server-new.log" | head -n1 | cut -d= -f2)"
-[ -n "$NEW_VERSION" ] || fail "the new server did not log its schema version"
+NEW_VERSION="$(user_version "$DB")"
+grep -qE "(^|[[:space:]])schema_version=$NEW_VERSION([[:space:]]|$)" "$WORK/server-new.log" \
+  || fail "the new server did not log the database's schema version ($NEW_VERSION)"
 if [ "$NEW_VERSION" = "$OLD_VERSION" ]; then
   ! grep -q "database schema migrated" "$WORK/server-new.log" || fail "a migration ran between equal versions"
   echo "both versions have schema version $OLD_VERSION: nothing to migrate"

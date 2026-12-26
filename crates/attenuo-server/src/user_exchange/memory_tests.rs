@@ -621,6 +621,24 @@ async fn a_hundred_calls_make_one_fetch_that_outlives_the_first() {
     assert_eq!(bed.get(&bob()).await, Ok((1, false)));
 }
 
+/// A request to the broker keeps the place of the request that caused it until it ends, also
+/// when that is gone.
+#[tokio::test(start_paused = true)]
+async fn a_request_to_the_broker_keeps_the_place_of_the_call_that_caused_it() {
+    let bed = bed(|key, n| async move {
+        sleep(secs(3)).await;
+        token(&key, n, Some(3600))
+    });
+    let place = Arc::new(());
+    let user = alice();
+    let call = crate::place::holding(Arc::clone(&place), bed.get(&user));
+    assert!(tokio::time::timeout(secs(1), call).await.is_err());
+    assert_eq!(Arc::strong_count(&place), 2);
+    sleep(secs(3)).await;
+    settle().await;
+    assert_eq!(Arc::strong_count(&place), 1);
+}
+
 /// The caller hears whether anything was awaited: its own fetch, that of another call, or
 /// nothing.
 #[tokio::test(start_paused = true)]
