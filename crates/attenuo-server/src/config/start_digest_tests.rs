@@ -749,6 +749,10 @@ fn a_url_is_shown_without_what_may_be_a_secret() {
             json!({"place": "", "user_info": true, "query": false}),
         ),
         (
+            "10.0.0.1:80/x?q=1",
+            json!({"place": "", "user_info": false, "query": true}),
+        ),
+        (
             "u:p@a.example/x",
             json!({"place": "", "user_info": true, "query": false}),
         ),

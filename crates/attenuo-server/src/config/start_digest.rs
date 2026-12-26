@@ -189,13 +189,14 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
 
 /// What of a URL, or of a name that may be one, is in the digest: the text as it is, but for one
 /// with user info or a query, since either may hold a secret. Of that one: the scheme, the host,
-/// the port and the path, and which of the two it has. A text with an `@` that is no URL with a
-/// host: only that it is there.
+/// the port and the path, and which of the two it has. A text with an `@` or a `?` that is no URL
+/// with a host: only that it is there.
 fn place(text: &str) -> Value {
     let cut = |place: &str, user_info: bool, query: bool| json!({ "place": place, "user_info": user_info, "query": query });
     let Ok(mut url) = reqwest::Url::parse(text) else {
-        return if text.contains('@') {
-            cut("", true, false)
+        let (at, query) = (text.contains('@'), text.contains('?'));
+        return if at || query {
+            cut("", at, query)
         } else {
             json!(text)
         };

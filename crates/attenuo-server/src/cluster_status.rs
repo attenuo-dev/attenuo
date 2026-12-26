@@ -1624,7 +1624,8 @@ fn is_a_chains_key(set: &str) -> bool {
 ///   them has their digest. With nothing in memory a refusal gives the tenant no keys either:
 ///   `tenant-keys:<name>` too.
 /// - `tenant-keys:<name>` of an enabled tenant whose keys were refused as another's, or that has
-///   no signing key file (a takeover makes none: the tenant is held to the keys in force). Keys
+///   no signing key file (a takeover makes none for a tenant that had keys: it is held to the
+///   keys in force). Keys
 ///   refused as another's may be put right in the other's files, so a change of any counts.
 fn not_settled(
     source: &crate::tenancy::keys::KeySource,
@@ -5698,6 +5699,17 @@ mod tests {
             ..refused.clone()
         };
         assert_eq!(found(&again, &own), all);
+        // What the first report could not read is as the first one that read it found it.
+        let third = LoadRefusals {
+            at: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::SECOND),
+            ..refused.clone()
+        };
+        let not_read = with(&[
+            ("tenant:never", UNCHECKED),
+            ("tenant-keys:loaded", UNCHECKED),
+        ]);
+        assert_eq!(found(&third, &not_read), all);
+        assert_eq!(found(&third, &with(&[])), all);
     }
 
     /// The warning of a node that would not take over names no set that a takeover may load

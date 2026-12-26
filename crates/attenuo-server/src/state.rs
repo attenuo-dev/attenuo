@@ -2664,9 +2664,9 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
 }
 
 /// Build the default tenant's policy engine within `bounds` (none with tenancy off), and return
-/// the hex SHA-256 of the policy file text it loaded, and
-/// the digest of the settings only a start reads ([`crate::config::start_digest`]), which has
-/// the texts of the catalog and the schema the engine was made from.
+/// the hex SHA-256 of the policy file text it loaded, and the digest of the settings only a start
+/// reads ([`crate::config::start_digest`]), which has the texts of the catalog and the schema the
+/// engine was made from.
 ///
 /// The files are read here (not by the builder) so the digests are of exactly the texts the
 /// engine holds.
