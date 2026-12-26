@@ -22,6 +22,12 @@
 //! answer to a `DELETE` and an error answer to a `GET` it is dropped instead: the status says what
 //! the client needs (`Labeller::dropping_errors_without_id`).
 //!
+//! An error in answer to a request that was forwarded without a decision (`initialize`, `ping`,
+//! a list request) is the upstream's text too, and is handled as such a message on every path
+//! (`Labeller::is_undecided_error`); when it cannot be recorded, the client gets a `label_error`
+//! for its request and the id stays spent. With the code -32601 the client gets the proxy's own
+//! text instead of the upstream's, and nothing is recorded (`method_not_found`).
+//!
 //! A client routes a response by its id, whatever body or stream it arrives in, and some
 //! clients match ids loosely (a JavaScript client reads `1.0` as `1`). So the proxy relays a
 //! response (a message with a `result` or an `error`, or with an `id` and no string `method`,
@@ -132,15 +138,18 @@ use std::time::{Duration, Instant};
 use attenuo_core::{ChainNames, DelegationChain, ResultCall, ToolCall};
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt};
-use serde_json::Value;
+use serde_json::{json, Value};
 use time::OffsetDateTime;
 use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::auth::{Authorizer, REASON_LABEL_ERROR};
 use crate::filter::{same_id, ListKind};
-use crate::jsonrpc::{self, denied_response, id_of};
+use crate::jsonrpc::{self, attenuo_error, denied_response, error_response, id_of, CODE_DENIED};
 use crate::proxy::upstream_requests::UpstreamRequests;
+
+/// "Method not found" of JSON-RPC 2.0, section 5.1 ([`method_not_found`]).
+const CODE_METHOD_NOT_FOUND: i64 = -32601;
 
 /// Is the answer to an allowed request of `method` labelled? It is for every method that gets
 /// a decision: all but those forwarded after a lease check only
@@ -1369,9 +1378,10 @@ pub(crate) fn in_envelope(msg: &Value) -> bool {
 /// object (never a batch inside a batch); `jsonrpc` exactly `"2.0"`; an `id`, when present,
 /// that is `null`, a string or a number; and either a string `method` and neither `result` nor
 /// `error` (a request, or with no `id` a notification), or no `method`, an `id` and exactly
-/// one of `result` and `error` (a response to a request of the upstream's). It is stricter than
-/// [`in_envelope`], which judges what an upstream sends, and everything it lets through is
-/// [`in_envelope`] too: no message that the upstream direction would drop reaches an upstream
+/// one of `result` and `error` (a response to a request of the upstream's). A `notifications/*`
+/// method with an `id` that is not `null` is none: MCP has no such request, and it would go on
+/// as a notification does, with no decision. It is stricter than [`in_envelope`], which judges
+/// what an upstream sends, and everything it lets through is [`in_envelope`] too: no message that the upstream direction would drop reaches an upstream
 /// from a client. Member names outside the envelope are not judged here: the proxy strips them
 /// ([`strip_to_envelope`]) and the gateway adapter refuses them.
 pub(crate) fn client_envelope_problem(msg: &Value) -> Option<&'static str> {
@@ -1392,6 +1402,9 @@ pub(crate) fn client_envelope_problem(msg: &Value) -> Option<&'static str> {
     match o.get("method") {
         Some(Value::String(_)) if answer != (false, false) => {
             return Some("a message with a `method` and a `result` or an `error`")
+        }
+        Some(Value::String(m)) if m.starts_with("notifications/") && jsonrpc::is_request(msg) => {
+            return Some("a notification with an `id`")
         }
         Some(Value::String(_)) => {}
         Some(_) => return Some("`method` is not a string"),
@@ -1744,13 +1757,33 @@ fn answers_nothing(msg: &Value) -> bool {
     msg.is_object() && jsonrpc::method_of(msg).is_none() && msg.get("id").is_none_or(Value::is_null)
 }
 
+/// Is `msg`, a response, something else than a `result`: an error, or neither of the two, whose
+/// other members a client may still show? `"error": null` next to a `result`, as some servers
+/// send it, is no error.
+fn is_error_answer(msg: &Value) -> bool {
+    msg.get("error").is_some_and(|e| !e.is_null()) || msg.get("result").is_none()
+}
+
+/// The answer the client gets for `msg`, an error answer to a request that was forwarded without
+/// a decision, when its code is [`CODE_METHOD_NOT_FOUND`] (read as a number, so `-32601.0` counts
+/// too): the same id, that code, a text of the proxy's own and no `data`. `None` for any other
+/// code.
+///
+/// It is how a server says that it does not have what the client asked for, such as prompts or
+/// logging, and clients ask for such things at every start. With nothing of the upstream's text
+/// left there is nothing to record, and the run of such a client is not tainted by it.
+fn method_not_found(msg: &Value) -> Option<Value> {
+    (msg["error"]["code"].as_f64() == Some(CODE_METHOD_NOT_FOUND as f64))
+        .then(|| error_response(id_of(msg), CODE_METHOD_NOT_FOUND, "Method not found", None))
+}
+
 /// What the value of a message the upstream sent on its own is, as it is recorded and
 /// fingerprinted: its `params` (`null` without) when nothing else in it is text the upstream
 /// chose, else the whole message. So the whole message is recorded when it is a response
-/// ([`answers_nothing`]), when it has a string `id`, a method that is neither an MCP method
-/// name nor one of [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`], or any other member than
-/// `jsonrpc`, `id`, `method` and `params` (none is left once it was stripped to the envelope):
-/// nothing a client may read in it goes unrecorded.
+/// ([`answers_nothing`], or an error answer to a request that got no decision), when it has a
+/// string `id`, a method that is neither an MCP method name nor one of
+/// [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`], or any other member than `jsonrpc`,
+/// `id`, `method` and `params` (none is left once it was stripped to the envelope): nothing a client may read in it goes unrecorded.
 fn message_part(msg: &Value) -> &Value {
     let Some(o) = msg.as_object() else {
         return msg;
@@ -1851,6 +1884,8 @@ enum Labelled {
     Kept,
     /// Withheld (`null`), or replaced by a `label_error` denial: it could not be labelled.
     Withheld,
+    /// Replaced by the same error with a text of the proxy's own ([`method_not_found`]).
+    Rewritten,
     /// Refused: a request of a kind the upstream may not send (withheld), or an error answer
     /// asking for URL elicitation the upstream may not ask for (replaced by the proxy's
     /// refusal).
@@ -1877,7 +1912,7 @@ impl Changes {
                 self.changed += 1;
                 self.withheld += 1;
             }
-            Labelled::Refused | Labelled::Dropped => self.changed += 1,
+            Labelled::Rewritten | Labelled::Refused | Labelled::Dropped => self.changed += 1,
         }
     }
 }
@@ -1885,8 +1920,9 @@ impl Changes {
 /// Labels the responses to allowed calls in one body: each as the call its [`BodyAnswers`]
 /// admitted it for (one of the `POST`'s own, an earlier call of the scope, or one on the
 /// listen stream), and no other. With a [`MessageOrigin`], it also records every request and
-/// notification the upstream sends on its own in the body, and every response with a null or
-/// missing id, before it is relayed, and withholds one that cannot be recorded.
+/// notification the upstream sends on its own in the body, every response with a null or
+/// missing id, and every error answer to a request that got no decision (but for
+/// [`method_not_found`]), before it is relayed, and withholds one that cannot be recorded.
 #[derive(Clone)]
 pub(crate) struct Labeller {
     authorizer: Arc<dyn Authorizer>,
@@ -1933,6 +1969,45 @@ impl Labeller {
         self.origin.is_some() && answers_nothing(msg)
     }
 
+    /// Is `msg` an error answer ([`is_error_answer`]) to a request the proxy forwarded without a
+    /// decision (a list request, `initialize`, `ping`, ...)? Every response in the body was admitted for one
+    /// request, so one that took no call answers such a request.
+    fn is_undecided_error(&self, msg: &Value) -> bool {
+        self.origin.is_some()
+            && jsonrpc::method_of(msg).is_none()
+            && !answers_nothing(msg)
+            && is_error_answer(msg)
+            && !self.matches(msg)
+    }
+
+    /// Handle `msg`, an error answer to a request the proxy forwarded without a decision
+    /// ([`is_undecided_error`](Self::is_undecided_error)). It is the upstream's text in the
+    /// client's hands, and no call's result, so it is recorded as a message the upstream sent
+    /// on its own; when that fails, the client gets a `label_error` for its request in its
+    /// place. The error [`method_not_found`] names is not recorded: the client gets that code
+    /// with the proxy's text.
+    async fn label_undecided_error(&self, msg: &mut Value) -> Labelled {
+        if let Some(fixed) = method_not_found(msg) {
+            *msg = fixed;
+            return Labelled::Rewritten;
+        }
+        let id = id_of(msg);
+        if !self.record_message(msg).await {
+            return Labelled::Kept;
+        }
+        // As for a call the proxy answered itself: the upstream's answer, sent again on a
+        // resumed stream, must not pass for it.
+        self.answers.spend(Some(&id));
+        *msg = attenuo_error(
+            id,
+            CODE_DENIED,
+            REASON_LABEL_ERROR,
+            format!("attenuo: denied: {REASON_LABEL_ERROR}"),
+            Some(json!({ "reason": REASON_LABEL_ERROR })),
+        );
+        Labelled::Withheld
+    }
+
     /// Refuse `msg`, a message the upstream sent on its own, when it is a request of a kind
     /// the upstream may not send ([`UpstreamRequests::refuse`]): it becomes `null`, withheld
     /// and not labelled. Returns whether it was.
@@ -1965,9 +2040,9 @@ impl Labeller {
     }
 
     /// Record `msg`, a request or notification the upstream sent on its own, or a response with
-    /// a null or missing id, which has no method and is recorded under
-    /// [`attenuo_core::OTHER_METHOD`]. When that fails, `msg` becomes `null`: it is withheld,
-    /// never relayed unrecorded. Returns whether it was.
+    /// a null or missing id or to a request that got no decision, which has no method and is
+    /// recorded under [`attenuo_core::OTHER_METHOD`]. When that fails, `msg` becomes `null`: it
+    /// is withheld, never relayed unrecorded. Returns whether it was.
     async fn record_message(&self, msg: &mut Value) -> bool {
         let Some(origin) = &self.origin else {
             return false;
@@ -2039,13 +2114,15 @@ impl Labeller {
     }
 
     /// Does `body` (a message or a batch) hold a response to a call, a message the upstream
-    /// sent on its own, or a response with a null or missing id?
+    /// sent on its own, a response with a null or missing id, or an error answer to a request
+    /// that got no decision?
     fn answers_any(&self, body: &Value) -> bool {
         let labelled = |m: &Value| {
             self.is_upstream_message(m)
                 || self.is_unmatched_response(m)
                 || self.matches(m)
                 || self.refuses_url_elicitation(m)
+                || self.is_undecided_error(m)
         };
         match body {
             Value::Array(items) => items.iter().any(labelled),
@@ -2055,9 +2132,10 @@ impl Labeller {
 
     /// Record one message if it answers a call; replace it with a `label_error` denial when
     /// that fails. A message the upstream sent on its own, and a response with a null or
-    /// missing id, is recorded as such, and becomes `null` when that fails. An error answer
-    /// asking for URL elicitation that the upstream may not send is replaced by the proxy's
-    /// refusal, after it is recorded as the answer of the call it answers, if any. Returns
+    /// missing id, is recorded as such, and becomes `null` when that fails. So is an error
+    /// answer to a request that got no decision
+    /// ([`label_undecided_error`](Self::label_undecided_error)). An error answer asking for URL
+    /// elicitation that the upstream may not send is replaced by the proxy's refusal, after it is recorded as the answer of the call it answers, if any. Returns
     /// what became of it.
     async fn label_message(&self, msg: &mut Value) -> Labelled {
         if self.is_upstream_message(msg) {
@@ -2084,6 +2162,10 @@ impl Labeller {
                 if self.record_message(msg).await {
                     return Labelled::Withheld;
                 }
+                return Labelled::Kept;
+            }
+            if self.is_undecided_error(msg) {
+                return self.label_undecided_error(msg).await;
             }
             return Labelled::Kept;
         };
@@ -2283,6 +2365,8 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
             json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "notification/x"}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
             json!({"jsonrpc": "2.0", "id": null, "error": {"code": -1, "message": "x"}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": null}),
@@ -2314,6 +2398,14 @@ mod tests {
             (
                 json!({"jsonrpc": "2.0", "id": [1], "result": {}}),
                 "`id` is not a string, a number or null",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "method": "notifications/initialized"}),
+                "a notification with an `id`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": "a", "method": "notifications/"}),
+                "a notification with an `id`",
             ),
             (
                 json!({"jsonrpc": "2.0", "id": 1, "method": 1}),

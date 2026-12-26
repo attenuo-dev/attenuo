@@ -1116,6 +1116,62 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
     )
 }
 
+/// [`in_force`], for a request that is about to change something of `tenant` or to issue a token
+/// for it: what the request was checked against (the tenant's clients, identity providers,
+/// operators and policy) must be what the tenant is served with now.
+///
+/// It is asked at two points. The body extractor of the routes
+/// ([`Body`](crate::routes::extract::Body)) asks once the body is read, since a client may send
+/// it slowly. A step that commits asks right before it writes
+/// ([`require_in_force_to_commit`]), since a key fetch or an external signer may have taken
+/// time. A reload that ends between the last check and the end of the commit does not stop that
+/// commit. The request's own proofs may be used up by then: a client assertion and a DPoP proof
+/// are recorded when they are checked.
+///
+/// # Errors
+///
+/// `404 tenant_unknown` when the tenant has no routes any more, as for a request sent now; else
+/// `503 temporarily_unavailable` (`tenant_changed`): the same request sent again is checked on
+/// the state in force.
+pub(crate) fn require_in_force(
+    app: &crate::state::AppState,
+    tenant: &crate::tenant::TenantState,
+) -> Result<(), crate::error::ApiError> {
+    if in_force(app, tenant) {
+        return Ok(());
+    }
+    if app.tenants().routable(tenant.id()).is_none() {
+        return Err(routes::tenant_unknown());
+    }
+    Err(replaced())
+}
+
+/// The refusal of a request whose tenant's state was replaced meanwhile.
+fn replaced() -> crate::error::ApiError {
+    crate::error::ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the tenant was reloaded while the request was under way; send the request again, with a \
+         new client assertion, DPoP proof or approver's ID token if it had one",
+    )
+    .with_description(crate::authz::TENANT_CHANGED)
+}
+
+/// [`require_in_force`], right before `step` uses anything up or writes.
+pub(crate) fn require_in_force_to_commit(
+    app: &crate::state::AppState,
+    tenant: &crate::tenant::TenantState,
+    step: &'static str,
+) -> Result<(), crate::error::ApiError> {
+    #[cfg(test)]
+    if app.tenants().run_commit_hook(step) {
+        return Err(replaced());
+    }
+    require_in_force(app, tenant).inspect_err(|_| {
+        tracing::debug!(tenant = %tenant.id(), step, "tenant replaced before the commit");
+    })
+}
+
 /// Every tenant of `tenants` that was loaded (enabled or not): the tenants the full rollback
 /// check judges besides the chains the database lists.
 #[cfg(feature = "postgres")]

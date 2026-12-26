@@ -642,7 +642,8 @@ The source is a stopped single-tenant server's SQLite file at this build's schem
 | `bad_record` | a row below the import's `v2_from_seq` carries a `tenant` member (it claims a tenant, which no v1 record of a single-tenant store does), a row does not decode and re-encode to its bytes, or a copied row names a tenant other than `default`; a lease whose end or revocation is not an RFC 3339 time |
 | `bad_value` | a value a `CHECK` of the Postgres store refuses, or an export cursor whose `delivered_seq`, `last_sent_seq` or `inflight_through` is past the source's head (copied as the tenant's, it would skip the tenant's own first records, and a prune would delete them unexported) |
 | `future_record` | a record, checkpoint or anchor time more than 5 minutes after now |
-| `pending_approvals` | the source holds a pending approval |
+| `pending_approvals` | the source holds a pending approval that has not expired at now, the target's time |
+| `granted_approvals` | the source holds an approval that was granted, that no call has used and that has not expired at now, the target's time |
 | `config_mismatch` | the platform key of `--config` is not the one the target's platform chain was started with |
 | `source_unverified` | the source's chain does not verify with `--jwks` (hash chain, checkpoints, anchors), as `store import` |
 | `target_not_enabled` | the target is not enabled for tenancy |
