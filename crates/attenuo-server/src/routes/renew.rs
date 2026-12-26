@@ -324,6 +324,10 @@ fn renew_verified(
     // Renewal extends; it never shortens a lease.
     let new_expiry = new_expiry.max(previous);
 
+    // The token was checked against the tenant's state the request found, and the wait for the
+    // renewal lock may have been long: that state is still the one in force.
+    crate::tenancy::require_in_force_to_commit(state, tenant, "renew")?;
+
     // The time this renewal adds is not usable until its record is in: held from the old
     // expiry until the record is appended (or the renewal undone).
     let prior = quarantine.hold_renewal(&hop.lease, previous, new_expiry, now);

@@ -9,7 +9,7 @@ This guide is for an operator who runs a server with tenancy on, and wants to br
 | Moves | Does not move |
 | --- | --- |
 | The audit log since its last prune, with its checkpoints and prune anchors | The config: agents, operators, upstreams, policies |
-| The history of leases, approvals and budgets | Live leases and approvals that wait for an answer |
+| The history of leases, approvals and budgets | Live leases, and approvals that wait for an answer or for their call |
 | Export cursors and open notices | Tokens. Agents must get new ones |
 | | The source's private key. The tenant gets a key of its own |
 | | Usage windows of single users, span indexes, MCP sessions |
@@ -22,7 +22,7 @@ This guide is for an operator who runs a server with tenancy on, and wants to br
 - **The name.** 1 to 40 characters of `a-z`, `0-9` and `-`, starting with a letter. It cannot be `default`, `platform`, or a name that starts with `attenuo`, and not a name that was retired.
 - **Do not make the tenant's directory before the import.** A server that has once seen a directory with this name, at a start or a tenants reload, has taken the name, even when the tenant did not load. The import then answers `tenant_exists`, and you need another name.
 - **The source is at the same schema as the target.** Start the server of the target's build on it once.
-- **No live lease and no open approval in the source.** The command refuses both.
+- **No live lease and no open approval in the source.** The command refuses both. An approval is open while it waits for an answer, and also after a grant until a call uses it or it expires.
 
 In the examples the source's file is `/backup/single.sqlite`, the tenant is `gamma`, and the paths of the target are those of [Turning tenancy on](turning-tenancy-on.md).
 
@@ -36,7 +36,7 @@ In the examples the source's file is `/backup/single.sqlite`, the tenant is `gam
    curl -fsS https://single.example.com/.well-known/jwks.json > single-jwks.json
    ```
 
-2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each open approval, or let it expire. The dry run below says how many are left.
+2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each approval that waits, or let it expire. A granted one that no call used must expire too: 120 seconds after it was asked for by default (`[approvals] ttl_seconds`). The dry run below says how many are left.
 3. **Then leave the server running for one checkpoint interval** (`[audit] checkpoint_interval_seconds`, 300 by default). A checkpoint must cover the newest record, or the import refuses the file with `source_unverified`.
 4. Stop it for good. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server: the command makes a lock file next to it.
 
@@ -151,6 +151,7 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `delegated_keys` | The source holds a certificate of a delegated token key. Name a new file for it with `--delegated-keys-out` and keep that file with the audit log of the source: the certificates are not copied. No server of this build writes one. |
 | `live_leases` | Start the source, revoke the leases or let them expire, wait one checkpoint interval, stop it. |
 | `pending_approvals` | Start the source, decide the approvals or let them expire, wait one checkpoint interval, stop it. |
+| `granted_approvals` | Let the approvals expire (`[approvals] ttl_seconds` after they were asked for, 120 seconds by default), then import. The source can stay stopped. |
 | `too_large` | A table has more rows than `--max-rows` (50,000,000 by default). Raise it. If the message is about the number of keys, the source cannot be imported. |
 | `bad_record` | A record or lease of the source is not one that attenuo writes. Do not import this file. Find out what changed it. |
 | `future_record` | A record is dated after this machine's clock. Check the clocks of both machines. |

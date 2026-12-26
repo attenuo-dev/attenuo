@@ -59,8 +59,8 @@ pub fn is_passthrough_method(method: &str) -> bool {
 /// Build one of the proxy's own JSON-RPC errors: `data.code` is `code`, the stable code of
 /// the answer (an entry of [`attenuo_core::error_codes::ERROR_CODES`] with this `number`,
 /// checked in debug builds), next to the members of `data`. Where `data` has a `reason`, it is
-/// the same string as `code`. An upstream's own errors are relayed unchanged and never get a
-/// `data.code`.
+/// the same string as `code`. An upstream's own errors are relayed without a `data.code` of the
+/// proxy's.
 pub fn attenuo_error(
     id: Value,
     number: i64,

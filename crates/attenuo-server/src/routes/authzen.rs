@@ -62,7 +62,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::extract::Body;
+use super::extract::{Body, UncheckedBody};
 use super::parse_json;
 use crate::authz::{stop_replaced, TENANT_CHANGED};
 use crate::client_cert::ClientCertificate;
@@ -119,7 +119,7 @@ pub async fn evaluation(
     tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
-    Body(body): Body,
+    UncheckedBody(body): UncheckedBody,
 ) -> Result<Json<EvaluationResponse>, Response> {
     // Token checks, lease lookups and the audit append all touch SQLite; keep them off the
     // async workers.
@@ -239,7 +239,7 @@ pub async fn evaluations(
     tenant: TenantCtx,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
-    Body(body): Body,
+    UncheckedBody(body): UncheckedBody,
 ) -> Result<Json<Value>, Response> {
     in_two_steps(
         state,

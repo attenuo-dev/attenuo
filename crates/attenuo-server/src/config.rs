@@ -49,6 +49,7 @@ pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
+pub(crate) use tenancy::check_idp_skews;
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, PinnedImport,
     ReuseName, TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals,
@@ -3611,7 +3612,8 @@ pub struct LimitsSection {
     /// them, are not counted. 0 turns it off. Default 10, at most 1000000.
     #[serde(default = "default_tenant_reloads_per_minute")]
     pub tenant_reloads_per_minute: u64,
-    /// Requests and notifications an upstream sends on its own that the proxy records per
+    /// Requests and notifications an upstream sends on its own, and errors it sends with a null
+    /// or missing id or in answer to a request that got no decision, that the proxy records per
     /// minute, per run (the chain's root lease) and upstream (output labelling). Past it, the
     /// rest of the minute's messages are withheld: not relayed and not recorded, counted in
     /// `proxy_upstream_messages_withheld_total`, with one `deny` record of reason
@@ -3876,6 +3878,13 @@ pub struct IdpConfig {
     /// to start. Approval ID tokens (`[approvals]`) are not affected (SR-122).
     #[serde(default = "default_idp_credentials")]
     pub credentials: Vec<IdpCredential>,
+    /// Claims an ID token of this issuer must carry, present and not null, or it is refused with
+    /// `missing_claim`: at hop 0 and for an approval. For a provider that signs other tokens
+    /// for the same client with the same key: name a claim only its ID tokens have, such as
+    /// `nonce`. At most 16 names of 1 to 128 bytes, no duplicates. ID-JAGs are not affected.
+    /// Default: empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub id_token_required_claims: Vec<String>,
     /// Which claim tells this provider's users apart at a `[[token_brokers]]` entry
     /// (ADR-0046): `"sub"` (what is used when this is unset) or `"oid"`, which must then be in
     /// [`attribute_claims`](Self::attribute_claims). Refused at start until a later release
