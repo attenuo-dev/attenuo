@@ -711,6 +711,9 @@ pub struct Tenants {
     pub refused: Vec<(String, String)>,
     /// When the directory was last read; `None` before the first reading.
     pub scanned_at: Option<OffsetDateTime>,
+    /// The names of the store's tenants, as the name guard of that reading left them
+    /// (`names::Verdict::names`).
+    pub names: Arc<BTreeMap<String, attenuo_audit::NameState>>,
 }
 
 /// What a reading changed, by tenant name.
@@ -1125,6 +1128,25 @@ pub(crate) fn registered(tenants: &Tenants) -> Vec<attenuo_core::TenantId> {
         .collect()
 }
 
+/// Whether `tenants` know the tenant `name` as one that is not meant to be served, so that its
+/// chain has no keys by design (`crate::rollback::FullCheck::resting_by`): it is disabled, its
+/// name is retired (or may be: a retire takes only a tenant that is disabled or has no
+/// directory), or it has no directory while the store has its name. Not a tenant whose files were
+/// refused, whatever it was before: nobody knows what they were to say.
+#[cfg(feature = "postgres")]
+pub(crate) fn at_rest(tenants: &Tenants, name: &str) -> bool {
+    use attenuo_audit::NameState;
+    let in_store = tenants.names.get(name);
+    let Some(entry) = tenants.entries.get(name) else {
+        return in_store.is_some();
+    };
+    match &entry.spec {
+        _ if entry.retire_unknown.is_some() => true,
+        Some(spec) if entry.last_error.is_none() => !spec.enabled,
+        _ => in_store == Some(&NameState::Retired),
+    }
+}
+
 /// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.
 pub(crate) fn serves(tenants: &Tenants, name: &str) -> bool {
     tenants.entries.get(name).is_some_and(TenantEntry::enabled)
@@ -1288,6 +1310,7 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
         entries: BTreeMap::new(),
         refused: Vec::new(),
         scanned_at: Some(now),
+        names: Arc::clone(&old.names),
     };
     let mut changes = Changes::default();
     for (name, loaded) in scan.tenants {

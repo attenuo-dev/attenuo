@@ -320,12 +320,30 @@ impl DefaultSeen {
 enum Judged {
     /// Judged, and it passed.
     Passed,
-    /// Not judged against the sink: the node holds no key of it. The seq of its newest
-    /// checkpoint in the sink, when the sink holds one.
-    NoKey(Option<u64>),
+    /// Not judged against the sink: the node holds no key of it. Its newest checkpoint in the
+    /// sink, when the sink holds one.
+    NoKey(Option<InSink>),
     /// Its newest checkpoint in the sink does not verify under its keys, and why: whether the
     /// chain was lost cannot be told.
     Unverified(String),
+}
+
+/// The newest checkpoint in the sink of a chain with no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InSink {
+    seq: u64,
+    /// Whether the database holds the chain up to that seq. Where it does not, the database lost
+    /// records, or the checkpoint is a planted one: without a key nobody can tell which. (Or the
+    /// chain was born while this run went on.)
+    held: bool,
+}
+
+impl InSink {
+    fn of(seq: u64, seen: &Seen) -> Self {
+        let head = seen.view.as_ref().and_then(|v| v.as_ref().ok());
+        let held = head.is_some_and(|v| v.head_seq >= seq);
+        Self { seq, held }
+    }
 }
 
 /// Judge the chain of `due` by what was read of it.
@@ -345,7 +363,7 @@ fn judge_one(due: &Due, seen: &Seen, required: bool) -> Result<Judged, RollbackV
             judge_within(view)?;
         }
         return Ok(Judged::NoKey(match seen.newest {
-            Newest::Unverified(seq, _) => Some(seq),
+            Newest::Unverified(seq, _) => Some(InSink::of(seq, seen)),
             _ => None,
         }));
     }
@@ -550,6 +568,12 @@ pub struct FullCheck {
     /// ([`FullCheck::follow_registry`]): a takeover judges the tenants in force then, not
     /// those of the start.
     registry: std::sync::OnceLock<RegisteredNow>,
+    /// Whether a tenant is one not meant to be served now ([`FullCheck::resting_by`]), if this
+    /// server has tenants.
+    resting: Mutex<Option<RestingNow>>,
+    /// The chains that a takeover's run passed with no key, while its takeover waits to tell them
+    /// ([`FullCheck::keep_keyless`]); `None` when none does.
+    keyless: Mutex<Option<Vec<Keyless>>>,
     /// What holds the tenants a reconnect's run could not judge under their keys
     /// ([`FullCheck::hold_at_reconnect`]): set once, by a server with tenancy on.
     reconnect_hold: std::sync::OnceLock<ReconnectHold>,
@@ -631,6 +655,20 @@ pub(crate) type PlatformJudged =
 /// What names the tenants registered now (`crate::tenant::TenantRegistry::registered_check`).
 pub type RegisteredNow = Arc<dyn Fn() -> Vec<TenantId> + Send + Sync>;
 
+/// Whether this node knows a tenant as one that is not meant to be served now
+/// (`crate::tenant::TenantRegistry::at_rest_check`).
+pub(crate) type RestingNow = Arc<dyn Fn(&TenantId) -> bool + Send + Sync>;
+
+/// A chain that a run passed because the store holds no key of it, while the sink holds a
+/// checkpoint of it ([`FullCheck::pass_unjudged`]).
+struct Keyless {
+    tenant: TenantId,
+    /// That checkpoint.
+    at: InSink,
+    /// The run that passed it.
+    run: u64,
+}
+
 impl std::fmt::Debug for FullCheck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FullCheck")
@@ -666,6 +704,8 @@ impl FullCheck {
             facts,
             registered,
             registry: std::sync::OnceLock::new(),
+            resting: Mutex::new(None),
+            keyless: Mutex::new(None),
             reconnect_hold: std::sync::OnceLock::new(),
             held: Mutex::new(std::collections::BTreeMap::new()),
             unverified: Mutex::new(std::collections::BTreeMap::new()),
@@ -759,6 +799,14 @@ impl FullCheck {
         let _ = self.registry.set(now);
     }
 
+    /// From now on, tell a chain with no key by whether `now` knows its tenant as one that is not
+    /// meant to be served ([`FullCheck::tell_keyless`]). A start with tenancy on sets it, and
+    /// again once the server has its registry. Without it every such chain is told as one that
+    /// should be served.
+    pub(crate) fn resting_by(&self, now: RestingNow) {
+        *self.resting.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    }
+
     /// From now on, a reconnect's run holds a tenant whose chain it cannot judge under its
     /// keys (`hold` takes them away), as a start's and a takeover's do, in a check that holds
     /// ([`FullCheck::holding`]): one tenant's chain, or one object in the sink at one tenant's
@@ -815,7 +863,8 @@ impl FullCheck {
     pub fn run(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
         // Before any key is read (`judged_since_the_last_run`).
         let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
-        let out = self.judge(when, run);
+        let mut keyless = Vec::new();
+        let out = self.judge(when, run, &mut keyless);
         if let Err(RollbackVerdict::Rollback(why)) = &out {
             self.facts.rollback(why);
         }
@@ -831,6 +880,18 @@ impl FullCheck {
             at,
             outcome: out.clone(),
         });
+        // Last: nothing waits for what is only logged and counted. A node that takes over may
+        // know its tenants from before its files changed, so its takeover tells these chains
+        // once its reload has read the files (`crate::takeover`). A reconnect's run may run
+        // beside it, and tells its own. So does the run of a takeover that ended meanwhile, since
+        // its time was over, unless the next takeover waits for its own by now.
+        if when == When::Takeover {
+            let mut kept = self.keyless.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kept) = kept.as_mut() {
+                kept.append(&mut keyless);
+            }
+        }
+        self.tell(keyless);
         out
     }
 
@@ -839,7 +900,12 @@ impl FullCheck {
     /// (`chain_meta`) together with the registered ones ([`FullCheck::new`]), judged in the
     /// order of their names, a page at a time ([`FullCheck::judge_page`]). Answers the default
     /// chain's reference seq.
-    fn judge(&self, when: When, run: u64) -> Result<Option<u64>, RollbackVerdict> {
+    fn judge(
+        &self,
+        when: When,
+        run: u64,
+        keyless: &mut Vec<Keyless>,
+    ) -> Result<Option<u64>, RollbackVerdict> {
         let mut held = std::collections::BTreeMap::new();
         let (seq, rows) = self.judge_default(when)?;
         let listed = self.audit.tenant_chains().map_err(|e| {
@@ -864,7 +930,14 @@ impl FullCheck {
             let mut due = self.due(t.clone(), in_database);
             if t.is_platform() {
                 // The chains before it by name first: the first that fails is the answer.
-                self.judge_page(when, run, &std::mem::take(&mut page), &mut reads, &mut held)?;
+                self.judge_page(
+                    when,
+                    run,
+                    &std::mem::take(&mut page),
+                    &mut reads,
+                    &mut held,
+                    keyless,
+                )?;
                 if due.keys.is_empty() {
                     if let Some(load) = self.platform_key.get() {
                         load().map_err(|why| named(&t, RollbackVerdict::Unavailable(why)))?;
@@ -890,10 +963,17 @@ impl FullCheck {
             }
             page.push(due);
             if page.len() == CHAINS_PER_READ {
-                self.judge_page(when, run, &std::mem::take(&mut page), &mut reads, &mut held)?;
+                self.judge_page(
+                    when,
+                    run,
+                    &std::mem::take(&mut page),
+                    &mut reads,
+                    &mut held,
+                    keyless,
+                )?;
             }
         }
-        self.judge_page(when, run, &page, &mut reads, &mut held)?;
+        self.judge_page(when, run, &page, &mut reads, &mut held, keyless)?;
         if when == When::Reconnect {
             // The hold runs on a task of its own, so this run cannot tell when it is done: the
             // run starts it and fails, the check stays owed, and the node renews nothing until
@@ -929,6 +1009,7 @@ impl FullCheck {
         page: &[Due],
         reads: &mut Reads,
         held: &mut std::collections::BTreeMap<TenantId, String>,
+        keyless: &mut Vec<Keyless>,
     ) -> Result<(), RollbackVerdict> {
         for (due, mut seen) in page.iter().zip(self.read(page, reads)?) {
             let t = &due.tenant;
@@ -967,8 +1048,11 @@ impl FullCheck {
                             under = again.keys.clone();
                             judged = match self.remember(again, seen, now) {
                                 // The first answer had a checkpoint, which no key vouches for
-                                // now.
-                                Ok(Judged::NoKey(None)) => Ok(Judged::NoKey(Some(*first))),
+                                // now. The higher of the two is the one to tell.
+                                Ok(Judged::NoKey(at)) => {
+                                    let seq = at.map_or(*first, |at| at.seq.max(*first));
+                                    Ok(Judged::NoKey(Some(InSink::of(seq, seen))))
+                                }
                                 other => other,
                             };
                         } else if when == When::Reconnect {
@@ -989,7 +1073,7 @@ impl FullCheck {
             }
             match judged.map_err(|v| named(t, v))? {
                 Judged::Passed => self.note_judged(t, &under, run),
-                Judged::NoKey(seq) => self.pass_unjudged(t, seq),
+                Judged::NoKey(at) => keyless.extend(Self::pass_unjudged(t, at, run)),
                 // A checkpoint of the chain in the sink that its keys do not verify: whether the
                 // chain was lost cannot be told, required reference or not (optional means only
                 // that a sink holding nothing is fine). In a check that holds
@@ -1518,24 +1602,93 @@ impl FullCheck {
     /// refused, one disabled or removed, or a chain of a tenant never registered here): no
     /// checkpoint of it can be told from one a writer to the sink planted, so it is not judged
     /// against the sink, required reference or not. It never passes as judged: a checkpoint of
-    /// it in the sink (at `seq`) is logged and counted (`cluster_rollback_unjudged_total`), and
+    /// it in the sink (at `seq`) is told ([`FullCheck::tell`]), and
     /// the tenant is held, since a chain with no key is signed by nothing and its tenant serves
     /// no route; the chain is judged under its keys before they go in force
     /// ([`FullCheck::judge_tenant`]). Refusing the start or the takeover instead would let one
     /// tenant's unreadable key, a disabled tenant, or an object planted in the sink stop every
     /// node. What the database holds of the chain was still checked on its own (its deliveries
     /// against its head, [`judge_one`]).
-    fn pass_unjudged(&self, tenant: &TenantId, seq: Option<u64>) {
-        let Some(seq) = seq else { return };
-        tracing::error!(
-            tenant = %tenant,
-            seq,
-            "the full rollback check could not judge a tenant's chain: this node holds no key \
-             of it, so its checkpoint in the sink cannot be told from a planted object. The \
-             tenant has no keys and fails closed; its chain is judged under its keys before \
-             they go in force"
-        );
-        self.count_unjudged();
+    fn pass_unjudged(tenant: &TenantId, at: Option<InSink>, run: u64) -> Option<Keyless> {
+        let tenant = tenant.clone();
+        at.map(|at| Keyless { tenant, at, run })
+    }
+
+    /// Keep the chains that a takeover's run passes with no key from now on, until
+    /// [`FullCheck::tell_keyless`].
+    pub(crate) fn keep_keyless(&self) {
+        let mut kept = self.keyless.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.get_or_insert_default();
+    }
+
+    /// Tell the chains kept since [`FullCheck::keep_keyless`] ([`FullCheck::tell`]), once: when
+    /// the reload of that takeover is done, or when the takeover ended before it.
+    pub(crate) fn tell_keyless(&self) {
+        let kept = self
+            .keyless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.tell(kept.unwrap_or_default());
+    }
+
+    /// Log and count the chains that a run passed with no key while the sink holds a checkpoint
+    /// of them.
+    ///
+    /// A chain of a tenant that is not meant to be served ([`FullCheck::resting_by`]) has no key
+    /// by design, and its last checkpoint is in the sink. When the database holds the chain up to
+    /// there, nothing is amiss: all of these are one line of the log, and counted by themselves
+    /// (`cluster_rollback_unserved_total`). Any other one is an error of its own, counted in
+    /// `cluster_rollback_unjudged_total`: a tenant that should be served and has no keys, a name
+    /// that this node does not know, or a chain that the database does not hold that far. A chain that has keys by now and
+    /// was judged under them since that run began is not told. This reads no store and no file.
+    fn tell(&self, keyless: Vec<Keyless>) {
+        let left = keyless.into_iter().filter(|k| !self.judged_since(k));
+        let resting = self
+            .resting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (at_rest, others): (Vec<_>, Vec<_>) =
+            left.partition(|k| k.at.held && resting.as_ref().is_some_and(|now| now(&k.tenant)));
+        for Keyless { tenant, at, .. } in others {
+            tracing::error!(
+                tenant = %tenant,
+                seq = at.seq,
+                in_database = at.held,
+                "the full rollback check could not judge a tenant's chain: this node holds no key \
+                 of it, so its checkpoint in the sink (at `seq`; `in_database` says whether \
+                 the database holds the chain that far) cannot be told from a planted object. The \
+                 tenant has no keys and fails closed; its chain is judged under its keys before \
+                 they go in force"
+            );
+            self.count_unjudged();
+        }
+        if !at_rest.is_empty() {
+            let names: Vec<String> = at_rest.iter().map(|k| k.tenant.to_string()).collect();
+            tracing::info!(
+                chains = names.len(),
+                tenants = %crate::cluster_status::shown(&names),
+                "the full rollback check did not compare the chains of tenants that this node \
+                 knows as disabled, removed or retired with the sink: it has no keys of them. \
+                 Each is judged under its keys before it is served again"
+            );
+            self.facts
+                .1
+                .rollback_unserved
+                .fetch_add(names.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the chain has keys now, and passed a judgement that began after the run that
+    /// passed it with none did.
+    fn judged_since(&self, passed: &Keyless) -> bool {
+        let judged = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = judged
+            .get(&passed.tenant)
+            .is_some_and(|(run, _)| *run >= passed.run);
+        drop(judged);
+        since && self.trust_for(&passed.tenant).kids().next().is_some()
     }
 
     /// Log and count `late` chains of a page the sink did not answer for in the time of the

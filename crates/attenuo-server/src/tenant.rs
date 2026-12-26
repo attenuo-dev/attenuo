@@ -1129,6 +1129,14 @@ impl TenantRegistry {
         Arc::new(move || crate::tenancy::registered(&others.snapshot()))
     }
 
+    /// Whether this node knows a tenant as one not meant to be served, asked of the tenants in
+    /// force at each call (`crate::rollback::FullCheck::resting_by`).
+    #[cfg(feature = "postgres")]
+    pub(crate) fn at_rest_check(&self) -> crate::rollback::RestingNow {
+        let others = Arc::clone(&self.others);
+        Arc::new(move |t| crate::tenancy::at_rest(&others.snapshot(), t.as_str()))
+    }
+
     /// Put `tenants` in force in place of the others; returns what it replaces.
     pub(crate) fn replace_others(
         &self,
