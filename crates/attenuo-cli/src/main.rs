@@ -677,7 +677,9 @@ async fn run(cli: Cli) -> Result<Outcome> {
             file,
             jwks,
             allow_unsigned_tail,
+            allow_empty,
             checkpoints,
+            expect_head,
             tenant,
             platform,
             source_jwks,
@@ -704,6 +706,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 checkpoints.as_deref(),
                 FileChecks {
                     allow_unsigned_tail,
+                    allow_empty,
+                    expect_head,
                     expect_checkpoint_every,
                     opening,
                 },
@@ -2431,6 +2435,10 @@ fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
 struct FileChecks {
     /// `--allow-unsigned-tail`: for the last file only.
     allow_unsigned_tail: bool,
+    /// `--allow-empty`.
+    allow_empty: bool,
+    /// `--expect-head`: for the last file only.
+    expect_head: bool,
     /// `--expect-checkpoint-every`.
     expect_checkpoint_every: Option<u64>,
     /// `--open`, with what `--keys` and `--kms` hold, or why they cannot be used.
@@ -2550,6 +2558,7 @@ async fn audit_verify_files(
         // Only the newest file may run past its last checkpoint.
         let options = attenuo_audit::VerifyOptions {
             allow_unsigned_tail: checks.allow_unsigned_tail && i + 1 == exports.len(),
+            allow_empty: checks.allow_empty,
         };
         let report = attenuo_audit::verify_export_in(&chains[i], export, &keys, options)
             .with_context(|| format!("{}", files[i].display()))?;
@@ -2558,11 +2567,16 @@ async fn audit_verify_files(
         add_checkpoint_spacing(&mut v, checks.expect_checkpoint_every);
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {
-            let cross = attenuo_audit::cross_check(export, checkpoints, &keys);
-            let anchors = attenuo_audit::cross_check_anchors(export, anchors, &keys);
+            // Only the newest file is said to run to the head of the log.
+            let options = attenuo_audit::CrossCheckOptions {
+                expect_head: checks.expect_head && i + 1 == exports.len(),
+            };
+            let cross = attenuo_audit::cross_check_with(export, checkpoints, &keys, options);
+            let anchors = attenuo_audit::cross_check_anchors_with(export, anchors, &keys, options);
             file_ok &= cross.ok && anchors.ok;
             v["shipped"] = serde_json::to_value(&cross)?;
             v["shipped_anchors"] = serde_json::to_value(&anchors)?;
+            v["expect_head"] = json!(options.expect_head);
             v["ok"] = json!(file_ok);
         }
         // Last: a file the shipped items disagree with proves nothing. They add no proof of
@@ -2604,7 +2618,7 @@ async fn audit_verify_files(
         if json {
             print_json(v)?;
         } else {
-            for line in file_report_lines(v) {
+            for line in file_report_lines(v, v["expect_head"] == true) {
                 outln!("{}", render::escape_quoted(&line))?;
             }
             // Of one file: a record id of a sealed entry that is on two of its entries, which
@@ -2718,9 +2732,11 @@ fn files_report_lines(
     links: &[attenuo_audit::LinkProblem],
 ) -> Vec<String> {
     let mut out = Vec::new();
+    // `--expect-head` holds the last file to the head.
+    let head_asked = reports.last().is_some_and(|v| v["expect_head"] == true);
     for (v, name) in reports.iter().zip(names) {
         out.push(format!("{}:", render::escape_controls(name)));
-        for line in file_report_lines(v) {
+        for line in file_report_lines(v, head_asked) {
             out.push(format!("  {}", render::escape_quoted(&line)));
         }
     }
@@ -2741,10 +2757,15 @@ fn files_report_lines(
 }
 
 /// The text of one file's verification, with the shipped cross-checks when they ran.
-fn file_report_lines(v: &Value) -> Vec<String> {
+/// `head_asked`: `--expect-head` was given, for this file or the last one of the set.
+fn file_report_lines(v: &Value, head_asked: bool) -> Vec<String> {
     let mut out = export_lines(v);
     if v.get("shipped").is_some() {
-        out.extend(shipped_lines(&v["shipped"]));
+        out.extend(shipped_lines(
+            &v["shipped"],
+            v["expect_head"] == true,
+            head_asked,
+        ));
     }
     if v.get("shipped_anchors").is_some() {
         out.extend(shipped_anchor_lines(&v["shipped_anchors"]));
@@ -2752,8 +2773,9 @@ fn file_report_lines(v: &Value) -> Vec<String> {
     out
 }
 
-/// Text for the cross-check against shipped checkpoints (`--checkpoints`).
-fn shipped_lines(v: &Value) -> Vec<String> {
+/// Text for the cross-check against shipped checkpoints (`--checkpoints`), with what
+/// `--expect-head` says of this file (`expect_head`) and whether it was given at all.
+fn shipped_lines(v: &Value, expect_head: bool, head_asked: bool) -> Vec<String> {
     let mut out = vec![format!(
         "shipped checkpoints: {} in the file, {} inside the export's range, {} match, {} below \
          it (pruned or archived)",
@@ -2767,17 +2789,31 @@ fn shipped_lines(v: &Value) -> Vec<String> {
             render::escape_controls(m["reason"].as_str().unwrap_or_default())
         ));
     }
-    if let Some(n) = v["beyond_range"].as_u64().filter(|n| *n > 0) {
+    // With `--expect-head` each of them is a mismatch above.
+    let newer = v["beyond_range"].as_u64().filter(|n| *n > 0);
+    if let Some(n) = newer.filter(|_| !expect_head) {
         out.push(format!(
             "note: {n} shipped checkpoints are newer than this export (past its range, last \
              shipped seq {}) and were not checked; if this file should run to the head of the \
              log (the retained export, or the last file of a set), it is cut short or the log \
-             is shorter than what was shipped",
-            v["last_shipped_seq"]
+             is shorter than what was shipped{}",
+            v["last_shipped_seq"],
+            if head_asked {
+                // Then the last file is held to it.
+                ""
+            } else {
+                " (pass --expect-head to fail on that)"
+            }
         ));
     }
     if v["ok"] == true {
         out.push("shipped checkpoints: OK".to_string());
+    } else if expect_head {
+        out.push(
+            "shipped checkpoints: FAILED (signed again after shipping, deleted, or the export \
+             does not run to the head of the log)"
+                .to_string(),
+        );
     } else {
         out.push(
             "shipped checkpoints: FAILED (signed again after shipping, or deleted)".to_string(),
@@ -2839,7 +2875,12 @@ fn export_lines(v: &Value) -> Vec<String> {
         (Some(f), Some(l)) => out.push(format!("export covers seq {f}..{l}")),
         _ => out.push("export holds no entries".to_string()),
     }
-    out.extend(verify_lines(v));
+    let mut lines = verify_lines(v);
+    if v["first_seq"].is_null() && v["ok"] != true {
+        // The first line is the verdict on the chain, and there is none to give.
+        lines[0] = "audit chain: no entries to verify".to_string();
+    }
+    out.extend(lines);
     if v["truncated"] == true {
         out.push("export is TRUNCATED: entries named in its header are missing".to_string());
     }
@@ -2854,6 +2895,13 @@ fn export_lines(v: &Value) -> Vec<String> {
              --allow-unsigned-tail to accept an export newer than its last checkpoint)",
             v["unsigned_tail"]
         ));
+    }
+    if v["empty_rejected"] == true {
+        out.push(
+            "export REJECTED: it holds no entries, so it shows nothing of what the log \
+             holds (pass --allow-empty to accept the export of a log that has none yet)"
+                .to_string(),
+        );
     }
     if v["from_anchor"] == true {
         out.push(format!(
@@ -3117,6 +3165,7 @@ mod tests {
                        "first_seq": 1, "last_seq": 6, "from_genesis": true,
                        "truncated": false, "outside_range": 1,
                        "unsigned_tail_rejected": true});
+        assert!(!export_lines(&v).iter().any(|l| l.contains("--allow-empty")));
         let f5 = export_lines(&v);
         assert!(f5.iter().any(|l| l.contains("1 entries OUTSIDE")), "{f5:?}");
         assert!(
@@ -3130,6 +3179,39 @@ mod tests {
                 .any(|l| l.contains("entries before seq 4 are not covered")),
             "{lines:?}"
         );
+        // No entry: no verdict on the chain, and the flag that accepts the file.
+        let empty = |rejected: bool| {
+            export_lines(
+                &json!({"entries": 0, "ok": !rejected, "first_bad_seq": null,
+                       "checkpoints": 0, "last_signed_seq": null, "unsigned_tail": 0,
+                       "bad_checkpoints": [], "first_seq": null, "last_seq": null,
+                       "from_genesis": false, "truncated": false, "outside_range": 0,
+                       "unsigned_tail_rejected": false, "empty_rejected": rejected}),
+            )
+        };
+        let lines = empty(true);
+        assert_eq!(lines[0], "export holds no entries");
+        assert_eq!(lines[1], "audit chain: no entries to verify");
+        assert!(!lines.iter().any(|l| l.contains("OK")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("REJECTED") && l.contains("--allow-empty")),
+            "{lines:?}"
+        );
+        let lines = empty(false);
+        assert!(!lines.iter().any(|l| l.contains("REJECTED")), "{lines:?}");
+        assert_eq!(lines[1], "audit chain OK: 0 entries verified");
+        // Nor a verdict when the header names entries that are not there.
+        let cut = export_lines(
+            &json!({"entries": 0, "ok": false, "first_bad_seq": null, "checkpoints": 0,
+                   "last_signed_seq": null, "unsigned_tail": 0, "bad_checkpoints": [],
+                   "first_seq": null, "last_seq": null, "from_genesis": false,
+                   "truncated": true, "outside_range": 0, "unsigned_tail_rejected": false,
+                   "empty_rejected": false}),
+        );
+        assert_eq!(cut[1], "audit chain: no entries to verify");
+        assert!(cut.iter().any(|l| l.contains("TRUNCATED")), "{cut:?}");
     }
 
     /// The widest stretch between checkpoints: a warning only when an interval is known and

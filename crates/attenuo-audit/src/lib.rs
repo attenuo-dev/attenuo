@@ -191,9 +191,10 @@ pub use quota::{QuotaKind, TenantQuota, TenantQuotas};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use scoped::TenantScoped;
 pub use shipped::{
-    checkpoint_sha256, cross_check, cross_check_anchors, parse_shipped, parse_shipped_anchors,
-    AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
-    ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
+    checkpoint_sha256, cross_check, cross_check_anchors, cross_check_anchors_with,
+    cross_check_with, parse_shipped, parse_shipped_anchors, AnchorCheckReport, CrossCheckOptions,
+    CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine, ShippedMismatch,
+    SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 #[cfg(any(test, feature = "testing"))]
