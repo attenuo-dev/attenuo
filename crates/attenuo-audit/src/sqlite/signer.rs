@@ -507,23 +507,23 @@ impl SignerState {
         self.flags().chains.answer(tenant, want)
     }
 
-    /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each
-    /// chain (with a checkpoint of its head when `head_request` is set) and wait until one
-    /// has served every one of them, or until `deadline`. A pass serves at most a few chains,
-    /// in turn, and asks for the next pass at once while a caller waits on a chain it left
-    /// out, so this waits at most one round.
+    /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each chain
+    /// (with a checkpoint of its head when `head_request` is set) and wait until one has served
+    /// every one of them, or until `deadline`. A pass serves at most a few chains, in turn, and asks
+    /// for the next pass at once while a caller waits on a chain it left out, so this waits at most
+    /// one round. The answer for each of `tenants`, in their order: the error of its own pass, or
+    /// [`attenuo_token::SignerErrorKind::Timeout`] when it was not served by `deadline`.
     ///
     /// # Errors
     ///
-    /// The error of the pass for the first of `tenants` whose pass failed, or
-    /// [`attenuo_token::SignerErrorKind::Timeout`] when a chain was not served by `deadline`.
-    pub(super) fn request_and_wait_chains(
+    /// The signer's thread could not start.
+    pub(super) fn request_chains(
         &self,
         tenants: &[TenantId],
         deadline: Instant,
         head_request: Option<OffsetDateTime>,
         backend: &'static str,
-    ) -> Result<(), AuditError> {
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
         let mut f = self.flags();
         if f.start_failed {
             return Err(AuditError::Storage(
@@ -538,24 +538,16 @@ impl SignerState {
         }
         f.wake = true;
         self.changed.notify_all();
-        let answer = loop {
-            let answers: Option<Vec<Result<(), PassError>>> =
-                tenants.iter().map(|t| f.chains.answer(t, want)).collect();
-            if let Some(answers) = answers {
-                break answers
-                    .into_iter()
-                    .collect::<Result<(), PassError>>()
-                    .map_err(|e| e.to_audit());
+        let unanswered = loop {
+            if tenants.iter().all(|t| f.chains.is_answered(t, want)) {
+                break "";
             }
             if f.stop {
-                break Err(timeout(backend, "the audit log is stopping"));
+                break "the audit log is stopping";
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break Err(timeout(
-                    backend,
-                    "no checkpoint was signed within the signing budget",
-                ));
+                break "no checkpoint was signed within the signing budget";
             }
             f = self
                 .changed
@@ -563,8 +555,13 @@ impl SignerState {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         };
+        let answers = tenants.iter().map(|t| match f.chains.answer(t, want) {
+            Some(answer) => answer.map_err(|e| e.to_audit()),
+            None => Err(timeout(backend, unanswered)),
+        });
+        let answers = answers.collect();
         f.chains.leave(tenants, want);
-        answer
+        Ok(answers)
     }
 
     /// Tests: how many passes have ended.
@@ -2209,12 +2206,14 @@ mod tests {
     fn a_caller_of_chains_leaves_nothing_behind() {
         let state = SignerState::default();
         let both = ["a", "b"].map(|n| TenantId::parse(n).unwrap());
-        let late = state.request_and_wait_chains(&both, Instant::now(), None, "test");
-        assert!(matches!(late, Err(AuditError::Signer(_))), "{late:?}");
+        let late = state.request_chains(&both, Instant::now(), None, "test");
+        let late = late.unwrap();
+        let timed_out = |r: &_| matches!(r, Err(AuditError::Signer(_)));
+        assert!(late.len() == 2 && late.iter().all(timed_out), "{late:?}");
         assert!(!state.flags().chains.has_callers());
         let by = Instant::now() + Duration::from_secs(30);
         let answered = std::thread::scope(|s| {
-            let caller = s.spawn(|| state.request_and_wait_chains(&both, by, None, "test"));
+            let caller = s.spawn(|| state.request_chains(&both, by, None, "test"));
             while !state.flags().chains.has_callers() {
                 std::thread::yield_now();
             }
@@ -2224,7 +2223,7 @@ mod tests {
             state.changed.notify_all();
             caller.join().unwrap()
         });
-        answered.unwrap();
+        assert!(matches!(answered.unwrap()[..], [Ok(()), Ok(())]));
         assert!(!state.flags().chains.has_callers());
     }
 
