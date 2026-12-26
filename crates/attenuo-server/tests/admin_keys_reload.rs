@@ -1778,10 +1778,14 @@ async fn a_p256_key_in_another_place_is_refused_and_says_why() {
     let public = attenuo_token::testing::Es256Key::generate().public();
     std::fs::write(dir.join("p256.pub"), public.to_public_pem()).unwrap();
     std::fs::write(dir.join("p256.pem"), p256_pem()).unwrap();
+    let label = "EC PRIVATE KEY";
+    let private = format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n");
+    std::fs::write(dir.join("both.pem"), private + &public.to_public_pem()).unwrap();
     let audit = audit_list(&h, &["p256.pub"]);
-    let cases: [(&str, &[&str], &str, &str); 3] = [
+    let cases: [(&str, &[&str], &str, &str); 4] = [
         ("p256.pem", &[], "", "holds a P-256 key"),
         ("k1.pem", &["p256.pem"], "", "list its public half"),
+        ("k1.pem", &["both.pem"], "", "list its public half"),
         (
             "k1.pem",
             &[],

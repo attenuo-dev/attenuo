@@ -808,3 +808,25 @@ fn debug_shows_the_kind_of_a_p256_key() {
     assert!(shown.contains("Es256"), "{shown}");
     assert!(shown.contains(&signer.key().public().kid()), "{shown}");
 }
+
+/// A signer that has a P-256 key and signs messages only is not given the digest as a message:
+/// the default of `sign_digest` answers without asking it.
+#[test]
+fn a_digest_is_never_handed_to_sign() {
+    struct MessagesOnly(Es256Key);
+    impl ExternalSigner for MessagesOnly {
+        fn backend(&self) -> &'static str {
+            "messages"
+        }
+        fn public_key(&self) -> Result<VerifyingKey, TokenError> {
+            Ok(self.0.public())
+        }
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            panic!("asked to sign a message");
+        }
+    }
+    let signer = Arc::new(MessagesOnly(Es256Key::generate()));
+    let issuer = Issuer::with_external_signer(config(), signer).unwrap();
+    let issuer = issuer.with_audit_key(ed25519()).unwrap();
+    assert_eq!(signer_error(root(&issuer)), SignerErrorKind::BadResponse);
+}

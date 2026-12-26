@@ -649,10 +649,7 @@ fn invalid_why(pem: &str, takes: Option<Takes>) -> &'static str {
                 "holds a P-256 key, which is of another type or curve than a signing key in a \
                  file: that is an Ed25519 key (PKCS#8 `PRIVATE KEY`)"
             }
-            Some(Takes::Tokens) => {
-                "holds the private half of a P-256 key: list its public half (a `PUBLIC KEY` \
-                 PEM), which is all that verifying takes"
-            }
+            Some(Takes::Tokens) => P256_PRIVATE_HALF,
             Some(Takes::TenantTokens) => P256_WITH_TENANCY,
             Some(Takes::Audit) => P256_FOR_THE_LOG,
         };
@@ -709,23 +706,62 @@ pub fn signing_key(config: IssuerConfig, path: &Path, pem: &str) -> Result<Issue
 /// The `kid` of the retired key in `pem` (a private or a public key) of `path`, a file of a list
 /// that `takes` such keys.
 ///
+/// A public key does not hide a private one beside it that has no place in a file: that of a P-256
+/// key, and one encrypted in the traditional form, which no Ed25519 key has. An `ENCRYPTED PRIVATE
+/// KEY` block does not say the kind of its key: beside a P-256 public key it is refused as the
+/// other half, and beside an Ed25519 public key it is passed over, as it has always been.
+///
 /// # Errors
 ///
-/// [`KeyFileError::Invalid`] when `pem` holds no key that the list takes.
+/// [`KeyFileError::Invalid`] when `pem` holds no key that the list takes, or such a private key.
 pub fn previous_key_id(path: &Path, pem: &str, takes: Takes) -> Result<String, KeyFileError> {
     let invalid = |why, cause| KeyFileError::Invalid {
         path: path.to_owned(),
         why,
         cause,
     };
+    if names_p256(pem) {
+        return Err(invalid(invalid_why(pem, Some(takes)), None));
+    }
+    if encrypted_in_the_traditional_form(pem) {
+        return Err(invalid(ENCRYPTED_PRIVATE_HALF, None));
+    }
     let key = Issuer::previous_key(pem)
         .map_err(|e| invalid(invalid_why(pem, Some(takes)), Some(e.to_string())))?;
+    // Private keys of which the curve is not told above. Beside a P-256 public key, one of them is
+    // taken to be its other half.
+    let private = [
+        "EC PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+    ]
+    .iter()
+    .any(|label| pem.contains(&format!("-----BEGIN {label}-----")));
     match (key.algorithm(), takes) {
+        (KeyAlgorithm::Es256, Takes::Tokens) if private => Err(invalid(P256_PRIVATE_HALF, None)),
         (KeyAlgorithm::Es256, Takes::TenantTokens) => Err(invalid(P256_WITH_TENANCY, None)),
         (KeyAlgorithm::Es256, Takes::Audit) => Err(invalid(P256_FOR_THE_LOG, None)),
         _ => Ok(key.kid()),
     }
 }
+
+/// Does `pem` hold a key encrypted in the traditional form of OpenSSL (`Proc-Type: 4,ENCRYPTED`
+/// under the `BEGIN` line)?
+fn encrypted_in_the_traditional_form(pem: &str) -> bool {
+    pem.lines()
+        .filter_map(|line| line.trim().strip_prefix("Proc-Type:"))
+        .any(|kind| kind.contains("ENCRYPTED"))
+}
+
+/// Why [`Takes::Tokens`] takes no P-256 private key.
+const P256_PRIVATE_HALF: &str =
+    "holds the private half of a P-256 key: list its public half (a `PUBLIC KEY` PEM), which is \
+     all that verifying takes";
+
+/// Why no list takes a file with a private key that is encrypted in the traditional form.
+const ENCRYPTED_PRIVATE_HALF: &str =
+    "holds an encrypted private key: take it out of the file, a retired key needs only its public \
+     half (a `PUBLIC KEY` PEM)";
 
 /// Why [`Takes::TenantTokens`] takes no P-256 key.
 const P256_WITH_TENANCY: &str =
@@ -1383,6 +1419,75 @@ mod tests {
             let e = signing_key(issuer().config().clone(), path, &file);
             let e = e.map(|_| ()).unwrap_err().to_string();
             assert!(e.contains("holds a P-256 key"), "{e}");
+        }
+    }
+
+    /// The private half of a P-256 key is refused also when its public half is in the same file, in
+    /// either form OpenSSL writes and in either order.
+    #[test]
+    fn a_p256_private_key_beside_its_public_half_is_refused() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let (pkcs8, public) = (key.serialize_pem(), key.public_key_pem());
+        let sec1 = [&[0xa0, 10][..], &P256_OID, &key.serialize_der()[36..68]].concat();
+        let sec1 = STANDARD.encode(sec1);
+        let sec1 =
+            format!("-----BEGIN EC PRIVATE KEY-----\n{sec1}\n-----END EC PRIVATE KEY-----\n");
+        let path = Path::new("k.pem");
+        assert!(previous_key_id(path, &public, Takes::Tokens).is_ok());
+        let ed25519 = issuer().public_key_pem();
+        for private in [pkcs8, sec1] {
+            for file in [format!("{private}{public}"), format!("{public}{private}")] {
+                let e = previous_key_id(path, &file, Takes::Tokens).unwrap_err();
+                assert!(e.to_string().contains("list its public half"), "{e}");
+            }
+            // Nor does the public half of another key hide it, in any of the lists.
+            for (takes, says) in [
+                (Takes::Tokens, "list its public half"),
+                (Takes::TenantTokens, "with tenancy on, only Ed25519 keys"),
+                (Takes::Audit, "signs tokens and never the audit log"),
+            ] {
+                assert!(previous_key_id(path, &ed25519, takes).is_ok());
+                let e = previous_key_id(path, &format!("{ed25519}{private}"), takes).unwrap_err();
+                assert!(e.to_string().contains(says), "{takes:?}: {e}");
+            }
+        }
+        // One of which the curve is not read: with its parameters written out, OpenSSH's form, or
+        // encrypted.
+        for label in [
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            let file = format!("{public}-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n");
+            let e = previous_key_id(path, &file, Takes::Tokens).unwrap_err();
+            assert!(e.to_string().contains("list its public half"), "{e}");
+        }
+    }
+
+    /// A private key that is encrypted in the traditional form is refused beside a public key of
+    /// either kind, in every list. A file with an `ENCRYPTED PRIVATE KEY` block (PKCS#8) and an
+    /// Ed25519 public key is taken as before.
+    #[test]
+    fn an_encrypted_private_key_beside_a_public_one() {
+        let path = Path::new("k.pem");
+        let block = |label: &str, head: &str| {
+            format!("-----BEGIN {label}-----\n{head}AAAA\n-----END {label}-----\n")
+        };
+        let traditional = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\n";
+        let ed25519 = issuer().public_key_pem();
+        let p256 = Es256Key::generate().public().to_public_pem();
+        for takes in [Takes::Tokens, Takes::TenantTokens, Takes::Audit] {
+            for public in [&ed25519, &p256] {
+                for label in ["EC PRIVATE KEY", "RSA PRIVATE KEY"] {
+                    let private = block(label, traditional);
+                    for file in [format!("{private}{public}"), format!("{public}{private}")] {
+                        let e = previous_key_id(path, &file, takes).unwrap_err();
+                        assert!(e.to_string().contains("take it out of the file"), "{e}");
+                    }
+                }
+            }
+            let file = format!("{}{ed25519}", block("ENCRYPTED PRIVATE KEY", ""));
+            assert!(previous_key_id(path, &file, takes).is_ok(), "{takes:?}");
         }
     }
 
