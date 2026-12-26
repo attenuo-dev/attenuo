@@ -1375,7 +1375,7 @@ export class AdminClient {
 
   /** Revoke a lease and, by cascade, every lease delegated from it. */
   async revokeLease(leaseId: string, reason?: string): Promise<RevokeResult> {
-    const res = await this.http.post(`/admin/leases/${encodeURIComponent(leaseId)}/revoke`, {
+    const res = await this.http.post(`/admin/leases/${w.pathSegment(leaseId, "leaseId")}/revoke`, {
       json: reason ? { reason } : {},
     });
     const b = w.asObject(await w.jsonBody(res), "revoke");
@@ -1432,7 +1432,7 @@ export class AdminClient {
   }
 
   async leaseStatus(leaseId: string): Promise<LeaseStatus> {
-    const res = await this.http.get(`/admin/leases/${encodeURIComponent(leaseId)}`);
+    const res = await this.http.get(`/admin/leases/${w.pathSegment(leaseId, "leaseId")}`);
     const b = w.asObject(await w.jsonBody(res), "lease");
     return {
       leaseId: String(b.lease_id),
@@ -1701,7 +1701,7 @@ export class AdminClient {
    */
   async leaseTree(leaseId: string, maxNodes?: number): Promise<LeaseTree> {
     const query: Record<string, number> = maxNodes === undefined ? {} : { max_nodes: maxNodes };
-    const res = await this.http.get(`/admin/leases/${encodeURIComponent(leaseId)}/tree`, {
+    const res = await this.http.get(`/admin/leases/${w.pathSegment(leaseId, "leaseId")}/tree`, {
       query,
     });
     const b = w.asObject(await w.jsonBody(res), "lease tree");
@@ -1759,7 +1759,7 @@ export class AdminClient {
    * `ApiError` 400 if `id` is not a UUID, 404 if no record has it.
    */
   async auditRecord(id: string): Promise<AuditEntryDetail> {
-    const res = await this.http.get(`/admin/audit/records/${encodeURIComponent(id)}`);
+    const res = await this.http.get(`/admin/audit/records/${w.pathSegment(id, "id")}`);
     return entryDetailOf(w.asObject(await w.jsonBody(res), "audit record"));
   }
 
@@ -1904,7 +1904,7 @@ export class AdminClient {
    * when it is unknown.
    */
   async approval(approvalId: string): Promise<w.Approval> {
-    const res = await this.http.get(`/admin/approvals/${encodeURIComponent(approvalId)}`);
+    const res = await this.http.get(`/admin/approvals/${w.pathSegment(approvalId, "approvalId")}`);
     return w.approvalFromJson(await w.jsonBody(res));
   }
 
@@ -1924,9 +1924,12 @@ export class AdminClient {
   }
 
   private async decideApproval(approvalId: string, decision: string): Promise<w.Approval> {
-    const res = await this.http.post(`/admin/approvals/${encodeURIComponent(approvalId)}`, {
-      json: { decision },
-    });
+    const res = await this.http.post(
+      `/admin/approvals/${w.pathSegment(approvalId, "approvalId")}`,
+      {
+        json: { decision },
+      },
+    );
     return w.approvalFromJson(await w.jsonBody(res));
   }
 

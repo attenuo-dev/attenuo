@@ -200,7 +200,7 @@ expect '"replayed"'
 say "5. The root token: alice from the IdP, the planner at hop 1"
 note "The originating user is built from the verified ID token: sub, iss, and the claims in"
 note "[[idps]] attribute_claims (email, amr), plus mfa derived from amr."
-step 0 'attenuo token inspect "$ROOT_TOKEN" --verify'
+step 0 'printf "%s\n" "$ROOT_TOKEN" | attenuo token inspect - --verify'
 expect "$IDP"
 expect "planner"
 

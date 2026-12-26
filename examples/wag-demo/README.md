@@ -94,7 +94,7 @@ $ redeem "$WAG" | pretty
 }
 
 == 3. The token: the workload is the originating principal and the root agent
-$ attenuo token inspect "$TOKEN" --verify
+$ printf "%s\n" "$TOKEN" | attenuo token inspect - --verify
 user wag/wip/db-agent-7  (issuer http://127.0.0.1:40865)
   authenticated 2026-12-14T17:30:41Z
   attributes mfa=false, roles=["databases-team"]

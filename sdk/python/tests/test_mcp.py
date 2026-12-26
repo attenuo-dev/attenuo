@@ -15,6 +15,16 @@ def test_url() -> None:
         mcp_url("github", "github")
 
 
+def test_the_server_name_is_one_segment_of_the_url() -> None:
+    base = "http://127.0.0.1:8080"
+    assert mcp_url(base, "../token/renew") == f"{base}/mcp/..%2Ftoken%2Frenew"
+    assert mcp_url(base, "x?y#z") == f"{base}/mcp/x%3Fy%23z"
+    assert mcp_url(base, "a b") == f"{base}/mcp/a%20b"
+    for name in ("", ".", ".."):
+        with pytest.raises(ValueError, match="server must be a non-empty name"):
+            mcp_url(base, name)
+
+
 def test_headers() -> None:
     assert mcp_headers("T") == {"Authorization": "Bearer T"}
     assert mcp_headers("T", "sess") == {"Authorization": "Bearer T", "Mcp-Session-Id": "sess"}
