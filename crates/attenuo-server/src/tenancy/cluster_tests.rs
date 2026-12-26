@@ -8449,7 +8449,7 @@ async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed()
     assert!(body["files"].get("unsettled").is_none(), "{body}");
     assert_eq!(body["drift"], json!([]), "{body}");
     // The refused takeover is over: what counts is what the leader's own reload refuses.
-    std::fs::write(db.tenants().join("acme/policies.cedar"), "no policy").unwrap();
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "none either").unwrap();
     reload_tenants_on(&b).await.unwrap();
     assert!(last_error_on(&b, "acme").is_some());
     let body = ends(route_of(&b)).await;

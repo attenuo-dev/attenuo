@@ -5710,6 +5710,19 @@ mod tests {
         ]);
         assert_eq!(found(&third, &not_read), all);
         assert_eq!(found(&third, &with(&[])), all);
+        // A tenant with no Vault key has none at a takeover either.
+        let vault = crate::tenancy::keys::KeySource::Vault {
+            prefix: "attenuo-".into(),
+            pins: BTreeMap::new(),
+            platform: None,
+            connection: None,
+            limiter: crate::external_signer::limiter::Limiter::of(None),
+        };
+        let none = LoadRefusals::default();
+        let missing = &sets(&["missing"]);
+        let seen = BTreeMap::new();
+        assert!(not_settled(&vault, &none, missing, &files, &memory, &seen).is_empty());
+        assert!(!not_settled(&source, &none, missing, &files, &memory, &seen).is_empty());
     }
 
     /// The warning of a node that would not take over names no set that a takeover may load
