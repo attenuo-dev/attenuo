@@ -8,8 +8,9 @@ use attenuo_core::TenantId;
 
 use super::log::SqliteAudit;
 use super::signer_tests::{
-    let_a_pass_reach_its_hook, limits, prune_record,
-    the_second_of_two_prunes_waits_for_the_firsts_anchor, wait_seen,
+    let_a_pass_reach_its_hook, limits, noting_log, prune_record,
+    the_second_of_two_prunes_waits_for_the_firsts_anchor,
+    the_second_of_two_prunes_waits_when_a_pass_signed_the_firsts_record, wait_seen,
 };
 use super::tests::{checkpoint_keys, issuer, record};
 use crate::chain::ChainRef;
@@ -398,5 +399,48 @@ fn a_tenant_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follow
             let cps = log.chain_checkpoints_between(&a, 0, 100).unwrap();
             cps.iter().map(|c| c.seq).collect()
         },
+    );
+}
+
+/// The anchors of two prunes of a tenant's chain go in order also when a pass signed the first
+/// prune's record, as on the default chain.
+#[test]
+fn two_tenant_prunes_ship_their_anchors_in_order_when_a_pass_signed_the_firsts_record() {
+    let a = t("chain-a");
+    let (log, seen) = noting_log();
+    for i in 0..10 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        if i == 3 {
+            wait_seen(&seen, "checkpoint 4");
+        }
+    }
+    wait_seen(&seen, "checkpoint 8");
+    let retention = log.chain_retention(&a).unwrap();
+    the_second_of_two_prunes_waits_when_a_pass_signed_the_firsts_record(
+        &log,
+        &seen,
+        |through| {
+            while retention.prune_step(100).unwrap().through_seq.is_some() {}
+            retention
+                .prune_through_expecting(
+                    through,
+                    None,
+                    &Default::default(),
+                    &limits(),
+                    &prune_record,
+                )
+                .unwrap();
+        },
+        || {
+            // The record is at no boundary: a pass serves the chain when it is asked for.
+            let signer = &log.inner.signer;
+            signer.ask_chains(std::slice::from_ref(&a), None);
+            signer.wake();
+        },
+        || {
+            let cps = log.chain_checkpoints_between(&a, 0, 100).unwrap();
+            cps.iter().map(|c| c.seq).collect()
+        },
+        || retention.pruned_through().unwrap(),
     );
 }

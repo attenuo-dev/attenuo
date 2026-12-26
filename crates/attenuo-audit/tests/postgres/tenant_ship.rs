@@ -11,6 +11,7 @@ use attenuo_core::TenantId;
 use crate::audit::{
     hooks_of_a_paused_prune, issuer, keys, limits, noting_hooks, prune_record, signed, sql,
     the_second_of_two_prunes_waits_for_the_firsts_anchor,
+    the_second_of_two_prunes_waits_when_a_pass_signed_the_firsts_record,
 };
 use crate::cluster::Bare;
 use crate::common::record;
@@ -491,6 +492,51 @@ fn a_tenant_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follow
         |log| {
             let cps = log.chain_checkpoints_between(&acme, 0, 100).unwrap();
             cps.iter().any(|c| c.seq == 11)
+        },
+    );
+}
+
+/// The anchors of two prunes of a tenant's chain go in order also when a pass signed the first
+/// prune's record, as on the default chain.
+#[test]
+fn two_tenant_prunes_ship_their_anchors_in_order_when_a_pass_signed_the_firsts_record() {
+    let Some(schema) =
+        ready("two_tenant_prunes_ship_their_anchors_in_order_when_a_pass_signed_the_firsts_record")
+    else {
+        return;
+    };
+    let acme = t("acme");
+    the_second_of_two_prunes_waits_when_a_pass_signed_the_firsts_record(
+        signed(&schema, &issuer(), 4),
+        |log, through| {
+            let ra = log.chain_retention(&acme).unwrap();
+            while ra.prune_step(100).unwrap().through_seq.is_some() {}
+            ra.prune_through_expecting(
+                through,
+                None,
+                &Default::default(),
+                &limits(),
+                &prune_record,
+            )
+            .unwrap();
+        },
+        |log| {
+            for i in 0..10 {
+                log.chain_append(&acme, record(i), PLAIN).unwrap();
+                log.chain_settle_checkpoints(&acme).unwrap();
+            }
+        },
+        // It asks for a pass; whether that pass ends in time is not what is tested.
+        |log| _ = log.chain_settle_checkpoints(&acme),
+        |log| {
+            let cps = log.chain_checkpoints_between(&acme, 0, 100).unwrap();
+            cps.iter().map(|c| c.seq).collect()
+        },
+        |log| {
+            log.chain_retention(&acme)
+                .unwrap()
+                .pruned_through()
+                .unwrap()
         },
     );
 }

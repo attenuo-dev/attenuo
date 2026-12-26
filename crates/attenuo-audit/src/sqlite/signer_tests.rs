@@ -3247,6 +3247,115 @@ fn a_prunes_before_checkpoint_waits_for_the_anchor_of_the_prune_it_follows() {
     );
 }
 
+/// Two prunes of one chain, by `prune` (through 4, then through 8), as in
+/// [`the_second_of_two_prunes_waits_for_the_firsts_anchor`], but a pass signs at the first's
+/// record, 11, while the first is paused: `ask` has one run, and the second prune starts only
+/// once that checkpoint is stored. So the second has no "before" checkpoint of its own to hand
+/// over, and its anchor still reaches the hook after the first's. `pruned` is the seq the chain
+/// is pruned through.
+pub(super) fn the_second_of_two_prunes_waits_when_a_pass_signed_the_firsts_record(
+    log: &SqliteAudit,
+    seen: &Mutex<Vec<String>>,
+    prune: impl Fn(u64) + Sync,
+    ask: impl Fn(),
+    seqs: impl Fn() -> Vec<u64>,
+    pruned: impl Fn() -> Option<u64>,
+) {
+    assert_eq!(seqs(), [4, 8]);
+    seen.lock().unwrap().clear();
+    let (paused_tx, paused) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel::<()>();
+    log.on_next_prune_committed(move || {
+        let _ = paused_tx.send(());
+        let _ = go_rx.recv_timeout(WAIT * 2);
+    });
+    let prune = &prune;
+    let handed = |what: &str| seen.lock().unwrap().iter().any(|s| s == what);
+    std::thread::scope(|s| {
+        // Moved in, so that a panic here lets the prunes go on.
+        let go = go;
+        s.spawn(move || prune(4));
+        paused.recv_timeout(WAIT).expect("the first prune paused");
+        ask();
+        let_a_pass_reach_its_hook(|| seqs().contains(&11), || handed("checkpoint 11"));
+        s.spawn(move || prune(8));
+        let_a_pass_reach_its_hook(|| pruned() == Some(8), || handed("anchor 12"));
+        let early = seen.lock().unwrap().clone();
+        assert!(
+            early.is_empty(),
+            "hooks ran ahead of the first prune's: {early:?}"
+        );
+        drop(go);
+    });
+    wait_seen(seen, "checkpoint 12");
+    wait_seen(seen, "checkpoint 11");
+    let seen = seen.lock().unwrap();
+    let mut all = seen.clone();
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "anchor 11",
+            "anchor 12",
+            "checkpoint 10",
+            "checkpoint 11",
+            "checkpoint 12"
+        ]
+    );
+    // Nothing orders the pass's checkpoint at 11 and the second's anchor.
+    for (first, then) in [
+        ("checkpoint 10", "anchor 11"),
+        ("anchor 11", "anchor 12"),
+        ("anchor 11", "checkpoint 11"),
+        ("anchor 12", "checkpoint 12"),
+    ] {
+        let at = |what: &str| seen.iter().position(|s| s == what);
+        assert!(at(first) < at(then), "{then} before {first}: {seen:?}");
+    }
+}
+
+/// A log signing every 4 entries, its signer started, with hooks that note each checkpoint and
+/// each anchor's prune record in the list.
+pub(super) fn noting_log() -> (SqliteAudit, Arc<Mutex<Vec<String>>>) {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (s1, s2) = (seen.clone(), seen.clone());
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer().detached_signer(), 4)
+        .with_checkpoint_hook(move |cp| {
+            s1.lock().unwrap().push(format!("checkpoint {}", cp.seq));
+        })
+        .with_anchor_hook(move |an| {
+            s2.lock().unwrap().push(format!("anchor {}", an.prune_seq));
+        });
+    log.start_checkpoint_signer();
+    (log, seen)
+}
+
+#[test]
+fn two_prunes_ship_their_anchors_in_order_when_a_pass_signed_the_firsts_record() {
+    let (log, seen) = noting_log();
+    for i in 0..10 {
+        log.append(record(i)).unwrap();
+        if i == 3 {
+            wait_seen(&seen, "checkpoint 4");
+        }
+    }
+    wait_seen(&seen, "checkpoint 8");
+    the_second_of_two_prunes_waits_when_a_pass_signed_the_firsts_record(
+        &log,
+        &seen,
+        |through| {
+            while log.prune_step(100).unwrap().through_seq.is_some() {}
+            log.prune_through(through, None, &limits(), prune_record)
+                .unwrap();
+        },
+        || log.inner.signer.wake(),
+        || checkpoint_seqs(&log),
+        || log.pruned_through().unwrap(),
+    );
+}
+
 /// A prune's hold keeps back the checkpoints of its chain from its prune record on, until it is
 /// dropped. It does not keep back one below the prune record, which a prune's own "before"
 /// checkpoint is, nor one of another chain, whose seqs say nothing about this one's.
