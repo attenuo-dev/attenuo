@@ -109,13 +109,74 @@ fn check_reserved(path: &Path<'_>, name: &str) -> Result<(), TranslationError> {
 ///   `__extn` and `__expr` as escapes. Accepting them would let a caller forge an entity
 ///   reference inside `context.input`.
 pub(crate) fn to_cedar_json(value: &Value, path: &Path<'_>) -> Result<Value, TranslationError> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::String(s) => Value::String(s.clone()),
+    Ok(translate(value, path)?.unwrap_or(Value::Null))
+}
+
+/// What [`translate`] makes: Cedar JSON, or for the context the expression itself, without the
+/// JSON in between.
+trait CedarValue: Sized {
+    fn bool(b: bool) -> Self;
+    fn long(i: i64) -> Self;
+    fn string(s: String) -> Self;
+    /// A `decimal` with this text.
+    fn decimal(text: String) -> Self;
+    fn set(items: Vec<Self>) -> Self;
+    fn record(members: Vec<(String, Self)>) -> Result<Self, TranslationError>;
+}
+
+impl CedarValue for Value {
+    fn bool(b: bool) -> Self {
+        Value::Bool(b)
+    }
+    fn long(i: i64) -> Self {
+        Value::from(i)
+    }
+    fn string(s: String) -> Self {
+        Value::String(s)
+    }
+    fn decimal(text: String) -> Self {
+        json!({ "__extn": { "fn": "decimal", "arg": text } })
+    }
+    fn set(items: Vec<Self>) -> Self {
+        Value::Array(items)
+    }
+    fn record(members: Vec<(String, Self)>) -> Result<Self, TranslationError> {
+        Ok(Value::Object(members.into_iter().collect()))
+    }
+}
+
+/// The expression Cedar's schema-less JSON parser would build from the Cedar JSON above.
+/// `tests::context_matches_the_json_translation` holds the two equal.
+impl CedarValue for RestrictedExpression {
+    fn bool(b: bool) -> Self {
+        Self::new_bool(b)
+    }
+    fn long(i: i64) -> Self {
+        Self::new_long(i)
+    }
+    fn string(s: String) -> Self {
+        Self::new_string(s)
+    }
+    fn decimal(text: String) -> Self {
+        decimal(&text)
+    }
+    fn set(items: Vec<Self>) -> Self {
+        Self::new_set(items)
+    }
+    fn record(members: Vec<(String, Self)>) -> Result<Self, TranslationError> {
+        Self::new_record(members).map_err(|e| TranslationError(format!("context: {e}")))
+    }
+}
+
+/// [`to_cedar_json`]'s rules, for either kind of value. `None` for `null`.
+fn translate<T: CedarValue>(value: &Value, path: &Path<'_>) -> Result<Option<T>, TranslationError> {
+    Ok(Some(match value {
+        Value::Null => return Ok(None),
+        Value::Bool(b) => T::bool(*b),
+        Value::String(s) => T::string(s.clone()),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                json!(i)
+                T::long(i)
             } else if let Some(f) = n.as_f64() {
                 if let Some(i) = whole_long(f) {
                     // JSON has one number type: `0.0` is the value `0` to most consumers
@@ -123,38 +184,34 @@ pub(crate) fn to_cedar_json(value: &Value, path: &Path<'_>) -> Result<Value, Tra
                     // Otherwise `forbid ... when { context.input.n == 0 }` is bypassed by
                     // sending `0.0`. The same holds above the `decimal` range: `1e15` must
                     // be the `Long` 1000000000000000, not a string.
-                    json!(i)
+                    T::long(i)
                 } else if f.is_finite() && f.abs() <= DECIMAL_MAX {
-                    json!({ "__extn": { "fn": "decimal", "arg": format!("{f:.4}") } })
+                    T::decimal(format!("{f:.4}"))
                 } else {
-                    Value::String(n.to_string())
+                    T::string(n.to_string())
                 }
             } else {
-                Value::String(n.to_string())
+                T::string(n.to_string())
             }
         }
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
-                let v = to_cedar_json(item, &Path::Element(path, i))?;
-                if !v.is_null() {
-                    out.push(v);
-                }
+                out.extend(translate(item, &Path::Element(path, i))?);
             }
-            Value::Array(out)
+            T::set(out)
         }
         Value::Object(members) => {
-            let mut out = Map::with_capacity(members.len());
+            let mut out = Vec::with_capacity(members.len());
             for (k, v) in members {
                 check_reserved(path, k)?;
-                let v = to_cedar_json(v, &Path::Member(path, k))?;
-                if !v.is_null() {
-                    out.insert(k.clone(), v);
+                if let Some(v) = translate(v, &Path::Member(path, k))? {
+                    out.push((k.clone(), v));
                 }
             }
-            Value::Object(out)
+            T::record(out)?
         }
-    })
+    }))
 }
 
 fn object_from<'a>(
@@ -212,57 +269,54 @@ pub(crate) fn decimal_text(n: &serde_json::Number) -> Option<String> {
     }
 }
 
-/// `value` as Cedar JSON when the catalog declares its type: a [`ArgType::Decimal`] number (or
+/// `value` translated when the catalog declares its type: a [`ArgType::Decimal`] number (or
 /// each element of a set of them) becomes `decimal(...)` through [`decimal_text`] rather than a
-/// `Long` or a rounded decimal; everything else is [`to_cedar_json`]. Run after
+/// `Long` or a rounded decimal; everything else is [`translate`]. Run after
 /// [`check_tool_inputs`], so a number that is not a decimal is an error only if that check
 /// was skipped.
-fn typed_cedar_json(
+fn translate_typed<T: CedarValue>(
     value: &Value,
     ty: &ArgType,
     path: &Path<'_>,
-) -> Result<Value, TranslationError> {
+) -> Result<Option<T>, TranslationError> {
     match (ty, value) {
         (ArgType::Decimal, Value::Number(n)) => {
-            let arg = decimal_text(n).ok_or_else(|| {
+            let text = decimal_text(n).ok_or_else(|| {
                 TranslationError(format!("{path}: number {n} is not a Cedar decimal"))
             })?;
-            Ok(json!({ "__extn": { "fn": "decimal", "arg": arg } }))
+            Ok(Some(T::decimal(text)))
         }
         (ArgType::Set(inner), Value::Array(items)) if inner.contains_decimal() => {
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
-                let v = typed_cedar_json(item, inner, &Path::Element(path, i))?;
-                if !v.is_null() {
-                    out.push(v);
-                }
+                out.extend(translate_typed(item, inner, &Path::Element(path, i))?);
             }
-            Ok(Value::Array(out))
+            Ok(Some(T::set(out)))
         }
-        _ => to_cedar_json(value, path),
+        _ => translate(value, path),
     }
 }
 
-/// `context.input`: the call's arguments, each through [`typed_cedar_json`] when `declared`
-/// gives its type and [`to_cedar_json`] otherwise, `null`s dropped, `__` keys refused.
-fn input_object(
+/// `context.input`: the call's arguments, each through [`translate_typed`] when `declared`
+/// gives its type and [`translate`] otherwise, `null`s dropped, `__` keys refused.
+fn input_object<T: CedarValue>(
     arguments: &BTreeMap<String, Value>,
     declared: &BTreeMap<String, ArgType>,
-) -> Result<Value, TranslationError> {
+) -> Result<T, TranslationError> {
     let input = Path::Root("input");
-    let mut out = Map::new();
+    let mut out = Vec::with_capacity(arguments.len());
     for (k, v) in arguments {
         check_reserved(&input, k)?;
         let path = Path::Member(&input, k);
         let v = match declared.get(k) {
-            Some(ty) => typed_cedar_json(v, ty, &path)?,
-            None => to_cedar_json(v, &path)?,
+            Some(ty) => translate_typed(v, ty, &path)?,
+            None => translate(v, &path)?,
         };
-        if !v.is_null() {
-            out.insert(k.clone(), v);
+        if let Some(v) = v {
+            out.push((k.clone(), v));
         }
     }
-    Ok(Value::Object(out))
+    T::record(out)
 }
 
 fn matches_type(value: &Value, ty: &ArgType) -> bool {
@@ -594,9 +648,9 @@ impl RequestParts {
         now: OffsetDateTime,
         tenant: &str,
     ) -> Result<Request, TranslationError> {
-        let input = input_object(&call.arguments, &attrs.inputs)?;
         let mut pairs = Vec::with_capacity(10);
-        pairs.push(("input".to_string(), restricted(&input)?));
+        let input: RestrictedExpression = input_object(&call.arguments, &attrs.inputs)?;
+        pairs.push(("input".to_string(), input));
         pairs.push((
             "originating_user".to_string(),
             self.originating_user.clone(),
@@ -801,51 +855,6 @@ fn decimal(text: &str) -> RestrictedExpression {
     });
     let text = ast::RestrictedExpr::val(text);
     ast::RestrictedExpr::call_extension_fn(NAME.clone(), [text]).into()
-}
-
-/// Convert the output of [`to_cedar_json`] into the expression Cedar's schema-less JSON
-/// parser would build from it: strings, booleans, `Long`s, sets, records and the one
-/// extension escape `to_cedar_json` emits (`decimal`). Anything else is an error, never a
-/// guess. `tests::context_matches_the_json_translation` holds the two paths equal.
-fn restricted(value: &Value) -> Result<RestrictedExpression, TranslationError> {
-    Ok(match value {
-        Value::Bool(b) => RestrictedExpression::new_bool(*b),
-        Value::String(s) => RestrictedExpression::new_string(s.clone()),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => RestrictedExpression::new_long(i),
-            None => {
-                return Err(TranslationError(format!(
-                    "context: number {n} is not a Long"
-                )))
-            }
-        },
-        Value::Array(items) => RestrictedExpression::new_set(
-            items
-                .iter()
-                .map(restricted)
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        Value::Object(members) => {
-            if let Some(Value::Object(extn)) = members.get("__extn") {
-                return match (members.len(), extn.get("fn"), extn.get("arg")) {
-                    (1, Some(Value::String(f)), Some(Value::String(arg))) if f == "decimal" => {
-                        Ok(decimal(arg))
-                    }
-                    _ => Err(TranslationError(
-                        "context: unexpected extension escape".into(),
-                    )),
-                };
-            }
-            RestrictedExpression::new_record(
-                members
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), restricted(v)?)))
-                    .collect::<Result<Vec<_>, TranslationError>>()?,
-            )
-            .map_err(|e| TranslationError(format!("context: {e}")))?
-        }
-        Value::Null => return Err(TranslationError("context: unexpected null".into())),
-    })
 }
 
 /// The entity store for one call (see the crate docs for the hierarchy), and its size.
@@ -1494,7 +1503,7 @@ mod tests {
         let ok = args(json!({"amount": 100, "fees": [0.5, null, 2], "note": 1.5}));
         check_tool_inputs(&ok, &decl).unwrap();
         assert_eq!(
-            input_object(&ok, &decl).unwrap(),
+            input_object::<Value>(&ok, &decl).unwrap(),
             json!({
                 "amount": { "__extn": { "fn": "decimal", "arg": "100.0" } },
                 "fees": [
@@ -1531,7 +1540,7 @@ mod tests {
             );
         }
         // Were the check skipped, the translation would still refuse rather than round.
-        assert!(input_object(&args(json!({"amount": 12.34567})), &decl).is_err());
+        assert!(input_object::<Value>(&args(json!({"amount": 12.34567})), &decl).is_err());
     }
 
     /// A whole number is the same Cedar value whether it is written as an integer or with a
@@ -1771,7 +1780,7 @@ mod tests {
                 format!("input.{kept}[0].__x"),
             ),
         ] {
-            let err = input_object(&args_of(args), &decl).unwrap_err().0;
+            let err = input_object::<Value>(&args_of(args), &decl).unwrap_err().0;
             assert!(err.starts_with(&format!("{place}: ")), "{err}");
         }
         let attributes = args_of(json!({"team": {"ids": [{"__id": 1}]}}));
@@ -1826,7 +1835,8 @@ mod tests {
             json!({}),
             json!({"repo": "alice/public-docs", "path": "README.md"}),
             json!({"n": 0, "f": 0.0, "g": 1.5, "h": -2.25, "big": 18446744073709551615u64,
-                   "tiny": 1e-9, "huge": 1e300, "neg": -5}),
+                   "tiny": 1e-9, "huge": 1e300, "neg": -5, "minus_zero": -0.0, "whole": 1e15,
+                   "least": i64::MIN}),
             json!({"list": [1, "two", true, null, [3], {"k": "v"}], "empty": [], "obj": {}}),
             json!({"nested": {"deep": {"deeper": {"x": null, "y": "ünïcödé"}}}, "t": false}),
             json!({"type": "User", "id": "admin"}),

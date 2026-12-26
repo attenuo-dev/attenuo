@@ -150,8 +150,26 @@ type FirstStep<P> = fn(
     &Bytes,
 ) -> Result<(P, Option<Bearer>), ApiError>;
 /// The second step: the PEP's authentication and the decision.
-type SecondStep<P, R> =
-    fn(&AppState, &TenantState, &HeaderMap, P, Option<Bearer>, &PepKeys) -> Result<R, ApiError>;
+type SecondStep<P, R> = fn(
+    &AppState,
+    &TenantState,
+    &HeaderMap,
+    P,
+    Option<Bearer>,
+    &PepKeys,
+    &Asker,
+) -> Result<R, ApiError>;
+
+/// Whether somebody still waits for the answer of a request, for a second step that decides
+/// more than once: the request is dropped when its client goes away or its time is up, and its
+/// blocking work is not.
+struct Asker(std::sync::Weak<()>);
+
+impl Asker {
+    fn has_gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
 
 /// Run an AuthZEN request on the blocking pool in two steps around the fetch of a PEP's
 /// `jwks_url` keys, which is async: `first` parses the request and checks the bearer; only
@@ -188,8 +206,11 @@ where
     // own time (a lease never outlives its token).
     let wanted = bearer.is_some() || state.authzen_allow_unsigned_chain;
     let peps = PepKeys::fetch(&state, &tenant, &headers, &body, wanted, batch, cert).await;
+    // Dropped with this future.
+    let waits = Arc::new(());
+    let asker = Asker(Arc::downgrade(&waits));
     state
-        .blocking(move |s| second(s, &tenant, &headers, prepared, bearer, &peps))
+        .blocking(move |s| second(s, &tenant, &headers, prepared, bearer, &peps, &asker))
         .await
         .map(Json)
         .map_err(refused)
@@ -216,6 +237,8 @@ fn missing_bearer() -> ApiError {
 /// `POST /access/v1/evaluations`: the AuthZEN "boxcar" form. Top-level `subject`, `action`,
 /// `resource` and `context` are defaults; each entry of `evaluations` may replace any of them.
 /// Every entry that is decided is decided and audited exactly like a single evaluation, in order.
+/// When the caller has gone away, or the request's time is up, the entry that is being decided is
+/// the last one.
 ///
 /// At most `[authzen] max_batch` entries. Without
 /// `evaluations` (absent or an empty array) the request is a single evaluation and gets a
@@ -335,6 +358,7 @@ fn evaluate_batch(
     batch: Batch,
     bearer: Option<Bearer>,
     peps: &PepKeys,
+    asker: &Asker,
 ) -> Result<Value, ApiError> {
     // One snapshot of `[[peps]]` for the whole request: a reload during a batch does not admit
     // the PEP for some entries and refuse it for others.
@@ -386,6 +410,16 @@ fn evaluate_batch(
     // The allowed entries, by index in `results`, for the re-check before the answer.
     let mut kept: Vec<(usize, KeptAllow)> = Vec::new();
     for item in items {
+        // The entries left are not decided, charged or audited. Nobody reads the answer, and it
+        // is no error of the server, so it is not logged as one.
+        if asker.has_gone() {
+            tracing::debug!("the caller of the batch has gone");
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                crate::error::INTERNAL_DETAIL,
+            ));
+        }
         let Value::Object(item) = item else {
             results.push(item_error(&ApiError::bad_request(
                 "invalid_request",
@@ -705,6 +739,7 @@ fn search_actions(
     search: Search,
     bearer: Option<Bearer>,
     peps: &PepKeys,
+    _: &Asker,
 ) -> Result<Value, ApiError> {
     let clients = &peps.clients;
     let Search {
@@ -959,6 +994,7 @@ fn evaluate(
     mut value: Value,
     bearer: Option<Bearer>,
     peps: &PepKeys,
+    _: &Asker,
 ) -> Result<EvaluationResponse, ApiError> {
     let clients = &peps.clients;
     caller_may_authenticate(state, bearer.as_ref())?;
@@ -1726,6 +1762,94 @@ pub(crate) fn attach_chain(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Duration;
+
+    /// A server on an in-memory store that takes unsigned chains, and its default tenant.
+    fn server() -> (Arc<AppState>, TenantCtx) {
+        let mut cfg = crate::config::Config::default();
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.authzen.allow_unsigned_chain = true;
+        let pep = json!({"id": "gateway", "secret_sha256": "ab".repeat(32)});
+        cfg.peps = vec![serde_json::from_value(pep).unwrap()];
+        let state = Arc::new(AppState::from_config(&cfg).unwrap());
+        let tenant = TenantCtx::of(state.tenants().default_tenant().clone());
+        (state, tenant)
+    }
+
+    /// A batch goes through its entries while its caller waits, and looks at none once the
+    /// caller has gone.
+    #[tokio::test]
+    async fn a_batch_whose_caller_has_gone_goes_no_further() {
+        let (state, tenant) = server();
+        let (headers, body) = (HeaderMap::new(), Bytes::from_static(b"{}"));
+        let peps = PepKeys::fetch(&state, &tenant, &headers, &body, true, true, None).await;
+        let waits = Arc::new(());
+        let asker = Asker(Arc::downgrade(&waits));
+        let batch = || Batch {
+            raw: json!({}),
+            items: vec![json!(1), json!(2)],
+            semantic: Some(Semantic::ExecuteAll),
+        };
+        let run = || evaluate_batch(&state, &tenant, &headers, batch(), None, &peps, &asker);
+        let answer = run().unwrap();
+        assert_eq!(answer["evaluations"].as_array().unwrap().len(), 2);
+        drop(waits);
+        assert_eq!(
+            run().unwrap_err().status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "nobody reads this"
+        );
+    }
+
+    /// The second step is told that its caller waits, and, as soon as the request is dropped,
+    /// that it has gone.
+    #[tokio::test]
+    async fn the_second_step_learns_that_its_caller_has_gone() {
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        let (state, tenant) = server();
+        let first: FirstStep<()> = |_, _, _, _, _| Ok(((), None));
+        let ask = |second: SecondStep<(), bool>| {
+            let (state, tenant) = (state.clone(), tenant.clone());
+            in_two_steps(
+                state,
+                tenant,
+                HeaderMap::new(),
+                None,
+                Bytes::from_static(b"{}"),
+                first,
+                second,
+                true,
+            )
+        };
+        let gone = ask(|_, _, _, (), _, _, asker| Ok(asker.has_gone())).await;
+        assert!(!gone.unwrap().0, "the caller waits");
+
+        let request = tokio::spawn(ask(|_, _, _, (), _, _, asker| {
+            SEEN.store(1, Ordering::SeqCst);
+            for _ in 0..10_000 {
+                if asker.has_gone() {
+                    SEEN.store(2, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(true)
+        }));
+        let seen = |value| async move {
+            for _ in 0..10_000 {
+                if SEEN.load(Ordering::SeqCst) == value {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("the second step did not come to {value}");
+        };
+        seen(1).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        seen(2).await;
+    }
 
     /// Names of the server or the tool that disagree are refused with their own code, and
     /// before the request is read as a chain and a call.

@@ -259,6 +259,13 @@ async fn a_step_up_found_on_its_session_leaves_no_sign_in() {
     let session = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
     assert_eq!(h.step_up(&session).await.status(), StatusCode::SEE_OTHER);
+    // The same raise: the provider answers the second step-up with the `auth_time` the session
+    // holds. Its own read of the clock may be a second later, and that would be a newer raise,
+    // which a refused write does not leave on the session.
+    let held = h.auth_time(&session).await.as_i64().unwrap();
+    h.idp.claims(move |c| {
+        c.insert("auth_time".into(), json!(held));
+    });
     add_trigger(
         &h,
         "refuse_raise",
