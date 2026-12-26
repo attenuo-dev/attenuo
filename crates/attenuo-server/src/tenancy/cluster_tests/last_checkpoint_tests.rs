@@ -381,7 +381,7 @@ async fn a_disabled_a_removed_and_a_retired_tenant_are_at_rest() {
     .unwrap();
     let of = |what: &str| text.iter().filter(|l| l.contains(what)).count();
     let line = "tenants=acme, beta, gamma";
-    assert_eq!(of("did not compare the chains"), 1, "{text:?}");
+    assert_eq!(of("did not judge the chains"), 1, "{text:?}");
     assert_eq!(of(line), 1, "{text:?}");
     assert_eq!(of("could not judge a tenant's chain"), 0, "{text:?}");
 }
