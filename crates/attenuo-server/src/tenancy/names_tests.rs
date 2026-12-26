@@ -2145,6 +2145,8 @@ async fn a_retired_name_with_no_row_is_refused_by_its_chain() {
         assert_eq!(s.chain_kid("acme"), None, "{at}");
         assert_eq!(s.row("acme"), Some(NameState::Retired), "{at}");
         assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()), "{at}");
+        let known = s.state.tenants().others().names.get("acme").copied();
+        assert_eq!(known, Some(NameState::Retired), "{at}");
         why
     };
     // At a tenants reload, beside a name that was never used.
