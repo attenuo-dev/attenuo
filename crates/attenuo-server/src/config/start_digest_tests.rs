@@ -29,7 +29,7 @@ lease_interval_seconds = 63
 private_key_pem_path = "left-out/issuer.pem"
 previous_key_paths = ["left-out/old.pem"]
 previous_audit_key_paths = ["left-out/audit.pem"]
-dropped_audit_kids = ["dropped-one"]
+dropped_audit_kids = ["left-out-kid"]
 
 [policy]
 policies_path = "left-out/policies.cedar"
@@ -304,7 +304,7 @@ max_pending_approvals = 186
 max_policy_bytes = 187
 max_policy_checks = 188
 max_sessions = 189
-dropped_audit_kids = ["dropped-two"]
+dropped_audit_kids = ["left-out-kid"]
 [tenancy.overrides.acme]
 max_in_flight = 191
 rate_limit_max_keys = 192
@@ -400,9 +400,6 @@ const FULL_CANONICAL: &str = r#"
   "issuer": {
     "audience": "https://audience.example",
     "default_ttl_seconds": 61,
-    "dropped_audit_kids": [
-      "dropped-one"
-    ],
     "issuer": "https://issuer.example",
     "lease_interval_seconds": 63,
     "max_depth": 3,
@@ -488,9 +485,6 @@ const FULL_CANONICAL: &str = r#"
   "server": {"forwarded_client_cert": "set", "public_url": "https://attenuo.example"},
   "tenancy": {
     "audit_queue_max": 184,
-    "dropped_audit_kids": [
-      "dropped-two"
-    ],
     "egress_allow": ["*.example.com"],
     "max_in_flight": 181,
     "max_live_leases": 185,
@@ -594,7 +588,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "4028d349320453be2422235c804c946f8ad5d14cd67142a6d175d27a4afa823e";
+const FULL_DIGEST: &str = "4650d1a2ff336209c79a39d8b90eb0c854aeffce7ee523149eca6c5b6c3abafc";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is

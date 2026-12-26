@@ -187,6 +187,9 @@ impl AtStart<'_> {
     /// Log the keys that signed other checkpoints and anchors the log holds and are not among
     /// the keys read, and those that [`DROPPED`] leaves out. They stop nothing.
     fn name_others(&self, audit: &dyn AuditStore) {
+        if self.keys.issuer.signer_backend().is_some() {
+            return; // [`check_external`] has refused the ones and named the others.
+        }
         let kids = match audit.signing_kids() {
             Ok(kids) => kids,
             Err(e) => {
