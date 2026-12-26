@@ -211,7 +211,7 @@ A restore puts the whole database back to the moment of the backup. Everything b
 3. **Per-user windows** stay rolled back for the rest of the current window. Nothing brings the lost counts back.
 4. With SCIM, do the [three steps](console-scim.md#after-a-restore-or-a-failover-that-lost-data) before you open the console.
 5. **Withdraw the delegated token keys again** if they were withdrawn after the backup, or if you cannot say: `attenuo admin key reload --withdraw-delegated-keys`, before you route traffic to the restored server. Look at the clock of the server first, and at `withdrawn` in the answer, which names the keys. The command has nothing to do where delegated keys never signed.
-6. **Retire tenant names again** that you retired after the backup.
+6. **Retire tenant names again** that you retired after the backup. A retire that answers `409 tenant_chain_unsigned` found no signature on the tenant's audit chain, as when the backup is older than the first one: [the two ways to go on](../reference/http-api.md#tenant-names).
 
 Either way, record the restore as an incident: when, which backup, its head, and what was lost.
 
