@@ -235,11 +235,13 @@ pub struct ClusterCounters {
     /// earlier drop), or found capped at the audit head.
     pub key_ceiling_conflicts: AtomicU64,
     /// Chains of tenants a full rollback check could not judge against the sink, of a tenant that
-    /// should be served or of a name nobody knows (`FullCheck::tell_keyless`), or whose
-    /// checkpoint in the sink does not verify under its keys.
+    /// should be served or of a name nobody knows (`FullCheck::tell_keyless`), whose checkpoint in
+    /// the sink does not verify under its keys, or with no key while the sink shows another
+    /// record than the database holds, or no checkpoint to go by.
     pub rollback_unjudged: AtomicU64,
-    /// Chains a full rollback check did not compare with the sink because their tenant is
-    /// disabled, removed or retired, and so has no keys.
+    /// Chains a full rollback check did not judge because their tenant is disabled, removed or
+    /// retired, and so has no keys; the database holds the record the sink's checkpoint is of, or
+    /// a prune anchor that names it.
     pub rollback_unserved: AtomicU64,
     /// Chains of a full rollback check that the sink did not answer for in the time the run has
     /// for it.
