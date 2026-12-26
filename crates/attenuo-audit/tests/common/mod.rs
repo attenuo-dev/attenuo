@@ -11,6 +11,10 @@ pub mod sealed;
 pub mod searching;
 pub mod without_bounds;
 
+/// For a test that opens no audit log and can hang all the same.
+#[allow(unused_imports)]
+pub use without_bounds::hang_watchdog;
+
 use std::collections::BTreeMap;
 
 use attenuo_core::chain::DEFAULT_MAX_DEPTH;
