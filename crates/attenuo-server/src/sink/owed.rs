@@ -37,7 +37,7 @@ use crate::cluster::{Job, JobTimer, Scope};
 use crate::state::AppState;
 
 /// How often the chains are looked at in a term.
-const EVERY: Duration = Duration::from_secs(60);
+pub(super) const EVERY: Duration = Duration::from_secs(60);
 
 /// How long the next page waits, at most, for the items of the last one to be delivered.
 const SETTLE: Duration = Duration::from_secs(10);

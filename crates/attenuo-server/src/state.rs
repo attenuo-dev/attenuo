@@ -3159,38 +3159,36 @@ fn leader_liveness(
     Ok((dpop.with_restart_fence(None, liveness), heartbeat))
 }
 
-/// How the lane of a tenant's chain reads the anchors that no delivery is known of
+/// How the lanes of the tenants' chains read the anchors that no delivery is known of
 /// ([`crate::sink::CheckpointSink::on_lane_start`]): what the job of `sink::owed` would queue of
 /// them. Weak, so the sink's threads do not keep the store alive.
 fn read_lanes_anchors(sink: &crate::sink::CheckpointSink, audit: &Arc<dyn AuditStore>) {
     let weak = Arc::downgrade(audit);
-    sink.on_lane_start(move |tenant| {
+    sink.on_lane_start(move |tenants| {
         let Some(audit) = weak.upgrade() else {
-            return Vec::new();
+            return tenants.iter().map(|_| Ok(Vec::new())).collect();
         };
-        let read = attenuo_audit::stored_chain_tenant(tenant)
-            .map_err(|e| attenuo_audit::AuditError::ChainNotServed(e.to_string()))
-            .and_then(|t| {
-                // The keys of the default chain, which is not asked about.
-                let none = attenuo_audit::CheckpointKeys::default();
-                attenuo_audit::BackgroundJob::Delivery.run(|| audit.chains_owed(&[t], &none))
-            })
-            .and_then(|mut chains| chains.pop().transpose());
+        // The keys of the default chain, which is not asked about.
+        let none = attenuo_audit::CheckpointKeys::default();
+        let chains: Result<Vec<_>, String> = tenants
+            .iter()
+            .map(|t| attenuo_audit::stored_chain_tenant(t).map_err(|e| e.to_string()))
+            .collect();
+        let read = chains.and_then(|chains| {
+            attenuo_audit::BackgroundJob::Delivery
+                .run(|| audit.chains_owed(&chains, &none))
+                .map_err(|e| e.to_string())
+        });
         match read {
             Ok(owed) => owed
-                .map(|o| o.anchors.into_iter().map(|a| a.anchor).collect())
-                .unwrap_or_default(),
-            Err(e) => {
-                // The chain's checkpoints are not held back for it: the next run of
-                // `sink::owed` queues the anchors.
-                tracing::error!(
-                    error = %e,
-                    tenant,
-                    "[audit.sink] the prune anchors not yet shipped of a tenant's chain could \
-                     not be read"
-                );
-                Vec::new()
-            }
+                .into_iter()
+                .map(|of| match of {
+                    Ok(owed) => Ok(owed.anchors.into_iter().map(|a| a.anchor).collect()),
+                    Err(e) => Err(e.to_string()),
+                })
+                .collect(),
+            // None of them was read: each lane asks again.
+            Err(e) => tenants.iter().map(|_| Err(e.clone())).collect(),
         }
     });
 }

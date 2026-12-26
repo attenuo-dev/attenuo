@@ -252,6 +252,69 @@ async fn a_new_leaders_first_checkpoint_goes_after_the_anchor_the_last_one_left(
     assert_eq!(anchors, 1, "{of_acme:?}");
 }
 
+/// The read of the anchors is refused while something else holds the store connection of the
+/// deliveries. The lane then sends nothing, reads again, and the anchor still goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_refused_a_connection_reads_again_before_it_sends() {
+    let test = "a_lane_refused_a_connection_reads_again_before_it_sends";
+    let Some(mut db) = Db::new(test).await else {
+        return;
+    };
+    db.config.checkout_timeout = Duration::from_millis(300);
+    let (reference, _sink, url) = Reference::start().await;
+    let b = handed_over(&db, &reference, &url, &["acme"], prune_acme).await;
+    let audit = Arc::clone(b.state().unscoped_audit());
+    // Of the kinds in the order of `BackgroundJob::ALL`, the second.
+    let held = tokio::task::block_in_place(|| {
+        let store = audit.postgres().store();
+        store.hold_job_connections().into_iter().nth(1).unwrap()
+    });
+    let refused = || {
+        let jobs = audit.chain_shares().job_connections();
+        jobs.refusals(attenuo_audit::BackgroundJob::Delivery)
+    };
+    for signed in three_records_in(&b, &["acme"]).await {
+        signed.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while refused() < 2 {
+        assert!(Instant::now() < deadline, "refused {} times", refused());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sent_of_acme(&reference), [], "sent before a read");
+    tokio::task::block_in_place(|| drop(held));
+    delivered_on(&b, "acme", 7).await;
+    let of_acme = sent_of_acme(&reference);
+    assert_eq!(of_acme[0], ("anchor", json!(3)), "{of_acme:?}");
+}
+
+/// A database that fails the read of all the lanes that share it holds each of them back, and
+/// the anchor still goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_whose_shared_read_failed_reads_again_before_it_sends() {
+    let test = "a_lane_whose_shared_read_failed_reads_again_before_it_sends";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let b = handed_over(&db, &reference, &url, &["acme"], prune_acme).await;
+    let rename = |from: &str, to: &str| {
+        db.admin
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("checkpoint_deliveries", "away");
+    for signed in three_records_in(&b, &["acme"]).await {
+        signed.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent_of_acme(&reference), [], "sent before a read");
+    rename("away", "checkpoint_deliveries");
+    delivered_on(&b, "acme", 7).await;
+    let of_acme = sent_of_acme(&reference);
+    assert_eq!(of_acme[0], ("anchor", json!(3)), "{of_acme:?}");
+}
+
 /// Nothing of a tenant that is not served is shipped. Once it is served again, in the same
 /// term, its chain is shipped what it is owed, though it gets no new entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
