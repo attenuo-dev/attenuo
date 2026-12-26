@@ -110,6 +110,25 @@ pub(crate) fn reason_problem(reason: &str) -> Option<&'static str> {
     None
 }
 
+/// Refuse a reason that [`reason_problem`] finds a problem with: 400 `invalid_request`, saying the
+/// rule and, in `outcome`, that nothing was done.
+///
+/// # Errors
+///
+/// That refusal.
+pub(crate) fn check_reason(reason: &str, outcome: &str) -> Result<(), ApiError> {
+    match reason_problem(reason) {
+        None => Ok(()),
+        Some(problem) => Err(ApiError::bad_request(
+            "invalid_request",
+            format!(
+                "the reason {problem}: it must be 1 to {MAX_REASON} characters with no control \
+                 or invisible formatting character; {outcome}"
+            ),
+        )),
+    }
+}
+
 /// The tenant a path segment names for an access: any enabled tenant the registry routes, or
 /// the default tenant by its name; with the mark of its grants' ends
 /// ([`crate::operators::AccessGrants::ended_for`]), taken before the tenant is looked up.
@@ -308,15 +327,7 @@ async fn access_of(
     let (tenant, mark) = tenant_of(&state, &segment)?;
     let parsed: AccessBody = crate::routes::parse_json(&body)?;
     let reason = parsed.reason;
-    if let Some(problem) = reason_problem(&reason) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!(
-                "the reason {problem}: it must be 1 to {MAX_REASON} characters with no control \
-                 or invisible formatting character; no access was granted"
-            ),
-        ));
-    }
+    check_reason(&reason, "no access was granted")?;
     let now = state.now();
     let until = now + ACCESS_LIFETIME;
     let until_text = until.format(&Rfc3339).map_err(ApiError::internal)?;

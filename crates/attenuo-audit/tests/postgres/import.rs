@@ -860,7 +860,7 @@ fn console_accounts_came_over(store: &PostgresLeaseStore, source: &SqliteLeaseSt
             .console_put_login(&console_login(n), &CONSOLE_LIMITS, 1_002)
             .unwrap();
         store
-            .console_take_login(&[n; 32], &CONSOLE_LIMITS, 1_002)
+            .console_take_login(&[n; 32], &[2; 32], &CONSOLE_LIMITS, 1_002)
             .unwrap()
             .expect("the sign-in is there");
         let rule = AccountRule {

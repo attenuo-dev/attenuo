@@ -970,7 +970,7 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
             .unwrap();
         h.oidc
             .sessions
-            .take_login(state, now)
+            .take_login(state, state, now)
             .await
             .unwrap()
             .unwrap();

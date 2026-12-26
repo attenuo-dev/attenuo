@@ -223,40 +223,24 @@ impl Server {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "read_file", "arguments": {"repo": "acme/api"}},
         }));
-        match dpop {
-            Some(p) => req
-                .header("authorization", format!("DPoP {token}"))
-                .header("DPoP", p),
-            None => req.bearer_auth(token),
-        }
+        presented(req, token, dpop)
     }
 
     fn renew(&self, token: &str, dpop: Option<String>) -> RequestBuilder {
-        let req = self
-            .client
-            .post(self.url("/token/renew"))
-            .bearer_auth(token);
-        match dpop {
-            Some(p) => req.header("DPoP", p),
-            None => req,
-        }
+        presented(self.client.post(self.url("/token/renew")), token, dpop)
     }
 
     fn authzen(&self, token: &str, dpop: Option<String>) -> RequestBuilder {
         let req = self
             .client
             .post(self.url("/access/v1/evaluation"))
-            .bearer_auth(token)
             .json(&json!({
                 "subject": {"type": "agent", "id": ""},
                 "action": {"name": "read_file"},
                 "resource": {"type": "tool", "id": "github/read_file"},
                 "context": {"input": {"repo": "acme/api"}},
             }));
-        match dpop {
-            Some(p) => req.header("DPoP", p),
-            None => req,
-        }
+        presented(req, token, dpop)
     }
 
     async fn audit(&self) -> Vec<Value> {
@@ -271,6 +255,17 @@ impl Server {
             .await
             .unwrap();
         v["entries"].as_array().unwrap().clone()
+    }
+}
+
+/// `req` with `token` as `Authorization: DPoP` and `dpop` as its proof, or as `Bearer` without
+/// one.
+fn presented(req: RequestBuilder, token: &str, dpop: Option<String>) -> RequestBuilder {
+    match dpop {
+        Some(p) => req
+            .header("authorization", format!("DPoP {token}"))
+            .header("DPoP", p),
+        None => req.bearer_auth(token),
     }
 }
 
@@ -815,6 +810,105 @@ async fn server_nonce_required_through_the_proxy() {
     assert!(allowed(&resp.json().await.unwrap()));
 }
 
+/// A key-bound token takes the `DPoP` scheme only (RFC 9449 §7.1): as `Bearer` it is
+/// `dpop_required` with a DPoP challenge, also with a good proof, at every route that
+/// reads an `Authorization` header (`GET /approvals/{id}` is in `tests/approvals.rs`). The
+/// refusal uses the proof up at none of them: the same proof passes with the `DPoP` scheme. An
+/// unbound token takes either scheme.
+#[tokio::test]
+async fn a_key_bound_token_is_refused_as_a_bearer_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), DpopMode::Optional).await;
+    let key = DpopKey::generate().unwrap();
+    let (bound, unbound) = (s.root_token(Some(&key)).await, s.root_token(None).await);
+    let read = json!({
+        "subject": {"type": "agent", "id": ""},
+        "action": {"name": "read_file"},
+        "resource": {"type": "tool", "id": "github/read_file"},
+        "context": {"input": {"repo": "acme/api"}},
+    });
+    for (path, body) in [
+        (
+            "/mcp/github",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_file", "arguments": {"repo": "acme/api"}}}),
+        ),
+        ("/token/renew", json!({})),
+        ("/access/v1/evaluation", read.clone()),
+        ("/access/v1/evaluations", json!({"evaluations": [read]})),
+        (
+            "/access/v1/search/action",
+            json!({"subject": {"type": "agent", "id": ""},
+                   "resource": {"type": "mcp_server", "id": "github"},
+                   "context": {"input": {"repo": "acme/api"}}}),
+        ),
+    ] {
+        let url = s.url(path);
+        let send = |scheme: &str, token: &str, dpop: Option<&str>| {
+            let req = s
+                .client
+                .post(&url)
+                .header("authorization", format!("{scheme} {token}"))
+                .json(&body);
+            match dpop {
+                Some(p) => req.header("DPoP", p),
+                None => req,
+            }
+            .send()
+        };
+        let good = proof(&key, &url, Some(&bound));
+        let before = s.audit().await.len();
+        for (scheme, dpop) in [
+            ("Bearer", None),
+            ("Bearer", Some(good.as_str())),
+            ("bearer", Some("not a proof")),
+        ] {
+            let resp = send(scheme, &bound, dpop).await.unwrap();
+            let (status, code, challenge) = refusal(resp).await;
+            assert_eq!(
+                (status, code.as_str()),
+                (StatusCode::UNAUTHORIZED, "dpop_required"),
+                "{path} {scheme} {dpop:?}"
+            );
+            assert!(
+                challenge.starts_with(
+                    "DPoP error=\"invalid_token\", error_description=\"dpop_required\""
+                ),
+                "{path}: {challenge}"
+            );
+        }
+        assert_eq!(s.audit().await.len(), before, "{path}: nothing was decided");
+        let resp = send("DPoP", &bound, Some(&good)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        for scheme in ["Bearer", "DPoP"] {
+            let resp = send(scheme, &unbound, None).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path} {scheme}");
+        }
+    }
+    assert_eq!(s.upstream.recorded_calls().len(), 3);
+    // The proxy's other methods too.
+    let url = s.url("/mcp/github");
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let proof = key.proof(method.as_str(), &url, Some(&bound), now());
+        let send = |scheme: &str| {
+            s.client
+                .request(method.clone(), &url)
+                .header("accept", "text/event-stream")
+                .header("authorization", format!("{scheme} {bound}"))
+                .header("DPoP", &proof)
+                .send()
+        };
+        let (status, code, _) = refusal(send("Bearer").await.unwrap()).await;
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::UNAUTHORIZED, "dpop_required"),
+            "{method}"
+        );
+        let status = send("DPoP").await.unwrap().status();
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{method}");
+    }
+}
+
 /// AuthZEN action search authenticates a bound token exactly as evaluation does: the bare
 /// token is `dpop_required`, a proof made for the evaluation URL is `invalid_dpop_proof`, and a
 /// proof for the search URL itself is accepted.
@@ -826,15 +920,12 @@ async fn action_search_needs_a_proof_for_its_own_url() {
     let token = s.root_token(Some(&key)).await;
     let search_url = s.url("/access/v1/search/action");
     let search = |p: Option<String>| {
-        let req = s.client.post(&search_url).bearer_auth(&token).json(&json!({
+        let req = s.client.post(&search_url).json(&json!({
             "subject": {"type": "agent", "id": ""},
             "resource": {"type": "mcp_server", "id": "github"},
             "context": {"input": {"repo": "acme/api"}},
         }));
-        match p {
-            Some(p) => req.header("DPoP", p),
-            None => req,
-        }
+        presented(req, &token, p)
     };
     let (status, code, challenge) = refusal(search(None).send().await.unwrap()).await;
     assert_eq!(
