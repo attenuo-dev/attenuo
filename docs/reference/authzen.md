@@ -26,7 +26,7 @@ The endpoints and their configuration are also listed in the [HTTP API reference
 
 Section 7.1.2.1 defines three values for `options.evaluations_semantic` on `POST /access/v1/evaluations`:
 
-- `execute_all` (the default): every entry is decided and answered, in request order.
+- `execute_all` (the default): every entry is decided and answered, in request order, unless the client goes away or the time of the request is up ([what happens then](http-api.md#decision)).
 - `deny_on_first_deny`: "deny on first denial (or failure)", short-circuiting like `&&`. Entries are decided in order and the batch stops after the first entry answered `decision: false`. An entry that cannot be evaluated (7.2.1, answered with `context.error`) is a failure and stops the batch too.
 - `permit_on_first_permit`: the converse, like `||`. Entries are decided in order and the batch stops after the first entry answered `decision: true`. A failed entry is not a permit and does not stop it.
 
