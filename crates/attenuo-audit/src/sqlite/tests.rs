@@ -3615,6 +3615,75 @@ fn the_approvals_listing_leaves_the_store_free_between_slices() {
     }
 }
 
+/// Set `store` to wait, at the start of each slice of its next listing and with the lock held,
+/// until another caller waits for the connection, and to put in `seen` how often `got` says the
+/// other caller had it by then.
+fn note_each_slice(
+    store: &Arc<SqliteLeaseStore>,
+    got: &Arc<std::sync::atomic::AtomicUsize>,
+    seen: &Arc<Mutex<Vec<usize>>>,
+) {
+    let (own, got, seen) = (Arc::clone(store), Arc::clone(got), Arc::clone(seen));
+    store.in_next_listing_slice(move || {
+        let by = std::time::Instant::now() + Duration::from_secs(30);
+        while own.conn.waiting() == 0 {
+            assert!(
+                std::time::Instant::now() < by,
+                "no caller came for the lock"
+            );
+            std::thread::yield_now();
+        }
+        seen.lock()
+            .unwrap()
+            .push(got.load(std::sync::atomic::Ordering::SeqCst));
+        note_each_slice(&own, &got, &seen);
+    });
+}
+
+/// A caller that waits for the connection when a slice of the listing ends has it before the
+/// next slice begins, in every gap of the walk. The lock is not fair, so releasing it between
+/// slices would leave that to the machine.
+#[test]
+fn a_caller_that_waits_has_the_connection_before_the_next_slice() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let (store, rows) = listing_store(3_500);
+    let store = Arc::new(store);
+    let (over, got) = (AtomicBool::new(false), Arc::new(AtomicUsize::new(0)));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    // Slices of 50 rows, and a tenant with no row: the walk passes the whole table.
+    let slices = rows.len().div_ceil(50);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(SeqCst) {
+                // Counted with the lock held, so a slice that begins after it sees the count.
+                let counted = store.with_connection(|_| {
+                    got.fetch_add(1, SeqCst);
+                    Ok(())
+                });
+                if counted.is_err() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+        note_each_slice(&store, &got, &seen);
+        let none = listing_tenant("none");
+        let page = store.list_in_slices(&none, None, None, i64::MAX, 50, 50);
+        over.store(true, SeqCst);
+        assert!(page.unwrap().is_empty());
+    });
+    // Drop the hook, which holds the store.
+    store.in_next_listing_slice(|| {});
+    let seen = seen.lock().unwrap();
+    // One more hold than slices: the one that finds the table at its end.
+    assert_eq!(seen.len(), slices + 1);
+    let served = seen.windows(2).filter(|w| w[1] > w[0]).count();
+    assert_eq!(
+        served, slices,
+        "the other caller had the connection in {seen:?}"
+    );
+}
+
 /// A run, and a tenant's pending set, of more than 2,000 approvals is listed in slices, with
 /// the store free between them; with one approval fewer it is read by its index at once.
 #[test]
