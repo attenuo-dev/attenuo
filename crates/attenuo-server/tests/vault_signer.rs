@@ -1598,6 +1598,7 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
         &keys,
         attenuo_audit::VerifyOptions {
             allow_unsigned_tail: false,
+            ..Default::default()
         },
     )
     .unwrap();

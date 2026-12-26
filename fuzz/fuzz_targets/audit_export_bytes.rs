@@ -20,6 +20,7 @@ fuzz_target!(|data: &[u8]| {
         if report.report.ok {
             assert_eq!(report.report.unsigned_tail, 0, "ok with an unsigned tail");
             assert_eq!(report.outside_range, 0, "ok with entries outside the header range");
+            assert!(!export.entries.is_empty(), "ok with no entry");
         }
         if report.report.ok && report.report.last_signed_seq.is_some_and(|s| s > 0) {
             // A checkpoint verified, so its entries must be the fixture's (the only thing the
