@@ -230,6 +230,7 @@ version = "0.6.0"
 dependencies = [
  "attenuo-core",
  "cedar-policy",
+ "cedar-policy-core",
  "miette",
  "serde",
  "serde_json",

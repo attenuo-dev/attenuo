@@ -3028,9 +3028,15 @@ fn log_engine(tenant: &str, engine: &PolicyEngine, sha256: Option<&str>) {
     for w in engine.validation_warnings() {
         tracing::warn!(tenant, warning = %w, "policy validation warning");
     }
+    if let Some(warning) = engine.policy_cost_warning() {
+        tracing::warn!(tenant, %warning, "policy cost warning");
+    }
+    let heaviest = engine.heaviest_policy();
     tracing::info!(
         tenant,
         policies = ?engine.policy_ids(),
+        heaviest_policy = heaviest.as_ref().map(|h| h.policy_id.as_str()),
+        heaviest_units_per_byte = heaviest.as_ref().map(|h| h.units_per_byte),
         sha256 = ?sha256,
         run_usage = ?engine.usage_tracking_reasons(),
         "policies loaded"

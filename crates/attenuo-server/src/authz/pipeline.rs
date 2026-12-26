@@ -1892,6 +1892,9 @@ impl Pipeline {
     /// argument that has a fingerprint counts as untrusted, with kind `unreadable` and no
     /// `seq`, and the diagnostics say why.
     ///
+    /// Empty for a call that has a name over [`attenuo_policy::MAX_ARGUMENT_NAME_BYTES`], which
+    /// the engine denies for that alone.
+    ///
     /// [`MAX_SEQS_PER_PROBE`]: attenuo_audit::MAX_SEQS_PER_PROBE
     pub fn arg_taint(
         &self,
@@ -1901,6 +1904,11 @@ impl Pipeline {
         session: &SessionLabels,
     ) -> ArgTaint {
         if !session.tainted || !matches_arguments(engine, call) {
+            return ArgTaint::default();
+        }
+        // The engine denies such a call before it reads any label, and a name is written once
+        // for each result the argument matches.
+        if attenuo_policy::check_argument_names(&call.arguments).is_err() {
             return ArgTaint::default();
         }
         let Some(chain_id) = chain_id_of(chain) else {
