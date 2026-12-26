@@ -1614,7 +1614,7 @@ test('reload page: issuer keys, a refused rotation, then a rotation with an over
     const overlap = `private_key_pem_path = "${k2File}"\nprevious_key_paths = ["${k1File}"]`;
     for (const [lines, only, warning, listed] of [
       [logOnly, k1, `tokens signed by the retired kid \`${k1}\``, 1],
-      [overlap, 'none', `tokens signed by kid \`${k1}\`, which was for the audit log only, verify again`, 2],
+      [overlap, 'none', `kid \`${k1}\` was for the audit log only and verifies tokens from now on`, 2],
     ]) {
       await withConfig((t) => t.replace(k1Line, lines), async () => {
         await runReload(p, 'keys', 'Reload issuer keys…');
