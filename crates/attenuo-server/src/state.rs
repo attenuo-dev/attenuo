@@ -788,6 +788,17 @@ impl AppState {
                     tenancy_on: at_start.is_some(),
                     place: storage.place(&config.audit.sqlite_path),
                 });
+        // On the only node of a store, once the log is open and before anything signs it: the
+        // hooks of the sink, and the anchors the last process left. So no checkpoint that the
+        // signer's first pass stores is queued before them.
+        let sink_on_log = |audit: &Arc<dyn AuditStore>| -> anyhow::Result<()> {
+            let Some(sink) = &checkpoint_sink else {
+                return Ok(());
+            };
+            note_deliveries(sink, audit, clock.clone());
+            read_lanes_anchors(sink, audit);
+            ship_unshipped_anchors(sink, audit, clock.clone())
+        };
         let (audit, leases, recorded, release, leadership) = open_storage(
             &config.audit,
             signer,
@@ -798,6 +809,7 @@ impl AppState {
             at_start.as_ref(),
             store_rules.as_ref(),
             &encryption,
+            &sink_on_log,
         )?;
         // Without tenancy there is nothing to show with it, and a store with customer-held keys,
         // which has no tenancy, gives none.
@@ -815,20 +827,12 @@ impl AppState {
         let workers = leadership
             .has_lease()
             .then(|| crate::cluster::Workers::of(&leadership));
-        if let Some(sink) = &checkpoint_sink {
-            match &workers {
-                Some(gate) => {
-                    #[cfg(feature = "postgres")]
-                    let durable = record_deliveries(sink, &leadership);
-                    #[cfg(not(feature = "postgres"))]
-                    let durable = None;
-                    gate_checkpoint_sink(sink, &audit, gate, clock.clone(), durable);
-                }
-                None => {
-                    note_deliveries(sink, &audit, clock.clone());
-                    ship_unshipped_anchors(sink, &audit, clock.clone())?;
-                }
-            }
+        if let (Some(sink), Some(gate)) = (&checkpoint_sink, &workers) {
+            #[cfg(feature = "postgres")]
+            let durable = record_deliveries(sink, &leadership);
+            #[cfg(not(feature = "postgres"))]
+            let durable = None;
+            gate_checkpoint_sink(sink, &audit, gate, clock.clone(), durable);
         }
         // The default tenant's handles on the stores: its requests, its pipeline, its notifiers
         // and its export sinks reach the stores only through them (ADR-0039 section 7).
@@ -3196,6 +3200,61 @@ fn leader_liveness(
     Ok((dpop.with_restart_fence(None, liveness), heartbeat))
 }
 
+/// How the lanes of the tenants' chains read the anchors that no delivery is known of
+/// ([`crate::sink::CheckpointSink::on_lane_start`]): what the job of `sink::owed` would queue of
+/// them. Weak, so the sink's threads do not keep the store alive.
+fn read_lanes_anchors(sink: &crate::sink::CheckpointSink, audit: &Arc<dyn AuditStore>) {
+    let weak = Arc::downgrade(audit);
+    sink.on_lane_start(move |tenants| {
+        let Some(audit) = weak.upgrade() else {
+            return tenants.iter().map(|_| Ok(Vec::new())).collect();
+        };
+        // The keys of the default chain, which is not asked about.
+        let none = attenuo_audit::CheckpointKeys::default();
+        lanes_owed(tenants, |chains| {
+            let owed = attenuo_audit::BackgroundJob::Delivery
+                .run(|| audit.chains_owed(chains, &none))
+                .map_err(|e| e.to_string())?;
+            Ok(owed
+                .into_iter()
+                .map(|of| of.map_err(|e| e.to_string()))
+                .collect())
+        })
+    });
+}
+
+/// The anchors each of `tenants`' chains is owed, in that order. `read` is asked once, for the
+/// names that are a chain's, and answers for each of them in their order, or fails for all. A
+/// name that is no chain's fails for its own lane only: the others are read without it.
+fn lanes_owed(
+    tenants: &[String],
+    read: impl FnOnce(
+        &[attenuo_core::tenant::TenantId],
+    ) -> Result<Vec<Result<attenuo_audit::ChainOwed, String>>, String>,
+) -> Vec<Result<Vec<attenuo_audit::Anchor>, String>> {
+    let named: Vec<Result<_, String>> = tenants
+        .iter()
+        .map(|t| attenuo_audit::stored_chain_tenant(t).map_err(|e| e.to_string()))
+        .collect();
+    let chains: Vec<_> = named.iter().filter_map(|n| n.clone().ok()).collect();
+    let mut owed = read(&chains).map(Vec::into_iter);
+    named
+        .into_iter()
+        .map(|n| {
+            n?;
+            match &mut owed {
+                Ok(owed) => match owed.next() {
+                    Some(Ok(of)) => Ok(of.anchors.into_iter().map(|a| a.anchor).collect()),
+                    Some(Err(e)) => Err(e),
+                    None => Err("the read gave no answer for this chain".into()),
+                },
+                // None of them was read: each lane asks again.
+                Err(e) => Err(e.clone()),
+            }
+        })
+        .collect()
+}
+
 /// `[audit.sink]` on a node with a leader lease: the queue delivers only in the term the node
 /// serves, and at each new term ships first what the log says is owed (the prune anchors not
 /// recorded as delivered, and the newest checkpoint, which the last leader may have queued and
@@ -3215,6 +3274,10 @@ fn gate_checkpoint_sink(
         let Some(audit) = weak.upgrade() else {
             return Vec::new();
         };
+        // The newest checkpoint is read before the anchors, which go first: a prune that commits
+        // between the reads then has its anchor among them when the checkpoint of its record is.
+        let newest = audit.checkpoints_before(u64::MAX, 1);
+        let delivered = durable.as_ref().and_then(|d| d());
         let mut owed = Vec::new();
         match audit.unshipped_anchors() {
             Ok(anchors) => owed.extend(anchors.iter().map(|a| {
@@ -3226,8 +3289,7 @@ fn gate_checkpoint_sink(
         }
         // The newest checkpoint, unless a delivery of it (or of a later one) is recorded: then
         // the sink holds it already, and it is not shipped at every term (plan PR 8).
-        let delivered = durable.as_ref().and_then(|d| d());
-        match audit.checkpoints_before(u64::MAX, 1) {
+        match newest {
             Ok(cps) => owed.extend(
                 cps.iter()
                     .filter(|cp| not_delivered(cp.seq, delivered))
@@ -3264,6 +3326,7 @@ fn gate_checkpoint_sink(
             tracing::warn!(error = %e, through_seq = a.through_seq, "recording an anchor's delivery failed");
         }
     });
+    read_lanes_anchors(sink, audit);
     sink.gate(gate.clone());
 }
 
@@ -3388,8 +3451,10 @@ fn note_deliveries(
 }
 
 /// Record each anchor `[audit.sink]` delivers (`shipped_at`, ADR-0015), and queue again every
-/// anchor not delivered yet: one queued before a restart, or before the sink was set. Weak, so
-/// the sink's thread does not keep the store alive.
+/// anchor not delivered yet of the default chain: one queued before a restart, or before the sink
+/// was set. The lane of a tenant's chain reads that chain's ([`read_lanes_anchors`]). Called
+/// before the log's signer starts, so an anchor is queued before the checkpoints at or past its
+/// prune's record. Weak, so the sink's thread does not keep the store alive.
 fn ship_unshipped_anchors(
     sink: &crate::sink::CheckpointSink,
     audit: &Arc<dyn AuditStore>,
@@ -3739,6 +3804,8 @@ fn finish_enable_at_start(
 }
 
 // The store's settings, keys and the start's tenancy, each read once by the one caller.
+// `before_signing` runs on the only node of a store (SQLite), with the log open and its signer not
+// started.
 #[allow(clippy::too_many_arguments)]
 fn open_storage(
     cfg: &crate::config::AuditSection,
@@ -3750,6 +3817,7 @@ fn open_storage(
     at_start: Option<&TenancyAtStart>,
     rules: Option<&crate::tenancy::platform::StoreRules>,
     encryption: &crate::encryption::of_server::OfServer,
+    before_signing: &dyn Fn(&Arc<dyn AuditStore>) -> anyhow::Result<()>,
 ) -> anyhow::Result<OpenedStores> {
     let (append_queue, append_timeout) = cfg.append_limits()?;
     let wal_metrics = Arc::clone(&metrics);
@@ -3826,8 +3894,11 @@ fn open_storage(
             t.install_on(&*audit);
         }
         install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
-        audit.start_checkpoint_signer();
         let as_store: Arc<dyn AuditStore> = audit.clone();
+        if leadership.is_single() {
+            before_signing(&as_store)?;
+        }
+        audit.start_checkpoint_signer();
         finish_enable_at_start(&as_store, rules, enable, at_start)?;
         // The records of each imported tenant, before anything else of its chain.
         if let Some(t) = at_start {
@@ -3908,11 +3979,14 @@ fn open_storage(
         t.install_on(&*audit);
     }
     install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
+    let as_store: Arc<dyn AuditStore> = audit.clone();
+    if leadership.is_single() {
+        before_signing(&as_store)?;
+    }
     // After the builders: its first pass signs what the file owes from before (a stop between
     // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
     audit.start_checkpoint_signer();
     // A pending store: the enable records, before anything else is appended.
-    let as_store: Arc<dyn AuditStore> = audit.clone();
     finish_enable_at_start(&as_store, rules, enable, at_start)?;
     // The records of each imported tenant, before anything else of its chain.
     if let Some(t) = at_start {
@@ -4384,6 +4458,162 @@ fn watch_signer<A: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One read is for the chains of many lanes. A name that is no chain's is refused for its
+    /// own lane and left out of the read; each other lane gets the answer for its own chain.
+    #[test]
+    fn a_name_that_is_no_chains_fails_the_read_of_its_own_lane_only() {
+        let tenants = ["acme", "No Chain!", "beta", "gamma"].map(String::from);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let got = lanes_owed(&tenants, |chains| {
+            asked
+                .borrow_mut()
+                .extend(chains.iter().map(ToString::to_string));
+            Ok(vec![
+                Ok(attenuo_audit::ChainOwed::default()),
+                Err("beta cannot be read".into()),
+            ])
+        });
+        assert_eq!(*asked.borrow(), ["acme", "beta", "gamma"]);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], Ok(Vec::new()));
+        assert!(got[1].is_err(), "{:?}", got[1]);
+        assert_eq!(got[2], Err("beta cannot be read".into()));
+        // An answer too short is no "nothing owed".
+        assert_eq!(got[3], Err("the read gave no answer for this chain".into()));
+
+        // A read that failed as a whole says nothing of any chain: each lane asks again.
+        let got = lanes_owed(&tenants, |_| Err("no connection".into()));
+        assert_eq!(got[0], Err("no connection".into()));
+        assert!(got[1].is_err());
+        assert_ne!(got[1], Err("no connection".into()));
+        assert_eq!(got[2], Err("no connection".into()));
+    }
+
+    /// A prune of the default chain that commits while a new term reads what is owed: when the
+    /// checkpoint of its record is among it, its anchor is too, and goes first.
+    #[test]
+    fn a_prune_during_the_reads_of_a_new_term_ships_its_anchor_first() {
+        use attenuo_audit::AuditRetention as _;
+        use std::sync::mpsc;
+        struct Sent(Arc<std::sync::Mutex<Vec<(bool, u64)>>>);
+        #[async_trait::async_trait]
+        impl crate::sink::Deliver for Sent {
+            async fn deliver(&self, s: &crate::sink::Shipped) -> Result<(), String> {
+                self.0.lock().unwrap().push(match s {
+                    crate::sink::Shipped::Checkpoint(c) => (false, c.checkpoint.seq),
+                    crate::sink::Shipped::Anchor(a) => (true, a.anchor.prune_seq),
+                });
+                Ok(())
+            }
+        }
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !f() {
+                assert!(std::time::Instant::now() < end, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = std::time::Duration::from_secs(1);
+        let sink = crate::sink::CheckpointSink::with_deliver(
+            Box::new(Sent(sent.clone())),
+            crate::sink::SinkLimits {
+                capacity: 16,
+                max_lag: second * 60,
+                backoff: crate::sink::Backoff {
+                    initial: second,
+                    max: second,
+                },
+            },
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let issuer = attenuo_token::Issuer::generate(issuer_config(&Config::default()).unwrap());
+        let (checkpoints, anchors) = (sink.handle(), sink.handle());
+        // The prune's anchor hook says that it began, and waits.
+        let (began, begins) = mpsc::channel::<()>();
+        let (go_on, goes_on) = mpsc::channel::<()>();
+        let goes_on = std::sync::Mutex::new(goes_on);
+        let log = Arc::new(
+            SqliteAudit::open_in_memory()
+                .unwrap()
+                .with_checkpointing(issuer.detached_signer(), 1000)
+                .with_checkpoint_hook(move |cp| checkpoints.push(cp))
+                .with_anchor_hook(move |a| {
+                    began.send(()).unwrap();
+                    goes_on.lock().unwrap().recv().unwrap();
+                    anchors.push_anchor(a);
+                }),
+        );
+        let record = |arguments: serde_json::Value| {
+            crate::routes::admin_record(
+                &crate::operators::AdminIdentity::legacy(),
+                attenuo_audit::PRUNE_TOOL,
+                attenuo_core::Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Vec::new(),
+                arguments,
+                OffsetDateTime::now_utc(),
+            )
+        };
+        for _ in 0..3 {
+            attenuo_audit::AuditSink::append(&*log, record(serde_json::json!({}))).unwrap();
+        }
+        attenuo_audit::AuditLog::checkpoint_signed(&*log, OffsetDateTime::now_utc()).unwrap();
+        let leadership = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(leadership.ensure_ready());
+        // Between the two reads: the prune commits, and a pass stores the checkpoint of its
+        // record. Neither is with the sink yet: the pass waits for the prune's hooks.
+        let (pruned, begins) = (log.clone(), std::sync::Mutex::new(Some(begins)));
+        let between: DeliveredThrough = Arc::new(move || {
+            let begins = begins.lock().unwrap().take()?;
+            let (prunes, passes) = (pruned.clone(), pruned.clone());
+            std::thread::spawn(move || {
+                let limits = attenuo_audit::PruneLimits {
+                    min_age: time::Duration::ZERO,
+                    sink: None,
+                    now: OffsetDateTime::now_utc(),
+                };
+                let by = |arguments: &serde_json::Value| record(arguments.clone());
+                let expect = Default::default();
+                prunes
+                    .prune_through_expecting(3, None, &expect, &limits, &by)
+                    .unwrap();
+            });
+            begins.recv().unwrap();
+            std::thread::spawn(move || passes.settle_checkpoints());
+            wait("the checkpoint of the prune's record", &|| {
+                let newest = attenuo_audit::AuditLog::checkpoints_before(&*pruned, u64::MAX, 1);
+                newest.unwrap()[0].seq == 4
+            });
+            None
+        });
+        let audit: Arc<dyn AuditStore> = log;
+        gate_checkpoint_sink(
+            &sink,
+            &audit,
+            &crate::cluster::Workers::of(&leadership),
+            attenuo_core::clock::system_clock(),
+            Some(between),
+        );
+        // What the reads found of the prune is sent before its anchor hook goes on.
+        wait("nothing of the prune is sent", &|| {
+            sent.lock().unwrap().iter().any(|(_, seq)| *seq == 4)
+        });
+        go_on.send(()).unwrap();
+        let place = |item| sent.lock().unwrap().iter().position(|s| *s == item);
+        wait("both are sent", &|| {
+            place((true, 4)).is_some() && place((false, 4)).is_some()
+        });
+        assert!(place((true, 4)) < place((false, 4)), "{sent:?}");
+        sink.shutdown(second);
+    }
 
     /// The check that a section which accepts `token_signing = "delegated"` will meet: tenancy
     /// has its delegated keys not yet.

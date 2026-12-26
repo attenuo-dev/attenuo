@@ -51,8 +51,23 @@
 //! an earlier prune of the chain whose commit was confirmed. A checkpoint that the prune
 //! itself signs before its record goes before the anchor. A checkpoint of the head that the
 //! signer stored just before the prune can still come after the anchor, and nothing orders
-//! what two nodes or two handles on the log queue. An anchor that is queued from the log and
-//! not by its prune's hook (at start-up, or because it is owed) is not ordered by the hooks.
+//! what two nodes or two handles on the log queue.
+//!
+//! An anchor can also be queued from the log, and then the sink keeps the order. An anchor goes
+//! ahead of the queued checkpoints of its chain at or past its record
+//! ([`QueueItem::goes_before`]). When the job of `sink/owed.rs` queues one first, the prune's own
+//! hook returns only once it is in the queue ([`SinkHandle::push_anchor`]). What the last
+//! process or the last leader left is read before the chain's first delivery: on the only node
+//! of a store the default chain's anchors are queued before the log's signer starts, a gated
+//! sink puts them first in each new term, and a lane reads its chain's when its thread starts
+//! and in each new term ([`CheckpointSink::on_lane_start`]). The lanes take turns: one reads at
+//! a time, for all that wait. A lane whose read failed delivers nothing and tries again, for a
+//! minute or until the queue stops ([`Settle::first`]).
+//!
+//! Three cases are left, and the job queues the anchor at its next run that can read it: an
+//! anchor whose prune's `COMMIT` failed and was stored all the same, one that a lane could not
+//! read before it went on, and one of the default chain that a new term could not read, for
+//! which nothing waits.
 //!
 //! The queues are in memory only. What the log signed and no delivery is known of, of any
 //! chain, is read from the log and queued again by a job of its own (`sink/owed.rs`).
@@ -203,6 +218,13 @@ pub trait QueueItem: Send + Sync + 'static {
     fn mark(&self) -> Option<Mark> {
         None
     }
+
+    /// Whether this item must be delivered before `other`, also when `other` was queued first.
+    /// Default false: items go in the order they were queued.
+    fn goes_before(&self, other: &Self) -> bool {
+        let _ = other;
+        false
+    }
 }
 
 /// What became of a queued item, told to the queue's [`Settle`] hook.
@@ -265,6 +287,30 @@ pub trait Settle<T>: Send + Sync + std::fmt::Debug {
         clear();
         Vec::new()
     }
+
+    /// Items kept elsewhere that may have to go before what the queue holds
+    /// ([`QueueItem::goes_before`]). The delivery thread asks before it delivers anything: when
+    /// it starts, and for a gated queue in each term it enters, after
+    /// [`begin_term`](Self::begin_term) and under that term's scope. It asks outside the lock,
+    /// so the hook may read from disk. Each item is queued as a push queues it, unless the
+    /// queue has it. A hook that waits for others asks `over` now and then, and gives up the
+    /// wait once it says that the queue stops or that `term` has ended. Default: none.
+    ///
+    /// # Errors
+    ///
+    /// When the items could not be read. The delivery thread asks again after the queue's
+    /// backoff, and delivers nothing before that, for at most
+    /// [`first_within`](Self::first_within).
+    fn first(&self, term: Option<(u64, u64)>, over: &dyn Fn() -> bool) -> Result<Vec<T>, String> {
+        let _ = (term, over);
+        Ok(Vec::new())
+    }
+
+    /// How long after a first failed read of [`first`](Self::first) the delivery thread still
+    /// tries before it goes on without.
+    fn first_within(&self) -> Duration {
+        owed::EVERY
+    }
 }
 
 impl QueueItem for Shipped {
@@ -304,6 +350,18 @@ impl QueueItem for Shipped {
                 digest: a.anchor.through_hash.clone(),
             },
         })
+    }
+
+    /// A prune's anchor goes before the checkpoints of its chain at or past the prune's record,
+    /// and before the anchors of the chain's later prunes.
+    fn goes_before(&self, other: &Self) -> bool {
+        let Self::Anchor(a) = self else { return false };
+        let prune = a.anchor.prune_seq;
+        self.tenant() == other.tenant()
+            && match other {
+                Self::Checkpoint(c) => c.checkpoint.seq >= prune,
+                Self::Anchor(o) => o.anchor.prune_seq > prune,
+            }
     }
 }
 
@@ -601,21 +659,34 @@ impl<T: QueueItem> State<T> {
         }
     }
 
+    /// Queue `q` behind what is queued, but before the first item it must go before
+    /// ([`QueueItem::goes_before`]).
+    fn place(&mut self, q: Queued<T>) {
+        let at = self.queue.iter().position(|o| q.item.goes_before(&o.item));
+        self.queue.insert(at.unwrap_or(self.queue.len()), q);
+    }
+
     /// Put `items` of `term` before everything queued, in order, but for those the queue has
-    /// in that term already ([`has`](Self::has)).
+    /// in that term already ([`has`](Self::has)). An item goes behind a queued one that must
+    /// go before it ([`QueueItem::goes_before`]).
     fn put_front(&mut self, items: Vec<T>, term: Option<(u64, u64)>) {
         let (since, since_wall) = (Instant::now(), SystemTime::now());
         let new: Vec<T> = items
             .into_iter()
             .filter(|i| i.mark().is_none_or(|m| self.has(&m, term) == Put::Queued))
             .collect();
-        for item in new.into_iter().rev() {
-            self.queue.push_front(Queued {
+        let mut at = 0;
+        for item in new {
+            let behind = self.queue.iter().rposition(|o| o.item.goes_before(&item));
+            at = at.max(behind.map_or(0, |i| i + 1));
+            let q = Queued {
                 item,
                 since,
                 since_wall,
                 term,
-            });
+            };
+            self.queue.insert(at, q);
+            at += 1;
         }
     }
 }
@@ -790,7 +861,8 @@ impl<T: QueueItem> QueueHandle<T> {
     /// term ([`QueueItem::mark`]). Never blocks on the network or on disk. When the queue is
     /// full the oldest queued item that is not [kept](QueueItem::keep) and that a later item
     /// of its [group](QueueItem::group) covers is dropped and counted; with none, the queue
-    /// grows past its capacity.
+    /// grows past its capacity. It goes behind what is queued, but before an item it must go
+    /// before ([`QueueItem::goes_before`]).
     pub fn push(&self, item: T) {
         let term = self
             .shared
@@ -809,9 +881,9 @@ impl<T: QueueItem> QueueHandle<T> {
         self.put(item, term, |_, _| Put::Queued);
     }
 
-    /// Queue `item`, read from the log in `term` as not delivered, behind what is queued, unless
-    /// this queue has it in that term already. A queue that is not gated has one term: `term`
-    /// says nothing there.
+    /// [`push`](Self::push) an `item` read from the log in `term` as not delivered, unless this
+    /// queue has it, or a later checkpoint, in that term already. A queue that is not gated has
+    /// one term: `term` says nothing there.
     pub(crate) fn push_owed(&self, item: T, term: Term) -> Put {
         self.put(item, self.of_term(term), |st, (mark, term)| {
             mark.map_or(Put::Queued, |m| st.has(&m, term))
@@ -889,7 +961,7 @@ impl<T: QueueItem> QueueHandle<T> {
                 dropped = Some(old.item);
             }
         }
-        st.queue.push_back(Queued {
+        st.place(Queued {
             item,
             since: Instant::now(),
             since_wall: SystemTime::now(),
@@ -1107,6 +1179,8 @@ impl<T: QueueItem> Queue<T> {
                 return Ok(());
             }
             st.in_flight = None;
+            // A gated thread enters its term again, and asks again what goes first.
+            st.term = None;
             tracing::warn!(
                 "{} the delivery thread ended on its own: started again",
                 self.handle.shared.role.section()
@@ -1451,6 +1525,157 @@ impl Deliver for LazyDeliver {
     }
 }
 
+/// The anchors that the log of a tenant's chain does not know as delivered, oldest first, or why
+/// they could not be read.
+type AnchorsOwed = Result<Vec<Anchor>, String>;
+
+/// Reads the [`AnchorsOwed`] of each tenant's chain it is given, in that order
+/// ([`CheckpointSink::on_lane_start`]).
+type LaneOwed = Box<dyn Fn(&[String]) -> Vec<AnchorsOwed> + Send + Sync>;
+
+/// Most chains one read of [`LaneReads`] asks for: as many as the store reads in one snapshot.
+const LANES_PER_READ: usize = 256;
+
+/// The reads the lanes make before they deliver. On Postgres a chain with an unshipped anchor is
+/// read over the one connection of the deliveries' records, where a call that waits too long is
+/// refused, and the others over the connections that requests use. At a new term every lane
+/// reads at once. So one lane reads at a time, for the others that wait as well: lanes do not
+/// compete with each other for a connection, and a thousand of them need a few reads.
+#[derive(Default)]
+struct LaneReads {
+    /// Set once ([`CheckpointSink::on_lane_start`]).
+    read: std::sync::OnceLock<LaneOwed>,
+    line: Mutex<ReadLine>,
+    /// A read ended: its answers are there, and the next lane may read.
+    ended: Condvar,
+}
+
+/// The lanes whose chains wait to be read, oldest first, and whether a lane reads now.
+#[derive(Default)]
+struct ReadLine {
+    waiting: Vec<ReadWait>,
+    reading: bool,
+}
+
+/// One lane that waits, the term it reads in and where its answer is put.
+struct ReadWait {
+    tenant: String,
+    term: Option<Term>,
+    answer: Arc<std::sync::OnceLock<AnchorsOwed>>,
+}
+
+/// One read, for the lanes in it. However it ends, each gets an answer and the next may begin.
+struct ReadTurn<'a> {
+    reads: &'a LaneReads,
+    lanes: Vec<ReadWait>,
+}
+
+impl Drop for ReadTurn<'_> {
+    fn drop(&mut self) {
+        for lane in &self.lanes {
+            // Has no effect on a lane that was answered.
+            let _ = lane.answer.set(Err("the read ended early".into()));
+        }
+        self.reads.lock().reading = false;
+        self.reads.ended.notify_all();
+    }
+}
+
+impl LaneReads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadLine> {
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What `tenant`'s chain is owed, read in `term` by this thread or by another lane's. It
+    /// waits as long as it takes, but not once `over` says so while another lane reads. Called
+    /// under the scope of `term`, which one read is for.
+    fn of(&self, tenant: &str, term: Option<Term>, over: &dyn Fn() -> bool) -> AnchorsOwed {
+        let Some(read) = self.read.get() else {
+            return Ok(Vec::new());
+        };
+        let answer = Arc::new(std::sync::OnceLock::new());
+        let mine = |w: &ReadWait| Arc::ptr_eq(&w.answer, &answer);
+        let mut line = self.lock();
+        line.waiting.push(ReadWait {
+            tenant: tenant.to_owned(),
+            term,
+            answer: answer.clone(),
+        });
+        loop {
+            if let Some(answer) = answer.get() {
+                return answer.clone();
+            }
+            if !line.reading {
+                line.reading = true;
+                // Its own chain, and the others that have waited longest.
+                let mut others = LANES_PER_READ - 1;
+                let lanes = line.waiting.extract_if(.., |w| {
+                    let other = w.term == term && others > 0;
+                    let take = mine(w) || other;
+                    others -= usize::from(take && !mine(w));
+                    take
+                });
+                let turn = ReadTurn {
+                    lanes: lanes.collect(),
+                    reads: self,
+                };
+                drop(line);
+                let of: Vec<String> = turn.lanes.iter().map(|w| w.tenant.clone()).collect();
+                for (lane, owed) in turn.lanes.iter().zip(read(&of)) {
+                    let _ = lane.answer.set(owed);
+                }
+                drop(turn);
+                line = self.lock();
+                continue;
+            }
+            line = self
+                .ended
+                .wait_timeout(line, GATE_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            if answer.get().is_none() && over() {
+                line.waiting.retain(|w| !mine(w));
+                return Err("the wait for the read was given up".into());
+            }
+        }
+    }
+}
+
+/// The hook of a tenant chain's lane: its thread reads from the log the anchors that no
+/// delivery is known of before it delivers anything, when it starts and in each new term. So a
+/// checkpoint that the chain's signer queued first does not go before them.
+struct LaneStart {
+    tenant: String,
+    public_url: Option<String>,
+    anchors: Arc<AnchorTracking>,
+    reads: Arc<LaneReads>,
+}
+
+impl std::fmt::Debug for LaneStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneStart")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Settle<Shipped> for LaneStart {
+    fn settled(&self, _item: &Shipped, _how: Settled) {}
+
+    fn first(&self, term: Option<Term>, over: &dyn Fn() -> bool) -> Result<Vec<Shipped>, String> {
+        let mut anchors = self.reads.of(&self.tenant, term, over)?;
+        // Those this process delivered are not sent again: their record is still to be written.
+        // The others are not marked as pending: until one is delivered the lane holds it, and
+        // tells a second push of it by that.
+        let sets = self.anchors.lock();
+        anchors.retain(|a| !sets.delivered.contains(&anchor_key(a)));
+        Ok(anchors
+            .iter()
+            .map(|a| Shipped::Anchor(ShippedAnchor::new(a, self.public_url.clone())))
+            .collect())
+    }
+}
+
 /// One tenant chain's lane: its queue, and when its thread may be tried again while it
 /// cannot be started.
 struct Lane {
@@ -1488,11 +1713,14 @@ struct Lanes {
     /// What their threads deliver on.
     runtime: Arc<LanesRuntime>,
     limits: SinkLimits,
+    public_url: Option<String>,
     metrics: Arc<Metrics>,
     delivered_through: Arc<AtomicU64>,
     tenants_delivered: Arc<TenantsDelivered>,
     anchors: Arc<AnchorTracking>,
     on_delivered: Arc<DeliveredHook>,
+    /// The reads of what the log owes the sink of the lanes' chains.
+    reads: Arc<LaneReads>,
     /// The sink's gate, once set: each lane started after it is gated too.
     gate: std::sync::OnceLock<crate::cluster::Workers>,
     /// The lanes, by tenant.
@@ -1582,7 +1810,12 @@ impl Lanes {
                 self.limits,
                 QueueRole::Checkpoints,
                 self.metrics.clone(),
-                None,
+                Some(Box::new(LaneStart {
+                    tenant: tenant.to_owned(),
+                    public_url: self.public_url.clone(),
+                    anchors: self.anchors.clone(),
+                    reads: self.reads.clone(),
+                })),
                 QueueOwner {
                     quiet: true,
                     tenant: Some(tenant.to_owned()),
@@ -1830,6 +2063,9 @@ type AnchorDelivered = Box<dyn Fn(&Anchor) + Send + Sync>;
 struct AnchorTracking {
     sets: Mutex<AnchorSets>,
     on_delivered: std::sync::OnceLock<AnchorDelivered>,
+    /// Runs once in a push that has marked an anchor as pending and not queued it yet.
+    #[cfg(test)]
+    marked: Mutex<Option<AnchorDelivered>>,
 }
 
 /// Anchors by chain (`None` for the default chain) and `through_seq`. An anchor is in at most
@@ -1859,10 +2095,21 @@ impl std::fmt::Debug for AnchorTracking {
 }
 
 impl AnchorTracking {
-    /// The sets; nothing that can panic runs under the lock, and a poisoned one is still
-    /// read rather than answered wrongly.
+    /// The sets; a poisoned lock is still read rather than answered wrongly.
+    ///
+    /// A push holds it from where it marks an anchor as pending until the anchor is queued, so
+    /// whoever takes the lock finds no anchor marked and not queued yet. Order: this lock,
+    /// then that of the lanes, then a queue's. None is held for the network or the disk.
     fn lock(&self) -> std::sync::MutexGuard<'_, AnchorSets> {
         self.sets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn run_marked_hook(&self, a: &Anchor) {
+        let hook = self.marked.lock().unwrap().take();
+        if let Some(f) = hook {
+            f(a);
+        }
     }
 
     fn delivered(&self, a: &Anchor) {
@@ -1899,23 +2146,27 @@ impl SinkHandle {
     /// delivered it (an anchor delivered before a restart and not recorded is queued again
     /// at start-up). Never blocks on the network or on disk, and the anchor is never dropped
     /// from a full queue ([`QueueItem::keep`]). True when it was queued now.
+    ///
+    /// When it returns the anchor is in the queue, or was delivered: a call that finds it
+    /// pending waits until the one that marked it has queued it (`AnchorTracking::lock`).
     pub fn push_anchor(&self, a: &Anchor) -> bool {
-        let fresh = {
-            let mut t = self.anchors.lock();
-            let key = anchor_key(a);
-            !t.delivered.contains(&key) && t.pending.insert(key)
-        };
-        if fresh {
-            self.to_lane(Shipped::Anchor(ShippedAnchor::new(
-                a,
-                self.public_url.clone(),
-            )));
+        let mut sets = self.anchors.lock();
+        let key = anchor_key(a);
+        if sets.delivered.contains(&key) || !sets.pending.insert(key) {
+            return false;
         }
-        fresh
+        #[cfg(test)]
+        self.anchors.run_marked_hook(a);
+        self.to_lane(Shipped::Anchor(ShippedAnchor::new(
+            a,
+            self.public_url.clone(),
+        )));
+        drop(sets);
+        true
     }
 
     /// Ship `item`, which the log read in `term` does not know as delivered. It is queued
-    /// behind what its chain's queue holds, unless that queue has it in this term already. One
+    /// as a push queues it, unless its chain's queue has it in this term already. One
     /// that was delivered in this term is not sent again: the caller has it recorded
     /// ([`record_again`](Self::record_again)). When `term` has ended it takes no room in a
     /// queue: the next one's run reads it again.
@@ -1923,14 +2174,22 @@ impl SinkHandle {
         if !self.queue.serves(term) {
             return Put::Held;
         }
-        // Marked as pending first, so the prune's own hook does not queue it a second time.
-        if let Shipped::Anchor(a) = &item {
-            let key = anchor_key(&a.anchor);
-            let mut sets = self.anchors.lock();
-            if !sets.delivered.contains(&key) {
-                sets.pending.insert(key);
+        // Marked as pending first, so the prune's own hook does not queue it a second time. The
+        // sets stay locked until it is queued: that hook returns only then, and the signer
+        // hands over the checkpoint of the prune's record after it.
+        let _sets = match &item {
+            Shipped::Anchor(a) => {
+                let key = anchor_key(&a.anchor);
+                let mut sets = self.anchors.lock();
+                if !sets.delivered.contains(&key) {
+                    sets.pending.insert(key);
+                }
+                #[cfg(test)]
+                self.anchors.run_marked_hook(&a.anchor);
+                Some(sets)
             }
-        }
+            Shipped::Checkpoint(_) => None,
+        };
         match item.tenant().map(str::to_owned) {
             Some(t) => self.lanes.push_read(&t, item, term),
             None => self.queue.push_owed(item, term),
@@ -2293,11 +2552,13 @@ impl CheckpointSink {
             make,
             runtime: Arc::default(),
             limits,
+            public_url: public_url.clone(),
             metrics: metrics.clone(),
             delivered_through: delivered_through.clone(),
             tenants_delivered: tenants_delivered.clone(),
             anchors: anchors.clone(),
             on_delivered: on_delivered.clone(),
+            reads: Arc::default(),
             gate: std::sync::OnceLock::new(),
             tenants: Mutex::new(LaneSet::default()),
         });
@@ -2338,6 +2599,19 @@ impl CheckpointSink {
     /// again, since another node may have queued and not delivered it). Set once.
     pub fn on_new_term(&self, f: impl Fn() -> Vec<Shipped> + Send + Sync + 'static) {
         let _ = self.term.rebuild.set(Box::new(f));
+    }
+
+    /// How the lanes of the tenants' chains read the anchors that no delivery is known of, oldest
+    /// first: a lane's thread asks `f` for them before it delivers anything, when it starts and
+    /// in each new term of a gated sink. `f` is given the tenants of all the lanes that wait for
+    /// it, and answers for each, in that order; it is never called twice at a time. A lane whose
+    /// read failed asks again, as [`Settle::first`] says. Set once, before the log's signer
+    /// starts.
+    pub fn on_lane_start(
+        &self,
+        f: impl Fn(&[String]) -> Vec<Result<Vec<Anchor>, String>> + Send + Sync + 'static,
+    ) {
+        let _ = self.lanes.reads.read.set(Box::new(f));
     }
 
     /// `[server] public_url`, as each shipped item names it.
@@ -2493,6 +2767,10 @@ fn run<T: QueueItem>(
     let Some(rt) = runtime(&shared, &mut jitter, on.as_deref()) else {
         return;
     };
+    if shared.gate.get().is_none() {
+        // Gated, it asks in each term it enters.
+        put_first(&shared, None);
+    }
     loop {
         // Next item, or stop.
         let Some((item, term)) = next_item(&shared) else {
@@ -2869,7 +3147,105 @@ fn enter_term<T: QueueItem>(shared: &Shared<T>, term: (u64, u64)) {
         st.put_front(front, Some(term));
         shared.gauges(&st);
     }
+    crate::cluster::Scope::run(scope, || put_first(shared, Some(term)));
     shared.wake.notify_all();
+}
+
+/// Queue in `term` what the hook says may have to go first ([`Settle::first`]), each item in its
+/// place, but for those the queue has. On the delivery thread, with nothing in flight.
+fn put_first<T: QueueItem>(shared: &Shared<T>, term: Option<Term>) {
+    let first = shared
+        .settle
+        .as_ref()
+        .map_or_else(Vec::new, |s| read_first(shared, s.as_ref(), term));
+    if first.is_empty() {
+        return;
+    }
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    for item in first {
+        if item.mark().is_none_or(|m| st.has(&m, term) == Put::Queued) {
+            st.place(Queued {
+                item,
+                since: Instant::now(),
+                since_wall: SystemTime::now(),
+                term,
+            });
+        }
+    }
+    shared.gauges(&st);
+}
+
+/// Ask the hook what goes first in `term`. A failed read is made again after the queue's
+/// backoff, until one succeeds, `term` ends or the queue stops; a queue that has a grace then
+/// delivers what it holds.
+///
+/// It also ends after [`Settle::first_within`], so that one row that cannot be read does not
+/// hold back a chain's items for good. That is the period of the job that reads the same rows
+/// and queues what it finds (`sink/owed.rs`), so a longer wait gives nothing that its next run
+/// does not.
+fn read_first<T: QueueItem>(
+    shared: &Shared<T>,
+    settle: &dyn Settle<T>,
+    term: Option<Term>,
+) -> Vec<T> {
+    let section = shared.role.section();
+    let state = || shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    let ended = || matches!((shared.gate.get(), term), (Some(g), Some(t)) if !g.still(t));
+    let over = || state().stop_at.is_some() || ended();
+    let mut jitter = Jitter::new();
+    let (mut attempt, mut last_try) = (0_u32, None);
+    loop {
+        let error = match settle.first(term, &over) {
+            Ok(first) => return first,
+            Err(e) => e,
+        };
+        if !over() {
+            let now = Instant::now();
+            let last = *last_try.get_or_insert_with(|| instant_after(now, settle.first_within()));
+            if now >= last {
+                tracing::error!(
+                    error = %error,
+                    attempts = attempt.saturating_add(1),
+                    "{section} the log could not be read for what goes first: the queue goes \
+                     on without it"
+                );
+                return Vec::new();
+            }
+            if attempt == 0 {
+                tracing::warn!(
+                    error = %error,
+                    "{section} the log could not be read for what goes first; trying again \
+                     before anything is delivered"
+                );
+            }
+            let wait = shared.limits.backoff.delay(attempt, jitter.unit());
+            attempt = attempt.saturating_add(1);
+            let until = instant_after(now, wait).min(last);
+            let mut st = state();
+            while st.stop_at.is_none() && !ended() {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                st = shared
+                    .wake
+                    .wait_timeout(st, left.min(GATE_POLL))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        if ended() {
+            return Vec::new(); // The next term reads again.
+        }
+        if over() {
+            tracing::warn!(
+                error = %error,
+                "{section} stopping before the log was read for what goes first: the queue \
+                 delivers what it holds"
+            );
+            return Vec::new();
+        }
+    }
 }
 
 /// The extra CA certificates of `[audit.sink] ca_pem_path` (none when unset), read once.
@@ -5083,6 +5459,496 @@ mod tests {
             .render()
             .contains("attenuo_audit_sink_dropped_total 4\n"));
         sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// The anchor of a prune through 20, whose record is at 36, and a checkpoint, of the chain
+    /// of `tenant` (`None`: the default chain).
+    fn anchor_of(tenant: Option<&str>) -> Anchor {
+        Anchor {
+            tenant: tenant.map(str::to_owned),
+            ..anchor(20)
+        }
+    }
+
+    fn cp_of(tenant: Option<&str>, seq: u64) -> Checkpoint {
+        Checkpoint {
+            tenant: tenant.map(str::to_owned),
+            ..cp(seq)
+        }
+    }
+
+    /// A prune's own hook returns only when its anchor is in the queue, also when another push of
+    /// that anchor, read from the log, marked it as pending first. So the checkpoint of the
+    /// prune's record, which the signer hands over after that hook, goes behind it.
+    #[test]
+    fn a_prunes_hook_returns_only_when_its_anchor_is_queued() {
+        for tenant in [None, Some("acme")] {
+            for from_the_job in [true, false] {
+                let fake = Arc::new(Fake::default());
+                let sink = CheckpointSink::with_deliver(
+                    Box::new(FakeRef(fake.clone())),
+                    limits(16, Duration::from_secs(60)),
+                    None,
+                    Metrics::new(),
+                )
+                .unwrap();
+                let (h, a) = (sink.handle(), anchor_of(tenant));
+                let (hooks, sent, of) = (h.clone(), fake.clone(), tenant.map(str::to_owned));
+                let prune: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+                let started = prune.clone();
+                // The first push has marked the anchor and not queued it: the prune's hook runs,
+                // then the signer's.
+                *h.anchors.marked.lock().unwrap() = Some(Box::new(move |a| {
+                    let (hooks, a, of) = (hooks.clone(), a.clone(), of.clone());
+                    let after = cp_of(of.as_deref(), a.prune_seq);
+                    *started.lock().unwrap() = Some(std::thread::spawn(move || {
+                        assert!(!hooks.push_anchor(&a), "queued twice");
+                        hooks.push(&after);
+                    }));
+                    // Long enough for a hook that does not wait to have its checkpoint sent.
+                    // One that waits is still waiting then.
+                    let end = Instant::now() + Duration::from_millis(500);
+                    while sent.got.lock().unwrap().is_empty() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }));
+                if from_the_job {
+                    let item = Shipped::Anchor(ShippedAnchor::new(&a, None));
+                    assert_eq!(h.push_owed(item, (1, 0)), Put::Queued);
+                } else {
+                    assert!(h.push_anchor(&a));
+                }
+                prune.lock().unwrap().take().unwrap().join().unwrap();
+                wait_until(|| h.delivered() == 2);
+                assert_eq!(
+                    fake.of(tenant.unwrap_or_default()),
+                    [1020, 36],
+                    "{tenant:?}, from the job: {from_the_job}"
+                );
+                sink.shutdown(Duration::from_secs(1));
+            }
+        }
+    }
+
+    /// An anchor goes before the queued checkpoints at or past its prune's record and the
+    /// anchors of later prunes, behind everything else; and what a new term puts first goes
+    /// behind an anchor of an earlier prune that is queued already.
+    #[test]
+    fn an_anchor_is_queued_before_the_checkpoints_past_its_prune() {
+        let sink = CheckpointSink::with_deliver(
+            Box::new(FakeRef(Arc::default())),
+            limits(16, Duration::from_secs(60)),
+            None,
+            Metrics::new(),
+        )
+        .unwrap();
+        let h = sink.handle();
+        let acme = Some("acme");
+        let later = Anchor {
+            tenant: acme.map(str::to_owned),
+            ..anchor(30)
+        };
+        let idle = |sink: &CheckpointSink, tenant: &str| {
+            let never = Instant::now() + Duration::from_secs(3600);
+            sink.lanes.idle_lane(tenant, never);
+        };
+        idle(&sink, "acme");
+        h.push(&cp_of(acme, 35));
+        h.push_anchor(&later);
+        h.push(&cp_of(acme, 47));
+        h.push_anchor(&anchor_of(acme));
+        let of_acme = |items: &[&str]| -> Vec<String> {
+            let named = items.iter().map(|i| format!("{i} of tenant acme"));
+            named.collect()
+        };
+        let want = of_acme(&[
+            "checkpoint seq 35",
+            "anchor through seq 20",
+            "anchor through seq 30",
+            "checkpoint seq 47",
+        ]);
+        assert_eq!(sink.lanes.queued("acme"), want);
+
+        idle(&sink, "beta");
+        let beta = Some("beta");
+        h.push(&cp_of(beta, 20));
+        h.push_anchor(&anchor_of(beta));
+        let first = vec![owed(beta, 36)];
+        let set = sink.lanes.lock();
+        set.lanes["beta"].queue.handle.push_front_in(first, None);
+        drop(set);
+        let queued = sink.lanes.queued("beta");
+        let place = |what: &str| queued.iter().position(|q| q.starts_with(what)).unwrap();
+        assert!(place("anchor") < place("checkpoint seq 36"), "{queued:?}");
+    }
+
+    /// The thread of a tenant's lane queues the anchors the log does not know as delivered
+    /// before it delivers what the signer queued: at its start, in a term, and when it is
+    /// started again after a panic. One that this process delivered is not sent again.
+    #[test]
+    fn a_lane_begins_with_the_anchors_its_log_holds() {
+        for gated in [false, true] {
+            struct PanicsOnAnchor(Arc<Fake>, std::sync::atomic::AtomicBool);
+            #[async_trait]
+            impl Deliver for PanicsOnAnchor {
+                async fn deliver(&self, s: &Shipped) -> Result<(), String> {
+                    if self.1.swap(false, Ordering::SeqCst) {
+                        panic!("a delivery that panics, for this test");
+                    }
+                    FakeRef(self.0.clone()).deliver(s).await
+                }
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+            rt.block_on(l.ensure_ready());
+            let fake = Arc::new(Fake::default());
+            let deliver = Arc::new(PanicsOnAnchor(fake.clone(), false.into()));
+            let shared: Arc<dyn Deliver> = deliver.clone();
+            let sink = CheckpointSink::with_deliver(
+                Box::new(SharedDeliver(shared)),
+                limits(16, Duration::from_secs(60)),
+                None,
+                Metrics::new(),
+            )
+            .unwrap();
+            sink.on_lane_start(|of| of.iter().map(|t| Ok(vec![anchor_of(Some(t))])).collect());
+            if gated {
+                sink.gate(crate::cluster::Workers::of(&l));
+            }
+            let h = sink.handle();
+            for seq in [35, 36] {
+                sink.lanes
+                    .idle_lane("acme", Instant::now() + Duration::from_secs(3600));
+                h.push(&cp_of(Some("acme"), seq));
+            }
+            sink.lanes.idle_lane("acme", Instant::now());
+            sink.retry_lanes();
+            wait_until(|| h.delivered() == 3);
+            assert_eq!(fake.of("acme"), [35, 1020, 36], "gated: {gated}");
+
+            // A lane started again after it was dropped: the anchor was delivered.
+            sink.retire_lanes_except(|_| false);
+            wait_until(|| sink.lanes.retired() == 0);
+            h.push(&cp_of(Some("acme"), 37));
+            wait_until(|| fake.of("acme").len() == 4);
+            assert_eq!(fake.of("acme"), [35, 1020, 36, 37], "gated: {gated}");
+
+            // The thread ends with the anchor in hand.
+            deliver.1.store(true, Ordering::SeqCst);
+            h.push_anchor(&anchor_of(Some("beta")));
+            wait_until(|| {
+                let set = sink.lanes.lock();
+                set.lanes.get("beta").is_some_and(|l| l.queue.ended())
+            });
+            h.push(&cp_of(Some("beta"), 36));
+            wait_until(|| fake.of("beta").len() == 2);
+            assert_eq!(fake.of("beta"), [1020, 36], "gated: {gated}");
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// A sink over `fake` with these retry delays, whose lanes read with `read`.
+    fn sink_that_reads(
+        fake: &Arc<Fake>,
+        backoff: Duration,
+        read: impl Fn(&[String]) -> Vec<AnchorsOwed> + Send + Sync + 'static,
+    ) -> CheckpointSink {
+        let mut limits = limits(16, Duration::from_secs(60));
+        limits.backoff = Backoff {
+            initial: backoff,
+            max: backoff,
+        };
+        let deliver = Box::new(FakeRef(fake.clone()));
+        let sink = CheckpointSink::with_deliver(deliver, limits, None, Metrics::new()).unwrap();
+        sink.on_lane_start(read);
+        sink
+    }
+
+    /// Whether the lane of `tenant` still has a thread.
+    fn lane_runs(sink: &CheckpointSink, tenant: &str) -> bool {
+        let set = sink.lanes.lock();
+        let of = |q: &Queue<Shipped>| {
+            q.tenant.as_deref() == Some(tenant) && q.handle.shared.state.lock().unwrap().running
+        };
+        set.lanes
+            .values()
+            .map(|l| &l.queue)
+            .chain(&set.retired)
+            .any(of)
+    }
+
+    /// A lane whose read fails delivers nothing and reads again, and the anchor still goes
+    /// first. The failed read of one chain is that chain's alone.
+    #[test]
+    fn a_lane_whose_read_failed_reads_again_before_it_delivers() {
+        for gated in [false, true] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+            rt.block_on(l.ensure_ready());
+            let fake = Arc::new(Fake::default());
+            let (reads, before) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let sink = sink_that_reads(&fake, Duration::from_millis(20), {
+                let (reads, before, fake) = (reads.clone(), before.clone(), fake.clone());
+                move |of| {
+                    of.iter()
+                        .map(|t| {
+                            if t != "acme" {
+                                return Ok(Vec::new());
+                            }
+                            before.fetch_add(fake.of("acme").len(), Ordering::SeqCst);
+                            match reads.fetch_add(1, Ordering::SeqCst) {
+                                0 | 1 => Err("the database is away".into()),
+                                _ => Ok(vec![anchor_of(Some(t))]),
+                            }
+                        })
+                        .collect()
+                }
+            });
+            if gated {
+                sink.gate(crate::cluster::Workers::of(&l));
+            }
+            let h = sink.handle();
+            h.push(&cp_of(Some("acme"), 36));
+            h.push(&cp_of(Some("beta"), 5));
+            wait_until(|| fake.of("beta") == [5]);
+            wait_until(|| fake.of("acme").len() == 2);
+            assert_eq!(fake.of("acme"), [1020, 36], "gated: {gated}");
+            assert_eq!(reads.load(Ordering::SeqCst), 3, "gated: {gated}");
+            assert_eq!(before.load(Ordering::SeqCst), 0, "delivered before a read");
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// Lanes that start at the same time never read at the same time: here two reads at once
+    /// fail, as two calls for one store connection may. The lanes that wait share the next read,
+    /// and every chain's anchor goes first.
+    #[test]
+    fn many_lanes_at_once_read_one_at_a_time_and_share_the_reads() {
+        const LANES: usize = 600;
+        let fake = Arc::new(Fake::default());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (wait, reading) = (Mutex::new(wait), std::sync::atomic::AtomicBool::new(false));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let sink = sink_that_reads(&fake, Duration::from_millis(1), {
+            let reads = reads.clone();
+            move |of| {
+                if reading.swap(true, Ordering::SeqCst) {
+                    reads.lock().unwrap().push(Err(of.len()));
+                    return of.iter().map(|_| Err("no connection".into())).collect();
+                }
+                // The first read lasts until the test has every other lane waiting.
+                let first = reads.lock().unwrap().is_empty();
+                reads.lock().unwrap().push(Ok(of.len()));
+                if first {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                reading.store(false, Ordering::SeqCst);
+                of.iter().map(|t| Ok(vec![anchor_of(Some(t))])).collect()
+            }
+        });
+        let h = sink.handle();
+        let names: Vec<String> = (0..LANES).map(|i| format!("t{i}")).collect();
+        h.push(&cp_of(Some(&names[0]), 36));
+        wait_until(|| !reads.lock().unwrap().is_empty());
+        for t in &names[1..] {
+            h.push(&cp_of(Some(t), 36));
+        }
+        wait_until(|| {
+            let waiting = sink.lanes.reads.lock().waiting.len();
+            waiting == LANES - 1 || reads.lock().unwrap().len() > 1
+        });
+        go.send(()).unwrap();
+        wait_until(|| names.iter().all(|t| fake.of(t).len() == 2));
+        for t in &names {
+            assert_eq!(fake.of(t), [1020, 36], "{t}");
+        }
+        let left = LANES - 1 - 2 * LANES_PER_READ;
+        let want = [1, LANES_PER_READ, LANES_PER_READ, left].map(Ok);
+        assert_eq!(*reads.lock().unwrap(), want);
+        sink.shutdown(Duration::from_secs(5));
+    }
+
+    /// A read that panics gives the lanes that shared it a failed read, and they read again.
+    #[test]
+    fn a_read_that_panics_does_not_leave_the_other_lanes_waiting() {
+        let fake = Arc::new(Fake::default());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (wait, reads) = (Mutex::new(wait), Arc::new(AtomicUsize::new(0)));
+        let sink = sink_that_reads(&fake, Duration::from_millis(1), {
+            let reads = reads.clone();
+            move |of| {
+                match reads.fetch_add(1, Ordering::SeqCst) {
+                    0 => drop(wait.lock().unwrap().recv_timeout(Duration::from_secs(20))),
+                    1 => panic!("a read that panics, for this test"),
+                    _ => {}
+                }
+                of.iter().map(|t| Ok(vec![anchor_of(Some(t))])).collect()
+            }
+        });
+        let h = sink.handle();
+        h.push(&cp_of(Some("acme"), 36));
+        wait_until(|| reads.load(Ordering::SeqCst) == 1);
+        for t in ["beta", "gamma", "delta"] {
+            h.push(&cp_of(Some(t), 36));
+        }
+        wait_until(|| sink.lanes.reads.lock().waiting.len() == 3);
+        go.send(()).unwrap();
+        wait_until(|| {
+            sink.retry_lanes(); // The one that read ended with the panic.
+            ["acme", "beta", "gamma", "delta"]
+                .iter()
+                .all(|t| fake.of(t) == [1020, 36])
+        });
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Nothing waits for a lane that waits to read again, here for an hour: a stop and the end
+    /// of its tenant's service have it deliver what it holds and end, a stop at once ends it,
+    /// and a new term reads at once.
+    #[test]
+    fn a_stop_a_retire_and_a_new_term_end_the_wait_for_a_read() {
+        for how in ["stop", "stop now", "retire", "term"] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let l = Arc::new(crate::cluster::Leadership::manual(Some(1)));
+            rt.block_on(l.ensure_ready());
+            let fake = Arc::new(Fake::default());
+            let reads = Arc::new(AtomicUsize::new(0));
+            let sink = sink_that_reads(&fake, Duration::from_secs(3600), {
+                let reads = reads.clone();
+                move |of| {
+                    let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+                    let one = |t: &String| match first {
+                        true => Err("the database is away".into()),
+                        false => Ok(vec![anchor_of(Some(t))]),
+                    };
+                    of.iter().map(one).collect()
+                }
+            });
+            sink.gate(crate::cluster::Workers::of(&l));
+            let h = sink.handle();
+            h.push(&cp_of(Some("acme"), 36));
+            wait_until(|| reads.load(Ordering::SeqCst) == 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(fake.of("acme"), [0_u64; 0], "{how}: it did not wait");
+            let begun = Instant::now();
+            match how {
+                "stop" => {
+                    sink.shutdown(Duration::from_secs(30));
+                    assert_eq!(fake.of("acme"), [36], "{how}");
+                }
+                "stop now" => {
+                    sink.shutdown(Duration::ZERO);
+                    wait_until(|| !lane_runs(&sink, "acme"));
+                    assert_eq!(fake.of("acme"), [0_u64; 0], "{how}");
+                }
+                "retire" => {
+                    sink.retire_lanes_except(|_| false);
+                    wait_until(|| !lane_runs(&sink, "acme"));
+                    assert_eq!(fake.of("acme"), [36], "{how}");
+                }
+                _ => {
+                    l.set_serving(None);
+                    l.set_serving(Some(2));
+                    rt.block_on(l.ensure_ready());
+                    h.push(&cp_of(Some("acme"), 37));
+                    wait_until(|| fake.of("acme").len() == 2);
+                    assert_eq!(fake.of("acme"), [1020, 37], "{how}");
+                }
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "{how}");
+            sink.shutdown(Duration::from_secs(1));
+        }
+    }
+
+    /// A lane that waits for another lane's read, which here does not end, ends that wait too
+    /// when it is stopped, and leaves the line.
+    #[test]
+    fn a_stop_ends_the_wait_for_another_lanes_read() {
+        let fake = Arc::new(Fake::default());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (wait, reads) = (Mutex::new(wait), Arc::new(AtomicUsize::new(0)));
+        let sink = sink_that_reads(&fake, Duration::from_millis(1), {
+            let reads = reads.clone();
+            move |of| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                of.iter().map(|_| Ok(Vec::new())).collect()
+            }
+        });
+        let h = sink.handle();
+        h.push(&cp_of(Some("acme"), 36));
+        wait_until(|| reads.load(Ordering::SeqCst) == 1);
+        h.push(&cp_of(Some("beta"), 36));
+        wait_until(|| sink.lanes.reads.lock().waiting.len() == 1);
+        sink.retire_lanes_except(|t| t != "beta");
+        wait_until(|| !lane_runs(&sink, "beta"));
+        assert_eq!(fake.of("beta"), [36]);
+        assert!(sink.lanes.reads.lock().waiting.is_empty());
+        assert_eq!(fake.of("acme"), [0_u64; 0], "the other lane still reads");
+        go.send(()).unwrap();
+        wait_until(|| fake.of("acme") == [36]);
+        sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// Reads that go on failing hold a queue back for a bounded time: it then delivers, and
+    /// says so in one line at error level.
+    #[test]
+    fn a_read_that_goes_on_failing_does_not_hold_the_queue_for_good() {
+        #[derive(Debug)]
+        struct Away(AtomicUsize);
+        impl Settle<Shipped> for Arc<Away> {
+            fn settled(&self, _item: &Shipped, _how: Settled) {}
+            fn first(
+                &self,
+                _term: Option<Term>,
+                _over: &dyn Fn() -> bool,
+            ) -> Result<Vec<Shipped>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err("one row cannot be read".into())
+            }
+            fn first_within(&self) -> Duration {
+                Duration::from_millis(300)
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || Lines(writer.clone()))
+            .finish();
+        let (fake, away) = (
+            Arc::new(Fake::default()),
+            Arc::new(Away(AtomicUsize::new(0))),
+        );
+        let begun = Instant::now();
+        tracing::subscriber::with_default(subscriber, || {
+            let q = Queue::start_with(
+                Box::new(FakeRef(fake.clone())),
+                limits(16, Duration::from_secs(60)),
+                QueueRole::Checkpoints,
+                Metrics::new(),
+                Some(Box::new(away.clone())),
+            )
+            .unwrap();
+            q.handle().push(owed(None, 36));
+            wait_until(|| fake.of("") == [36]);
+            assert!(begun.elapsed() >= Duration::from_millis(300));
+            q.shutdown(Duration::from_secs(1));
+        });
+        assert!(away.0.load(Ordering::SeqCst) > 2);
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let level = |l: &str| text.lines().filter(|t| t.contains(l)).count();
+        assert_eq!((level("ERROR"), level(" WARN")), (1, 1), "{text}");
     }
 
     /// The file sink writes an anchor as one more line, which `parse_shipped` skips and
