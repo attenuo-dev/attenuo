@@ -1,6 +1,6 @@
 //! The parts of a sign-in at an OpenID Connect provider that do not depend on who signs in: the
 //! provider's discovery document with its checks, the authorization URL, the redemption of a
-//! code, random values, the values made from the login secret, cookies, and the bounded log
+//! code, random values, cookies, and the bounded log
 //! lines about a provider that fails. The console's sign-in ([`crate::console_oidc`]) uses them.
 //! The refusals and their codes, the labels and the names of the cookies are the caller's.
 
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use attenuo_core::log_limit::LogLimit;
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures_util::future::{BoxFuture, FutureExt as _, Shared};
@@ -55,6 +55,34 @@ pub(crate) enum ProviderFault {
     Unavailable,
     /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
     CodeRefused,
+    /// The token endpoint is asked too often (HTTP 429) or failed (HTTP 5xx): ask nothing for
+    /// this long.
+    AskLess(Duration),
+}
+
+/// How long a token endpoint is left alone that answered 429 without saying how long.
+const PAUSE_TOO_OFTEN: Duration = Duration::from_secs(5);
+/// How long it is left alone after an error of its own, without saying how long. Short, since
+/// some providers answer a made-up code with one.
+const PAUSE_FAILED: Duration = Duration::from_secs(1);
+/// The longest pause taken from a `Retry-After`.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// How long the answer with `status` and `headers` asks to leave the token endpoint alone: its
+/// `Retry-After` in seconds, 1 to [`LONGEST_PAUSE`], or a time of our own. `None` for an answer
+/// that is about the code.
+fn pause_of(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    let own = match status {
+        StatusCode::TOO_MANY_REQUESTS => PAUSE_TOO_OFTEN,
+        s if s.is_server_error() => PAUSE_FAILED,
+        _ => return None,
+    };
+    let asked = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .map(|s| Duration::from_secs(s).clamp(Duration::from_secs(1), LONGEST_PAUSE));
+    Some(asked.unwrap_or(own))
 }
 
 /// What the provider and its client agreed on in advance, without the client's secret.
@@ -265,6 +293,14 @@ impl OidcClient {
                 resp.status()
             )));
         }
+        if let Some(pause) = pause_of(resp.status(), resp.headers()) {
+            self.warn(
+                "token_endpoint",
+                &format!("answered HTTP {}", resp.status()),
+                "the token endpoint asks for less or failed",
+            );
+            return Err(ProviderFault::AskLess(pause));
+        }
         // RFC 6749 section 5.1: a successful answer has the status 200, and no other one.
         let status = resp.status();
         let ok = status == reqwest::StatusCode::OK;
@@ -331,16 +367,6 @@ pub(crate) fn b64(b: &[u8]) -> String {
 
 pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
-}
-
-/// A value of a sign-in made from its `login_secret`: the SHA-256 of `label` and the secret,
-/// base64url (43 characters). One way, and another value under each label; the caller gives a
-/// label of its own to each value it needs.
-pub(crate) fn derived_value(label: &[u8], login_secret: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(label);
-    h.update(login_secret.as_bytes());
-    b64(&h.finalize())
 }
 
 /// `Set-Cookie` of the cookie `name`: `HttpOnly; Secure; Path=/` with this `SameSite`, and no

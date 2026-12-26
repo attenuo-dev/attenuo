@@ -13,12 +13,13 @@
 //! second run for another tenant. The concurrent cases start their threads on a barrier.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Barrier;
 
 use attenuo_audit::{
     is_storable_account_text, AccountBounds, AccountCounts, AccountCreate, AccountProblem,
     AccountRule, AccountState, AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore,
-    ConsoleGroup, ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
+    ConsoleGroup, ConsoleLimits, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, ConsoleSignIn,
     GroupChange, GroupChanged, GroupCounts, GroupCreate, GroupProblem, JoinSettings, MemberOp,
     NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest, UnknownAccounts,
     MAX_ACCOUNT_TEXT_BYTES,
@@ -38,8 +39,6 @@ const LIMITS: ConsoleLimits = ConsoleLimits {
     clock_step_seconds: 60,
     max_sessions: 50,
     max_sessions_per_subject: 5,
-    max_pending_logins: 50,
-    max_pending_logins_per_client: 50,
 };
 
 const BOUNDS: AccountBounds = AccountBounds {
@@ -88,21 +87,14 @@ fn session(n: u32, issuer: &str, who: &str, at: i64) -> ConsoleSession {
     }
 }
 
-/// Start the sign-in `n` and take it, as a callback does; its `state`.
-fn start(db: &Db, n: u32, at: i64) -> [u8; 32] {
-    let login = ConsoleLogin {
-        state_sha256: key(0x51, n),
-        binding_sha256: key(0xb1, n),
-        client: "192.0.2.1".into(),
-        created_at: at,
-        expires_at: at + 600,
-    };
-    sessions(db).console_put_login(&login, &LIMITS, at).unwrap();
-    assert!(sessions(db)
-        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, at)
-        .unwrap()
-        .is_some());
-    login.state_sha256
+/// A new sign-in, which starts at `at`, as its callback brings it back.
+fn start(db: &Db, at: i64) -> ConsoleSignIn {
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    ConsoleSignIn {
+        state_sha256: key(0x51, STARTED.fetch_add(1, Ordering::Relaxed)),
+        started_at: at,
+        counters: sessions(db).console_sign_in_counters().unwrap(),
+    }
 }
 
 fn rule(external_id: &str, unknown: UnknownAccounts) -> AccountRule<'_> {
@@ -115,7 +107,7 @@ fn rule(external_id: &str, unknown: UnknownAccounts) -> AccountRule<'_> {
 /// Finish the sign-in `state` of `who` as the session `n`.
 fn finish(
     db: &Db,
-    state: &[u8; 32],
+    sign_in: &ConsoleSignIn,
     n: u32,
     who: &str,
     unknown: UnknownAccounts,
@@ -124,7 +116,7 @@ fn finish(
     let external_id = ext(who);
     sessions(db)
         .console_finish_sign_in(
-            state,
+            sign_in,
             &session(n, ISSUER, who, at),
             Some(&rule(&external_id, unknown)),
             &LIMITS,
@@ -137,7 +129,7 @@ const CREATED: SessionPut = SessionPut::Created { ended: 0 };
 
 /// Sign `who` in as the session `n`, with an account or, under `Allow`, without one.
 fn sign_in(db: &Db, n: u32, who: &str) {
-    let state = start(db, n, NOW);
+    let state = start(db, NOW);
     assert_eq!(
         finish(db, &state, n, who, UnknownAccounts::Allow, NOW),
         CREATED,
@@ -443,7 +435,7 @@ pub fn a_name_the_cap_and_a_sign_out_stay_with_one_issuer(f: &dyn Factory) {
     // Everyone of this issuer is signed out, by a rename of a marked group and by a list that
     // completes one. A sign-in in progress at the other issuer goes on.
     let marked = marked_group(&db, "marked", &[]);
-    let state = start(&db, 3, NOW);
+    let state = start(&db, NOW);
     let before = any_state(&db, "ann").last_change;
     change(&db, &marked.id, &rename("other"));
     let done = change(&db, &marked.id, &ops(vec![set(ids(&[&all[1]]))]));
@@ -479,7 +471,7 @@ pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory
     assert_eq!((deleted.sessions, &deleted.before), (1, ann), "{name}");
     assert_eq!(live(&db, 2), [2], "{name}");
     // The row stays and blocks, and only the admin's list shows it.
-    let state = start(&db, 10, NOW);
+    let state = start(&db, NOW);
     assert_eq!(
         finish(&db, &state, 10, "ann", UnknownAccounts::Allow, NOW),
         SessionPut::AccountInactive,
@@ -643,7 +635,7 @@ pub fn an_account_is_created_once_and_a_create_can_block(f: &dyn Factory) {
     assert!(update(&db, &ann.id, &active(true)).after.usable());
     // A new account that is inactive from the start ends what the person had without a row.
     sign_in(&db, 2, "bob");
-    let pending = start(&db, 3, NOW);
+    let pending = start(&db, NOW);
     let made = create(&db, &new_account("bob", false));
     assert!(
         matches!(&made, AccountCreate::Created { sessions: 1, account, .. } if !account.usable()),
@@ -710,7 +702,7 @@ pub fn a_create_that_is_not_stored_still_ends_the_access(f: &dyn Factory) {
         sign_in(&db, 2, "nora");
         sign_in(&db, 3, "nora");
         sign_in(&db, 4, "olga");
-        let old = start(&db, 5, NOW);
+        let old = start(&db, NOW);
         let make = |active: bool| {
             let mut new = new_account("nora", active);
             if taken {
@@ -743,7 +735,7 @@ pub fn a_create_that_is_not_stored_still_ends_the_access(f: &dyn Factory) {
             SessionPut::SignInAgain,
             "{name}"
         );
-        let old = start(&db, 6, NOW);
+        let old = start(&db, NOW);
         assert_eq!(make(false), answer(0), "{name}");
         person(&db, "nora");
         assert_eq!(
@@ -803,7 +795,7 @@ pub fn a_refused_create_stores_nothing_and_still_ends_the_access(f: &dyn Factory
         assert_eq!(live(&db, 3), [2, 3], "{name}");
         assert!(stored(&db, &ann.id).held, "{name}");
         // A person without a row.
-        let old = start(&db, 4, NOW);
+        let old = start(&db, NOW);
         assert_eq!(create(&db, &refused("nora", true, named)), answer(0));
         assert_eq!(live(&db, 3), [2, 3], "{name}: she may sign in");
         assert_eq!(create(&db, &refused("nora", false, named)), answer(2));
@@ -1269,7 +1261,7 @@ pub fn the_longest_texts_are_stored_and_found(f: &dyn Factory) {
         .unwrap();
     assert_eq!(found, Some(done.after), "{name}");
     // A sign-in stores the `externalId` with the session.
-    let state = start(&db, 1, NOW);
+    let state = start(&db, NOW);
     let put = sessions(&db)
         .console_finish_sign_in(
             &state,
@@ -1322,7 +1314,7 @@ pub fn an_external_id_that_cannot_be_stored_gets_no_session(f: &dyn Factory) {
         let what = format!("{name}: {what}");
         for unknown in [UnknownAccounts::Refuse, UnknownAccounts::Allow] {
             let r = rule(bad, unknown);
-            let state = start(&db, 1, NOW);
+            let state = start(&db, NOW);
             let finish_ = || {
                 sessions(&db)
                     .console_finish_sign_in(
@@ -1335,11 +1327,11 @@ pub fn an_external_id_that_cannot_be_stored_gets_no_session(f: &dyn Factory) {
                     .unwrap()
             };
             assert_eq!(finish_(), SessionPut::AccountUnknown, "{what}");
-            assert_eq!(finish_(), SessionPut::SignInGone, "{what}: used up");
+            assert_eq!(finish_(), SessionPut::SignInUsed, "{what}: used up");
             // A step-up of a session of the person ends it. One of another person does not.
             sign_in(&db, 2, "ann");
             let up = |subject: &str| {
-                let state = start(&db, 3, NOW);
+                let state = start(&db, NOW);
                 sessions(&db)
                     .console_step_up_session(
                         &key(0x5e, 2),
@@ -1372,7 +1364,7 @@ pub fn a_false_ends_the_sessions_whatever_comes_after_it(f: &dyn Factory) {
     let db = f.open();
     let all = people(&db, &["ann", "bob", "cat"]);
     let (ann, bob, cat) = (&all[0], &all[1], &all[2]);
-    let old = start(&db, 10, NOW);
+    let old = start(&db, NOW);
     let done = update(&db, &ann.id, &actives(&[false, true]));
     assert!(done.problems.is_empty(), "{name}");
     assert_eq!((done.sessions, live(&db, 3)), (1, vec![2, 3]), "{name}");
@@ -1432,7 +1424,7 @@ pub fn a_held_account_is_blocked_until_an_accepted_call_says_otherwise(f: &dyn F
     assert_eq!(live(&db, 1), [] as [u32; 0], "{name}");
     let external_id = ext("ann");
     let r = rule(&external_id, UnknownAccounts::Allow);
-    let state = start(&db, 2, NOW);
+    let state = start(&db, NOW);
     assert_eq!(
         finish(&db, &state, 2, "ann", UnknownAccounts::Allow, NOW),
         SessionPut::AccountInactive,
@@ -1446,7 +1438,7 @@ pub fn a_held_account_is_blocked_until_an_accepted_call_says_otherwise(f: &dyn F
     sessions(&db)
         .console_create_session(&left, &LIMITS, NOW)
         .unwrap();
-    let state = start(&db, 4, NOW);
+    let state = start(&db, NOW);
     let claims = Map::new();
     assert_eq!(
         sessions(&db)
@@ -1634,7 +1626,7 @@ pub fn a_refused_update_blocks_and_gives_nothing(f: &dyn Factory) {
     assert!(done.after.held, "{name}");
     assert_eq!(stored(&db, &ann.id), done.after, "{name}");
     assert_eq!(live(&db, 3), [2, 3], "{name}");
-    let state = start(&db, 10, NOW);
+    let state = start(&db, NOW);
     assert_eq!(
         finish(&db, &state, 10, "ann", UnknownAccounts::Allow, NOW),
         SessionPut::AccountInactive,
@@ -1653,7 +1645,7 @@ pub fn a_refused_update_blocks_and_gives_nothing(f: &dyn Factory) {
     assert!(done.problems.is_empty() && done.after.held, "{name}");
     let done = update(&db, &ann.id, &active(true));
     assert!(done.after.usable(), "{name}");
-    let state = start(&db, 11, NOW);
+    let state = start(&db, NOW);
     assert_eq!(
         finish(&db, &state, 11, "ann", UnknownAccounts::Refuse, NOW),
         CREATED,
@@ -2664,9 +2656,9 @@ pub fn a_sign_in_started_before_a_change_makes_no_session(f: &dyn Factory) {
         let db = f.open();
         let all: Vec<ConsoleAccount> = people_.iter().map(|w| person(&db, w)).collect();
         before(&db, &all);
-        let old = start(&db, 1, NOW + 30);
+        let old = start(&db, NOW + 30);
         change_(&db, &all);
-        let later = start(&db, 2, NOW);
+        let later = start(&db, NOW);
         assert_eq!(
             finish(&db, &old, 1, who, UnknownAccounts::Allow, NOW),
             SessionPut::SignInAgain,
@@ -2674,7 +2666,7 @@ pub fn a_sign_in_started_before_a_change_makes_no_session(f: &dyn Factory) {
         );
         assert_eq!(
             finish(&db, &old, 1, who, UnknownAccounts::Allow, NOW),
-            SessionPut::SignInGone,
+            SessionPut::SignInUsed,
             "{name}: {what}: a refused sign-in is used up"
         );
         assert_eq!(
@@ -2692,7 +2684,7 @@ pub fn a_sign_in_started_before_a_change_makes_no_session(f: &dyn Factory) {
     let db = f.open();
     let all: Vec<ConsoleAccount> = people_.iter().map(|w| person(&db, w)).collect();
     let g = marked_group(&db, "g", &[&all[0]]);
-    let state = start(&db, 1, NOW);
+    let state = start(&db, NOW);
     change(&db, &g.id, &ops(vec![set(ids(&[&all[0]]))]));
     assert_eq!(
         finish(&db, &state, 1, "ann", UnknownAccounts::Refuse, NOW),
@@ -2706,7 +2698,7 @@ pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
     let db = f.open();
     let ann = person(&db, "ann");
     // A person without an account.
-    let state = start(&db, 1, NOW);
+    let state = start(&db, NOW);
     assert_eq!(
         finish(&db, &state, 1, "nora", UnknownAccounts::Refuse, NOW),
         SessionPut::AccountUnknown,
@@ -2714,13 +2706,13 @@ pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
     );
     assert_eq!(
         finish(&db, &state, 1, "nora", UnknownAccounts::Allow, NOW),
-        SessionPut::SignInGone,
+        SessionPut::SignInUsed,
         "{name}: used up"
     );
     assert_eq!(live(&db, 1), [] as [u32; 0], "{name}");
     sign_in(&db, 1, "nora");
     // The account's row, and the session with the account's `external_id`.
-    let state = start(&db, 2, NOW);
+    let state = start(&db, NOW);
     assert_eq!(
         finish(&db, &state, 2, "ann", UnknownAccounts::Refuse, NOW),
         CREATED,
@@ -2733,7 +2725,7 @@ pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
     assert_eq!(kept.external_id, Some(ext("ann")), "{name}");
     assert_eq!(kept.client_id.as_deref(), Some("attenuo-console"), "{name}");
     // The `externalId` is exact, and an account of another issuer is not this one.
-    let state = start(&db, 3, NOW);
+    let state = start(&db, NOW);
     let upper = ext("ann").to_uppercase();
     assert_eq!(
         sessions(&db)
@@ -2748,7 +2740,7 @@ pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
         SessionPut::AccountUnknown,
         "{name}"
     );
-    let state = start(&db, 3, NOW);
+    let state = start(&db, NOW);
     let external_id = ext("ann");
     assert_eq!(
         sessions(&db)
@@ -2764,7 +2756,7 @@ pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
         "{name}"
     );
     // A full table refuses with nothing changed, the sign-in included.
-    let state = start(&db, 3, NOW);
+    let state = start(&db, NOW);
     let full = ConsoleLimits {
         max_sessions: 2,
         ..LIMITS
@@ -2792,7 +2784,7 @@ pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
     let claims = Map::new();
     let up = |n: u32, who: &str, external_id: &str, unknown, grant: bool| {
         let subject = format!("sub-{who}");
-        let state = start(&db, 100 + n, NOW);
+        let state = start(&db, NOW);
         let r = rule(external_id, unknown);
         sessions(&db)
             .console_step_up_session(
@@ -2908,20 +2900,17 @@ pub fn new_join_settings_end_every_session_and_mark_every_group(f: &dyn Factory)
         change(&db, &g.id, &ops(vec![set(ids(&[&ann]))]));
         assert!(!marked(), "{name}");
         sign_in(&db, 1, "ann");
-        let state = start(&db, 2, NOW);
+        let state = start(&db, NOW);
         assert_eq!(
             apply(s.as_ref()),
-            Some(ConsoleRevoke {
-                sessions: 1,
-                sign_ins: 1
-            }),
+            Some(ConsoleRevoke { sessions: 1 }),
             "{name}: {s:?}"
         );
         assert!(marked(), "{name}: {s:?}");
         assert_eq!(live(&db, 1), [] as [u32; 0], "{name}: {s:?}");
         assert_eq!(
             finish(&db, &state, 2, "ann", UnknownAccounts::Allow, NOW),
-            SessionPut::SignInGone,
+            SessionPut::SignInCancelled,
             "{name}: {s:?}"
         );
         sign_in(&db, 1, "ann");
@@ -2931,7 +2920,7 @@ pub fn new_join_settings_end_every_session_and_mark_every_group(f: &dyn Factory)
     }
     assert_eq!(members(&db, &g.id), ["ann"], "{name}: the rows stay");
     // The counter is not lost with the settings: a block after them still counts.
-    let state = start(&db, 3, NOW);
+    let state = start(&db, NOW);
     off_and_on(&db, &ann.id);
     assert_eq!(
         finish(&db, &state, 3, "ann", UnknownAccounts::Allow, NOW),
@@ -2948,20 +2937,13 @@ pub fn revoking_everyone_ends_everything_and_marks_every_group(f: &dyn Factory) 
     sessions(&db)
         .console_create_session(&session(3, OTHER_ISSUER, "zoe", NOW), &LIMITS, NOW)
         .unwrap();
-    let state = start(&db, 4, NOW);
+    let state = start(&db, NOW);
     let revoke = || sessions(&db).console_revoke_all(&LIMITS, NOW + 1).unwrap();
-    assert_eq!(
-        revoke(),
-        ConsoleRevoke {
-            sessions: 3,
-            sign_ins: 1
-        },
-        "{name}"
-    );
+    assert_eq!(revoke(), ConsoleRevoke { sessions: 3 }, "{name}");
     assert_eq!(live(&db, 3), [] as [u32; 0], "{name}");
     assert_eq!(
         finish(&db, &state, 4, "ann", UnknownAccounts::Allow, NOW),
-        SessionPut::SignInGone,
+        SessionPut::SignInCancelled,
         "{name}"
     );
     let now = accounts(&db).console_group(ISSUER, &g.id).unwrap().unwrap();
@@ -3418,8 +3400,8 @@ enum Cut {
 /// first, no session of hers is left.
 fn race(
     f: &dyn Factory,
-    prepare: impl Fn(&Db, u32) -> [u8; 32],
-    other: impl Fn(&Db, &[u8; 32], u32) + Sync,
+    prepare: impl Fn(&Db, u32) -> ConsoleSignIn,
+    other: impl Fn(&Db, &ConsoleSignIn, u32) + Sync,
 ) {
     for cut in [Cut::Block, Cut::TakeOut] {
         let a = f.open();
@@ -3459,7 +3441,7 @@ fn race(
 pub fn a_callback_racing_a_change_leaves_no_session(f: &dyn Factory) {
     race(
         f,
-        |db, round| start(db, round, NOW),
+        |db, _| start(db, NOW),
         |db, state, round| {
             let made = finish(db, state, round, "ann", UnknownAccounts::Refuse, NOW);
             assert!(
@@ -3480,7 +3462,7 @@ pub fn a_step_up_racing_a_change_leaves_no_session(f: &dyn Factory) {
         f,
         |db, round| {
             sign_in(db, round, "ann");
-            start(db, 100 + round, NOW)
+            start(db, NOW)
         },
         |db, state, round| {
             let claims = Map::new();
@@ -3513,7 +3495,7 @@ pub fn a_revocation_racing_a_change_leaves_no_session(f: &dyn Factory) {
             for n in 0..4 {
                 sign_in(db, round * 4 - n, "ann");
             }
-            [0; 32]
+            start(db, NOW)
         },
         |db, _, _| {
             sessions(db)

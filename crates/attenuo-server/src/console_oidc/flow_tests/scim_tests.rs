@@ -188,6 +188,12 @@ fn bounds(h: &H) -> AccountBounds {
     }
 }
 
+/// The helpers below write to the store as another server would. A call of the provider to this
+/// server has the next sign-in read the counters again, and so has this.
+fn changed_here(h: &H) {
+    h.oidc.sessions().forget_counters();
+}
+
 fn create(h: &H, external_id: &str, active: bool) -> ConsoleAccount {
     let made = h
         .state
@@ -205,6 +211,7 @@ fn create(h: &H, external_id: &str, active: bool) -> ConsoleAccount {
             now(h),
         )
         .unwrap();
+    changed_here(h);
     match made {
         AccountCreate::Created { account, .. } => account,
         other => panic!("{other:?}"),
@@ -231,6 +238,7 @@ fn set_active(h: &H, id: &str, active: &[bool]) {
         )
         .unwrap()
         .unwrap();
+    changed_here(h);
     assert!(done.problems.is_empty(), "{done:?}");
 }
 
@@ -240,6 +248,7 @@ fn delete(h: &H, id: &str) {
         .console_delete_account(&h.idp.issuer, id, &bounds(h), now(h))
         .unwrap()
         .unwrap();
+    changed_here(h);
 }
 
 /// A refused call that said `active: false`: the account keeps its state and is held.
@@ -263,6 +272,7 @@ fn hold(h: &H, id: &str) {
         )
         .unwrap()
         .unwrap();
+    changed_here(h);
     assert!(
         done.after.held && done.after.state == AccountState::Active,
         "{done:?}"
@@ -287,6 +297,7 @@ fn group(h: &H, ids: &[&str]) -> String {
             now(h),
         )
         .unwrap();
+    changed_here(h);
     match made {
         GroupCreate::Created { group, problems } if problems.is_empty() => group.id,
         other => panic!("{other:?}"),
@@ -311,6 +322,7 @@ fn leave(h: &H, id: &str, account: &str) {
         )
         .unwrap()
         .unwrap();
+    changed_here(h);
 }
 
 fn incomplete(h: &H, id: &str) -> bool {
@@ -980,7 +992,7 @@ async fn a_start_with_other_settings_ends_every_session() {
                 made[1].originating_subject,
                 "urn:attenuo:admin:server.start"
             );
-            let args = json!({"sessions": 1, "sign_ins_cancelled": 1, "accounts": what != "off"});
+            let args = json!({"sessions": 1, "accounts": what != "off"});
             assert_eq!(made[1].arguments_digest, digest_of(RESET, args), "{what}");
             // And not again at the next start.
             let h = restart(h, |_| {}).await;
@@ -999,7 +1011,7 @@ async fn a_change_of_the_settings_with_no_session_leaves_its_record() {
     .await;
     let made = records(&h, RESET);
     assert_eq!(made.len(), 2);
-    let args = json!({"sessions": 0, "sign_ins_cancelled": 0, "accounts": true});
+    let args = json!({"sessions": 0, "accounts": true});
     assert_eq!(made[1].arguments_digest, digest_of(RESET, args));
 }
 
@@ -1187,14 +1199,8 @@ async fn everyone_can_be_signed_out_at_once() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let keys: std::collections::BTreeSet<&str> =
         v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        ["all", "audit_id", "revoked", "sign_ins_cancelled"].into()
-    );
-    assert_eq!(
-        (&v["all"], &v["revoked"], &v["sign_ins_cancelled"]),
-        (&json!(true), &json!(2), &json!(1))
-    );
+    assert_eq!(keys, ["all", "audit_id", "revoked"].into());
+    assert_eq!((&v["all"], &v["revoked"]), (&json!(true), &json!(2)));
     assert_eq!(h.live().await, 0);
     let rec = records(&h, "admin.console.sessions.revoke").pop().unwrap();
     assert_eq!(v["audit_id"], json!(rec.id));
@@ -1202,7 +1208,7 @@ async fn everyone_can_be_signed_out_at_once() {
         rec.arguments_digest,
         digest_of(
             "admin.console.sessions.revoke",
-            json!({"all": true, "revoked": 2, "sign_ins_cancelled": 1})
+            json!({"all": true, "revoked": 2})
         )
     );
 
@@ -1271,7 +1277,6 @@ async fn a_revocation_names_one_account_or_everyone() {
         "issuer": h.idp.issuer,
         "sub": "alice-0001",
         "revoked": 2,
-        "sign_ins_cancelled": 0,
         "audit_id": id,
     }))
     .unwrap();
@@ -1349,6 +1354,7 @@ async fn signing_everyone_out_against_a_callback_and_a_group_removal() {
         store
             .console_revoke_all(h.oidc.sessions().limits(), now(&h))
             .unwrap();
+        changed_here(&h);
     })
     .await;
     assert_eq!(as_str(&r).1, "console_login_state_invalid", "{}", r.2);
@@ -1649,6 +1655,7 @@ async fn the_digest_covers_the_settings_and_the_tokens() {
             &cfg,
             crate::metrics::Metrics::new(),
             Arc::new(attenuo_audit::MemoryLeaseStore::new()),
+            super::sign_in_key(),
         )
         .unwrap()
         .unwrap();

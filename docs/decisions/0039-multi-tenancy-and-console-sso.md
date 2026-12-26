@@ -321,6 +321,8 @@ A tenant's own `tenant.toml` maps groups to roles in that tenant only, with `[[c
 
 **What stays static.** Static tokens remain the way for scripts, CI and the CLI. No route needs SSO.
 
+**Update of 2026-12-26.** A sign-in in progress is no longer kept in the store. The login cookie holds it, sealed, and the callback writes the mark that it was used together with the session ([ADR-0050](0050-console-sign-in-without-a-stored-start.md)). Sessions are kept as above.
+
 ### 10. Backward compatibility
 
 With `[tenancy]` absent or `enabled = false`, and `[admin_ui.oidc]` absent:

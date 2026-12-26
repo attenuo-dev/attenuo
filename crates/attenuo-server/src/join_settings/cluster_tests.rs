@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AccountBounds, AccountCreate, ConsoleLogin, ConsoleSession, Fence, GroupCreate, LeaderConfig,
+    AccountBounds, AccountCreate, ConsoleSession, ConsoleSignIn, Fence, GroupCreate, LeaderConfig,
     NewAccount, NewGroup, PasswordSource, PostgresConfig, PostgresLeaseStore,
 };
 use serde_json::{json, Value};
@@ -206,15 +206,11 @@ impl Db {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
-    /// There are `sessions` console sessions and `sign_ins` sign-ins in progress, whether a
-    /// group is marked incomplete is `incomplete`, and there are `resets` records of a server
+    /// There are `sessions` console sessions, whether a group is marked incomplete is `incomplete`, and there are `resets` records of a server
     /// that ended the sessions.
-    fn assert_kept(&self, sessions: u32, sign_ins: u32, incomplete: bool, resets: u32) {
+    fn assert_kept(&self, sessions: u32, incomplete: bool, resets: u32) {
         self.assert(&format!(
             "(SELECT count(*) FROM console_sessions) = {sessions}"
-        ));
-        self.assert(&format!(
-            "(SELECT count(*) FROM console_logins) = {sign_ins}"
         ));
         self.assert(&format!(
             "(SELECT bool_or(incomplete) FROM console_groups) = {incomplete}"
@@ -358,21 +354,11 @@ impl Node {
                     assert!(matches!(made, GroupCreate::Created { .. }), "{made:?}");
                 })
                 .await;
-            let login = |n: u8| ConsoleLogin {
-                state_sha256: [n; 32],
-                binding_sha256: [n; 32],
-                client: format!("192.0.2.{n}"),
-                created_at: now,
-                expires_at: now + 600,
+            let sign_in = ConsoleSignIn {
+                state_sha256: [1; 32],
+                started_at: now,
+                counters: sessions.sign_in_counters().await.unwrap(),
             };
-            for n in [1, 2] {
-                sessions.put_login(login(n), now).await.unwrap();
-            }
-            sessions
-                .take_login([1; 32], [1; 32], now)
-                .await
-                .unwrap()
-                .unwrap();
             let session = ConsoleSession {
                 id_sha256: [7; 32],
                 issuer: ISSUER.into(),
@@ -389,7 +375,7 @@ impl Node {
                 external_id: Some(ALICE.into()),
                 client_id: Some("console".into()),
             };
-            sessions.finish([1; 32], session, now, false).await.unwrap();
+            sessions.finish(sign_in, session, now, false).await.unwrap();
         })
         .await;
     }
@@ -441,7 +427,7 @@ async fn a_led_and_stopped(db: &Db) -> Node {
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
     a.sign_in().await;
-    db.assert_kept(1, 1, false, 1);
+    db.assert_kept(1, false, 1);
     drop(a);
     db.run_out();
     b
@@ -465,11 +451,11 @@ async fn a_standby_with_other_settings_ends_no_session_until_accepted() {
     let deadline = Instant::now() + Duration::from_secs(60);
     while b.refused() < 3 {
         assert_eq!(b.ready().await, None, "served with other settings");
-        db.assert_kept(1, 1, false, 1);
+        db.assert_kept(1, false, 1);
         assert!(Instant::now() < deadline, "{} tries", b.refused());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    db.assert_kept(1, 1, false, 1);
+    db.assert_kept(1, false, 1);
 
     let accept = b
         .state()
@@ -481,7 +467,7 @@ async fn a_standby_with_other_settings_ends_no_session_until_accepted() {
         .accept_cluster_digests(&accept.value())
         .unwrap();
     assert!(b.eventually_serving().await.is_some());
-    db.assert_kept(0, 0, true, 2);
+    db.assert_kept(0, true, 2);
     db.assert(&format!(
         "(SELECT originating_subject FROM audit WHERE tool = '{}' ORDER BY seq DESC LIMIT 1) = \
          'urn:attenuo:admin:{}'",
@@ -501,7 +487,7 @@ async fn a_takeover_with_the_same_settings_ends_no_session() {
     }
     let b = a_led_and_stopped(&db).await;
     assert!(b.eventually_serving().await.is_some());
-    db.assert_kept(1, 1, false, 1);
+    db.assert_kept(1, false, 1);
     let sessions = b.state().console_oidc().unwrap().sessions().clone();
     let now = b.state().now().unix_timestamp();
     let kept = b
@@ -552,12 +538,12 @@ async fn a_takeover_that_cannot_apply_the_settings_does_not_serve() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    db.assert_kept(1, 1, false, 1);
+    db.assert_kept(1, false, 1);
     db.admin
         .execute_batch("DROP TRIGGER fault ON console_sessions")
         .unwrap();
     assert!(b.eventually_serving().await.is_some());
-    db.assert_kept(0, 0, true, 2);
+    db.assert_kept(0, true, 2);
 }
 
 /// The provider's tokens are a part of the digest of the console's settings: the leader's
@@ -731,7 +717,7 @@ async fn a_leader_without_the_section_in_between_ends_the_sessions() {
         .accept_cluster_digests(&accept.value())
         .unwrap();
     assert!(b.eventually_serving().await.is_some());
-    db.assert_kept(0, 0, true, 2);
+    db.assert_kept(0, true, 2);
 }
 
 /// The `[[operators]]` entry of an admin of a tenant.

@@ -471,8 +471,6 @@ const CONSOLE_LIMITS: attenuo_audit::ConsoleLimits = attenuo_audit::ConsoleLimit
     clock_step_seconds: 60,
     max_sessions: 4,
     max_sessions_per_subject: 2,
-    max_pending_logins: 4,
-    max_pending_logins_per_client: 2,
 };
 
 /// The bounds of the accounts and groups in [`console_rows`].
@@ -496,14 +494,15 @@ fn console_join_settings() -> attenuo_audit::JoinSettings {
     }
 }
 
-/// A sign-in in progress, with `n` in its digests.
-fn console_login(n: u8) -> attenuo_audit::ConsoleLogin {
-    attenuo_audit::ConsoleLogin {
+/// A sign-in in progress, with `n` in its digest.
+fn console_sign_in(
+    store: &dyn attenuo_audit::ConsoleSessionStore,
+    n: u8,
+) -> attenuo_audit::ConsoleSignIn {
+    attenuo_audit::ConsoleSignIn {
         state_sha256: [n; 32],
-        binding_sha256: [2; 32],
-        client: "192.0.2.1".into(),
-        created_at: 1_000,
-        expires_at: 1_600,
+        started_at: 1_000,
+        counters: store.console_sign_in_counters().unwrap(),
     }
 }
 
@@ -592,10 +591,13 @@ fn console_rows(path: &Path) {
         .unwrap()
         .expect("the account is there");
     store
-        .console_put_login(&console_login(1), &CONSOLE_LIMITS, 1_000)
-        .unwrap();
-    store
-        .console_create_session(&console_session(3, "ext-Ann"), &CONSOLE_LIMITS, 1_000)
+        .console_finish_sign_in(
+            &console_sign_in(&store, 1),
+            &console_session(3, "ext-Ann"),
+            None,
+            &CONSOLE_LIMITS,
+            1_000,
+        )
         .unwrap();
 }
 
@@ -751,7 +753,7 @@ fn a_pruned_store_round_trips() {
     assert_eq!(report.dpop_max_iat.as_deref(), Some("4000000000"));
     let head = report.head.clone().expect("a head");
     // Every table the import copies holds rows.
-    assert_eq!(report.tables.len(), 27, "{:?}", report.tables);
+    assert_eq!(report.tables.len(), 28, "{:?}", report.tables);
     for t in &report.tables {
         assert!(t.rows > 0, "table {} is empty in the test store", t.table);
     }
@@ -767,11 +769,10 @@ fn a_pruned_store_round_trips() {
         head.1
     );
     target.assert_anchor_rule_holds();
-    // The console's sign-ins and sessions are not copied: operators sign in again.
-    for t in ["console_logins", "console_sessions"] {
-        assert_eq!(target.int(&format!("SELECT count(*) FROM {t}")), 0, "{t}");
-        assert!(!report.tables.iter().any(|d| d.table == t), "{t}");
-    }
+    // The console's sessions are not copied: operators sign in again.
+    let t = "console_sessions";
+    assert_eq!(target.int(&format!("SELECT count(*) FROM {t}")), 0);
+    assert!(!report.tables.iter().any(|d| d.table == t));
     assert!(
         report
             .not_copied
@@ -904,20 +905,13 @@ fn console_accounts_came_over(store: &PostgresLeaseStore, source: &SqliteLeaseSt
         (13, "ext-Cat", false),
         (14, "ext-Dan", false),
     ] {
-        store
-            .console_put_login(&console_login(n), &CONSOLE_LIMITS, 1_002)
-            .unwrap();
-        store
-            .console_take_login(&[n; 32], &[2; 32], &CONSOLE_LIMITS, 1_002)
-            .unwrap()
-            .expect("the sign-in is there");
         let rule = AccountRule {
             external_id: person,
             unknown: UnknownAccounts::Allow,
         };
         let put = store
             .console_finish_sign_in(
-                &[n; 32],
+                &console_sign_in(store, n),
                 &console_session(n, person),
                 Some(&rule),
                 &CONSOLE_LIMITS,

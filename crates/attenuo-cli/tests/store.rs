@@ -133,8 +133,9 @@ fn fill_delegated_keys(db: &Path) {
 /// writes accounts yet.
 fn fill_accounts(db: &Path) {
     use attenuo_audit::{
-        AccountBounds, AccountCreate, ConsoleAccountStore, ConsoleLimits, GroupCreate, NewAccount,
-        NewGroup, SqliteLeaseStore,
+        AccountBounds, AccountCreate, ConsoleAccountStore, ConsoleLimits, ConsoleSession,
+        ConsoleSessionStore, ConsoleSignIn, GroupCreate, NewAccount, NewGroup, SessionPut,
+        SqliteLeaseStore,
     };
     let bounds = AccountBounds {
         sessions: ConsoleLimits {
@@ -143,8 +144,6 @@ fn fill_accounts(db: &Path) {
             clock_step_seconds: 60,
             max_sessions: 4,
             max_sessions_per_subject: 2,
-            max_pending_logins: 4,
-            max_pending_logins_per_client: 2,
         },
         max_accounts: 4,
         max_groups: 4,
@@ -176,6 +175,33 @@ fn fill_accounts(db: &Path) {
         .console_create_group("https://idp.example", &group, &bounds, now)
         .unwrap();
     assert!(matches!(made, GroupCreate::Created { .. }), "{made:?}");
+
+    // A finished sign-in leaves its mark, which is copied, and a session, which is not.
+    let sign_in = ConsoleSignIn {
+        state_sha256: [7; 32],
+        started_at: now,
+        counters: s.console_sign_in_counters().unwrap(),
+    };
+    let session = ConsoleSession {
+        id_sha256: [8; 32],
+        issuer: "https://idp.example".into(),
+        subject: "u-1".into(),
+        display: "alice".into(),
+        claims: serde_json::Map::new(),
+        role: "viewer".into(),
+        csrf_sha256: [9; 32],
+        auth_time: None,
+        acr: None,
+        created_at: now,
+        last_seen: now,
+        expires_at: now + 3600,
+        external_id: None,
+        client_id: None,
+    };
+    let put = s
+        .console_finish_sign_in(&sign_in, &session, None, &bounds.sessions, now)
+        .unwrap();
+    assert_eq!(put, SessionPut::Created { ended: 0 });
 }
 
 /// Rows in the tables no CLI command writes, through the running server's stores.
@@ -462,7 +488,7 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 27);
+    assert_eq!(tables.len(), 28);
     for t in tables {
         assert!(
             t["rows"].as_u64().unwrap() > 0,

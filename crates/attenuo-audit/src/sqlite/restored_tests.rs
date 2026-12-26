@@ -32,8 +32,7 @@ fn filled(path: &Path) {
          INSERT INTO budget_charges (decision_id, lease, cap, kind, arg, value, amount, at, \
            tenant) VALUES ('d', 'a', 0, 'calls', '', '', 1, '2026-12-25T11:00:00Z', 'default'), \
            ('d', 'a', 0, 'usage_calls', '', '', 1, '2026-12-25T11:00:00Z', 'default'); \
-         INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
-           expires_at) VALUES (zeroblob(32), zeroblob(32), 'c', 1, 2); \
+         INSERT INTO console_scim_state (id, cancel_counter) VALUES (1, 7); \
          INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
            csrf_sha256, created_at, last_seen, expires_at) \
            VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2); \
@@ -100,14 +99,20 @@ fn a_marked_file_loses_the_access_of_every_tenant_once() {
         "acme/c 2026-12-25T12:00:00Z -",
     ];
     assert_eq!(rows(&copy, LEASES), after);
-    for table in [
-        "run_spans",
-        "run_span_counts",
-        "console_sessions",
-        "console_logins",
-    ] {
+    for table in ["run_spans", "run_span_counts", "console_sessions"] {
         assert_eq!(count(&copy, table), "0", "{table}");
     }
+    // A sign-in in progress is in a browser, with the counter it started at. That can be a
+    // higher one than the file's, so the counter goes past any that a server could have been at.
+    let counter = "SELECT CAST(cancel_counter AS TEXT) FROM console_scim_state";
+    let cancelled = |copy: &Path| rows(copy, counter)[0].parse::<i64>().unwrap();
+    assert!(cancelled(&copy) >= 7 + (1_i64 << 32));
+    // Another restore of the same backup does not come to the same counter.
+    let other = tempfile::tempdir().unwrap();
+    let again = backed_up(other.path());
+    let second = SqliteLeaseStore::open(&again).unwrap();
+    second.end_restored_access(NOW).unwrap().unwrap();
+    assert_ne!(cancelled(&again), cancelled(&copy));
     let whole = "SELECT CAST(count(*) AS TEXT) FROM console_groups WHERE incomplete = 0";
     assert_eq!(rows(&copy, whole), ["0"]);
     // The counters of the token's own limits stay, as after a revocation.

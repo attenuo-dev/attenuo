@@ -445,6 +445,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("id", Int),
             ("change_counter", Int),
             ("unknown_change", Int),
+            ("cancel_counter", Int),
             ("issuer", OptText),
             ("client_id", OptText),
             ("join_claim", OptText),
@@ -452,6 +453,13 @@ pub(crate) const TABLES: &[TableSpec] = &[
         ],
         sqlite_order: "id",
         pg_order: "id",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_used_sign_ins",
+        columns: &[("state_sha256", Blob), ("keep_until", Int)],
+        sqlite_order: "state_sha256",
+        pg_order: "state_sha256",
         overriding: false,
     },
     TableSpec {
@@ -654,11 +662,11 @@ pub(crate) const CHAIN_TABLES: &[&str] = &[
 ];
 
 /// The tables both stores have that the import leaves empty on purpose, with no row copied:
-/// the console's sign-ins in progress and sessions (schema 12). A session is a few hours of an
+/// the console's sessions (schema 12). A session is a few hours of an
 /// operator's sign-in, not history: after an import the operators sign in again. Copying them
 /// would also carry sessions from a file that may have been copied or kept elsewhere into the
 /// new store. The target must hold none, as every other table.
-pub(crate) const NOT_COPIED_TABLES: &[&str] = &["console_logins", "console_sessions"];
+pub(crate) const NOT_COPIED_TABLES: &[&str] = &["console_sessions"];
 
 /// The tables of customer-held encryption keys that both stores have (schema 21). The target
 /// must hold no row of them, as of every other table. A build that does not read sealed
@@ -838,6 +846,7 @@ pub(crate) fn row_check(
             ("id", 1, "id = 1"),
             ("change_counter", 0, "change_counter >= 0"),
             ("unknown_change", 0, "unknown_change >= 0"),
+            ("cancel_counter", 0, "cancel_counter >= 0"),
         ],
         "audit_export_cursors" => &[
             ("delivered_seq", 0, "delivered_seq >= 0"),
@@ -853,15 +862,15 @@ pub(crate) fn row_check(
             return Err(bad(key(), name, v.to_string(), rule));
         }
     }
-    if spec.name == "audit_export_cursors" {
-        if let Some(Value::Blob(b)) = column("blind_key").map(|i| &values[i]) {
+    let of_32_bytes = match spec.name {
+        "audit_export_cursors" => Some(("blind_key", "length(blind_key) = 32")),
+        "console_used_sign_ins" => Some(("state_sha256", "length(state_sha256) = 32")),
+        _ => None,
+    };
+    if let Some((name, rule)) = of_32_bytes {
+        if let Some(Value::Blob(b)) = column(name).map(|i| &values[i]) {
             if b.len() != 32 {
-                return Err(bad(
-                    key(),
-                    "blind_key",
-                    format!("{} bytes long", b.len()),
-                    "length(blind_key) = 32",
-                ));
+                return Err(bad(key(), name, format!("{} bytes long", b.len()), rule));
             }
         }
     }

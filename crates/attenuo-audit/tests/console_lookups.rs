@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use attenuo_audit::{
-    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, SessionPut, SqliteLeaseStore,
+    ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, SessionPut, SqliteLeaseStore,
 };
 
 const NOW: i64 = 1_800_000_000;
@@ -18,8 +18,6 @@ const LIMITS: ConsoleLimits = ConsoleLimits {
     clock_step_seconds: 60,
     max_sessions: 20,
     max_sessions_per_subject: 10,
-    max_pending_logins: 20,
-    max_pending_logins_per_client: 20,
 };
 
 fn session(id: u8) -> ConsoleSession {
@@ -42,20 +40,13 @@ fn session(id: u8) -> ConsoleSession {
 }
 
 fn sign_in(store: &SqliteLeaseStore, id: u8) {
-    let login = ConsoleLogin {
+    let sign_in = ConsoleSignIn {
         state_sha256: [id; 32],
-        binding_sha256: [id; 32],
-        client: "192.0.2.1".into(),
-        created_at: NOW,
-        expires_at: NOW + 600,
+        started_at: NOW,
+        counters: store.console_sign_in_counters().unwrap(),
     };
-    store.console_put_login(&login, &LIMITS, NOW).unwrap();
-    store
-        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, NOW)
-        .unwrap()
-        .unwrap();
     let put = store
-        .console_finish_sign_in(&login.state_sha256, &session(id), None, &LIMITS, NOW)
+        .console_finish_sign_in(&sign_in, &session(id), None, &LIMITS, NOW)
         .unwrap();
     assert_eq!(put, SessionPut::Created { ended: 0 });
 }

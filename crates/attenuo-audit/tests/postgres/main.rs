@@ -653,10 +653,10 @@ fn a_wrong_password_is_never_shown() {
 }
 
 /// Migration 12 on a schema at version 11 with leases in it: the two console tables are
-/// added, empty, and the rows there before are untouched; the store takes sign-ins at once.
+/// added, empty, and the rows there before are untouched; the store answers at once.
 #[test]
 fn migration_12_adds_the_console_tables() {
-    use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSessionStore};
+    use attenuo_audit::{ConsoleLimits, ConsoleSessionStore};
     let Some(base) = base("migration_12_adds_the_console_tables") else {
         return;
     };
@@ -688,7 +688,7 @@ fn migration_12_adds_the_console_tables() {
     assert_eq!(done.migrated_from, Some(11));
     let int = |sql: &str| admin.with_raw_tx(|tx| tx.value_i64(sql)).unwrap();
     assert_eq!(int(&format!("SELECT count(*) FROM {s}.leases")), 1);
-    for t in ["console_logins", "console_sessions"] {
+    for t in ["console_used_sign_ins", "console_sessions"] {
         assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
     }
     let fence = lead_for_tests(&config).unwrap();
@@ -699,27 +699,8 @@ fn migration_12_adds_the_console_tables() {
         clock_step_seconds: 60,
         max_sessions: 4,
         max_sessions_per_subject: 2,
-        max_pending_logins: 4,
-        max_pending_logins_per_client: 2,
     };
     assert_eq!(store.console_live_sessions(&limits, 1_000).unwrap(), 0);
-    let login = ConsoleLogin {
-        state_sha256: [1; 32],
-        binding_sha256: [2; 32],
-        client: "192.0.2.1".into(),
-        created_at: 1_000,
-        expires_at: 1_600,
-    };
-    assert_eq!(
-        store.console_put_login(&login, &limits, 1_000).unwrap(),
-        attenuo_audit::LoginPut::Kept { displaced: 0 }
-    );
-    assert_eq!(
-        store
-            .console_take_login(&[1; 32], &[2; 32], &limits, 1_001)
-            .unwrap(),
-        Some(login)
-    );
     drop_schema(&store, &config);
     drop_schema(&admin, &admin_config);
 }
@@ -791,7 +772,7 @@ fn the_role_script_limits_the_runtime_role() {
     // an earlier run that failed half way left.
     {
         use attenuo_audit::{
-            ConsoleLimits, ConsoleLogin, ConsoleRevoke, ConsoleSession, ConsoleSessionStore,
+            ConsoleLimits, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, ConsoleSignIn,
             SessionPut, StepUp, StepUpRequest,
         };
         use sha2::{Digest, Sha256};
@@ -802,33 +783,17 @@ fn the_role_script_limits_the_runtime_role() {
             clock_step_seconds: 60,
             max_sessions: 4,
             max_sessions_per_subject: 2,
-            max_pending_logins: 4,
-            max_pending_logins_per_client: 2,
         };
         let (issuer, subject) = ("https://idp.example", "s");
         store
             .console_revoke_subject(issuer, subject, &limits, 1_000)
             .unwrap();
-        let binding = key("binding");
-        let sign_in = |state: [u8; 32]| {
-            let login = ConsoleLogin {
-                state_sha256: state,
-                binding_sha256: binding,
-                client: "192.0.2.1".into(),
-                created_at: 1_000,
-                expires_at: 1_600,
-            };
-            store.console_put_login(&login, &limits, 1_000).unwrap();
-            assert!(store
-                .console_take_login(&state, &binding, &limits, 1_000)
-                .unwrap()
-                .is_some());
+        let sign_in = || ConsoleSignIn {
+            state_sha256: key("state"),
+            started_at: 1_000,
+            counters: store.console_sign_in_counters().unwrap(),
         };
-        let refused = key("state");
-        sign_in(refused);
-        assert!(store.console_drop_taken_login(&refused).unwrap());
-        let first = key("state");
-        sign_in(first);
+        let first = sign_in();
         let id = key("session");
         let session = ConsoleSession {
             id_sha256: id,
@@ -857,8 +822,7 @@ fn the_role_script_limits_the_runtime_role() {
             .unwrap()
             .is_some());
         assert_eq!(store.console_live_sessions(&limits, 1_100).unwrap(), 1);
-        let second = key("state");
-        sign_in(second);
+        let second = sign_in();
         let claims = serde_json::Map::new();
         let up = StepUpRequest {
             issuer,
@@ -874,17 +838,22 @@ fn the_role_script_limits_the_runtime_role() {
             panic!("the step-up did not raise the session");
         };
         assert!(store.console_undo_step_up(&id, &up, &undo).unwrap());
-        store.console_prune(&limits, 1_100, 10).unwrap();
-        assert!(store.console_delete_session(&id).unwrap());
-        sign_in(key("state"));
+        // Two marks: of the sign-in and of the step-up.
+        let marks = store.console_prune(&limits, 2_200, 1_000).unwrap();
+        assert!(marks.used_sign_ins >= 2, "{marks:?}");
+        assert!(!store.console_delete_session(&id).unwrap(), "pruned too");
+        let late = sign_in();
         assert_eq!(
             store
                 .console_revoke_subject(issuer, subject, &limits, 1_100)
                 .unwrap(),
-            ConsoleRevoke {
-                sessions: 0,
-                sign_ins: 1
-            }
+            ConsoleRevoke::default()
+        );
+        assert_eq!(
+            store
+                .console_finish_sign_in(&late, &session, None, &limits, 1_100)
+                .unwrap(),
+            SessionPut::SignInCancelled
         );
     }
     // And of the accounts and groups of the operators.
@@ -900,8 +869,6 @@ fn the_role_script_limits_the_runtime_role() {
             clock_step_seconds: 60,
             max_sessions: 4,
             max_sessions_per_subject: 2,
-            max_pending_logins: 4,
-            max_pending_logins_per_client: 2,
         };
         let bounds = AccountBounds {
             sessions: limits,

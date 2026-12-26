@@ -312,10 +312,8 @@ macro_rules! with_cases {
             quotas_a_unit_keeps_the_quota => cases::quotas::a_unit_keeps_the_quota, [];
             quotas_concurrent_writes_keep_the_cap => cases::quotas::concurrent_writes_keep_the_cap, [];
             quotas_the_check_before_a_write_reads_the_same_count => cases::quotas::the_check_before_a_write_reads_the_same_count, [];
-            // The console's sign-ins in progress and sessions (multi-tenancy plan PR 14,
+            // The console's sessions, and what ends a sign-in in progress (multi-tenancy plan PR 14,
             // schema 12): platform rows, the same on every tenant's run.
-            console_logins_are_taken_once => cases::console::logins_are_taken_once, [];
-            console_one_client_keeps_its_share => cases::console::one_client_keeps_its_share_and_a_full_table_makes_room, [];
             console_sessions_end_by_idle_absolute_and_a_clock_step => cases::console::sessions_end_by_idle_absolute_and_a_clock_step, [];
             console_a_peek_writes_nothing => cases::console::a_peek_writes_nothing, [];
             console_account_and_total_caps => cases::console::the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses, [];
@@ -330,13 +328,9 @@ macro_rules! with_cases {
             // A step-up takes the role of its ID token; a revocation cancels the sign-ins in
             // progress, so a callback held back from before it makes no session.
             console_a_step_up_takes_the_new_claims_and_no_role_ends_the_session => cases::console::a_step_up_takes_the_new_claims_and_no_role_ends_the_session, [];
-            console_a_callback_finishes_only_with_its_taken_sign_in => cases::console::a_callback_finishes_only_with_its_taken_sign_in, [];
+            console_a_callback_finishes_a_sign_in_once => cases::console::a_callback_finishes_a_sign_in_once, [];
+            console_what_cancels_the_sign_ins_in_progress => cases::console::what_cancels_the_sign_ins_in_progress, [];
             console_a_callback_racing_a_revocation_leaves_no_session => cases::console::a_callback_racing_a_revocation_leaves_no_session, [];
-            console_a_take_needs_the_login_cookie => cases::console::a_take_needs_the_login_cookie, [];
-            console_a_taken_sign_in_can_be_dropped => cases::console::a_taken_sign_in_can_be_dropped, [];
-            console_a_put_racing_a_take_keeps_the_share => cases::console::a_put_racing_a_take_keeps_the_share, [];
-            console_one_address_never_holds_more_than_its_share => cases::console::one_address_never_holds_more_than_its_share, [];
-            console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
             console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];
             console_a_step_up_is_undone_only_while_the_session_holds_it => cases::console::a_step_up_is_undone_only_while_the_session_holds_it, [];
             // The accounts and groups of console operators (ADR-0045).

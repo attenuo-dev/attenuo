@@ -13,12 +13,12 @@ use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditEntry, AuditError,
     AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
-    ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore,
-    DelegatedKeysIn, EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder,
-    HopLimit, IssuedLease, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector,
-    LeaseTree, NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound,
-    PostgresConfig, PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore, RunLabel,
-    RunLimits, RunState, StoreRetention, GENESIS_HASH,
+    ConsoleAccountStore, ConsoleLimits, ConsoleSession, ConsoleSessionStore, DelegatedKeysIn,
+    EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease,
+    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice,
+    NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore,
+    RecordFilter, RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState, StoreRetention,
+    GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -785,9 +785,7 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ReplayStore", "is_used_for", Read),
         ("ReplayStore", "live_markers_of", Read),
         ("ReplayStore", "live_markers_of_each", Read),
-        ("ConsoleSessionStore", "console_put_login", Write),
-        ("ConsoleSessionStore", "console_take_login", Write),
-        ("ConsoleSessionStore", "console_drop_taken_login", Write),
+        ("ConsoleSessionStore", "console_sign_in_counters", Read),
         ("ConsoleSessionStore", "console_create_session", Write),
         ("ConsoleSessionStore", "console_finish_sign_in", Write),
         (
@@ -1114,17 +1112,13 @@ const CONSOLE_LIMITS: ConsoleLimits = ConsoleLimits {
     clock_step_seconds: 60,
     max_sessions: 10,
     max_sessions_per_subject: 2,
-    max_pending_logins: 10,
-    max_pending_logins_per_client: 2,
 };
 
-fn console_login() -> ConsoleLogin {
-    ConsoleLogin {
+fn console_sign_in() -> attenuo_audit::ConsoleSignIn {
+    attenuo_audit::ConsoleSignIn {
         state_sha256: [1; 32],
-        binding_sha256: [2; 32],
-        client: "192.0.2.1".into(),
-        created_at: 1,
-        expires_at: 601,
+        started_at: 1,
+        counters: attenuo_audit::SignInCounters::default(),
     }
 }
 
@@ -1326,21 +1320,17 @@ fn call(
         ("ReplayStore", "live_markers_of") => {
             unit(s.live_markers_of(&TenantId::default_tenant(), 1))
         }
-        ("ConsoleSessionStore", "console_put_login") => {
-            unit(s.console_put_login(&console_login(), &CONSOLE_LIMITS, 1))
-        }
-        ("ConsoleSessionStore", "console_take_login") => {
-            unit(s.console_take_login(&[1; 32], &[2; 32], &CONSOLE_LIMITS, 1))
-        }
-        ("ConsoleSessionStore", "console_drop_taken_login") => {
-            unit(s.console_drop_taken_login(&[1; 32]))
-        }
+        ("ConsoleSessionStore", "console_sign_in_counters") => unit(s.console_sign_in_counters()),
         ("ConsoleSessionStore", "console_create_session") => {
             unit(s.console_create_session(&console_session(), &CONSOLE_LIMITS, 1))
         }
-        ("ConsoleSessionStore", "console_finish_sign_in") => {
-            unit(s.console_finish_sign_in(&[1; 32], &console_session(), None, &CONSOLE_LIMITS, 1))
-        }
+        ("ConsoleSessionStore", "console_finish_sign_in") => unit(s.console_finish_sign_in(
+            &console_sign_in(),
+            &console_session(),
+            None,
+            &CONSOLE_LIMITS,
+            1,
+        )),
         ("ConsoleSessionStore", "console_touch_session") => {
             unit(s.console_touch_session(&[1; 32], &CONSOLE_LIMITS, 1))
         }
@@ -1352,7 +1342,7 @@ fn call(
         }
         ("ConsoleSessionStore", "console_step_up_session") => unit(s.console_step_up_session(
             &[1; 32],
-            &[1; 32],
+            &console_sign_in(),
             &attenuo_audit::StepUpRequest {
                 issuer: "https://idp.example",
                 subject: "alice",

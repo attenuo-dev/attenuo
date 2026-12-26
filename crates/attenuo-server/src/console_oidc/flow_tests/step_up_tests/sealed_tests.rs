@@ -210,9 +210,8 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
         assert_eq!(last.decision, attenuo_core::Decision::Deny, "{tool}");
         assert_eq!(last.reason, ENCRYPTION_KEY_UNAVAILABLE, "{tool}");
     }
-    // The two refused ones left nothing behind. One more is in progress.
-    assert!(h.sign_ins().is_empty(), "{:?}", h.sign_ins());
-    h.start_login().await;
+    // The two refused ones left nothing behind.
+    assert_eq!(h.used_sign_ins(), 1);
     let revoke = || revoke_sub(&h, "alice-0001");
     let (st, v) = revoke().await;
     assert_ended_in_part(st, &v, StatusCode::SERVICE_UNAVAILABLE);
@@ -221,7 +220,6 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
         "issuer": h.idp.issuer,
         "sub": "alice-0001",
         "revoked": 0,
-        "sign_ins_cancelled": 1,
         "finished": false,
     });
     assert_eq!(revocations(&h), [digest(REVOKE_TOOL, &arguments)]);
@@ -234,7 +232,6 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
     assert_eq!(v["revoked"], 1, "{v}");
     assert_gone(&h, &session).await;
     arguments["revoked"] = 1.into();
-    arguments["sign_ins_cancelled"] = 0.into();
     arguments.as_object_mut().unwrap().remove("finished");
     assert_eq!(revocations(&h).pop(), Some(digest(REVOKE_TOOL, &arguments)));
     assert_eq!(reasons(&h), ["admin_action_unfinished", "admin_action"]);
@@ -327,7 +324,6 @@ async fn a_damaged_index_key_does_not_stop_the_end_of_an_accounts_sessions() {
         "issuer": h.idp.issuer,
         "sub": "alice-0001",
         "revoked": 2,
-        "sign_ins_cancelled": 0,
     });
     assert_eq!(revocations(&h), [digest(REVOKE_TOOL, &arguments)]);
     let (st, v) = revoke_sub(&h, "bob-0002").await;

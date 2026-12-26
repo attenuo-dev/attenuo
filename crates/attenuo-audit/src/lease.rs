@@ -3164,28 +3164,8 @@ impl crate::key_rows::SetValuesSealed for MemoryLeaseStore {
 }
 
 impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
-    fn console_put_login(
-        &self,
-        login: &crate::console::ConsoleLogin,
-        limits: &crate::console::ConsoleLimits,
-        now: i64,
-    ) -> Result<crate::console::LoginPut, AuditError> {
-        self.console.put_login(login, limits, now)
-    }
-
-    fn console_take_login(
-        &self,
-        state_sha256: &[u8; 32],
-        binding_sha256: &[u8; 32],
-        limits: &crate::console::ConsoleLimits,
-        now: i64,
-    ) -> Result<Option<crate::console::ConsoleLogin>, AuditError> {
-        self.console
-            .take_login(state_sha256, binding_sha256, limits, now)
-    }
-
-    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
-        self.console.drop_taken_login(state_sha256)
+    fn console_sign_in_counters(&self) -> Result<crate::console::SignInCounters, AuditError> {
+        self.console.sign_in_counters()
     }
 
     fn console_create_session(
@@ -3199,14 +3179,14 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
 
     fn console_finish_sign_in(
         &self,
-        login_state: &[u8; 32],
+        sign_in: &crate::console::ConsoleSignIn,
         session: &crate::console::ConsoleSession,
         rule: Option<&crate::console_accounts::AccountRule<'_>>,
         limits: &crate::console::ConsoleLimits,
         now: i64,
     ) -> Result<crate::console::SessionPut, AuditError> {
         self.console
-            .finish_sign_in(login_state, session, rule, limits, now)
+            .finish_sign_in(sign_in, session, rule, limits, now)
     }
 
     fn console_touch_session(
@@ -3234,14 +3214,14 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
     fn console_step_up_session(
         &self,
         id_sha256: &[u8; 32],
-        login_state: &[u8; 32],
+        sign_in: &crate::console::ConsoleSignIn,
         up: &crate::console::StepUpRequest<'_>,
         rule: Option<&crate::console_accounts::AccountRule<'_>>,
         limits: &crate::console::ConsoleLimits,
         now: i64,
     ) -> Result<crate::console::StepUp, AuditError> {
         self.console
-            .step_up_session(id_sha256, login_state, up, rule, limits, now)
+            .step_up_session(id_sha256, sign_in, up, rule, limits, now)
     }
 
     fn console_undo_step_up(

@@ -123,7 +123,7 @@ The older the switch, the more is lost going back. Decide soon after the import.
 - **Leadership.** The leader rows start at epoch 0; the first node to start becomes the first leader.
 - **Rows below the newest prune anchor** that the prune had not deleted yet. They are not part of the retained log, and their archive holds them.
 - **The SQLite file's own lock and schema history.** Postgres keeps its own.
-- **Console sign-ins and sessions** (`console_logins`, `console_sessions`). Operators who use console sign-in sign in again after the import. Their accounts and groups (`console_accounts`, `console_groups`, `console_group_members`, `console_scim_state`) are copied, so a person who was blocked stays blocked. The import refuses a target that already has rows in any of these six tables.
+- **Console sessions** (`console_sessions`). Operators who use console sign-in sign in again after the import. The marks of the sign-ins that were used in the last 20 minutes (`console_used_sign_ins`) are copied, so such a sign-in is not taken again on the new store. Their accounts and groups (`console_accounts`, `console_groups`, `console_group_members`, `console_scim_state`) are copied, so a person who was blocked stays blocked. The import refuses a target that already has rows in any of these six tables.
 - **Leases that lapse** while the server is stopped. The import prints how many expire within the time the copy took.
 
 ## When the import refuses

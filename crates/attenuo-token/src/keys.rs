@@ -8,6 +8,7 @@
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use zeroize::Zeroizing;
@@ -61,6 +62,33 @@ impl SigningKey {
     /// PKCS#8 `PRIVATE KEY` PEM. Handle with care: this is the issuer's secret.
     pub(crate) fn private_pem(&self) -> String {
         pem_encode(&self.pkcs8_der, "PRIVATE KEY")
+    }
+
+    /// A secret of this key for `label`: HMAC-SHA256 of the label, keyed by the key's 32-byte
+    /// seed. The same for every PKCS#8 form of the key.
+    pub(crate) fn secret_for(&self, label: &str) -> Zeroizing<[u8; 32]> {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.seed()[..]);
+        let tag = hmac::sign(&key, label.as_bytes());
+        let mut secret = Zeroizing::new([0u8; 32]);
+        secret.copy_from_slice(tag.as_ref());
+        secret
+    }
+
+    /// The 32-byte seed (RFC 8410 section 7: an OCTET STRING in the `privateKey` one), which
+    /// follows the algorithm identifier in both versions of PKCS#8.
+    fn seed(&self) -> Zeroizing<[u8; 32]> {
+        /// The OID of Ed25519, then the headers of the two OCTET STRINGs.
+        const BEFORE: [u8; 9] = [0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        let at = self
+            .pkcs8_der
+            .windows(BEFORE.len())
+            .position(|w| w == BEFORE)
+            .map(|i| i + BEFORE.len());
+        let mut seed = Zeroizing::new([0u8; 32]);
+        // `from_pkcs8_der` parsed the key, so it has this form.
+        let raw = at.and_then(|i| self.pkcs8_der.get(i..i + 32));
+        seed.copy_from_slice(raw.expect("a parsed Ed25519 key has a seed"));
+        seed
     }
 
     /// The public half.
@@ -252,6 +280,55 @@ pub(crate) fn pem_decode(pem: &str, label: &str) -> Result<Vec<u8>, TokenError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The secret of a label comes from the seed, so both PKCS#8 forms of one key give it, and
+    /// another label or key gives another. The expected value was made with Python's `hmac`.
+    #[test]
+    fn a_key_has_one_secret_for_a_label_in_either_pkcs8_form() {
+        let seed = [7u8; 32];
+        let v1 = [
+            &[0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05][..],
+            &[0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20],
+            &seed,
+        ]
+        .concat();
+        let public = Ed25519KeyPair::from_seed_unchecked(&seed)
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .to_vec();
+        let v2 = [
+            &[0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05][..],
+            &[0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20],
+            &seed,
+            &[0xa1, 0x23, 0x03, 0x21, 0x00],
+            &public,
+        ]
+        .concat();
+        let of = |der: &[u8]| SigningKey::from_pem(&pem_encode(der, "PRIVATE KEY")).unwrap();
+        let (one, two) = (of(&v1), of(&v2));
+        assert_ne!(one.private_pem(), two.private_pem());
+        let hex: String = one
+            .secret_for("a label")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "b6d594544c26996d696e5128f08ed836673485891ed9500c45c109d965249158"
+        );
+        assert_eq!(one.secret_for("a label"), two.secret_for("a label"));
+        assert_ne!(one.secret_for("a label"), one.secret_for("another"));
+        let made = SigningKey::generate().unwrap();
+        assert_ne!(one.secret_for("a label"), made.secret_for("a label"));
+        assert_eq!(
+            Ed25519KeyPair::from_seed_unchecked(&made.seed()[..])
+                .unwrap()
+                .public_key()
+                .as_ref(),
+            made.public_key().raw()
+        );
+    }
 
     /// The identity point, under which `R` = identity, `s` = 0 verifies for every message.
     fn identity() -> [u8; 32] {

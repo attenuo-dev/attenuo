@@ -1,8 +1,8 @@
-//! Where console sign-ins and sessions are kept: the server's store
-//! ([`attenuo_audit::ConsoleSessionStore`], tables `console_logins` and `console_sessions` of
-//! schema 12), on SQLite, Postgres or in memory, whichever the server runs on. So a session
-//! survives a restart (SQLite, Postgres) and a failover (Postgres), and on Postgres only the
-//! leader reads or changes one (the store's leader fence).
+//! Where console sessions are kept, and the marks of the sign-ins that made them: the server's
+//! store ([`attenuo_audit::ConsoleSessionStore`], tables `console_sessions` and
+//! `console_used_sign_ins`), on SQLite, Postgres or in memory, whichever the server runs on. So a
+//! session survives a restart (SQLite, Postgres) and a failover (Postgres), and on Postgres only
+//! the leader reads or changes one (the store's leader fence).
 //!
 //! [`Sessions`] is the handle the routes use: the store, the bounds of this server
 //! ([`attenuo_audit::ConsoleLimits`]), and each call run on the blocking pool, as every store
@@ -11,16 +11,21 @@
 //! do not wait for one. What the store keeps, and why no value in it lets anyone act as an
 //! operator, is in [`attenuo_audit::console`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AccountRule, AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke,
-    ConsoleSession, ConsoleSessionStore, LoginPut, SealingFault, SessionPut, StepUp, StepUpRequest,
-    StepUpUndo, UnknownAccounts,
+    AccountRule, AuditError, ConsoleLimits, ConsolePrune, ConsoleRevoke, ConsoleSession,
+    ConsoleSessionStore, ConsoleSignIn, SealingFault, SessionPut, SignInCounters, StepUp,
+    StepUpRequest, StepUpUndo, UnknownAccounts,
 };
 use serde_json::{Map, Value};
 
 use super::lookups::{Lookups, NoTurn, Turn, AT_ONCE};
+
+/// How long the counters read from the store are the ones a sign-in starts at.
+const COUNTERS_STAND: Duration = Duration::from_secs(1);
 
 /// How many live sessions a sign-in whose roles all come from tenant files may find (seven
 /// eighths of `max_sessions`, at least one): the rest of the cap is kept for sign-ins with a
@@ -36,15 +41,12 @@ pub enum SessionStoreError {
     /// [`ConsoleLimits::max_sessions`] sessions are live.
     #[error("too many console sessions are live")]
     SessionsFull,
-    /// The sign-ins in progress are at a bound, the address's
-    /// ([`ConsoleLimits::max_pending_logins_per_client`]) or the total
-    /// ([`ConsoleLimits::max_pending_logins`]), every one taken by a callback that is redeeming
-    /// its code.
-    #[error("too many console sign-ins are in progress")]
-    SignInsFull,
-    /// The callback's taken sign-in is gone: a revocation cancelled every sign-in in progress.
+    /// A revocation cancelled every sign-in in progress, this one among them.
     #[error("the sign-in was cancelled")]
-    SignInGone,
+    SignInCancelled,
+    /// A session was made or raised with this sign-in already.
+    #[error("the sign-in was already used")]
+    SignInUsed,
     /// The sign-in's roles all come from tenant files, and such sessions are at their share of
     /// [`ConsoleLimits::max_sessions`] ([`tenant_share`]).
     #[error("too many console sessions of tenant roles are live")]
@@ -115,7 +117,7 @@ impl From<AuditError> for SessionStoreError {
     }
 }
 
-/// The console's sign-ins and sessions in the server's store, with this server's bounds.
+/// The console's sessions, and the marks of used sign-ins, in the server's store, with this server's bounds.
 #[derive(Clone)]
 pub struct Sessions {
     store: Arc<dyn ConsoleSessionStore>,
@@ -129,6 +131,24 @@ pub struct Sessions {
     /// fault, as a commit whose outcome Postgres could not report would be.
     #[cfg(test)]
     fail_after_commit: Arc<std::sync::Mutex<Option<&'static str>>>,
+    counters: Arc<KeptCounters>,
+}
+
+/// The counters a sign-in starts at, as last read ([`Sessions::sign_in_counters`]).
+#[derive(Default)]
+struct KeptCounters {
+    /// Held during a read, so that there is one at a time.
+    read: Arc<tokio::sync::Mutex<Option<ReadCounters>>>,
+    /// Goes up when this server may have changed them ([`Sessions::forget_counters`]).
+    changes: AtomicU64,
+}
+
+/// One read of the counters: what it gave, when it began, and [`KeptCounters::changes`] then.
+#[derive(Clone, Copy)]
+struct ReadCounters {
+    counters: SignInCounters,
+    at: Instant,
+    changes: u64,
 }
 
 impl Sessions {
@@ -141,6 +161,7 @@ impl Sessions {
             lookups: Lookups::new(AT_ONCE),
             #[cfg(test)]
             fail_after_commit: Arc::default(),
+            counters: Arc::default(),
         }
     }
 
@@ -252,66 +273,51 @@ impl Sessions {
         }
     }
 
-    /// Keep `login`; how many sign-ins not yet taken gave way.
+    /// The counters a sign-in starts at ([`ConsoleSessionStore::console_sign_in_counters`]), at
+    /// most `COUNTERS_STAND` old: however many sign-ins start, the store is asked no more often
+    /// than that, by one read at a time, unless this server changes them in between. A sign-in
+    /// that starts at counters behind the store's can only be refused for it, and that takes a
+    /// change by another server in the same second.
     ///
     /// # Errors
     ///
-    /// [`SessionStoreError::SignInsFull`] when only taken sign-ins are left at the address's
-    /// bound or the total;
     /// [`SessionStoreError::Store`].
-    pub async fn put_login(
-        &self,
-        login: ConsoleLogin,
-        now: i64,
-    ) -> Result<usize, SessionStoreError> {
-        match self
-            .run(move |s, l| s.console_put_login(&login, l, now))
-            .await?
-        {
-            LoginPut::Kept { displaced } => Ok(displaced),
-            LoginPut::Full => Err(SessionStoreError::SignInsFull),
+    pub async fn sign_in_counters(&self) -> Result<SignInCounters, SessionStoreError> {
+        let mut kept = self.counters.read.clone().lock_owned().await;
+        let changes = self.counters.changes.load(Ordering::SeqCst);
+        if let Some(read) = *kept {
+            if read.changes == changes && read.at.elapsed() < COUNTERS_STAND {
+                return Ok(read.counters);
+            }
         }
+        let sessions = self.clone();
+        // A task, so that a client that goes away does not leave a read behind and start another.
+        super::to_the_end(async move {
+            let at = Instant::now();
+            let counters = sessions.run(|s, _| s.console_sign_in_counters()).await?;
+            *kept = Some(ReadCounters {
+                counters,
+                at,
+                changes,
+            });
+            Ok(counters)
+        })
+        .await
     }
 
-    /// Take the sign-in keyed by `state_sha256` that was started with the login cookie of
-    /// `binding_sha256` (once; with another cookie nothing changes): it is kept under its taken
-    /// key until [`Sessions::finish`] or [`Sessions::step_up`] uses it, or
-    /// [`Sessions::drop_taken_login`] deletes it.
+    /// Have the next sign-in read the counters again: this server changed them, or may have.
+    pub(crate) fn forget_counters(&self) {
+        self.counters.changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A callback's new session, with `sign_in` marked as used in the same transaction
+    /// ([`ConsoleSessionStore::console_finish_sign_in`]); how many of the account's sessions it
+    /// ended.
     ///
     /// # Errors
     ///
-    /// [`SessionStoreError::Store`].
-    pub async fn take_login(
-        &self,
-        state_sha256: [u8; 32],
-        binding_sha256: [u8; 32],
-        now: i64,
-    ) -> Result<Option<ConsoleLogin>, SessionStoreError> {
-        self.run(move |s, l| s.console_take_login(&state_sha256, &binding_sha256, l, now))
-            .await
-    }
-
-    /// Delete the sign-in taken from `state_sha256`, for a callback that is refused; whether it
-    /// was still there.
-    ///
-    /// # Errors
-    ///
-    /// [`SessionStoreError::Store`].
-    pub async fn drop_taken_login(
-        &self,
-        state_sha256: [u8; 32],
-    ) -> Result<bool, SessionStoreError> {
-        self.run(move |s, _| s.console_drop_taken_login(&state_sha256))
-            .await
-    }
-
-    /// A callback's new session, with the sign-in it took from `login_state` used up in the
-    /// same transaction ([`ConsoleSessionStore::console_finish_sign_in`]); how many of the
-    /// account's sessions it ended.
-    ///
-    /// # Errors
-    ///
-    /// [`SessionStoreError::SignInGone`] when a revocation cancelled the sign-in;
+    /// [`SessionStoreError::SignInCancelled`] when a revocation cancelled the sign-in;
+    /// [`SessionStoreError::SignInUsed`] when a session was made or raised with it already;
     /// [`SessionStoreError::SessionsFull`] at the total cap;
     /// [`SessionStoreError::TenantShareFull`] when `tenant_only` (the session's roles all come
     /// from tenant files) and [`tenant_share`] sessions are live; with the accounts checked
@@ -321,7 +327,7 @@ impl Sessions {
     /// [`SessionStoreError::Store`].
     pub async fn finish(
         &self,
-        login_state: [u8; 32],
+        sign_in: ConsoleSignIn,
         session: ConsoleSession,
         now: i64,
         tenant_only: bool,
@@ -334,7 +340,7 @@ impl Sessions {
                 if tenant_only {
                     l.max_sessions = tenant_share(l.max_sessions);
                 }
-                s.console_finish_sign_in(&login_state, &session, rule.as_ref(), &l, now)
+                s.console_finish_sign_in(&sign_in, &session, rule.as_ref(), &l, now)
             })
             .await?;
         #[cfg(test)]
@@ -343,7 +349,8 @@ impl Sessions {
             SessionPut::Created { ended } => Ok(ended),
             SessionPut::Full if tenant_only => Err(SessionStoreError::TenantShareFull),
             SessionPut::Full => Err(SessionStoreError::SessionsFull),
-            SessionPut::SignInGone => Err(SessionStoreError::SignInGone),
+            SessionPut::SignInCancelled => Err(SessionStoreError::SignInCancelled),
+            SessionPut::SignInUsed => Err(SessionStoreError::SignInUsed),
             SessionPut::AccountUnknown => Err(SessionStoreError::AccountUnknown),
             SessionPut::AccountInactive => Err(SessionStoreError::AccountInactive),
             SessionPut::SignInAgain => Err(SessionStoreError::SignInAgain),
@@ -408,8 +415,7 @@ impl Sessions {
             .await
     }
 
-    /// A step-up of the session keyed by `id_sha256` with the sign-in taken from
-    /// `login_state`, only when it is the account `issuer` and `subject`; `grant` is the claims
+    /// A step-up of the session keyed by `id_sha256` with `sign_in`, only when it is the account `issuer` and `subject`; `grant` is the claims
     /// and role of the step-up's ID token, `None` when they map to no role; `external_id` is
     /// its value of `[admin_ui.scim] join_claim`, which must be the session's when the accounts
     /// are checked ([`ConsoleSessionStore::console_step_up_session`]).
@@ -421,7 +427,7 @@ impl Sessions {
     pub async fn step_up(
         &self,
         id_sha256: [u8; 32],
-        login_state: [u8; 32],
+        sign_in: ConsoleSignIn,
         issuer: String,
         subject: String,
         auth_time: i64,
@@ -436,7 +442,7 @@ impl Sessions {
                 let rule = rule_of(accounts, external_id.as_deref());
                 s.console_step_up_session(
                     &id_sha256,
-                    &login_state,
+                    &sign_in,
                     &StepUpRequest {
                         issuer: &issuer,
                         subject: &subject,
@@ -487,8 +493,8 @@ impl Sessions {
         .await
     }
 
-    /// Delete every sign-in in progress and every session of the account `issuer` and
-    /// `subject`; how many sign-ins, and how many of the sessions were live.
+    /// Cancel every sign-in in progress and delete every session of the account `issuer` and
+    /// `subject`; how many of the sessions were live.
     ///
     /// # Errors
     ///
@@ -500,18 +506,29 @@ impl Sessions {
         subject: String,
         now: i64,
     ) -> Result<ConsoleRevoke, SessionStoreError> {
-        self.run(move |s, l| s.console_revoke_subject(&issuer, &subject, l, now))
-            .await
+        let sessions = self.clone();
+        self.run(move |s, l| {
+            let ended = s.console_revoke_subject(&issuer, &subject, l, now);
+            sessions.forget_counters();
+            ended
+        })
+        .await
     }
 
-    /// Delete every sign-in in progress and every session; how many sign-ins, and how many of
-    /// the sessions were live ([`ConsoleSessionStore::console_revoke_all`]).
+    /// Cancel every sign-in in progress and delete every session; how many of the sessions were
+    /// live ([`ConsoleSessionStore::console_revoke_all`]).
     ///
     /// # Errors
     ///
     /// [`SessionStoreError::Store`].
     pub async fn revoke_all(&self, now: i64) -> Result<ConsoleRevoke, SessionStoreError> {
-        self.run(move |s, l| s.console_revoke_all(l, now)).await
+        let sessions = self.clone();
+        self.run(move |s, l| {
+            let ended = s.console_revoke_all(l, now);
+            sessions.forget_counters();
+            ended
+        })
+        .await
     }
 
     /// How many sessions are live at `now`.
@@ -523,7 +540,8 @@ impl Sessions {
         self.run(move |s, l| s.console_live_sessions(l, now)).await
     }
 
-    /// The maintenance pass: delete up to `max_rows` sign-ins and sessions that ended.
+    /// The maintenance pass: delete up to `max_rows` marks of used sign-ins whose time is over
+    /// and as many sessions that ended.
     ///
     /// # Errors
     ///
@@ -564,32 +582,17 @@ mod tests {
                 clock_step_seconds: 30,
                 max_sessions,
                 max_sessions_per_subject: 8,
-                max_pending_logins: 64,
-                max_pending_logins_per_client: 64,
             },
         )
     }
 
-    /// A sign-in of number `n` taken, and its session, for the account `sub-{n}`.
-    async fn begin(s: &Sessions, n: u8, now: i64) -> ([u8; 32], ConsoleSession) {
-        let state = [n; 32];
-        s.put_login(
-            ConsoleLogin {
-                state_sha256: state,
-                binding_sha256: [n ^ 0xff; 32],
-                client: "127.0.0.1".into(),
-                created_at: now,
-                expires_at: now + 600,
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        assert!(s
-            .take_login(state, [n ^ 0xff; 32], now)
-            .await
-            .unwrap()
-            .is_some());
+    /// A sign-in of number `n`, and its session, for the account `sub-{n}`.
+    async fn begin(s: &Sessions, n: u8, now: i64) -> (ConsoleSignIn, ConsoleSession) {
+        let sign_in = ConsoleSignIn {
+            state_sha256: [n; 32],
+            started_at: now,
+            counters: s.sign_in_counters().await.unwrap(),
+        };
         let mut claims = Map::new();
         claims.insert("groups".into(), json!(["staff"]));
         let session = ConsoleSession {
@@ -608,7 +611,7 @@ mod tests {
             external_id: None,
             client_id: None,
         };
-        (state, session)
+        (sign_in, session)
     }
 
     /// Seven eighths of the cap, never zero.

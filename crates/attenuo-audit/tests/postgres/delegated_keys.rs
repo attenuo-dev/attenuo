@@ -345,7 +345,7 @@ fn the_migration_adds_one_table_and_rewrites_none() {
         ))
         .unwrap();
     // Each table with the name of its file, which a rewrite changes. Without the tables that
-    // this step and the later ones add.
+    // this step and the later ones add or drop.
     let files = || {
         admin
             .with_raw_tx(|tx| {
@@ -354,7 +354,7 @@ fn the_migration_adds_one_table_and_rewrites_none() {
                      ORDER BY c.relname) FROM pg_class c WHERE c.relkind = 'r' \
                      AND c.relnamespace = '{s}'::regnamespace \
                      AND c.relname NOT IN ('delegated_keys', 'cluster_in_force_entries', \
-                     'encryption_replaced')"
+                     'encryption_replaced', 'console_used_sign_ins', 'console_logins')"
                 ))
             })
             .unwrap()

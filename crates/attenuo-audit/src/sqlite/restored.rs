@@ -8,9 +8,9 @@
 //!
 //! 1. [`SqliteLeaseStore::end_restored_access`], in one transaction: every lease of every
 //!    tenant that is not revoked is revoked, with what a revocation deletes of its run (span
-//!    index, usage counters), and every console session and sign-in in progress is deleted. The
-//!    mark then says what was ended ([`BackupMark::ended`]), so a later start does not do it
-//!    again.
+//!    index, usage counters), every console session is deleted, and every sign-in in progress
+//!    is cancelled. The mark then says what was ended ([`BackupMark::ended`]), so a later start
+//!    does not do it again.
 //! 2. The server writes a record of it into the audit log, and then removes the mark
 //!    ([`SqliteLeaseStore::forget_backup_mark`]). When the record cannot be written, the mark
 //!    stays and the next start writes it: the access is ended either way. A stop between the
@@ -51,6 +51,23 @@ use crate::error::AuditError;
 
 /// The `audit_meta` key of the mark.
 pub const BACKUP_MARK_KEY: &str = "backup_copy";
+
+/// How far the cancel counter of the console's sign-ins goes up at a restore, at least. The
+/// browser keeps a sign-in in progress with the counter it started at, and the file has the
+/// counter of the day of the backup. So the step is larger than all the revocations since: one
+/// that started after the backup, and was cancelled after it, does not match the counter again.
+const RESTORED_CANCEL_STEP: i64 = 1 << 32;
+
+/// The step of one restore: [`RESTORED_CANCEL_STEP`] and a random part of 32 bits, so that two
+/// restores of the same backup do not come to the same counter.
+fn restored_cancel_step() -> Result<i64, AuditError> {
+    use ring::rand::SecureRandom;
+    let mut random = [0u8; 4];
+    ring::rand::SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| AuditError::Storage("could not make the counter of a restore".into()))?;
+    Ok(RESTORED_CANCEL_STEP + i64::from(u32::from_be_bytes(random)))
+}
 
 /// What the next server does with the access in a marked file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,7 +235,7 @@ impl SqliteLeaseStore {
         ] {
             tx.execute(sql, USAGE_KINDS)?;
         }
-        let (console_sessions, _) = super::console::delete_everything(&tx)?;
+        let console_sessions = super::console::delete_everything(&tx, restored_cancel_step()?)?;
         mark.ended = Some(EndedAccess {
             at,
             leases: leases as u64,

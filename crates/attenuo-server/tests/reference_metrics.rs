@@ -27,6 +27,8 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("console_token_logins_total", "counter"),
     ("console_session_lookups_total", "counter"),
     ("console_tenant_sessions_refused_total", "counter"),
+    ("console_sign_in_callbacks", "gauge"),
+    ("console_sign_ins_refused_total", "counter"),
     ("scim_auth_failures_total", "counter"),
     ("scim_requests_rate_limited_total", "counter"),
     ("scim_sessions_ended_total", "counter"),
