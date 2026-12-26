@@ -423,6 +423,7 @@ async fn admin_reads_against_a_real_server() {
     c.args(["policy", "check"]);
     let text = ok(&run(c).await);
     assert!(text.contains("same as the loaded policy set"), "{text}");
+    assert!(!text.contains("heaviest policy"), "{text}");
     assert!(text.contains("a reload would succeed"), "{text}");
 
     std::fs::write(&f.policy, "permit(principal action, resource);\n").unwrap();
