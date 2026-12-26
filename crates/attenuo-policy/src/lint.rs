@@ -43,7 +43,7 @@ pub enum LintSeverity {
 pub struct LintIssue {
     /// Whether the issue fails the lint.
     pub severity: LintSeverity,
-    /// `schema`, `parse`, `ids`, `actions`, `users`, `obligations` or `validate`.
+    /// `schema`, `parse`, `ids`, `actions`, `users`, `obligations`, `cost` or `validate`.
     pub stage: &'static str,
     /// The policy the issue is about, when Cedar names one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -674,7 +674,11 @@ fn lint_on_this_stack(policy_text: &str, schema_text: &str, options: LintOptions
             Default::default()
         }
     };
-    report.heaviest_policy = PolicyCosts::of(&policies, &approvals).heaviest();
+    let costs = PolicyCosts::of(&policies, &approvals);
+    report.heaviest_policy = costs.heaviest();
+    let warning = costs.warning();
+    let warning = warning.map(|m| issue(LintSeverity::Warning, "cost", None, m, None));
+    report.issues.extend(warning);
 
     let mistakes = results.iter().flat_map(ValidationResult::validation_errors);
     let mistakes = mistakes.map(|e| (e.policy_id(), e as &dyn Diagnostic));

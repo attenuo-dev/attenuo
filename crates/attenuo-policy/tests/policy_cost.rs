@@ -101,7 +101,7 @@ fn assert_over(what: &str, policies: &str, arguments: Value) {
     assert!(out.policy_ids.is_empty(), "{what}");
     // The figure and the bound, nothing of the call or the policies.
     let said = format!(
-        "the policies would cost {cost} units on arguments of this size, more than \
+        "the policies would cost {cost} units on a call of this size, more than \
          {MAX_POLICY_COST}"
     );
     assert_eq!(out.diagnostics, [said], "{what}");
@@ -278,4 +278,61 @@ fn the_heaviest_policy_is_named() {
         .with_guard(Some(Arc::new(Guard::parse(&guard).unwrap())))
         .unwrap();
     assert_eq!(of(&guarded), Some(("platform:guard_scan".into(), 14)));
+}
+
+/// Long lists of addresses that policies write cost what they are, not what an argument of their
+/// size would, so they leave a call its room.
+#[test]
+fn long_lists_of_addresses_leave_a_call_its_room() {
+    let blocked = |p: usize| {
+        let ips = (0..1_000).map(|i| format!("ip(\"10.{p}.{}.{}\")", i / 250, i % 250));
+        format!(
+            "forbid(principal, action, resource) when {{ [{}].contains(ip(\"192.0.2.1\")) }};\n",
+            ips.collect::<Vec<_>>().join(", ")
+        )
+    };
+    // With an approval the others count twice.
+    let ask = "@id(\"ask\") @obligation(\"approval\") forbid(principal, action, resource) \
+               when { context.input has x };\n";
+    let policies: String = (0..30).map(blocked).collect();
+    let engine = engine(&format!("{PERMIT}{ask}{policies}"));
+    let call = write(json!({}));
+    let cost = policy_cost(&engine, &chain(), &call);
+    assert!(cost < MAX_POLICY_COST / 4, "{cost}");
+    let outcome = engine.authorize(&chain(), &call, now());
+    assert_eq!(outcome.reason, REASON_POLICY_ALLOW, "{outcome:?}");
+    assert_eq!(engine.policy_cost_warning(), None);
+}
+
+/// When what every call costs is more than half of the bound, the engine and the lint say so,
+/// and the policies load.
+#[test]
+fn what_every_call_costs_is_told_when_it_is_much() {
+    let text = |n: usize| {
+        let one = format!(
+            "forbid(principal, action, resource) when {{ \"{}\" like \"*{}b*\" }};\n",
+            "a".repeat(9_000),
+            "a".repeat(9_000)
+        );
+        format!("{PERMIT}{}", one.repeat(n))
+    };
+    let told = |n: usize| {
+        let engine = engine(&text(n));
+        let schema = engine.schema_text().to_owned();
+        let report = attenuo_policy::lint(&text(n), &schema);
+        let issues = report.issues.iter().filter(|i| i.stage == "cost");
+        let issues: Vec<_> = issues.map(|i| (i.severity, i.message.clone())).collect();
+        let warning = engine.policy_cost_warning();
+        let expected = warning
+            .clone()
+            .map(|m| (attenuo_policy::LintSeverity::Warning, m));
+        assert_eq!(issues, Vec::from_iter(expected));
+        assert!(!report.has_errors(), "{report:?}");
+        warning
+    };
+    // One is about 81,600,000 units.
+    assert_eq!(told(6), None);
+    let warning = told(7).unwrap();
+    assert!(warning.contains(" 571"), "{warning}");
+    assert!(warning.contains("`policy_cost_exceeded`"), "{warning}");
 }

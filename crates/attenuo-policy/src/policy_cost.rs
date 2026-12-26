@@ -24,7 +24,8 @@
 //! **Never less.** Each count is at least what the evaluation does. Both sides of `&&`, `||` and
 //! `if` count, though Cedar stops early, and so does a policy whose principal or resource does not
 //! match. Sums and products saturate. What only depends on the policy text and is not listed
-//! below (one step for each operator) is not counted: the size of the text bounds it.
+//! below (one step for each operator, the actions that a scope names) is not counted: the size
+//! of the text bounds it.
 //!
 //! **The list screen** ([`crate::PolicyEngine::screen_tools`]) evaluates the same policies once
 //! or twice for each tool of a list, with what only a call has left open. That is slower for
@@ -76,6 +77,10 @@ const IN_SET: u64 = 2;
 /// slowest is a duration with many zeros in front. An error of one holds a copy of the string.
 const PARSE: u64 = 220;
 
+/// The same function called with a string that the policy writes, beside [`PARSE`] for each byte
+/// of it.
+const PARSE_WRITTEN: u64 = 500;
+
 /// The extension functions that take values made before, each a few numbers, and no string. Any
 /// other one counts as one that parses.
 const METHODS: &[&str] = &[
@@ -105,6 +110,10 @@ const SCREEN_TOOL: u64 = 20_000;
 /// The list screen: each policy of the set, whether its scope takes the tool or not, and each
 /// part of the expression of one that does.
 const SCREEN_POLICY: (u64, u64) = (1_000, 100);
+
+/// The list screen: each action that the scope of a policy names, whether one of them is the
+/// tool's or not. Cedar puts the list together as a set anew for each tool.
+const SCREEN_ACTION: u64 = 600;
 
 /// The list screen: how often the request beside the arguments is copied for each tool. What the
 /// parts of a policy copy of it comes on top ([`Copied`]).
@@ -372,17 +381,22 @@ fn walk_into(e: &Expr, copied: &mut Copied) -> Walked {
                 cost: Terms::default(),
                 plain: true,
             };
+            let parses = !METHODS.contains(&fn_name.to_string().as_str());
             let mut read = Terms::default();
             for arg in args.iter().map(|arg| walk(arg, copied)) {
+                if parses && arg.size.is_fixed() {
+                    let text = arg.size.fixed.saturating_sub(NODE);
+                    let written = text.saturating_mul(PARSE).saturating_add(PARSE_WRITTEN);
+                    all.cost = all.cost.plus(Terms::fixed(written));
+                } else if parses {
+                    all.cost = all.cost.plus(arg.size.clone().times(PARSE));
+                }
                 read = read.plus(arg.size);
                 all.cost = all.cost.plus(arg.cost);
                 all.plain &= arg.plain;
             }
             // The value keeps what it was made from.
-            all.size = all.size.plus(read.clone());
-            if !METHODS.contains(&fn_name.to_string().as_str()) {
-                all.cost = all.cost.plus(read.times(PARSE));
-            }
+            all.size = all.size.plus(read);
             all
         }
         ExprKind::GetAttr { expr, attr: _ } => {
@@ -413,10 +427,14 @@ fn walk_into(e: &Expr, copied: &mut Copied) -> Walked {
                 size = size.plus(item.size);
                 cost = cost.plus(item.cost);
             }
-            // Sorted, rid of its doubles, and hashed.
-            let compared = u64::from(items.len().max(1).ilog2()) + 4;
+            // Sorted, rid of its doubles, and hashed. The sort of up to 20 elements compares each
+            // with half of the others. Values that the policy writes are short: one weight.
+            let n = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            let compared = (n / 2).min(10).max(u64::from(n.max(1).ilog2())) + 5;
+            let mut sorted = size.clone().times(compared);
+            sorted.fixed = size.fixed.saturating_mul(4);
             Walked {
-                cost: cost.plus(size.clone().times(compared)),
+                cost: cost.plus(sorted),
                 size: size.plus(Terms::fixed(NODE)),
                 plain: false,
             }
@@ -456,7 +474,7 @@ fn binary(op: BinaryOp, a: &Walked, b: &Walked) -> Terms {
         BinaryOp::In => b.size.clone().times(IN_SET),
         BinaryOp::Contains if b.size.is_fixed() => b.size.clone().times(SEARCH),
         // The search compares with different elements, so with no more than the set holds.
-        BinaryOp::Contains => a.size.clone().plus(b.size.clone().times(2)),
+        BinaryOp::Contains => both().times(SETS),
         BinaryOp::ContainsAll | BinaryOp::ContainsAny => both().times(SEARCHES),
         BinaryOp::GetTag | BinaryOp::HasTag => b.size.clone(),
     }
@@ -531,6 +549,14 @@ enum Actions {
 }
 
 impl Actions {
+    /// How many actions the scope names.
+    fn named(&self) -> u64 {
+        match self {
+            Self::Any => 0,
+            Self::Under(these) => u64::try_from(these.len()).unwrap_or(u64::MAX),
+        }
+    }
+
     /// Whether the scope takes `action`, which is under the actions that `above` answers for.
     fn take(&self, action: &EntityUid, above: impl Fn(&EntityUid) -> bool) -> bool {
         match self {
@@ -628,6 +654,7 @@ impl PolicyCosts {
 
     fn screened(&self, taken: &[&PolicyCost], rest: u64) -> u64 {
         let policies = u64::try_from(self.0.len()).unwrap_or(u64::MAX);
+        let actions = sum(self.0.iter().map(|p| p.actions.named()));
         let parts = sum(taken.iter().map(|p| p.copied.parts));
         let fixed = sum(taken.iter().map(|p| p.copied.fixed));
         let copies = sum(taken.iter().map(|p| p.copied.rest)).saturating_add(SCREEN_COPY);
@@ -635,6 +662,7 @@ impl PolicyCosts {
             .saturating_add(copies.saturating_mul(rest))
             .saturating_add(fixed.saturating_mul(SCREEN_WRITTEN))
             .saturating_add(policies.saturating_mul(SCREEN_POLICY.0))
+            .saturating_add(actions.saturating_mul(SCREEN_ACTION))
             .saturating_add(parts.saturating_mul(SCREEN_POLICY.1))
             .saturating_add(SCREEN_TOOL)
     }
@@ -681,6 +709,20 @@ impl PolicyCosts {
             }
         }
         total
+    }
+
+    /// Says so when what all the policies cost on any call, one without arguments too, is more
+    /// than half of the bound: an operator sees it before a call is denied for it.
+    pub(crate) fn warning(&self) -> Option<String> {
+        let always = sum(self.0.iter().map(|p| p.cost.fixed));
+        (always > MAX_POLICY_COST / 2).then(|| {
+            format!(
+                "the policies cost {always} units on a call without arguments, and a call may cost \
+                 {MAX_POLICY_COST}: a call above that is denied with `policy_cost_exceeded`. Name \
+                 the action in the scope of the policies, and put long lists that they write (of \
+                 `ip(..)`, for example) into fewer of them"
+            )
+        })
     }
 
     /// The policy that costs most for each byte of an argument, the first by id among equals.
@@ -865,15 +907,15 @@ mod tests {
             ("context.input.x == principal", (2, 0, 2)),
             ("context.input.x.containsAll([\"a\"])", (8, 0, 0)),
             ("[\"a\"].containsAny(context.input.x)", (8, 0, 0)),
-            ("principal.roles.contains(context.input.x)", (2, 0, 1)),
-            ("context.input.x.contains(principal.id)", (1, 0, 2)),
+            ("principal.roles.contains(context.input.x)", (2, 0, 2)),
+            ("context.input.x.contains(principal.id)", (2, 0, 2)),
             ("principal in context.input.x", (2, 0, 0)),
             ("principal in resource", (0, 0, 2)),
             ("principal.hasTag(context.input.x)", (1, 0, 0)),
             ("principal.getTag(context.input.x)", (1, 0, 0)),
             // Made: a set of one, of four, and what reads it.
-            ("[context.input.x] == [1]", (4 + 2, 0, 0)),
-            ("[context.input.x, 1, 2, 3].isEmpty()", (6, 0, 0)),
+            ("[context.input.x] == [1]", (5 + 2, 0, 0)),
+            ("[context.input.x, 1, 2, 3].isEmpty()", (7, 0, 0)),
             ("{a: context.input.x}.a", (0, 0, 0)),
             ("{a: context.input.x} == context.input.x", (4, 0, 0)),
             // Parsed. The value made keeps the text, so it is compared too.
@@ -905,7 +947,14 @@ mod tests {
         assert_eq!(fixed("\"aaaa\" like \"*aab*\""), (64 + 6) * 8);
         assert_eq!(fixed("context.input.x.contains(\"aaaa\")"), (64 + 6) * 64);
         assert_eq!(fixed("context.input.x == \"aaaa\""), 64 + 6);
-        assert_eq!(fixed("[\"aaaa\", \"b\"].isEmpty()"), (70 + 67) * 5);
+        assert_eq!(fixed("[\"aaaa\", \"b\"].isEmpty()"), (70 + 67) * 4);
+        // `"10.0.0.1"` has ten bytes, and the address keeps them.
+        assert_eq!(fixed("ip(\"10.0.0.1\").isLoopback()"), 500 + 220 * 10);
+        // A set of values of the call: by how many there are, 20 and 21 and 2,048 of them.
+        for (n, weight) in [(8, 9), (20, 15), (21, 15), (1_023, 15), (2_048, 16)] {
+            let of_x = format!("[{}].isEmpty()", vec!["context.input.x"; n].join(", "));
+            assert_eq!(read(&cost(&of_x)), (n as u64 * weight, 0, 0), "{n}");
+        }
     }
 
     /// A template link is weighed as its template, and a scope by its operators.
@@ -1029,7 +1078,7 @@ mod tests {
         let none = screened("", 0);
         let other = policy("action == Action::\"s/u\"", "");
         assert_eq!(none, 20_000);
-        assert_eq!(screened(&other, 0), 20_000 + 1_000);
+        assert_eq!(screened(&other, 0), 20_000 + 1_000 + 600);
         let parts = |n: usize| {
             policy(
                 "action",
@@ -1052,8 +1101,14 @@ mod tests {
         // read of it). It is compared, and its set of two is put together.
         assert_eq!(
             screened(&sets, 0) - screened(&record, 0),
-            100 + 4 * 4 * 65 + 2 * 65 + (5 * 130 - 4 * 65)
+            100 + 4 * 4 * 65 + 2 * 65 + 4 * (130 - 65)
         );
+        // Each action that a scope names, of the tool or not.
+        let named = |n: usize| {
+            let actions = vec!["Action::\"s/u\""; n].join(", ");
+            screened(&policy(&format!("action in [{actions}]"), ""), 0)
+        };
+        assert_eq!(named(30) - named(20), 10 * 600);
         // Counting by itself: the tool, each policy, each part of all of them.
         let counting = |text: &str| {
             let set = PolicySet::from_str(text).unwrap();

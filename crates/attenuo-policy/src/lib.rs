@@ -1542,7 +1542,7 @@ impl PolicyEngine {
             return Err(Outcome::deny(
                 REASON_POLICY_COST_EXCEEDED,
                 vec![format!(
-                    "the policies would cost {cost} units on arguments of this size, more than \
+                    "the policies would cost {cost} units on a call of this size, more than \
                      {MAX_POLICY_COST}"
                 )],
             ));
@@ -1640,6 +1640,12 @@ impl PolicyEngine {
     /// argument. `None` when no policy costs more on a larger argument.
     pub fn heaviest_policy(&self) -> Option<HeaviestPolicy> {
         self.reads.costs.heaviest()
+    }
+
+    /// What to tell the operator when the policies, the platform guard's among them, cost much of
+    /// [`MAX_POLICY_COST`] on every call, whatever its arguments.
+    pub fn policy_cost_warning(&self) -> Option<String> {
+        self.reads.costs.warning()
     }
 
     /// How annotations are imported ([`PolicyEngineBuilder::with_annotation_import`]).
