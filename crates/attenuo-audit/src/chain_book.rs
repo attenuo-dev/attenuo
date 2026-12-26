@@ -100,6 +100,14 @@ impl<T: Copy> Asked<T> {
     }
 }
 
+/// The callers who wait for one chain in the same pass, and what the first pass that met them
+/// answered. No later pass changes it.
+#[derive(Debug)]
+struct Callers<E> {
+    count: usize,
+    answer: Option<Result<(), E>>,
+}
+
 /// The per-chain part of a signer's flags (see the module docs). `E` is the store's own error
 /// of a pass, kept to answer the callers that waited on it.
 #[derive(Debug)]
@@ -118,9 +126,11 @@ pub(crate) struct ChainBook<E> {
     handed: BTreeMap<TenantId, Handed>,
     /// The pass that last served each chain, and what it answered for that chain.
     served: BTreeMap<TenantId, (u64, Result<(), E>)>,
-    /// The callers answered by a pass that could not read which chains there are, and why. Kept
-    /// apart from `served`: it says nothing of any one chain.
-    turned_away: BTreeMap<TenantId, (u64, E)>,
+    /// The callers of each chain by the pass they wait for (that one or a later one), until they
+    /// [leave](Self::leave). Their answer is kept apart from `served`: a pass that did not look at
+    /// the chain says nothing of what is in it, and one that ran after a caller was answered,
+    /// also with nobody asking, says nothing of what that caller asked for.
+    callers: BTreeMap<TenantId, BTreeMap<u64, Callers<E>>>,
     /// Why the last pass could not read which chains there are, until a pass can again.
     unread: Option<E>,
     /// The cap of one pass ([`CHAINS_PER_PASS`]; tests set it lower).
@@ -154,7 +164,7 @@ impl<E> Default for ChainBook<E> {
             cursor: None,
             handed: BTreeMap::new(),
             served: BTreeMap::new(),
-            turned_away: BTreeMap::new(),
+            callers: BTreeMap::new(),
             unread: None,
             cap: CHAINS_PER_PASS,
             resting: std::collections::BTreeSet::new(),
@@ -193,12 +203,15 @@ pub(crate) struct PassAsk {
     pub(crate) together_through: Option<TenantId>,
     /// The chains whose pass failed in that round.
     pub(crate) had_their_turn: std::collections::BTreeSet<TenantId>,
+    /// The chains whose last pass failed: a pass looks at them again also when they owe nothing
+    /// now, so that the failure ends.
+    pub(crate) failed: std::collections::BTreeSet<TenantId>,
 }
 
 impl PassAsk {
-    /// This ask without the chains `out` picks, and those chains among the waited ones: a pass
-    /// serves none of them. The waiters of a chain with no key (plan PR 7) are answered apart; those
-    /// of a chain that waits for its keys wait on.
+    /// This ask without the chains `out` picks, waited on or failed, and those chains among the
+    /// waited ones: a pass serves none of them. The waiters of a chain with no key (plan PR 7) are
+    /// answered apart; those of a chain that waits for its keys wait on.
     pub(crate) fn without(&self, out: impl Fn(&TenantId) -> bool) -> (Self, Vec<TenantId>) {
         let (dropped, wanted): (Vec<TenantId>, Vec<TenantId>) =
             self.wanted.iter().cloned().partition(|t| out(t));
@@ -213,6 +226,7 @@ impl PassAsk {
             apart: self.apart.clone(),
             together_through: self.together_through.clone(),
             had_their_turn: self.had_their_turn.clone(),
+            failed: self.failed.iter().filter(|t| !out(t)).cloned().collect(),
         };
         (ask, dropped)
     }
@@ -286,8 +300,15 @@ impl<E: Clone> ChainBook<E> {
         self.cap = cap.max(1);
     }
 
+    /// Tests: whether anything is kept of a caller.
+    #[cfg(test)]
+    pub(crate) fn has_callers(&self) -> bool {
+        !self.callers.is_empty()
+    }
+
     /// A caller waits for `tenant`'s chain in pass `want` or later, with a checkpoint of its
-    /// head at `head_request` when set.
+    /// head at `head_request` when set. It reads its [`answer`](Self::answer), and says when it
+    /// [leaves](Self::leave). `want` is a pass that did not begin yet.
     pub(crate) fn ask(
         &mut self,
         tenant: &TenantId,
@@ -295,6 +316,12 @@ impl<E: Clone> ChainBook<E> {
         head_request: Option<OffsetDateTime>,
     ) {
         Asked::add(&mut self.wanted, tenant, want, ());
+        let callers = self.callers.entry(tenant.clone()).or_default();
+        let none = Callers {
+            count: 0,
+            answer: None,
+        };
+        callers.entry(want).or_insert(none).count += 1;
         if let Some(now) = head_request {
             Asked::add(&mut self.requests, tenant, want, now);
         }
@@ -336,6 +363,7 @@ impl<E: Clone> ChainBook<E> {
                 .collect(),
             together_through: self.together_through.clone(),
             had_their_turn: self.had_their_turn.clone(),
+            failed: self.failed(|_| true).into_iter().collect(),
         }
     }
 
@@ -395,6 +423,18 @@ impl<E: Clone> ChainBook<E> {
         true
     }
 
+    /// Pass `pass` meets what callers asked of `tenant`, and answers those who have no answer yet.
+    fn meet(&mut self, tenant: &TenantId, pass: u64, result: &Result<(), E>) {
+        Asked::meet(&mut self.requests, tenant, pass);
+        Asked::meet(&mut self.wanted, tenant, pass);
+        let Some(callers) = self.callers.get_mut(tenant) else {
+            return;
+        };
+        for (_, met) in callers.range_mut(..=pass) {
+            met.answer.get_or_insert_with(|| result.clone());
+        }
+    }
+
     /// Pass `pass` served `tenant` with `result`; it read the chain's head at `head` when it
     /// did. Its request and its waiters for that pass are met.
     pub(crate) fn served(
@@ -404,9 +444,7 @@ impl<E: Clone> ChainBook<E> {
         head: Option<u64>,
         result: Result<(), E>,
     ) {
-        Asked::meet(&mut self.requests, tenant, pass);
-        Asked::meet(&mut self.wanted, tenant, pass);
-        self.turned_away.remove(tenant);
+        self.meet(tenant, pass, &result);
         if let Some(h) = head {
             self.observed.insert(tenant.clone(), h);
         }
@@ -423,11 +461,7 @@ impl<E: Clone> ChainBook<E> {
     /// `answered`, whose targets are signed now, are met. The round goes on past it.
     pub(crate) fn gives_way(&mut self, pass: u64, tenant: &TenantId, answered: Option<u64>) {
         // A pass after it can have failed meanwhile, and answered.
-        let newer = |before: &u64| {
-            let served = self.served.get(tenant).is_none_or(|(p, _)| p < before);
-            let away = self.turned_away.get(tenant);
-            served && away.is_none_or(|(p, _)| p < before)
-        };
+        let newer = |before: &u64| self.served.get(tenant).is_none_or(|(p, _)| p < before);
         if let Some(before) = answered.filter(newer) {
             self.served(before, tenant, None, Ok(()));
         }
@@ -456,11 +490,15 @@ impl<E: Clone> ChainBook<E> {
     /// not as one of those chains.
     pub(crate) fn unread(&mut self, pass: u64, wanted: &[TenantId], error: E) {
         for t in wanted {
-            Asked::meet(&mut self.requests, t, pass);
-            Asked::meet(&mut self.wanted, t, pass);
-            self.turned_away.insert(t.clone(), (pass, error.clone()));
+            self.turn_away(pass, t, error.clone());
         }
         self.unread = Some(error);
+    }
+
+    /// Pass `pass` answers the callers waiting on `tenant` with `error`, which says nothing of what
+    /// the last pass that served the chain found: that stays.
+    pub(crate) fn turn_away(&mut self, pass: u64, tenant: &TenantId, error: E) {
+        self.meet(tenant, pass, &Err(error));
     }
 
     /// A pass read which chains there are, or this node has none to look at.
@@ -473,14 +511,36 @@ impl<E: Clone> ChainBook<E> {
         self.unread.as_ref()
     }
 
-    /// What the pass that served `tenant` answered, or the pass that could not read
-    /// the list of the chains, if it is pass `want` or later.
+    /// The answer for the callers who [asked](Self::ask) for the chain of `tenant` in pass `want`
+    /// or a later one: that of the first such pass that served the chain or turned its callers
+    /// away.
     pub(crate) fn answer(&self, tenant: &TenantId, want: u64) -> Option<Result<(), E>> {
-        let served = self.served.get(tenant).filter(|(p, _)| *p >= want);
-        let turned_away = self.turned_away.get(tenant).filter(|(p, _)| *p >= want);
-        served
-            .map(|(_, r)| r.clone())
-            .or_else(|| turned_away.map(|(_, e)| Err(e.clone())))
+        self.callers.get(tenant)?.get(&want)?.answer.clone()
+    }
+
+    /// Whether there is an [`answer`](Self::answer).
+    pub(crate) fn is_answered(&self, tenant: &TenantId, want: u64) -> bool {
+        let callers = self.callers.get(tenant).and_then(|c| c.get(&want));
+        callers.is_some_and(|c| c.answer.is_some())
+    }
+
+    /// A caller who asked for the chains of `tenants` in pass `want` waits no more. What it asked
+    /// for is still done.
+    pub(crate) fn leave(&mut self, tenants: &[TenantId], want: u64) {
+        for tenant in tenants {
+            let Some(callers) = self.callers.get_mut(tenant) else {
+                continue;
+            };
+            if let Some(same) = callers.get_mut(&want) {
+                same.count -= 1;
+                if same.count == 0 {
+                    callers.remove(&want);
+                }
+            }
+            if callers.is_empty() {
+                self.callers.remove(tenant);
+            }
+        }
     }
 
     /// Whether any chain's last pass failed, or the last pass could not read which chains there
@@ -494,6 +554,23 @@ impl<E: Clone> ChainBook<E> {
         self.served
             .values()
             .any(|(_, r)| r.as_ref().is_err_and(|e| !skip(e)))
+    }
+
+    /// The chains whose last pass failed with an error `which` picks.
+    pub(crate) fn failed(&self, which: impl Fn(&E) -> bool) -> Vec<TenantId> {
+        let failed = |(_, r): &(u64, Result<(), E>)| r.as_ref().is_err_and(&which);
+        let chains = self.served.iter().filter(|(_, answer)| failed(answer));
+        chains.map(|(t, _)| t.clone()).collect()
+    }
+
+    /// The chains of `tenants`, whose last pass failed, have no key any more: they are answered
+    /// `no_key` instead.
+    pub(crate) fn lost_their_keys(&mut self, tenants: &[TenantId], no_key: &E) {
+        for t in tenants {
+            if let Some((_, r @ Err(_))) = self.served.get_mut(t) {
+                *r = Err(no_key.clone());
+            }
+        }
     }
 
     /// Whether a caller still waits on a chain that does not wait for its keys (an asked pass left
@@ -711,6 +788,91 @@ mod tests {
         assert_eq!((alone, left), (vec![t("a")], true));
     }
 
+    /// A chain whose pass failed is named to the passes until one answers for it. When it has lost
+    /// its key it is answered that instead, and callers turned away leave what the pass found.
+    #[test]
+    fn a_failed_chain_is_named_until_it_is_answered() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        for (name, answer) in [
+            ("a", Err("down".into())),
+            ("b", Ok(())),
+            ("c", Err("bad".into())),
+        ] {
+            b.served(1, &t(name), Some(3), answer);
+        }
+        let found = |b: &ChainBook<String>, name| b.served.get(&t(name)).map(|(_, r)| r.clone());
+        assert_eq!(b.begin(2).failed, ["a", "c"].map(t).into());
+        assert_eq!(
+            b.begin(2).without(|n| *n == t("a")).0.failed,
+            [t("c")].into()
+        );
+        assert_eq!(b.failed(|e| e == "down"), [t("a")]);
+        b.lost_their_keys(&["a", "b", "none"].map(t), &"no key".into());
+        assert_eq!(found(&b, "a"), Some(Err("no key".into())));
+        assert_eq!(found(&b, "b"), Some(Ok(())));
+        assert_eq!(found(&b, "none"), None);
+        b.ask(&t("c"), 2, Some(OffsetDateTime::UNIX_EPOCH));
+        b.turn_away(2, &t("c"), "no key".into());
+        assert_eq!(b.answer(&t("c"), 2), Some(Err("no key".into())));
+        assert_eq!(b.failed(|e| e == "bad"), [t("c")]);
+        assert!(!b.has_waiters() && b.begin(3).requests.is_empty());
+        b.served(3, &t("c"), Some(3), Ok(()));
+        assert!(b.begin(4).failed.contains(&t("a")) && b.failed(|e| e == "bad").is_empty());
+    }
+
+    /// Each caller has the answer of the first pass that met what it asked for, however many ran
+    /// since: one nobody asked for (the signer looks again at a chain that failed), or one that
+    /// met another caller. A pass that ran before those it waits for answers nobody.
+    #[test]
+    fn no_later_pass_changes_the_answer_of_a_caller() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let a = t("a");
+        let failed = |why: &str| Some(Err(why.to_string()));
+        b.ask(&a, 2, Some(OffsetDateTime::UNIX_EPOCH));
+        b.served(1, &a, Some(3), Ok(()));
+        assert_eq!(b.answer(&a, 2), None);
+        b.served(2, &a, Some(3), Err("down".into()));
+        b.served(3, &a, Some(3), Ok(()));
+        assert!(b.failed(|_| true).is_empty());
+        b.ask(&a, 4, None);
+        b.served(4, &a, Some(3), Ok(()));
+        b.ask(&a, 5, None);
+        b.turn_away(6, &a, "unread".into());
+        b.ask(&a, 7, None);
+        b.served(7, &a, Some(3), Err("again".into()));
+        b.lost_their_keys(std::slice::from_ref(&a), &"no key".into());
+        b.served(8, &a, Some(3), Ok(()));
+        for (want, answer) in [
+            (2, failed("down")),
+            (4, Some(Ok(()))),
+            (5, failed("unread")),
+            (7, failed("again")),
+        ] {
+            assert_eq!(b.answer(&a, want), answer, "{want}");
+        }
+    }
+
+    /// Callers who wait for one pass share its answer until the last of them has left, also one
+    /// that leaves with no answer. Nothing is kept of them then, but what they asked for is done.
+    #[test]
+    fn an_answer_is_kept_until_the_last_caller_has_left() {
+        let mut b: ChainBook<String> = ChainBook::default();
+        let both = ["a", "b"].map(t);
+        for name in both.iter().chain(&both) {
+            b.ask(name, 2, None);
+        }
+        b.ask(&both[0], 3, None);
+        b.leave(&both, 2);
+        b.served(2, &both[0], None, Ok(()));
+        assert_eq!(b.answer(&both[0], 2), Some(Ok(())));
+        b.leave(&both, 2);
+        assert_eq!(b.answer(&both[0], 2), None);
+        assert_eq!(b.callers.keys().collect::<Vec<_>>(), [&both[0]]);
+        b.leave(&both[..1], 3);
+        assert!(!b.has_callers());
+        assert_eq!(b.begin(3).wanted, both);
+    }
+
     /// A chain that had no key when the pass began is no longer among those waited on. When it
     /// has one again in the same pass, the checkpoint of its head that was asked for still keeps
     /// it from the chains read together, which are not looked at for that.
@@ -749,8 +911,7 @@ mod tests {
         b.served(1, &t("b"), Some(3), Ok(()));
         b.read_together(2, &[t("a")], &BTreeMap::from([(t("a"), 7)]));
         assert_eq!(b.begin(3).cursor, Some(t("b")));
-        assert_eq!(b.answer(&t("a"), 2), Some(Ok(())));
-        assert_eq!(b.answer(&t("a"), 3), None);
+        assert_eq!(b.served.get(&t("a")), Some(&(2, Ok(()))));
     }
 
     #[test]
@@ -765,7 +926,7 @@ mod tests {
         b.served(4, &t("acme"), Some(7), Ok(()));
         assert_eq!(b.answer(&t("acme"), 3), Some(Ok(())));
         assert_eq!(
-            b.answer(&t("acme"), 5),
+            b.answer(&t("beta"), 5),
             None,
             "pass 4 does not answer a wait for 5"
         );

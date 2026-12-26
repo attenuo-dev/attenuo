@@ -164,8 +164,9 @@ pub use log::{
 pub use log::{read_as_for_tests, read_as_sealed_build_for_tests, SEALED_READER_VERSION};
 pub use memory::MemoryAudit;
 pub use names::{
-    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TENANT_NAME_KEYS_IN_FORCE,
-    TENANT_NOT_RETIRED, TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
+    ChainSigned, ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX,
+    TENANT_NAME_KEYS_IN_FORCE, TENANT_NOT_RETIRED, TENANT_RETIRED_UNSIGNED,
+    TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
 pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
@@ -190,9 +191,10 @@ pub use quota::{QuotaKind, TenantQuota, TenantQuotas};
 pub use replay::{ReplayOutcome, ReplayStore, REPLAY_PRUNE_BATCH};
 pub use scoped::TenantScoped;
 pub use shipped::{
-    checkpoint_sha256, cross_check, cross_check_anchors, parse_shipped, parse_shipped_anchors,
-    AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
-    ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
+    checkpoint_sha256, cross_check, cross_check_anchors, cross_check_anchors_with,
+    cross_check_with, parse_shipped, parse_shipped_anchors, AnchorCheckReport, CrossCheckOptions,
+    CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine, ShippedMismatch,
+    SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
 pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 #[cfg(any(test, feature = "testing"))]

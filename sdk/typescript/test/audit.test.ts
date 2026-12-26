@@ -259,6 +259,41 @@ describe("verifyExport", () => {
     expect(r.badCheckpoints).toEqual([]);
   });
 
+  it("fails an export with no entry unless it is accepted", async () => {
+    // A new log (1..0) and a range past the head.
+    for (const [from, to] of [
+      [1, 0],
+      [9, 8],
+    ]) {
+      const [header] = await makeExport();
+      const empty = [{ ...header, from, to }];
+      let r = await verify(empty);
+      expect(r).toMatchObject({ ok: false, entries: 0, emptyRejected: true, truncated: false });
+      r = await verify(empty, { allowEmpty: true });
+      expect(r).toMatchObject({ ok: true, emptyRejected: false });
+      // In a list each file is held to it.
+      const o = { checkpointPublicKeys: jwks };
+      expect((await verifyExports([lines(empty)], o)).ok).toBe(false);
+      expect((await verifyExports([lines(empty)], { ...o, allowEmpty: true })).ok).toBe(true);
+      const two = [lines(empty), lines(await makeExport())];
+      const set = await verifyExports(two, { ...o, allowEmpty: true });
+      expect(set.ok).toBe(false);
+      expect(set.files[0]!.emptyRejected).toBe(false);
+    }
+    // A header that names entries the file does not hold: cut short, whatever is accepted.
+    const cut = (await makeExport()).slice(0, 1);
+    for (const allowEmpty of [false, true]) {
+      expect(await verify(cut, { allowEmpty })).toMatchObject({
+        ok: false,
+        truncated: true,
+        emptyRejected: false,
+      });
+    }
+    // A file with entries does not change.
+    const whole = await makeExport();
+    expect(await verify(whole, { allowEmpty: true })).toEqual(await verify(whole));
+  });
+
   it("rejects an unsigned tail unless allowed", async () => {
     const objs = await makeExport(6, { cps: [3] });
     let r = await verify(objs);
@@ -283,7 +318,7 @@ describe("verifyExport", () => {
     expect(await verify(objs)).toMatchObject({ ok: false, outsideRange: 2, truncated: false });
     const head = (await makeExport())[0]!;
     expect((await verify([{ ...head, from: 1, to: 3 }])).truncated).toBe(true);
-    expect((await verify([{ ...head, from: 5, to: 4 }])).ok).toBe(true);
+    expect((await verify([{ ...head, from: 5, to: 4 }])).truncated).toBe(false);
   });
 
   it("verifies a window of the log without genesis", async () => {
@@ -878,12 +913,16 @@ const goldenOpts = (): VerifyExportOptions => ({
 });
 const goldenSource = (v: string | string[]): string[] | { path: string } =>
   typeof v === "string" ? { path: join(GOLDEN, v) } : v;
-const goldenCross = (exp: string | string[], shipped: string | string[]) =>
-  crossCheck(goldenSource(exp), goldenSource(shipped), goldenOpts());
+const goldenCross = (exp: string | string[], shipped: string | string[], expectHead = false) =>
+  crossCheck(goldenSource(exp), goldenSource(shipped), {
+    checkpointPublicKeys: goldenOpts().checkpointPublicKeys,
+    expectHead,
+  });
 
 interface GoldenCheck {
   export: string;
   shipped: string;
+  expect_head: boolean;
   checkpoints: Obj;
   anchors: Obj;
 }
@@ -896,33 +935,34 @@ const mismatchJson = (ms: ShippedMismatch[]): Obj[] =>
   ms.map((m) => ({ seq: m.seq, line: m.line, reason: m.reason }));
 
 describe.skipIf(!existsSync(GOLDEN))("shipped anchors in the golden files", () => {
-  // `cross-checks.json` is what the Rust `cross_check` and `cross_check_anchors` answer for each
-  // pair, written with the other golden files.
-  it.each(goldenChecks().map((c) => [`${c.export}+${c.shipped}`, c] as const))(
-    "gives the Rust verdict for %s",
-    async (_name, check) => {
-      const r = await goldenCross(check.export, check.shipped);
-      expect({
-        shipped: r.shipped,
-        in_range: r.inRange,
-        matched: r.matched,
-        beyond_range: r.beyondRange,
-        below_range: r.belowRange,
-        last_shipped_seq: r.lastShippedSeq ?? null,
-        mismatches: mismatchJson(r.mismatches),
-        ok: r.mismatches.length === 0,
-      }).toEqual(check.checkpoints);
-      expect({
-        shipped: r.anchors.shipped,
-        checked: r.anchors.checked,
-        matched: r.anchors.matched,
-        beyond_range: r.anchors.beyondRange,
-        mismatches: mismatchJson(r.anchors.mismatches),
-        ok: r.anchors.ok,
-      }).toEqual(check.anchors);
-      expect(r.ok).toBe(check.checkpoints.ok === true && check.anchors.ok === true);
-    },
-  );
+  // `cross-checks.json` is what the Rust `cross_check_with` and `cross_check_anchors_with` answer
+  // for each pair, written with the other golden files.
+  it.each(
+    goldenChecks().map(
+      (c) => [`${c.export}+${c.shipped}${c.expect_head ? "+head" : ""}`, c] as const,
+    ),
+  )("gives the Rust verdict for %s", async (_name, check) => {
+    const r = await goldenCross(check.export, check.shipped, check.expect_head);
+    expect({
+      shipped: r.shipped,
+      in_range: r.inRange,
+      matched: r.matched,
+      beyond_range: r.beyondRange,
+      below_range: r.belowRange,
+      last_shipped_seq: r.lastShippedSeq ?? null,
+      mismatches: mismatchJson(r.mismatches),
+      ok: r.mismatches.length === 0,
+    }).toEqual(check.checkpoints);
+    expect({
+      shipped: r.anchors.shipped,
+      checked: r.anchors.checked,
+      matched: r.anchors.matched,
+      beyond_range: r.anchors.beyondRange,
+      mismatches: mismatchJson(r.anchors.mismatches),
+      ok: r.anchors.ok,
+    }).toEqual(check.anchors);
+    expect(r.ok).toBe(check.checkpoints.ok === true && check.anchors.ok === true);
+  });
 
   it("accounts for both shipped anchors in the archives and the retained export", async () => {
     for (const [n, counts] of [
@@ -935,6 +975,22 @@ describe.skipIf(!existsSync(GOLDEN))("shipped anchors in the golden files", () =
       expect([r.anchors.checked, r.anchors.matched, r.anchors.beyondRange]).toEqual(counts);
     }
     expect((await goldenCross("retained.jsonl", "shipped.jsonl")).belowRange).toBe(1);
+  });
+
+  it("fails an export that is to run to the head when newer items were shipped", async () => {
+    expect(goldenChecks()).toHaveLength(34);
+    expect((await goldenCross("archive-1.jsonl", "shipped.jsonl")).ok).toBe(true);
+    const r = await goldenCross("archive-1.jsonl", "shipped.jsonl", true);
+    expect(r.ok).toBe(false);
+    expect(r.mismatches.map((m) => m.seq)).toEqual([10, 12, 13, 14]);
+    expect(r.anchors.mismatches.map((m) => m.seq)).toEqual([5, 10]);
+    expect((await goldenCross("retained.jsonl", "shipped.jsonl", true)).ok).toBe(true);
+    // With nothing shipped, nothing shows the head.
+    expect((await goldenCross("archive-1.jsonl", [])).ok).toBe(true);
+    const none = await goldenCross("archive-1.jsonl", [], true);
+    expect(none.mismatches).toHaveLength(1);
+    expect(none.mismatches[0]).toMatchObject({ seq: 5, line: 0 });
+    expect(none.mismatches[0]!.reason).toContain("holds no checkpoint");
   });
 
   it("reports a rewound log that verifies on its own", async () => {

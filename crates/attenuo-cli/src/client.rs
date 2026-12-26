@@ -726,7 +726,8 @@ const MCP_REQUEST_ID: i64 = 1;
 /// Is `v` the answer to request `id`? It must be an object with a `result` or an `error`
 /// and no `method`, and its id must be that number, as the proxy matches it (`1.0` is `1`;
 /// `true` and `"1"` are not), or it is an error with a null or no id (the proxy's own
-/// refusals, and a REST refusal such as `{"error": "no_root_grant"}`). An MCP server can
+/// refusals, a REST refusal such as `{"error": "no_root_grant"}`, and an MCP server's error,
+/// which the proxy records as a message of that server before it relays it). An MCP server can
 /// answer under another id, and the proxy does not record or label such a message as the
 /// call's result.
 fn answers(v: &Value, id: i64) -> bool {

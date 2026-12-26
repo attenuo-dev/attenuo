@@ -95,6 +95,21 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
+        "attenuo-audit/src/sqlite/approvals.rs",
+        "SELECT count(*) FROM (SELECT 1 FROM approvals WHERE chain_id = ?1 LIMIT ?2)",
+        "how many approvals a run has, up to a cap, which only chooses how its listing is read: \
+         the index on the run does not hold the tenant, and naming it would read each row from \
+         the table; the statements that read the rows name the tenant, and no caller sees the \
+         count",
+    ),
+    (
+        "attenuo-audit/src/sqlite/approvals.rs",
+        "SELECT min(position) FROM (SELECT position FROM approvals",
+        "where a slice of the approvals listing ends: a slice is a number of rows of the table, \
+         whoever's they are, so that its cost is bounded. It gives one position, which only \
+         bounds the next statement, and that one names the tenant; no caller sees it",
+    ),
+    (
         "attenuo-audit/src/sqlite/enable_encryption.rs",
         "SELECT 1 FROM encryption_keys LIMIT 1",
         "how far turning customer-held keys on came: a key row of any tenant is a trace of the \

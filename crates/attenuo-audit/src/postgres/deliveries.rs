@@ -1017,6 +1017,13 @@ impl PostgresAudit {
     }
 }
 
+/// The hash a checkpoint of an empty chain signs, when `seq` is its seq, 0: no row is there, and the
+/// chain starts from its genesis hash as long as it exists. No store signs an imported chain at 0, so
+/// the hash of a chain begun here is the one to compare.
+fn before_the_first(chain: &ChainRef, seq: Option<u64>) -> Option<String> {
+    (seq == Some(0)).then(|| chain.genesis_hash())
+}
+
 /// What the full rollback check reads of the database (ADR-0037 section 7), under one trust for
 /// what the node's key signs ([`PostgresAudit::rollback_reads`]).
 #[derive(Clone)]
@@ -1330,7 +1337,7 @@ impl RollbackReads {
         Ok(page
             .iter()
             .zip(&trusts)
-            .map(|((t, _), trust)| {
+            .map(|((t, seq), trust)| {
                 let (name, chain) = (t.as_str(), ChainRef::of(t));
                 if t.is_default() || named.get(name) != Some(&1) {
                     return None;
@@ -1355,7 +1362,7 @@ impl RollbackReads {
                 Some(super::RollbackView {
                     head_seq,
                     head_hash,
-                    entry_at_reference,
+                    entry_at_reference: before_the_first(&chain, *seq).or(entry_at_reference),
                     checkpoint_at_reference: checkpoints.remove(name),
                     anchor,
                     delivered_seq,
@@ -1421,8 +1428,9 @@ impl RollbackReads {
                     },
                 };
                 if let Some(seq) = reference_seq {
+                    let entry = super::tenant_chain::tenant_entry_at(tx, chain, seq)?;
                     view.entry_at_reference =
-                        super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
+                        before_the_first(chain, reference_seq).or(entry.map(|e| e.entry_hash));
                     view.checkpoint_at_reference =
                         super::trust::tenant_checkpoint_row_at(tx, chain_trust, chain, seq)?;
                 }
@@ -1462,10 +1470,12 @@ impl RollbackReads {
             };
             if let Some(seq) = reference_seq {
                 let s = big(seq, "seq")?;
-                view.entry_at_reference = tx
+                let entry = tx
                     .query_opt("SELECT entry_hash FROM audit WHERE seq = $1", &[&s])?
                     .map(|r| get(&r, 0))
                     .transpose()?;
+                let chain = ChainRef::default_chain();
+                view.entry_at_reference = before_the_first(&chain, reference_seq).or(entry);
                 // Through `trust.rs`, as every read of the table: a row that does not verify
                 // is not the sink's (which verified), so it stands as a row that differs.
                 view.checkpoint_at_reference = match super::trust::checkpoint_at(tx, trust, seq)? {

@@ -1776,16 +1776,19 @@ async fn a_retire_of_an_imported_tenant_never_served_records_its_import_first() 
     .unwrap();
     let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     assert_eq!(import_records(&**state.unscoped_audit()), (0, 0));
-    let _answer = crate::tenancy::names::retire(
-        axum::extract::State(std::sync::Arc::clone(&state)),
-        axum::extract::Path("gamma".to_owned()),
-        axum::Extension(crate::operators::AdminIdentity::legacy()),
-        crate::routes::extract::Body(axum::body::Bytes::from_static(
-            br#"{"reason": "the contract ended"}"#,
-        )),
-    )
-    .await
-    .expect("the retire");
+    // The source's signatures are not the tenant's: nothing is written without the operator's word.
+    let plain = br#"{"reason": "the contract ended"}"#;
+    let refused = retire_gamma_with(&state, plain)
+        .await
+        .expect_err("unsigned");
+    assert_eq!(refused.stable_code(), "tenant_chain_unsigned");
+    assert_eq!(import_records(&**state.unscoped_audit()), (0, 0));
+    let answer = retire_gamma(&state).await.expect("the retire");
+    assert_eq!(
+        answer["signed_through"],
+        serde_json::Value::Null,
+        "{answer}"
+    );
     let audit = state.unscoped_audit();
     assert_eq!(import_records(&**audit), (1, 1));
     let own = audit.chain_range(&gamma(), 5, 10).unwrap();
@@ -2755,7 +2758,7 @@ async fn a_retire_writes_nothing_in_a_chain_whose_import_does_not_agree() {
             axum::extract::Path("gamma".to_owned()),
             axum::Extension(crate::operators::AdminIdentity::legacy()),
             crate::routes::extract::Body(axum::body::Bytes::from_static(
-                br#"{"reason": "the contract ended"}"#,
+                br#"{"reason": "the contract ended", "accept_unsigned": true}"#,
             )),
         )
         .await
@@ -3407,7 +3410,7 @@ async fn a_retire_says_to_try_again_only_when_vault_may_answer_later() {
             axum::extract::Path("gamma".to_owned()),
             axum::Extension(crate::operators::AdminIdentity::legacy()),
             crate::routes::extract::Body(axum::body::Bytes::from_static(
-                br#"{"reason": "the contract ended"}"#,
+                br#"{"reason": "the contract ended", "accept_unsigned": true}"#,
             )),
         )
         .await
@@ -3438,7 +3441,7 @@ async fn a_reuse_whose_import_cannot_be_read_is_done_by_a_later_reload() {
         axum::extract::Path("gamma".to_owned()),
         axum::Extension(crate::operators::AdminIdentity::legacy()),
         crate::routes::extract::Body(axum::body::Bytes::from_static(
-            br#"{"reason": "the contract ended"}"#,
+            br#"{"reason": "the contract ended", "accept_unsigned": true}"#,
         )),
     )
     .await
@@ -3509,7 +3512,7 @@ async fn a_retire_with_a_broken_key_file_is_not_to_be_tried_again() {
         axum::extract::Path("gamma".to_owned()),
         axum::Extension(crate::operators::AdminIdentity::legacy()),
         crate::routes::extract::Body(axum::body::Bytes::from_static(
-            br#"{"reason": "the contract ended"}"#,
+            br#"{"reason": "the contract ended", "accept_unsigned": true}"#,
         )),
     )
     .await
@@ -3580,16 +3583,24 @@ async fn disable_gamma(f: &Fixture, state: &std::sync::Arc<AppState>) {
     reload_tenants(state).await;
 }
 
+/// Retire `gamma`, also when nothing of its own signed its chain: the source's signatures do not
+/// count.
 async fn retire_gamma(
     state: &std::sync::Arc<AppState>,
+) -> Result<serde_json::Value, crate::error::ApiError> {
+    let body = br#"{"reason": "the contract ended", "accept_unsigned": true}"#;
+    retire_gamma_with(state, body).await
+}
+
+async fn retire_gamma_with(
+    state: &std::sync::Arc<AppState>,
+    body: &'static [u8],
 ) -> Result<serde_json::Value, crate::error::ApiError> {
     crate::tenancy::names::retire(
         axum::extract::State(std::sync::Arc::clone(state)),
         axum::extract::Path("gamma".to_owned()),
         axum::Extension(crate::operators::AdminIdentity::legacy()),
-        crate::routes::extract::Body(axum::body::Bytes::from_static(
-            br#"{"reason": "the contract ended"}"#,
-        )),
+        crate::routes::extract::Body(axum::body::Bytes::from_static(body)),
     )
     .await
     .map(|j| j.0)
@@ -3638,7 +3649,7 @@ async fn a_pruned_import_record_needs_the_key_that_signed_its_anchor() {
             axum::extract::Path("gamma".to_owned()),
             axum::Extension(crate::operators::AdminIdentity::legacy()),
             crate::routes::extract::Body(axum::body::Bytes::from_static(
-                br#"{"reason": "the contract ended"}"#,
+                br#"{"reason": "the contract ended", "accept_unsigned": true}"#,
             )),
         )
     };
