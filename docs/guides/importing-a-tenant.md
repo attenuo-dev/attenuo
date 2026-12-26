@@ -36,9 +36,9 @@ In the examples the source's file is `/backup/single.sqlite`, the tenant is `gam
    curl -fsS https://single.example.com/.well-known/jwks.json > single-jwks.json
    ```
 
-2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each approval that waits, or let it expire. A granted one that no call used must expire too: 120 seconds after it was asked for by default (`[approvals] ttl_seconds`). The dry run below says how many are left.
+2. Stop its agents. Revoke the leases that are left, by user (`attenuo lease revoke --user <sub>`), or wait until they expire. Decide each approval that waits, or let it expire. A granted one that no call used must expire too: 120 seconds after it was asked for by default (`[approvals] ttl_seconds`). The dry run below says how many are left. A lease with a reason or a user that this build does not take must be deleted by the source first, which can take days (`bad_lease` [below](#when-the-command-refuses)).
 3. **Then leave the server running for one checkpoint interval** (`[audit] checkpoint_interval_seconds`, 300 by default). A checkpoint must cover the newest record, or the import refuses the file with `source_unverified`.
-4. Stop it for good. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server: the command makes a lock file next to it.
+4. Stop it for good, except that some refusals below ask you to start it once more before the import. After the import it must not run again. Copy its file with `attenuo audit backup --db <file> --out /backup/single.sqlite`, and import the copy. The copy and the directory it is in must belong to the account that runs the target's server: the command makes a lock file next to it.
 
 ### 2. Stop the target and back it up
 
@@ -132,6 +132,8 @@ Keep the source's file until you are sure.
 
 It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refusals) has each check in full.
 
+Where a row asks you to start the source once more, make a new copy of its file after the last stop, under a new name, and import that one.
+
 | Code | What to do |
 | --- | --- |
 | `bad_name`, `operator_invalid` | Fix `--as` or `--operator`. |
@@ -155,7 +157,8 @@ It exits 2 and has written nothing. The [CLI reference](../reference/cli.md#refu
 | `granted_approvals` | Let the approvals expire (`[approvals] ttl_seconds` after they were asked for, 120 seconds by default), then import. The source can stay stopped. |
 | `too_large` | A table has more rows than `--max-rows` (50,000,000 by default). Raise it. If the message is about the number of keys, the source cannot be imported. |
 | `bad_record` | A record or lease of the source is not one that attenuo writes. Do not import this file. Find out what changed it. |
-| `future_record` | A record is dated after this machine's clock. Check the clocks of both machines. |
+| `bad_lease` | The user of a lease, or the reason of its revocation, breaks the rules of this build. attenuo 0.6.0 and older took any reason, and older releases did not check the user, nor does the dev mint. There can be more such leases than the one the message names. A server deletes the leases of a run `[leases] retention_seconds` after the last of them ended: 7 days by default, never with 0. If that is too long, or 0, set a shorter time at the source. That deletes every run that ended longer ago than the time you set, so the tenant gets no lease rows of those. Start the source, and issue no new lease there. When the leases are gone, wait one checkpoint interval, stop it, copy its file again under a new name, and import that copy. The audit log keeps its records. |
+| `future_record` | A record or a revocation is dated after this machine's clock. Check the clocks of both machines. |
 | `source_unverified` | The audit log does not verify. Most often the newest record has no checkpoint yet: start the source, wait one checkpoint interval, stop it. An empty log cannot be imported. If neither is the case, run `attenuo audit verify` on the source and find out why. |
 | `target_not_enabled` | Turn tenancy on first, and start the server once ([Turning tenancy on](turning-tenancy-on.md)). |
 | `schema_not_current` | SQLite: start this build's server on the target once. Postgres: run `attenuo store migrate`. |

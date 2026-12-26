@@ -57,7 +57,7 @@
 
 use std::sync::Arc;
 
-use attenuo_core::display_text::is_invisible;
+pub(crate) use attenuo_core::display_text::{reason_problem, MAX_REASON};
 use attenuo_core::{Decision, TenantId};
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -72,9 +72,6 @@ use crate::state::AppState;
 /// The audit record's tool, in the tenant's chain and in the platform's.
 pub(crate) const TOOL: &str = "platform.access";
 
-/// Longest `reason`, in characters.
-pub(crate) const MAX_REASON: usize = 500;
-
 /// The reason of a follow-up `deny`.
 const NOT_AUDITED: &str = "admin_action_not_audited";
 
@@ -86,28 +83,6 @@ pub(crate) struct AccessBody {
     /// invisible formatting character ([`reason_problem`]). Recorded in both chains, as part
     /// of the arguments' digest.
     pub(crate) reason: String,
-}
-
-/// Why `reason` is refused, if it is: blank, longer than [`MAX_REASON`] characters, or holding
-/// a control character or a character that changes how text around it reads without showing
-/// ([`is_invisible`]: format characters such as bidirectional controls and isolates, zero-width
-/// characters, the word joiner, the byte order mark, the soft hyphen and tags; line and
-/// paragraph separators; fillers and variation selectors), so that a reason shown later reads
-/// as it was written.
-pub(crate) fn reason_problem(reason: &str) -> Option<&'static str> {
-    if reason.trim().is_empty() {
-        return Some("is blank");
-    }
-    if reason.chars().count() > MAX_REASON {
-        return Some("is too long");
-    }
-    if reason.chars().any(char::is_control) {
-        return Some("holds a control character");
-    }
-    if reason.chars().any(is_invisible) {
-        return Some("holds an invisible formatting character");
-    }
-    None
 }
 
 /// Refuse a reason that [`reason_problem`] finds a problem with: 400 `invalid_request`, saying the

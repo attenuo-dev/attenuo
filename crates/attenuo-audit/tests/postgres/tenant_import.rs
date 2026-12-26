@@ -932,6 +932,19 @@ fn a_uuid_collision_is_refused_and_nothing_is_written() {
             codes::UUID_COLLISION,
             "r0",
         ),
+        (
+            "approval-chain",
+            "UPDATE approvals SET chain_id = 'r0'",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
+        (
+            "label-chain",
+            "UPDATE run_labels SET chain_id = 'r0' \
+             WHERE chain_id = (SELECT min(chain_id) FROM run_labels)",
+            codes::UUID_COLLISION,
+            "r0",
+        ),
     ];
     let sides = sides(
         "a_uuid_collision_is_refused_and_nothing_is_written",
@@ -1114,6 +1127,163 @@ fn a_source_with_a_pending_approval_is_refused() {
             codes::PENDING_APPROVALS,
         );
         assert!(why.contains("1 pending approval"), "{why}");
+    }
+}
+
+/// What a lease says of itself is held to rules: its id in the columns that name one, the
+/// subject, the reason of its revocation and the time of it. At the bounds each is taken.
+#[test]
+fn a_lease_of_a_source_is_held_to_the_rules_of_the_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let store = SqliteLeaseStore::open(&source).unwrap();
+    store
+        .register(&id("s9"), Some(&id("s0")), now() + Duration::hours(1))
+        .unwrap();
+    store.revoke(&id("s9"), "test", wall()).unwrap();
+    drop(store);
+    checkpoint_wal(&source);
+    let with = |name: &str, sql: &str| crate::import_chains::changed(&source, name, sql);
+    let lease = |set: String| format!("UPDATE leases SET {set} WHERE id = 's9'");
+    let subject = |s: &str| format!("UPDATE lease_subjects SET subject = '{s}'");
+    let late = |d: Duration| rfc3339(now() + d);
+    let refused = [
+        (lease("id = '../../x'".into()), codes::BAD_RECORD, "../../x"),
+        (
+            lease(format!("id = '{}'", "a".repeat(65))),
+            codes::BAD_RECORD,
+            "no such id",
+        ),
+        (lease("id = ''".into()), codes::BAD_RECORD, "no such id"),
+        (
+            lease("id = 's\u{e9}'".into()),
+            codes::BAD_RECORD,
+            "no such id",
+        ),
+        (
+            "UPDATE budget_counters SET lease = '../x' \
+             WHERE lease = (SELECT min(lease) FROM budget_counters)"
+                .into(),
+            codes::BAD_RECORD,
+            "budget_counters of the source names the lease \"../x\"",
+        ),
+        (
+            "UPDATE lease_subjects SET id = 'a b' \
+             WHERE id = (SELECT min(id) FROM lease_subjects)"
+                .into(),
+            codes::BAD_RECORD,
+            "lease_subjects of the source names the lease \"a b\"",
+        ),
+        (
+            lease("parent = 's 0'".into()),
+            codes::BAD_RECORD,
+            "leases of the source names the lease \"s 0\"",
+        ),
+        (
+            lease(format!("revoke_reason = '{}'", "\u{e9}".repeat(501))),
+            codes::BAD_LEASE,
+            "\"s9\" is too long",
+        ),
+        (
+            lease("revoke_reason = 'a' || char(27) || 'b'".into()),
+            codes::BAD_LEASE,
+            "holds a control character",
+        ),
+        (
+            lease("revoke_reason = 'a' || char(8238) || 'b'".into()),
+            codes::BAD_LEASE,
+            "holds an invisible formatting character",
+        ),
+        (
+            lease("revoke_reason = ' '".into()),
+            codes::BAD_LEASE,
+            "is blank",
+        ),
+        (
+            lease(format!(
+                "revoked_at = '{}'",
+                late(Duration::minutes(5) + Duration::seconds(30))
+            )),
+            codes::FUTURE_RECORD,
+            "the revocation of lease \"s9\"",
+        ),
+        (
+            subject(&"a".repeat(256)),
+            codes::BAD_LEASE,
+            "longer than 255 bytes",
+        ),
+        (
+            "UPDATE approvals SET chain_id = 'a b'".into(),
+            codes::BAD_RECORD,
+            "approvals of the source names the lease \"a b\"",
+        ),
+        (
+            "UPDATE run_labels SET chain_id = 'a b' \
+             WHERE chain_id = (SELECT min(chain_id) FROM run_labels)"
+                .into(),
+            codes::BAD_RECORD,
+            "run_labels of the source names the lease \"a b\"",
+        ),
+        (
+            "UPDATE lease_subjects SET subject = 'a' || char(8203)".into(),
+            codes::BAD_LEASE,
+            "holds an invisible formatting character",
+        ),
+        // Two faults: the one whose way out is a wait is named last.
+        (
+            format!(
+                "{}; {}",
+                lease("revoke_reason = ''".into()),
+                lease("parent = 's 0'".into())
+            ),
+            codes::BAD_RECORD,
+            "names the lease \"s 0\"",
+        ),
+        (subject(""), codes::BAD_LEASE, "is refused: empty"),
+    ];
+    let refused: Vec<_> = refused
+        .into_iter()
+        .enumerate()
+        .map(|(n, (sql, code, says))| (with(&format!("refused-{n}.db"), &sql), code, says))
+        .collect();
+    for side in sides(
+        "a_lease_of_a_source_is_held_to_the_rules_of_the_import",
+        dir.path(),
+        &k,
+    ) {
+        let before = side.state();
+        for (from, code, says) in &refused {
+            let why = refused_clean(
+                &side,
+                &before,
+                from,
+                tenant_import(side.target(), &ask("gamma", from, &[&src_key])),
+                code,
+            );
+            assert!(why.contains(says), "{says}: {why}");
+        }
+    }
+    let taken = [
+        lease(format!(
+            "revoke_reason = '{}', revoked_at = '{}'",
+            "\u{e9}".repeat(500),
+            late(Duration::minutes(5) - Duration::seconds(30))
+        )),
+        lease(format!("id = '{}'", "a".repeat(64))),
+        lease("revoke_reason = NULL".into()),
+        subject(&"a".repeat(255)),
+    ];
+    for (n, sql) in taken.iter().enumerate() {
+        let from = with(&format!("taken-{n}.db"), sql);
+        let target = dir.path().join(format!("target-{n}"));
+        std::fs::create_dir_all(&target).unwrap();
+        let side = Side::Sqlite(enabled_store(&target, &k));
+        imported(tenant_import(
+            side.target(),
+            &ask("gamma", &from, &[&src_key]),
+        ));
     }
 }
 
