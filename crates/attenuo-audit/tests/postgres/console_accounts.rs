@@ -654,3 +654,35 @@ fn an_end_of_sessions_whose_commit_is_not_known_is_an_end_in_part() {
         "{got:?}"
     );
 }
+
+/// The look-up of a session takes no lock on its row or its table while there is nothing to
+/// write: an id that no session has, and a session whose last use is recent. The test holds a
+/// lock that every writer and every `SELECT .. FOR UPDATE` waits for, and a plain read does not.
+#[test]
+fn a_look_up_that_has_nothing_to_write_does_not_wait_for_a_writer() {
+    let Some(base) = base("a_look_up_that_has_nothing_to_write_does_not_wait_for_a_writer") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    let store = &schema.admin;
+    ann(store);
+    let state = taken(store, 1);
+    assert_eq!(callback(store, &state, 1), SessionPut::Created { ended: 0 });
+    let touch = |id: u8, now| store.console_touch_session(&[id; 32], &LIMITS, now);
+    let holder = schema.open(|_| {});
+    std::thread::scope(|scope| {
+        let lock = "LOCK TABLE console_sessions IN EXCLUSIVE MODE";
+        let held = hold(scope, &holder, lock.into(), true);
+        assert_eq!(touch(7, NOW).unwrap(), None, "no such session");
+        assert_eq!(touch(1, NOW + 59).unwrap(), Some(session(1)));
+        let due = scope.spawn(|| touch(1, NOW + 60).unwrap());
+        assert!(
+            wait_blocked(store, held.pid, 1, || due.is_finished()),
+            "writing the last use waits"
+        );
+        held.finish();
+        assert_eq!(due.join().unwrap().unwrap().last_seen, NOW + 60);
+    });
+    assert_eq!(touch(1, NOW + 960).unwrap(), None, "idle");
+    assert!(!store.console_delete_session(&[1; 32]).unwrap(), "deleted");
+}

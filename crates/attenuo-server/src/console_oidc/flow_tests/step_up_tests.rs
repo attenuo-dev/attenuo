@@ -50,7 +50,7 @@ impl H {
     }
 
     /// Start a step-up of `session`: the provider URL and the login cookie it set.
-    async fn start_step_up(&self, session: &str) -> Started {
+    pub(super) async fn start_step_up(&self, session: &str) -> Started {
         let csrf = self.csrf(session).await;
         let r = self
             .session_req(reqwest::Method::POST, super::super::STEP_UP_PATH, session)

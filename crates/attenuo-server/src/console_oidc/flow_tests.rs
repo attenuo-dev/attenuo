@@ -2386,9 +2386,19 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     assert!(!metrics.render().contains("console_token_logins_total"));
-    super::ConsoleOidc::from_config(&cfg, metrics.clone(), store.clone())
+    assert!(!metrics.render().contains("console_session_lookups_total"));
+    let on = super::ConsoleOidc::from_config(&cfg, metrics.clone(), store.clone())
         .unwrap()
         .unwrap();
+    assert_eq!(on.sessions().lookups().free().0, 16);
+    // On Postgres the turns of the session look-ups follow the pool.
+    let mut pooled = cfg.clone();
+    pooled.store.backend = crate::config::StoreBackend::Postgres;
+    pooled.store.pool_size = 4;
+    let on = super::ConsoleOidc::from_config(&pooled, metrics.clone(), store.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(on.sessions().lookups().free().0, 1);
     assert!(metrics
         .render()
         .contains("attenuo_console_token_logins_total 0\n"));
@@ -2420,6 +2430,7 @@ async fn work_that_goes_to_its_end_keeps_the_place_of_its_request() {
 }
 
 mod email_tests;
+mod lookup_tests;
 mod scim_tests;
 mod step_up_tests;
 mod tenant_views_tests;
@@ -2545,6 +2556,7 @@ fn each_refusal_answers_its_own_code() {
         Refusal::TenantSessionsFull,
         Refusal::IdpUnavailable,
         Refusal::KeysUnavailable,
+        Refusal::Overloaded,
         Refusal::Store,
         Refusal::StepUpAuthTimeMissing,
         Refusal::StepUpNotFresh,

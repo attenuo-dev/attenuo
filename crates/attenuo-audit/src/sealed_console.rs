@@ -13,7 +13,8 @@
 //! session says opens it first ([`Known`]), and inside its transaction uses only a row whose
 //! cells are the ones it opened. When they are not, the session is opened again, once.
 //!
-//! With no sealer a row is decoded inside the transaction, as it was before customer keys.
+//! With no sealer a row is decoded inside the transaction, or by the read of a [`touch`] that has
+//! nothing to write.
 //!
 //! **An index key that cannot be used.** The sessions of an account are looked up by the tag of
 //! its subject under each index key. One key that cannot be used must not keep the others from
@@ -232,9 +233,10 @@ pub(crate) fn peek(
 }
 
 /// A session in use. `once` is the transaction that marks it as seen, or deletes one that
-/// ended; `None` when it is not the one it was told of. On an encrypted platform the session
-/// is opened first, so one that does not open is refused with nothing written, and the
-/// transaction runs only when there is something to write.
+/// ended; `None` when it is not the one it was told of. The row is read first, by a read that
+/// takes no lock for writing, and the transaction runs only when there is something to write: an
+/// id that no session has costs that one read. On an encrypted platform the session is opened
+/// before the transaction too, so one that does not open is refused with nothing written.
 pub(crate) fn touch(
     store: &impl SessionRows,
     id_sha256: &[u8; 32],
@@ -242,13 +244,16 @@ pub(crate) fn touch(
     now: i64,
     mut once: impl FnMut(&Known) -> Result<Option<Option<ConsoleSession>>, AuditError>,
 ) -> Result<Option<ConsoleSession>, AuditError> {
-    if !store.seals() {
-        return once(&Known::Clear)?.ok_or_else(kept_changing);
-    }
     for _ in 0..LOOKS {
         let Some(row) = store.row(id_sha256)? else {
             return Ok(None);
         };
+        if !store.seals() {
+            if row.ended(limits, now) || limits.touch_due(row.last_seen, now) {
+                return once(&Known::Clear)?.ok_or_else(kept_changing);
+            }
+            return Ok(Some(row.open(&store.values()?.reader()?)?));
+        }
         let known = if row.ended(limits, now) {
             None
         } else {

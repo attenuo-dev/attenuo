@@ -25,6 +25,7 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("audit_wal_frames", "gauge"),
     ("audit_wal_last_complete_timestamp_seconds", "gauge"),
     ("console_token_logins_total", "counter"),
+    ("console_session_lookups_total", "counter"),
     ("console_tenant_sessions_refused_total", "counter"),
     ("scim_auth_failures_total", "counter"),
     ("scim_requests_rate_limited_total", "counter"),

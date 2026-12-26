@@ -82,6 +82,9 @@
 //! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie) and
 //! [`logout`]. The main and admin listeners never read a cookie.
 //!
+//! The look-up of a session takes a turn first (`lookups`); a request that gets none is
+//! `503 overloaded`.
+//!
 //! # A request with the session cookie ([`console_auth`])
 //!
 //! A bearer wins over the cookie: with `allow_token_login = false` it is refused
@@ -112,6 +115,7 @@
 //! again. An account never gives a role: the code that works out a role reads claims and
 //! mappings only ([`roles`]).
 
+pub(crate) mod lookups;
 pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
@@ -135,7 +139,7 @@ use crate::console_scim::{ConsoleScim, ScimTokens};
 use crate::error::ApiError;
 use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
-use crate::metrics::Metrics;
+use crate::metrics::{ConsoleLookup, Metrics};
 use crate::oidc_client::{
     b64, clear_cookie, cookie, cookie_bytes, derived_value, idp_warn_at, random32, set_cookie,
     sha256, OidcClient, ProviderFault, Registration,
@@ -356,6 +360,7 @@ impl ConsoleOidc {
         let idle = i64::try_from(section.session_idle_minutes * 60)?;
         let scim = ConsoleScim::from_config(config)?;
         let sessions = Sessions::new(store, limits_of(idle))
+            .with_lookups(lookups::at_once(config))
             .with_accounts(scim.as_ref().map(|s| s.section().unknown_accounts.into()));
         metrics.console_sso_on();
         tracing::warn!(
@@ -592,6 +597,8 @@ enum Refusal {
     /// The keys of the stored sessions cannot be used for now
     /// ([`SessionStoreError::KeysUnavailable`]).
     KeysUnavailable,
+    /// Too many look-ups of sessions run and wait ([`SessionStoreError::Overloaded`]).
+    Overloaded,
     /// The session store failed.
     Store,
     /// A step-up's ID token has no `auth_time`, or one that is not a number.
@@ -649,6 +656,7 @@ impl Refusal {
             Refusal::SignInsFull => "console_sign_ins_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
             Refusal::KeysUnavailable => crate::error::ENCRYPTION_KEY_UNAVAILABLE,
+            Refusal::Overloaded => crate::limits::OVERLOADED,
             Refusal::Store => "server_error",
             Refusal::StepUpAuthTimeMissing => "console_step_up_auth_time_missing",
             Refusal::StepUpNotFresh => "console_step_up_not_fresh",
@@ -723,6 +731,7 @@ impl Refusal {
             // scan of the sources.
             .with_code("encryption_key_unavailable")
             .with_retry_after(crate::error::KEY_RETRY_AFTER_SECONDS),
+            Refusal::Overloaded => crate::error::overloaded(),
             Refusal::Store => ApiError::internal("the console session store failed"),
             Refusal::StepUpAuthTimeMissing => ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -794,6 +803,7 @@ impl From<SessionStoreError> for Refusal {
             SessionStoreError::AccountUnknown => Refusal::AccountUnknown,
             SessionStoreError::AccountInactive => Refusal::AccountInactive,
             SessionStoreError::SignInAgain => Refusal::SignInAgain,
+            SessionStoreError::Overloaded => Refusal::Overloaded,
             SessionStoreError::KeysUnavailable(m) => {
                 tracing::error!(detail = ?m, "the keys of the console sessions cannot be used");
                 Refusal::KeysUnavailable
@@ -1574,7 +1584,7 @@ async fn finish_verified(
             // The commit may have happened all the same (an error at the commit, on Postgres):
             // look, and record what is true. Unknown and not removable: no record at all.
             tracing::error!(detail = ?detail, "console sign-in: the session store failed");
-            match oidc.sessions.touch(id_sha256, now_s).await {
+            match oidc.sessions.touch_written(id_sha256, now_s).await {
                 Ok(Some(_)) => 0,
                 Ok(None) => return Err(refuse(Refusal::Store).await),
                 Err(_) => {
@@ -1807,7 +1817,7 @@ async fn finish_step_up(
                         .as_ref()
                         .is_some_and(|(c, r)| s.claims == *c && s.role == *r)
             };
-            match oidc.sessions.touch(session, now).await {
+            match oidc.sessions.touch_written(session, now).await {
                 Ok(Some(s)) if ours(&s) => None,
                 Ok(None) => return Err(refuse(Refusal::Store).await),
                 Ok(Some(_)) | Err(_) => {
@@ -2010,7 +2020,7 @@ async fn session_of(
     }
     let id = cookie(headers, SESSION_COOKIE).and_then(cookie_bytes);
     let found = match id {
-        Some(id) => match oidc.sessions.touch(sha256(&id), now).await {
+        Some(id) => match looked_up(state, oidc.sessions.touch(sha256(&id), now).await) {
             Ok(s) => s.map(|s| (id, s)),
             Err(e) => {
                 let sealed = matches!(
@@ -2168,13 +2178,19 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // check below has passed.
     if let Some(cookie_id) = other_tenant_cookie(&req) {
         let found = match cookie_id {
-            Some(id) => ctx.oidc.sessions.peek(sha256(&id), now).await,
+            Some(id) => looked_up(&ctx.state, ctx.oidc.sessions.peek(sha256(&id), now).await),
             None => Ok(None),
         };
+        // Said before anything is known of the session, so the same for every cookie.
+        if found == Err(SessionStoreError::Overloaded) {
+            return Refusal::Overloaded.into_api().into_response();
+        }
         if !reaches_routed_tenant(&ctx, &req, found) {
             return crate::tenancy::routes::tenant_unknown().into_response();
         }
     }
+    // A look-up may have waited for its turn, so the clock is read again after each.
+    let now = ctx.state.now().unix_timestamp();
     let parts = request_parts(&req);
     let whoami = parts.2;
     // The CSRF token is checked after the scope: a session that does not reach the tenant of
@@ -2184,6 +2200,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         Ok(s) => s,
         Err(refused) => return refused.answer,
     };
+    let now = ctx.state.now().unix_timestamp();
     // The identity for this route and the tenant of its path (the default without a prefix),
     // which the gate then checks as it checks a bearer's.
     let kind = crate::operators::route_scope(
@@ -2241,6 +2258,20 @@ fn other_tenant_cookie(req: &Request) -> Option<Option<[u8; 32]>> {
         return None;
     }
     Some(cookie(req.headers(), SESSION_COOKIE).and_then(cookie_bytes))
+}
+
+/// Count what the look-up of a cookie's session found.
+fn looked_up(
+    state: &AppState,
+    found: Result<Option<ConsoleSession>, SessionStoreError>,
+) -> Result<Option<ConsoleSession>, SessionStoreError> {
+    state.metrics.console_session_lookup(match &found {
+        Ok(Some(_)) => ConsoleLookup::Live,
+        Ok(None) => ConsoleLookup::None,
+        Err(SessionStoreError::Overloaded) => ConsoleLookup::Overloaded,
+        Err(_) => ConsoleLookup::Failed,
+    });
+    found
 }
 
 /// Whether `found`, the session of `req`'s cookie read without a write
