@@ -76,6 +76,8 @@ struct Knobs {
     end_session: bool,
     /// The token endpoint answers 400 `server_error` to everything.
     token_error: bool,
+    /// The status of an answer with an ID token, in place of 200.
+    token_status: Option<AxStatus>,
     /// Sign the ID token with a key that is not in the JWKS (same `kid`).
     other_key: bool,
     /// Sign the ID token with HS256 (an algorithm the allow-list refuses).
@@ -262,7 +264,12 @@ async fn token(
     }
     let (nonce, fresh) = (g.nonce.clone(), g.fresh);
     drop(grants);
-    Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": s.id_token(&nonce, fresh)}))
+    let status = s.knobs.lock().unwrap().token_status;
+    let id_token = s.id_token(&nonce, fresh);
+    (
+        status.unwrap_or(AxStatus::OK),
+        Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": id_token})),
+    )
         .into_response()
 }
 
@@ -1208,6 +1215,37 @@ fn the_unusable_id_token_warning_is_bounded_and_names_no_subject() {
     ));
 }
 
+/// The answer of the token endpoint counts with the status 200 only, whatever its body says. (A
+/// 204 has no body on the wire, so its ID token does not arrive either.)
+#[tokio::test]
+async fn a_token_answer_with_another_status_than_200_signs_nobody_in() {
+    let h = H::start().await;
+    for status in [
+        AxStatus::CREATED,
+        AxStatus::ACCEPTED,
+        AxStatus::NO_CONTENT,
+        AxStatus::PARTIAL_CONTENT,
+    ] {
+        h.idp.knobs(|k| k.token_status = Some(status));
+        let (st, c, _) = h.sign_in_refused().await;
+        assert_eq!(
+            (st, c.as_str()),
+            (StatusCode::BAD_REQUEST, "console_login_code_refused"),
+            "{status}"
+        );
+    }
+    // A redirect is not followed, and says nothing of the code.
+    h.idp.knobs(|k| k.token_status = Some(AxStatus::FOUND));
+    let (st, c, _) = h.sign_in_refused().await;
+    assert_eq!(
+        (st, c.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "console_idp_unavailable")
+    );
+    assert_eq!(h.live().await, 0);
+    h.idp.knobs(|k| k.token_status = Some(AxStatus::OK));
+    h.sign_in().await;
+}
+
 #[tokio::test]
 async fn provider_failures_and_its_error_answer() {
     let h = H::start().await;
@@ -1957,6 +1995,60 @@ async fn a_session_keeps_the_client_id_of_its_sign_in() {
         .expect("the session is stored");
     assert_eq!(row.client_id.as_deref(), Some(CLIENT_ID));
     assert_eq!(row.external_id, None);
+}
+
+/// A session made with another issuer or client id than the configured one ends at its next
+/// request, whatever its claims map to. One from before the client id was kept is judged by its
+/// issuer alone.
+#[tokio::test]
+async fn a_session_of_another_issuer_or_client_id_ends() {
+    let h = H::start().await;
+    let row = |session: &str, set: &str| {
+        let id = Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap());
+        rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+            .unwrap()
+            .execute(
+                &format!("UPDATE console_sessions SET {set} WHERE id_sha256 = ?1"),
+                [id.as_slice()],
+            )
+            .unwrap()
+    };
+    for (set, stays) in [
+        ("issuer = issuer", true),
+        ("client_id = NULL", true),
+        ("issuer = 'https://other.example'", false),
+        ("client_id = 'another-client'", false),
+        ("issuer = 'https://other.example', client_id = NULL", false),
+    ] {
+        let session = h.sign_in().await;
+        assert_eq!(h.whoami(&session).await.0, StatusCode::OK, "{set}");
+        let live = h.live().await;
+        assert_eq!(row(&session, set), 1, "{set}");
+        let (st, v) = h.whoami(&session).await;
+        if stays {
+            assert_eq!(st, StatusCode::OK, "{set}: {v}");
+            assert_eq!(h.live().await, live, "{set}");
+        } else {
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{set}: {v}");
+            assert_eq!(v["code"], "console_session_invalid", "{set}: {v}");
+            assert_eq!(h.live().await, live - 1, "{set}: it is deleted");
+        }
+    }
+}
+
+/// After a restart with another client id, a session of the one before ends at its next request,
+/// also with no `[admin_ui.scim]`.
+#[tokio::test]
+async fn a_new_client_id_ends_the_sessions_of_the_old_one() {
+    let mut h = H::start().await;
+    let session = h.sign_in().await;
+    h.cfg.admin_ui.oidc.as_mut().unwrap().client_id = "another-client".into();
+    let h = h.restart().await;
+    assert_eq!(h.live().await, 1, "the start itself ends nothing");
+    let (st, v) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["code"], "console_session_invalid", "{v}");
+    assert_eq!(h.live().await, 0);
 }
 
 /// Sessions and sign-ins survive a restart on the same database file: a signed-in browser

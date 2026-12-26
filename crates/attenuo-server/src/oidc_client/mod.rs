@@ -218,8 +218,9 @@ impl OidcClient {
                 resp.status()
             )));
         }
-        let ok = resp.status().is_success();
+        // RFC 6749 section 5.1: a successful answer has the status 200, and no other one.
         let status = resp.status();
+        let ok = status == reqwest::StatusCode::OK;
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()

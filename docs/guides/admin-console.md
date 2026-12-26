@@ -102,7 +102,7 @@ Map roles on a claim the account cannot set: `groups` that your identity team ma
 
 ### Sessions
 
-- A session ends after 15 minutes without a request (`session_idle_minutes`), 8 hours after the sign-in (`session_max_hours`), on **Sign out**, or when its role mapping is taken away. The page also signs out after 15 minutes without input.
+- A session ends after 15 minutes without a request (`session_idle_minutes`), 8 hours after the sign-in (`session_max_hours`), on **Sign out**, when its role mapping is taken away, or when the server starts with another `issuer` or `client_id` in `[admin_ui.oidc]` (a session made by 0.6.0 or older is judged by its `issuer` alone). The page also signs out after 15 minutes without input.
 - Sessions are kept in the server's database, so they survive a restart. On Postgres they survive a failover, and only the leader serves sign-in.
 - The database holds only SHA-256 digests of the cookies and tokens. A copy of the database (a backup, say) does not let anyone sign in as an operator.
 - `attenuo store import` does not copy sessions: after a move from SQLite to Postgres, operators sign in again.
