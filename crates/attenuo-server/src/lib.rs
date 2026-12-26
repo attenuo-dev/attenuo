@@ -1542,10 +1542,13 @@ pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// returned.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let (app, state) = build(&config)?;
+    // Before the port is bound: whoever can reach the server, or reads in its log that it
+    // listens, can also stop it cleanly.
+    let shutdown = shutdown_signal();
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     let fence = state.store_fence().map(std::path::Path::to_path_buf);
     let released = state.released();
-    let res = run(&config, state, app, listener, shutdown_signal()).await;
+    let res = run(&config, state, app, listener, shutdown).await;
     match tokio::time::timeout(RELEASE_GRACE, released).await {
         Ok(()) => {
             if let Some(lock) = fence {
@@ -2024,26 +2027,56 @@ async fn serve_and_release(
 }
 
 /// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (what `docker stop` and Kubernetes send).
-pub async fn shutdown_signal() {
+///
+/// On Unix the handlers are installed when this is called, not when the future is first polled:
+/// a signal that comes between the two is kept, and the future resolves at once. A signal whose
+/// handler cannot be installed is logged, and does what it does without one: it ends the process.
+///
+/// # Panics
+///
+/// On Unix, when called outside a Tokio runtime with I/O enabled.
+pub fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => tracing::info!("received SIGINT"),
-                    _ = term.recv() => tracing::info!("received SIGTERM"),
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot install SIGTERM handler; SIGINT only");
-                let _ = tokio::signal::ctrl_c().await;
+    let (mut interrupt, mut terminate) = (
+        SignalHandler::install("SIGINT", tokio::signal::unix::SignalKind::interrupt()),
+        SignalHandler::install("SIGTERM", tokio::signal::unix::SignalKind::terminate()),
+    );
+    async move {
+        #[cfg(unix)]
+        tokio::select! {
+            () = interrupt.received() => {}
+            () = terminate.received() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// The handler of one stop signal, or none when it could not be installed.
+#[cfg(unix)]
+struct SignalHandler {
+    name: &'static str,
+    signal: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl SignalHandler {
+    fn install(name: &'static str, kind: tokio::signal::unix::SignalKind) -> Self {
+        let signal = tokio::signal::unix::signal(kind)
+            .inspect_err(|e| tracing::warn!(signal = name, error = %e, "cannot install the handler of a stop signal"))
+            .ok();
+        Self { name, signal }
+    }
+
+    /// Resolves when the signal has come; never without a handler.
+    async fn received(&mut self) {
+        if let Some(signal) = &mut self.signal {
+            if signal.recv().await.is_some() {
+                tracing::info!("received {}", self.name);
+                return;
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+        std::future::pending().await
     }
 }
 
