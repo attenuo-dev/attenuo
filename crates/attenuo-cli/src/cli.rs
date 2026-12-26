@@ -114,6 +114,17 @@ macro_rules! upstream_accessor {
 upstream_accessor!(CallArgs, ToolsArgs, EvaluateArgs);
 
 impl Cli {
+    /// The command, when it takes a token as its argument and one is given there, not `-`
+    /// (standard input).
+    pub(crate) fn token_argument(&self) -> Option<&'static str> {
+        let (command, token) = match &self.command {
+            Command::Token(TokenCmd::Inspect(a)) => ("token inspect", &a.jwt),
+            Command::Approval(ApprovalCmd::Verify(a)) => ("approval verify", &a.token),
+            _ => return None,
+        };
+        (token != "-").then_some(command)
+    }
+
     /// Apply the deprecated `--server` spelling of a subcommand's `--upstream`, which clap
     /// keeps apart so that its use can be warned about. Returns one warning line per use, for
     /// stderr.
@@ -1232,7 +1243,8 @@ pub(crate) struct ExchangeArgs {
     /// RFC 8693 actor token authenticating `--actor`: a workload-identity JWT (for example a
     /// SPIFFE JWT-SVID) from an `[[actor_trust]]` issuer, or `-` to read it from stdin. Sent as
     /// `actor_token` with `actor_token_type` `urn:ietf:params:oauth:token-type:jwt`. Each
-    /// token authenticates one exchange.
+    /// token authenticates one exchange. Prefer `-` or `--actor-token-file`: an argument is
+    /// visible to other local users in `ps`.
     #[arg(long, conflicts_with = "actor_token_file")]
     pub actor_token: Option<String>,
     /// Read the actor token from this file (for example the JWT-SVID a SPIFFE helper writes).
@@ -1384,7 +1396,8 @@ pub(crate) struct SignOffArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct InspectArgs {
-    /// The JWT, or `-` to read it from stdin.
+    /// The JWT, or `-` to read it from stdin. Prefer `-`: an argument is visible to other local
+    /// users in `ps`.
     pub jwt: String,
     /// Fetch the server's JWKS and verify signature, issuer, audience and chain.
     #[arg(long)]
@@ -1578,7 +1591,8 @@ pub(crate) enum ApprovalCmd {
 
 #[derive(Debug, Args)]
 pub(crate) struct ApprovalVerifyArgs {
-    /// The approval token, or `-` to read it from stdin.
+    /// The approval token, or `-` to read it from stdin. Prefer `-`: an argument is visible to
+    /// other local users in `ps`.
     pub token: String,
     /// The issuer's JWKS: an `http(s)://` URL or a file. Default:
     /// `<server>/.well-known/jwks.json`.
@@ -1653,9 +1667,11 @@ pub(crate) enum AuditCmd {
     /// Walk the whole hash chain and verify the signed checkpoints. Exits 2 if the chain is
     /// broken or a checkpoint is invalid. With `--file`, verify an exported file offline
     /// instead (it needs only the issuer's JWKS, no admin token); that check is strict: it
-    /// also fails if the file holds entries outside the range its header declares, or entries
-    /// after its last valid checkpoint (unless `--allow-unsigned-tail`). Add `--checkpoints`
-    /// to cross-check the export against checkpoints and prune anchors shipped off the host.
+    /// also fails if the file holds entries outside the range its header declares, entries
+    /// after its last valid checkpoint (unless `--allow-unsigned-tail`), or no entry at all
+    /// (unless `--allow-empty`). Add `--checkpoints` to cross-check the export against
+    /// checkpoints and prune anchors shipped off the host, and `--expect-head` when the
+    /// (last) file is to run to the head of the log.
     /// Give `--file` several times, oldest first, to check archives and the retained export
     /// as one log: each file must verify, and each must link to the next (contiguous seqs,
     /// the next file's first `prev_hash` is this file's last entry hash, this file ends at a
@@ -1680,6 +1696,12 @@ pub(crate) enum AuditCmd {
         /// applies to the last one only; every earlier file must end at a checkpoint.
         #[arg(long, requires = "file")]
         allow_unsigned_tail: bool,
+        /// With `--file`: accept an export that holds no entry (of a log with none yet, or of a
+        /// range past its head). Without it such a file fails: it shows nothing of what the
+        /// log holds. A file that holds no entry although its header names some fails either
+        /// way. Several files never link when one of them is empty.
+        #[arg(long, requires = "file")]
+        allow_empty: bool,
         /// With `--file`: checkpoints shipped off the host by `[audit.sink]` (the file sink's
         /// JSON Lines, webhook bodies one per line, or bare checkpoint lines). Every shipped
         /// checkpoint inside the export's range must match the export's checkpoint at that
@@ -1687,10 +1709,22 @@ pub(crate) enum AuditCmd {
         /// differs was signed again after it was shipped (SR-21). Shipped prune anchors are
         /// checked too: the anchor of the boundary right before the export's start must be the
         /// export header's anchor, and an anchor that says entries the export holds were
-        /// pruned means the log was rewound. Exits 2 on any mismatch. With several files,
-        /// each file is checked against it.
+        /// pruned means the log was rewound. The export's entry at the seq of a shipped
+        /// prune's record must be the one the anchor signs. Exits 2 on any mismatch. With
+        /// several files, each file is checked against it.
         #[arg(long, requires = "file")]
         checkpoints: Option<std::path::PathBuf>,
+        /// With `--checkpoints`: the export is to run to the head of the log, so a shipped
+        /// checkpoint past its end is a mismatch, and so is a shipped prune anchor whose prune
+        /// record is past it. A shipped file with no checkpoint of an entry fails too: nothing
+        /// in it shows how far the log ran. An export that starts after the newest shipped
+        /// checkpoint fails unless its header holds the anchor of the prune before it, or its
+        /// first entry follows the one that checkpoint signs. Without this flag, newer shipped
+        /// items are only counted. With several files it applies to the last one only, whatever
+        /// the earlier ones hold. Collect the shipped copies first and export after that: a
+        /// checkpoint signed after the export is past its end too.
+        #[arg(long, requires = "checkpoints")]
+        expect_head: bool,
         /// Verify this tenant's audit chain, not the default chain's. Without `--file`, the
         /// server walks it (`GET /t/<tenant>/admin/audit/verify`, with a token of the tenant's
         /// operators). With `--file`, the files are exports of it: every entry must name the

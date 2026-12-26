@@ -12,7 +12,7 @@ use attenuo_core::TenantId;
 use time::macros::datetime;
 
 use super::log::{SqliteAudit, TakeGate};
-use super::tests::{checkpoint_keys, issuer, record, switched_log, SwitchMode};
+use super::tests::{checkpoint_keys, issuer, record, switched_issuer, switched_log, SwitchMode};
 use crate::audit_store::AuditLog;
 use crate::chain_engine::ordinary_tail_limit;
 use crate::chains::AuditChainsIn;
@@ -684,4 +684,210 @@ fn a_chain_waited_on_while_the_list_is_unread_is_not_left_failing() {
     assert!(log.signer_stats().failing);
     rename(&log, "chain_meta_away", "chain_meta");
     assert!(eventually(|| !log.signer_stats().failing));
+}
+
+/// A file with a log that has a checkpoint every three entries, where each tenant has a key of
+/// its own, `own` for `tenant`, and serves one chain in a pass.
+fn with_key(path: &std::path::Path, own: &attenuo_token::Issuer, tenant: &TenantId) -> SqliteAudit {
+    let log = SqliteAudit::open(path)
+        .unwrap()
+        .with_checkpointing(issuer().detached_signer(), 3)
+        .with_chains_per_pass(1);
+    log.chains_require_own_keys();
+    log.chain_set_signer(tenant, Some(own.detached_signer()))
+        .unwrap();
+    log
+}
+
+fn write(log: &SqliteAudit, tenant: &TenantId, rows: std::ops::Range<i64>) {
+    for i in rows {
+        log.chain_append(tenant, record(i), PLAIN).unwrap();
+    }
+}
+
+/// The passes that run by themselves in a time in which a signer that looks again every second
+/// does so twice. The one that runs now may end in it on a slow machine, so one says nothing.
+fn passes_in_a_while(log: &SqliteAudit) -> u64 {
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let before = log.inner.signer.passes();
+    std::thread::sleep(std::time::Duration::from_millis(2_500));
+    log.inner.signer.passes() - before
+}
+
+/// A pass serves one chain. The one of `a-down` fails, the next serves `d-good` and fails at
+/// nothing. When the key of `a-down` answers again its checkpoint is signed, though nothing
+/// asks for a pass.
+#[test]
+fn a_chain_the_last_pass_left_out_is_signed_when_its_key_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let (switch, own) = switched_issuer();
+    let (a, d) = (t("a-down"), t("d-good"));
+    let log = with_key(&path, &own, &a);
+    log.chain_set_signer(&d, Some(issuer().detached_signer()))
+        .unwrap();
+    log.append(record(0)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    switch.set(SwitchMode::Down);
+    // Another handle writes: it asks this one for nothing.
+    let writer = SqliteAudit::open(&path).unwrap();
+    write(&writer, &a, 0..3);
+    write(&writer, &d, 0..3);
+    log.append(record(1)).unwrap();
+    let _ = log.checkpoint_signed(now());
+    assert!(eventually(|| seqs(&log, &d) == [3]));
+    assert!(seqs(&log, &a).is_empty() && log.signer_stats().failing);
+    switch.set(SwitchMode::Good);
+    assert!(eventually(|| seqs(&log, &a) == [3]));
+    assert!(eventually(|| !log.signer_stats().failing));
+    assert!(passes_in_a_while(&log) <= 1);
+}
+
+/// The key of a chain that failed is taken away: that is no failure of the signer, and no pass
+/// runs for it. With a key again it is signed.
+#[test]
+fn a_failed_chain_that_lost_its_key_keeps_no_pass_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (switch, own) = switched_issuer();
+    let a = t("a-down");
+    let log = with_key(&dir.path().join("audit.db"), &own, &a);
+    switch.set(SwitchMode::Down);
+    write(&log, &a, 0..3);
+    assert!(eventually(|| log.signer_stats().failing));
+    log.chain_set_signer(&a, None).unwrap();
+    assert!(eventually(|| !log.signer_stats().failing));
+    assert!(passes_in_a_while(&log) <= 1);
+    let r = log.chain_settle_checkpoints(&a);
+    assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+    assert!(!log.signer_stats().failing);
+    switch.set(SwitchMode::Good);
+    log.chain_set_signer(&a, Some(own.detached_signer()))
+        .unwrap();
+    log.chain_settle_checkpoints(&a).unwrap();
+    assert_eq!(seqs(&log, &a), [3]);
+}
+
+/// A checkpoint of a head that owes none is asked for and fails, first for a chain with no record
+/// in a store that has no tenant's chain at all. Each failure ends by itself: the next pass finds
+/// that nothing is owed, and does not ask the key.
+#[test]
+fn a_failure_of_a_chain_that_owes_nothing_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (switch, own) = switched_issuer();
+    let a = t("acme");
+    let log = with_key(&dir.path().join("audit.db"), &own, &a);
+    switch.set(SwitchMode::Down);
+    for rows in [0..0, 0..1] {
+        write(&log, &a, rows);
+        let r = log.chain_checkpoint_signed(&a, now());
+        assert!(matches!(r, Err(AuditError::Signer(_))), "{r:?}");
+        assert!(eventually(|| !log.signer_stats().failing));
+    }
+    assert!(passes_in_a_while(&log) <= 1);
+}
+
+/// Set `column` of `acme`'s row at `seq` to `value`, which the log's own trigger would refuse.
+fn change_row(log: &SqliteAudit, seq: u64, column: &str, value: &str) {
+    let sql = format!(
+        "DROP TRIGGER tenant_audit_no_update; \
+         UPDATE tenant_audit SET {column} = {value} WHERE tenant = 'acme' AND seq = {seq}"
+    );
+    log.inner.conn.lock().unwrap().execute_batch(&sql).unwrap();
+}
+
+/// A chain is stopped at a row that does not hold together, and then loses its key. The caller
+/// who asks for it is told that it has no key, but the signer still counts as failing: the row
+/// is no matter of the key. No pass is to run for it meanwhile.
+#[test]
+fn a_chain_with_a_bad_row_stays_failing_without_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let (own, a) = (issuer(), t("acme"));
+    // Each pass runs when it is asked for: the one after the first would sign the head.
+    let log = with_key(&path, &own, &a).with_inline_signer();
+    write(&SqliteAudit::open(&path).unwrap(), &a, 0..5);
+    change_row(&log, 3, "record_json", "'{'");
+    let r = log.chain_settle_checkpoints(&a).unwrap_err().to_string();
+    assert!(r.contains("corrupt audit entry at seq 3"), "{r}");
+    assert!(log.inner.a_failed_chain_wants_a_pass());
+    log.chain_set_signer(&a, None).unwrap();
+    for _ in 0..2 {
+        let r = log.chain_settle_checkpoints(&a);
+        assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+        let stats = log.signer_stats();
+        assert_eq!((stats.failing, stats.refused_rows), (true, 1));
+        assert!(!log.inner.a_failed_chain_wants_a_pass());
+    }
+    // With its key again its head is signed, as the pass after the first would have done.
+    log.chain_set_signer(&a, Some(own.detached_signer()))
+        .unwrap();
+    log.chain_settle_checkpoints(&a).unwrap();
+    assert_eq!(seqs(&log, &a), [5]);
+    assert!(!log.signer_stats().failing);
+}
+
+/// The same for a row with a column of another type: the read of the row fails, as it does when
+/// the database cannot be read, but this failure stays when the key goes.
+#[test]
+fn a_chain_with_a_row_that_cannot_be_read_stays_failing_without_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let (own, a) = (issuer(), t("acme"));
+    let log = with_key(&path, &own, &a).with_inline_signer();
+    write(&SqliteAudit::open(&path).unwrap(), &a, 0..5);
+    change_row(&log, 3, "reason", "CAST(reason AS BLOB)");
+    let r = log.chain_settle_checkpoints(&a).unwrap_err().to_string();
+    assert!(r.contains("Invalid column type"), "{r}");
+    log.chain_set_signer(&a, None).unwrap();
+    for _ in 0..2 {
+        let r = log.chain_settle_checkpoints(&a);
+        assert!(matches!(r, Err(AuditError::NoCheckpointSigner)), "{r:?}");
+        assert!(log.signer_stats().failing);
+        assert!(!log.inner.a_failed_chain_wants_a_pass());
+    }
+    assert!(seqs(&log, &a).is_empty());
+}
+
+/// The key of a failed chain goes away after the pass that failed, as it does during a later pass
+/// that leaves the chain out. The signer is to look again though the chain has no key, since only a
+/// pass can take the failure away; the next pass does, and asks for no other.
+#[test]
+fn a_key_that_goes_during_a_pass_leaves_no_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (switch, own) = switched_issuer();
+    let a = t("a-down");
+    let log = with_key(&dir.path().join("audit.db"), &own, &a).with_inline_signer();
+    switch.set(SwitchMode::Down);
+    write(&log, &a, 0..3);
+    let r = log.chain_settle_checkpoints(&a);
+    assert!(matches!(r, Err(AuditError::Signer(_))), "{r:?}");
+    log.chain_set_signer(&a, None).unwrap();
+    assert!(log.signer_stats().failing && log.inner.a_failed_chain_wants_a_pass());
+    log.append(record(0)).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    assert!(!log.signer_stats().failing && !log.inner.a_failed_chain_wants_a_pass());
+}
+
+/// The signer is stopped for a row of a chain that changed after it was written: it stays
+/// stopped, and says so, when that chain loses its key.
+#[test]
+fn a_changed_row_stops_the_signer_without_the_key_of_its_chain_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (own, a) = (issuer(), t("acme"));
+    let log = with_key(&dir.path().join("audit.db"), &own, &a);
+    write(&log, &a, 0..2);
+    change_row(&log, 2, "entry_hash", "printf('%064d', 0)");
+    let r = log.chain_checkpoint_signed(&a, now());
+    assert!(
+        matches!(r, Err(AuditError::SignerLatched { seq: 2 })),
+        "{r:?}"
+    );
+    log.chain_set_signer(&a, None).unwrap();
+    let r = log.chain_settle_checkpoints(&a);
+    assert!(
+        matches!(r, Err(AuditError::SignerLatched { seq: 2 })),
+        "{r:?}"
+    );
+    let stats = log.signer_stats();
+    assert_eq!((stats.failing, stats.latched_at), (true, Some(2)));
 }

@@ -156,6 +156,26 @@ impl From<rusqlite::Error> for AuditError {
     }
 }
 
+/// Whether `e` says that the file holds what the store cannot have written
+/// ([`AuditError::is_damage`]). A column takes a value of any type, so one of another type is found
+/// only when it is read.
+pub(crate) fn says_damage(e: &crate::error::DatabaseError) -> bool {
+    use rusqlite::{Error as E, ErrorCode};
+    match e.downcast_ref::<E>() {
+        Some(
+            E::InvalidColumnType(..)
+            | E::FromSqlConversionFailure(..)
+            | E::IntegralValueOutOfRange(..)
+            | E::Utf8Error(..),
+        ) => true,
+        Some(e) => matches!(
+            e.sqlite_error_code(),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        ),
+        None => false,
+    }
+}
+
 /// Whether SQLite's error `e` means that the transaction it came in is taken back whole: a
 /// statement or the commit was refused, and the transaction ends without a commit. An I/O error,
 /// a full disk and every code that is not here leave it open: at the commit, WAL recovery may

@@ -288,14 +288,20 @@ pub fn the_record_of_a_retire_is_written_at_the_bound(f: &dyn Factory) {
     };
     let mut other = retired(50);
     other.decision = Decision::Deny;
+    let mut reuse_unsigned =
+        own_record(6, RecordKind::Admin, attenuo_audit::TOOL_TENANT_NAME_REUSED);
+    reuse_unsigned.reason = attenuo_audit::TENANT_RETIRED_UNSIGNED.into();
     let mut seq = at;
     for i in 1..=3 {
         refused(record(60));
+        refused(reuse_unsigned.clone());
         refused(other.clone());
         let mut not_made = retired(10 + i);
         not_made.decision = Decision::Deny;
         not_made.reason = attenuo_audit::TENANT_NOT_RETIRED.into();
-        for r in [retired(i), not_made] {
+        let mut unsigned = retired(30 + i);
+        unsigned.reason = attenuo_audit::TENANT_RETIRED_UNSIGNED.into();
+        for r in [retired(i), not_made, unsigned] {
             seq += 1;
             let e = raw.chain_append(&acme, r, PLAIN).unwrap();
             assert_eq!(e.seq, seq, "{name}");
@@ -310,4 +316,41 @@ pub fn the_record_of_a_retire_is_written_at_the_bound(f: &dyn Factory) {
     let cp = raw.chain_checkpoint_signed(&acme, now()).unwrap();
     assert_eq!(cp.seq, seq + 1, "{name}");
     raw.chain_append(&acme, record(61), PLAIN).unwrap();
+}
+
+/// How far a tenant's chain is signed: by the newest of its checkpoints and anchors, with or
+/// without a key in force, and not at all without one. Another tenant's say nothing about it.
+pub fn how_far_a_chain_is_signed_is_read_without_its_key(f: &dyn Factory) {
+    let name = f.name();
+    let (_switch, _, db) = signed(f, 100);
+    let raw = db.raw_audit();
+    let (a, b) = (tenant("signed-a"), tenant("signed-b"));
+    raw.chains_require_own_keys();
+    let signed = |t: &TenantId| {
+        let s = raw.tenant_chain_signed(t).unwrap();
+        (s.head_seq, s.signed_through)
+    };
+    assert_eq!(signed(&a), (0, None), "{name}");
+    let key = switched_issuer().1;
+    raw.chain_set_signer(&a, Some(key.detached_signer()))
+        .unwrap();
+    raw.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!(signed(&a), (0, Some(0)), "{name}: a chain with no record");
+    for i in 0..5 {
+        raw.chain_append(&a, record(i), PLAIN).unwrap();
+        raw.chain_append(&b, record(i), PLAIN).unwrap();
+    }
+    assert_eq!(signed(&a), (5, Some(0)), "{name}");
+    raw.chain_checkpoint_signed(&a, now()).unwrap();
+    raw.chain_append(&a, record(5), PLAIN).unwrap();
+    assert_eq!(signed(&a), (6, Some(5)), "{name}");
+    raw.chain_set_signer(&a, None).unwrap();
+    assert_eq!(signed(&a), (6, Some(5)), "{name}: the key is gone");
+    assert_eq!(signed(&b), (5, None), "{name}: nothing of A's");
+    for reserved in [TenantId::default_tenant(), TenantId::platform()] {
+        assert!(matches!(
+            raw.tenant_chain_signed(&reserved),
+            Err(AuditError::ChainNotServed(_))
+        ));
+    }
 }

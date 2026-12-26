@@ -196,7 +196,7 @@ export PATH=$PWD/target/debug:$PATH   # or $CARGO_TARGET_DIR/debug
 ROOT_JSON=$(attenuo --json token root --subject alice --issuer https://idp.example --agent planner --cap 'github:*')
 ROOT_TOKEN=$(echo "$ROOT_JSON" | jq -r .access_token); ROOT_LEASE=$(echo "$ROOT_JSON" | jq -r .lease)
 CHILD_TOKEN=$(printf '%s\n' coder-secret-change-me | ATTENUO_TOKEN="$ROOT_TOKEN" attenuo token exchange --actor coder --client-secret-stdin --cap github:read_file --print token)
-attenuo token inspect "$CHILD_TOKEN" --verify      # the chain as a tree; --verify checks it against the server's JWKS
+printf '%s\n' "$CHILD_TOKEN" | attenuo token inspect - --verify      # the chain as a tree; --verify checks it against the server's JWKS
 ```
 
 ```text

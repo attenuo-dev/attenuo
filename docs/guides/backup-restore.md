@@ -160,7 +160,7 @@ An [import into Postgres](migrate-sqlite-to-postgres.md) ends no access, so it r
      --checkpoints shipped.jsonl
    ```
 
-   This shows the rewind. The old server shipped checkpoints for entries the backup does not have. Once the restored server signs a checkpoint at one of those seqs, the check fails with `MISMATCH: RE-SIGNED after shipping` and exits 2, and it will keep failing. Until then it prints a note that shipped checkpoints are newer than the export. That is the design working: shipped checkpoints make a rewind visible. Do not wait for the sink to show it by itself: the restored server usually sends nothing new at its start ([after a restore of an older copy](../concepts/audit-log.md#shipping-checkpoints-off-the-host)).
+   This shows the rewind. The old server shipped checkpoints for entries the backup does not have. Once the restored server signs a checkpoint at one of those seqs, the check fails with `MISMATCH: RE-SIGNED after shipping` and exits 2, and it will keep failing. Until then it prints a note that shipped checkpoints are newer than the export; with `--expect-head` they fail the check at once. That is the design working: shipped checkpoints make a rewind visible. Do not wait for the sink to show it by itself: the restored server usually sends nothing new at its start ([after a restore of an older copy](../concepts/audit-log.md#shipping-checkpoints-off-the-host)).
 
 4. Record the restore: the time, the backup's head seq and hash, and the last seq the old server shipped. Then split the shipped file at the backup's head. Keep the part after it as the record of what was lost, and verify from now on against the part up to the head plus what the restored server ships:
 

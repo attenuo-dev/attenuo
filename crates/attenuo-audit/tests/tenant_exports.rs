@@ -409,6 +409,7 @@ struct Case {
     /// The source store's keys and the seq the import ended at.
     source: Option<(&'static str, u64)>,
     allow_unsigned_tail: bool,
+    allow_empty: bool,
 }
 
 const fn case(
@@ -426,6 +427,7 @@ const fn case(
         keys: key,
         source: None,
         allow_unsigned_tail: false,
+        allow_empty: false,
     }
 }
 
@@ -466,6 +468,11 @@ const V2: &str = "attenuo-audit-export-v2";
 const MEMBER: &str =
     r#""chain":{"base_seq":0,"genesis_version":2,"tenant":"acme","v2_from_seq":1},"#;
 
+/// Every line of `tenant.jsonl` but its header.
+const ALL: &[usize] = &[2, 3, 4, 5, 6, 7, 8, 9];
+/// Makes that header one of a file with no entry.
+const TO_ZERO: &[(&str, &str)] = &[(r#""to":6"#, r#""to":0"#)];
+
 #[rustfmt::skip]
 const CASES: &[Case] = &[
     TENANT,
@@ -482,6 +489,16 @@ const CASES: &[Case] = &[
     Case { name: "a window of an imported chain with a base_seq it does not contradict", replace: &[(r#""base_seq":0"#, r#""base_seq":2"#), (r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 10], ..IMPORTED },
     Case { name: "the tenant's own rows with a base_seq they do not contradict", file: "imported-tail.jsonl", replace: &[(r#""base_seq":0"#, r#""base_seq":5"#)], source: None, ..IMPORTED },
     Case { name: "a tenant's chain with no checkpoint", drop: &[8, 9], allow_unsigned_tail: true, ..TENANT },
+    // No entry.
+    Case { name: "no entry, as the header says", replace: TO_ZERO, drop: ALL, ..TENANT },
+    Case { name: "no entry, as the header says, accepted", replace: TO_ZERO, drop: ALL, allow_empty: true, ..TENANT },
+    Case { name: "no entry, and an unsigned tail is accepted", replace: TO_ZERO, drop: ALL, allow_unsigned_tail: true, ..TENANT },
+    Case { name: "no entry past the head, accepted", replace: &[(r#""from":1"#, r#""from":7"#)], drop: ALL, allow_empty: true, ..TENANT },
+    Case { name: "no entry, but the checkpoints", replace: TO_ZERO, drop: &[2, 3, 4, 5, 6, 7], ..TENANT },
+    Case { name: "no entry, but a checkpoint of another tenant, accepted", file: "tenant-checkpoint-of-another.jsonl", replace: TO_ZERO, drop: &[2, 3, 4, 5, 6, 7], allow_empty: true, ..TENANT },
+    Case { name: "no entry though the header names six, accepted", drop: ALL, allow_empty: true, ..TENANT },
+    Case { name: "no entry in the default chain", replace: &[(r#""to":3"#, r#""to":0"#)], drop: &[2, 3, 4, 5], ..DEFAULT },
+    Case { name: "no entry in an imported chain", replace: &[(r#""to":8"#, r#""to":0"#)], drop: &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], ..IMPORTED },
     // The header.
     Case { name: "tenant renamed", replace: &[(r#""tenant":"acme""#, r#""tenant":"beta""#)], ..TENANT },
     Case { name: "tenant renamed and read as that tenant", chain: Some("beta"), replace: &[(r#""tenant":"acme""#, r#""tenant":"beta""#)], ..TENANT },
@@ -597,6 +614,7 @@ fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
         let chain = chain_of_export(&export, expected.as_ref())?;
         let options = VerifyOptions {
             allow_unsigned_tail: c.allow_unsigned_tail,
+            allow_empty: c.allow_empty,
         };
         verify_export_in(&chain, &export, &keys, options)
     };
@@ -628,6 +646,7 @@ fn verdicts(files: &BTreeMap<&str, String>) -> String {
                 "source": c.source.map(|(k, _)| k),
                 "imported_through": c.source.map(|(_, s)| s),
                 "allow_unsigned_tail": c.allow_unsigned_tail,
+                "allow_empty": c.allow_empty,
                 "report": report,
                 "error": error,
             })
@@ -718,6 +737,8 @@ fn only_the_honest_files_verify() {
             "a window of an imported chain with a base_seq it does not contradict",
             "the tenant's own rows with a base_seq they do not contradict",
             "a tenant's chain with no checkpoint",
+            "no entry, as the header says, accepted",
+            "no entry past the head, accepted",
             "a v2 header read as the tenant's",
         ]
     );

@@ -1524,6 +1524,7 @@ async fn a_key_for_the_audit_log_only_verifies_the_log_and_no_token() {
         let keys = CheckpointKeys::from_jwks(set).unwrap();
         let tail = VerifyOptions {
             allow_unsigned_tail: true,
+            allow_empty: false,
         };
         verify_export_with(&export, &keys, tail).unwrap().report
     };

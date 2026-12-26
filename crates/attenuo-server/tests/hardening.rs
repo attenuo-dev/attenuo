@@ -722,6 +722,7 @@ async fn admin_records_use_a_subject_no_user_can_have() {
     // No checkpoint was asked for, so every entry is in the unsigned tail.
     let allow = attenuo_audit::VerifyOptions {
         allow_unsigned_tail: true,
+        ..Default::default()
     };
     let report = attenuo_audit::export::verify_export_with(&parsed, &keys, allow).unwrap();
     assert!(report.report.ok, "{report:?}");

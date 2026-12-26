@@ -520,8 +520,12 @@ async fn with_allow_elicitation_the_error_is_relayed_as_it_is() {
     for path in PATHS {
         let h = Harness::start(|u| u.with_allow_elicitation(true)).await;
         let (out, id) = answer_on(&h, path, url_elicitation()).await;
-        let want = json!({"jsonrpc": "2.0", "id": id, "error": url_elicitation()});
-        assert_eq!(out, vec![want], "{path:?}");
+        // Of a body that answers no request, only the status is relayed.
+        let want = match path {
+            Path::DeleteJson | Path::DeleteSse | Path::GetErrorJson => vec![],
+            _ => vec![json!({"jsonrpc": "2.0", "id": id, "error": url_elicitation()})],
+        };
+        assert_eq!(out, want, "{path:?}");
         assert!(h.authorizer.refused_requests().is_empty(), "{path:?}");
         assert!(h.refusal_records().is_empty(), "{path:?}");
     }

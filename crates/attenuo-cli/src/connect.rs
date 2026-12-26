@@ -30,7 +30,8 @@
 //!   A request that gets no answer (the network, a timeout, an HTTP error without a JSON-RPC
 //!   body, no token) is answered with a JSON-RPC error with its id. The proxy's own JSON-RPC
 //!   errors are passed on as they came; when one has `"id": null` (the proxy refused the
-//!   request before reading it), the request's id is put in, so the client can match it.
+//!   request before reading it), the request's id is put in, so the client can match it. The same
+//!   holds for an MCP server's error with no id, which the proxy recorded before it relayed it.
 //!   `notifications/cancelled` stops the local work for that request; it gets no answer.
 //! - **Session.** The client's `initialize` and `notifications/initialized` are kept. When
 //!   the proxy no longer knows the session (`404`), they are sent again once to open a new
@@ -656,24 +657,6 @@ pub(crate) fn attenuo_says_revoked(v: &Value, origin: Origin<'_>) -> bool {
     stream_end || proven
 }
 
-/// `--server` is `http://` to a host that is not loopback: the bearer travels in cleartext.
-pub(crate) fn cleartext_to_remote(base: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(base) else {
-        return false;
-    };
-    if url.scheme() != "http" {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => !ip.is_loopback(),
-        Err(_) => host != "localhost" && !host.ends_with(".localhost"),
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The current token
 // ---------------------------------------------------------------------------------------------
@@ -1099,8 +1082,10 @@ fn is_response(v: &Value) -> bool {
     v.get("method").is_none() && (v.get("result").is_some() || v.get("error").is_some())
 }
 
-/// Put `id` on an error response that has `"id": null`: the proxy answers some refusals (a bad
-/// token, an unknown session) before it reads the request, so the client could not match it.
+/// Put `id` on an error response that has `"id": null`, or none: the proxy answers some refusals
+/// (a bad token, an unknown session) before it reads the request, so the client could not match
+/// it. An MCP server's own error with no id is passed on the same way. The proxy relays one only
+/// once it is recorded and the run is tainted, as for any other text of that server.
 pub(crate) fn fill_null_id(v: &mut Value, id: &Value) {
     if is_response(v) && v.get("error").is_some() && v.get("id").is_none_or(Value::is_null) {
         v["id"] = id.clone();
@@ -2430,7 +2415,7 @@ pub(crate) async fn run(server: &str, args: ConnectArgs, tls: &crate::tls::Tls) 
     attenuo_core::names::check_server_name(&args.upstream)
         .map_err(|e| anyhow!("--upstream is not a valid upstream name: {e}"))?;
     let mut source = Source::from_args(&args)?;
-    if cleartext_to_remote(&base) {
+    if crate::client::cleartext_to_remote(&base) {
         errln!(
             "attenuo connect: warning: --server is http:// to a host that is not loopback, so \
              the delegation token travels in cleartext for as long as this runs; use https://"
@@ -2730,28 +2715,6 @@ mod tests {
         }
         for no in ["attenuo", "=x", "9A=1", "a-b=1", "/bin/x=y", "--cap=x", ""] {
             assert!(!is_env_assignment(no), "{no}");
-        }
-    }
-
-    #[test]
-    fn cleartext_to_a_remote_host_is_noticed() {
-        for remote in [
-            "http://attenuo.example",
-            "http://10.0.0.5:8080",
-            "http://[2001:db8::1]:8080",
-        ] {
-            assert!(cleartext_to_remote(remote), "{remote}");
-        }
-        for fine in [
-            "https://attenuo.example",
-            "http://127.0.0.1:8080",
-            "http://127.1.2.3",
-            "http://[::1]:8080",
-            "http://localhost:8080",
-            "http://LOCALHOST",
-            "http://a.localhost",
-        ] {
-            assert!(!cleartext_to_remote(fine), "{fine}");
         }
     }
 
