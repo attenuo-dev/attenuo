@@ -323,6 +323,22 @@ impl Client {
             .await
     }
 
+    /// `GET` the published keys at `path`, for an admin path with the admin token. As
+    /// [`Self::get`], and no other success than `200` counts.
+    pub(crate) async fn get_keys(&self, path: &str, admin: bool) -> Result<Value> {
+        let req = self.plain_http.get(self.url(path));
+        let mut req = Some(if admin { self.admin(req)? } else { req });
+        let reply = self
+            .send_dpop(path, false, |_| Ok(req.take().expect("sent once")))
+            .await?;
+        let status = reply.status;
+        let keys = json_reply(reply)?;
+        if status != StatusCode::OK {
+            bail!("the server answered {status} to GET {path}, not 200");
+        }
+        Ok(keys)
+    }
+
     pub(crate) async fn admin_get(&self, path: &str) -> Result<Value> {
         self.send_json(path, self.admin(self.plain_http.get(self.url(path)))?)
             .await

@@ -179,6 +179,7 @@ export type { Challenge, DiscoverResourceOptions, MetadataUrlOptions } from "./d
 export { AttenuoClient } from "./client.js";
 export type {
   ApprovalWaitOptions,
+  AuditKeys,
   CallToolOptions,
   CallToolStreamOptions,
   CallWithApprovalOptions,
