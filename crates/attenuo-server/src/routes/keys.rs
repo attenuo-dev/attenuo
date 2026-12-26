@@ -477,6 +477,17 @@ async fn reload_from_file(
         args
     };
 
+    // Listed as dropped and among the keys read: one of the two is a mistake.
+    let listed = file.issuer.dropped_audit_kids.clone();
+    if let Err(e) = crate::key_change::check_dropped(&new, &listed) {
+        let refusal = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "keys_config_invalid",
+            format!("{e}; {unchanged}"),
+        );
+        return Err(audited_refusal(state, tenant, who, TOOL, &path, refusal, now).await);
+    }
+
     // Every live token signed by the current key would stop verifying at once.
     if new_signing != old_signing
         && !new_token_kids.contains(&old_signing)
@@ -518,10 +529,11 @@ async fn reload_from_file(
             Ok::<_, attenuo_audit::AuditError>(kids)
         })
         .await?;
-    let dropped_audit: Vec<String> = audit_kids
+    let unknown = audit_kids
         .into_iter()
-        .filter(|k| !new_audit_kids.contains(k))
-        .collect();
+        .filter(|k| !new_audit_kids.contains(k));
+    // A key the file lists as dropped is not asked for.
+    let (mut dropped_audit, left_out) = crate::key_change::without_dropped(unknown, &listed);
     if !dropped_audit.is_empty() && !opts.allow_drop_audit_key {
         let mut args = kid_args();
         args["dropped_audit_kids"] = json!(dropped_audit);
@@ -546,6 +558,8 @@ async fn reload_from_file(
             audited_refusal_with(state, tenant, who, TOOL, &path, args, refusal, now).await,
         );
     }
+
+    dropped_audit.extend(left_out.iter().cloned());
 
     // A key that moves from one list to the other changes what is trusted, though the same keys
     // are known.
@@ -609,6 +623,13 @@ async fn reload_from_file(
             if audit_list { "audit keys" } else { "JWKS" }
         ));
     }
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "the check of the keys left out kid {}, which {} lists",
+            backquoted(&left_out),
+            crate::key_change::DROPPED
+        ));
+    }
     // An issuer held by a key service or an HSM was connected again for this reload: a new token file,
     // CA file, PIN file, address or timeout is in the new client, so it goes in force even when
     // the keys are the same.
@@ -663,6 +684,7 @@ async fn reload_from_file(
     let in_tenant = tenant.clone();
     let new_kid_set: BTreeSet<String> = new_kids.iter().cloned().collect();
     let who_refused = who.clone();
+    let subject = who.subject();
     let shared_args = kid_args();
     let logged_audit_only = audit_only.clone();
     let done = tenant
@@ -671,7 +693,7 @@ async fn reload_from_file(
             // From the check below to the swaps, under the keyring lock: no tenant's keys
             // reload can put one of these keys in force meanwhile, nor this reload one of a
             // tenant's.
-            let (_keyring, clash) =
+            let (keyring, clash) =
                 crate::tenancy::key_reload::lock_for_platform_keys(state, &new_kid_set);
             // A key of the platform chain is never the default tenant's: the platform chain
             // signs with a key of its own only (D2 of the tenancy design), at a takeover too.
@@ -862,10 +884,24 @@ async fn reload_from_file(
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
             let kid = tenant.stores.audit.checkpoint_signer_kid();
-            Ok::<_, ApiError>(Ok((kid, audit_id)))
+            // This may wait for signatures: no other change of keys waits with it.
+            drop(keyring);
+            // The next start compares the log's newest checkpoint with the keys.
+            let settled = if changed {
+                let keys = tenant.keys();
+                crate::key_change::settle_reload(
+                    &tenant.stores.audit,
+                    &keys.checkpoint_keys,
+                    &keys.issuer.key_id(),
+                    &subject,
+                )
+            } else {
+                Ok(())
+            };
+            Ok::<_, ApiError>(Ok((kid, audit_id, settled)))
         })
         .await?;
-    let (audit_signing_kid, audit_id) = match done {
+    let (audit_signing_kid, audit_id, settled) = match done {
         Ok(done) => done,
         Err(refusal) => {
             return Err(audited_refusal_with(
@@ -881,6 +917,12 @@ async fn reload_from_file(
             .await);
         }
     };
+    if let Err(why) = settled {
+        warnings.push(crate::key_change::not_settled(
+            "a start refuses the keys",
+            &why,
+        ));
+    }
     warnings.extend(state.signature_limiter.crowded().map(|c| c.to_string()));
     let mut answer = json!({
         "signing_kid": new_signing,

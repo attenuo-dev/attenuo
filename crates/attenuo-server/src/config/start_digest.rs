@@ -257,6 +257,8 @@ fn issuer_table(section: &IssuerSection) -> Table {
         vault: _,
         gcp_kms: _,
         pkcs11: _,
+        // Each keys reload and each takeover reads it again, so the one of the start may be old.
+        dropped_audit_kids: _,
     } = section;
     let d = IssuerSection::default();
     let mut t = Table::default();
@@ -1081,6 +1083,8 @@ fn tenancy_table(section: &TenancySection) -> Table {
         // Nodes may differ: the addresses around each, and what one start is told to accept.
         own_addresses: _,
         guard_allow_empty: _,
+        // Counts on SQLite only, where there is no cluster.
+        dropped_audit_kids: _,
         reuse_names: _,
         // The report compares these with the leader's by itself.
         imports: _,

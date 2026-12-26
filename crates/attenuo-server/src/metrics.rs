@@ -2779,7 +2779,7 @@ impl Metrics {
             "Tenant chains a full rollback check could not judge against the sink, counted once \
              per chain and run (Postgres): the sink holds a checkpoint of the chain and this \
              node holds no key of it (whether or not the database holds the chain), or, at a \
-             takeover or a reconnect, the checkpoint does not verify under the tenant's keys. The \
+             start, a takeover or a reconnect, the checkpoint does not verify under the tenant's keys. The \
              tenant is held with no keys, and its chain is judged under its keys before they go \
              in force. A required reference changes nothing here. A tenant that this node knows \
              as disabled, removed or retired counts in cluster_rollback_unserved_total when the \

@@ -1091,6 +1091,13 @@ pub struct IssuerSection {
     /// sign. A key is here or in `previous_key_paths`, not in both.
     #[serde(default)]
     pub previous_audit_key_paths: Vec<PathBuf>,
+    /// Keys that signed the audit log and must not be trusted any more, such as a stolen one, by
+    /// `kid`. A start and a keys reload do not ask for the keys listed here, though the log holds
+    /// what they signed: `audit verify` reports that as signed by an unknown key. Keep an entry
+    /// for as long as the log holds a checkpoint or an anchor of the key. A key among the
+    /// signing key and the retired keys is refused here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_audit_kids: Vec<String>,
     /// `[issuer.vault]`: the signing key is held by HashiCorp Vault's Transit engine, never on
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1352,6 +1359,7 @@ impl Default for IssuerSection {
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
             previous_audit_key_paths: Vec::new(),
+            dropped_audit_kids: Vec::new(),
             vault: None,
             gcp_kms: None,
             pkcs11: None,
@@ -4778,8 +4786,8 @@ fn toml_place(text: &str, at: usize, header: Option<&str>) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]`, `[[admin_ui.scim.tokens]]` and the keys of `[issuer]`
-/// (`private_key_pem_path`, `previous_key_paths`, `previous_audit_key_paths`, `[issuer.vault]`,
-/// `[issuer.gcp_kms]`, `[issuer.pkcs11]`), which have reloads of their own: what
+/// (`private_key_pem_path`, `previous_key_paths`, `previous_audit_key_paths`,
+/// `dropped_audit_kids`, `[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]`), which have reloads of their own: what
 /// `POST /admin/agents/reload` and `POST /admin/keys/reload` compare the file with, to say which
 /// sections differ from the ones in force and so need a restart. Only digests are kept, no value
 /// of the config.
@@ -4849,6 +4857,7 @@ impl Config {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
                     issuer.remove("previous_audit_key_paths");
+                    issuer.remove("dropped_audit_kids");
                     issuer.remove("vault");
                     issuer.remove("gcp_kms");
                     issuer.remove("pkcs11");
@@ -6088,6 +6097,7 @@ mod tests {
         other.issuer.private_key_pem_path = Some("/elsewhere/issuer.pem".into());
         other.issuer.previous_key_paths = vec!["/elsewhere/old.pem".into()];
         other.issuer.previous_audit_key_paths = vec!["/elsewhere/older.pem".into()];
+        other.issuer.dropped_audit_kids = vec!["A".repeat(22)];
         assert!(base.differing(&other.section_digests().unwrap()).is_empty());
         other.server.public_url = Some("https://other.example".into());
         other.root_grants.clear();

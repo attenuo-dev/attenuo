@@ -29,6 +29,7 @@ lease_interval_seconds = 63
 private_key_pem_path = "left-out/issuer.pem"
 previous_key_paths = ["left-out/old.pem"]
 previous_audit_key_paths = ["left-out/audit.pem"]
+dropped_audit_kids = ["left-out-kid"]
 
 [policy]
 policies_path = "left-out/policies.cedar"
@@ -303,6 +304,7 @@ max_pending_approvals = 186
 max_policy_bytes = 187
 max_policy_checks = 188
 max_sessions = 189
+dropped_audit_kids = ["left-out-kid"]
 [tenancy.overrides.acme]
 max_in_flight = 191
 rate_limit_max_keys = 192

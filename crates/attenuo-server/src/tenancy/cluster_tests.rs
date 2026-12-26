@@ -4644,6 +4644,46 @@ fn counter(node: &Node, which: &str, set: &str) -> u64 {
     a[i].load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// On Postgres the digests in force find a signing key that was replaced while no node ran: a node
+/// that starts again with it does not serve, for the issuer's key as for a tenant's. With the old
+/// file back it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_started_again_with_a_replaced_signing_key_does_not_serve() {
+    let Some(db) = Db::new("a_node_started_again_with_a_replaced_signing_key").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let config = std::fs::read_to_string(db.dir.path().join("attenuo.toml")).unwrap();
+    let config: toml::Table = config.parse().unwrap();
+    let issuer = config["issuer"]["private_key_pem_path"].as_str().unwrap();
+    let files = [
+        (std::path::PathBuf::from(issuer), "keys"),
+        (
+            db.keys().join("acme").join(super::keys::SIGNING_FILE),
+            "tenant_keys",
+        ),
+    ];
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    drop(a);
+    for (file, set) in &files {
+        let old = std::fs::read(file).unwrap();
+        std::fs::write(file, new_key().private_key_pem()).unwrap();
+        db.run_out();
+        let a = db.node_with_key_files("a").await;
+        a.tick().await;
+        assert_eq!(a.ready().await, None, "{set}: served with another key");
+        assert_eq!(counter(&a, "mismatches", set), 1);
+        drop(a);
+        std::fs::write(file, old).unwrap();
+        db.run_out();
+        let a = db.node_with_key_files("a").await;
+        a.tick().await;
+        assert!(a.ready().await.is_some(), "{set}: the old key is back");
+    }
+}
+
 /// Each tenant's keys are a digest of their own (`tenant-keys:<name>`): the leader records the
 /// digest of the keys it enforces; a standby whose key files differ shows the drift (counted as
 /// `tenant_keys`, the platform chain's key as `platform-keys`), and its takeover is refused

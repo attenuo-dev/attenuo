@@ -2086,6 +2086,67 @@ Mutations (each made, a test seen to fail, then put back):
 | the minimum holds for the server's own sinks too | `a_tenants_export_token_has_at_least_16_bytes` |
 | the error of a short token gives its length | `a_tenants_export_token_has_at_least_16_bytes` |
 
+### 4.21 A signing key that changed while no server ran
+
+A keys reload compares the new keys with those in force. A start and a tenants reload that gives a tenant its first keys have nothing in force to compare with, so they compare the keys with the chain (`key_change.rs`, SQLite).
+
+- **The rule.** The newest checkpoint of the chain must verify under the keys read: the signing key, the retired ones and, for the imported section of an imported tenant, its source's (`AuditChainsIn::chain_newest_checkpoint`). A chain with no checkpoint passes. The rule reads one checkpoint for each chain, so its time does not grow with the log. The warning about other unknown keys of the default chain reads the `kid` of each of its checkpoints.
+- **The default tenant.** The start is refused before anything is signed and before a listener opens, since the issuer's key signs tokens too. The file is migrated by then, and what an open of the log writes is in it (the record of an acknowledged foreign row). No record or checkpoint of this start is. The other chains need no look under the issuer's keys: `chains_require_own_keys` comes first, so none of them is signed by the store's own signer.
+- **A tenant.** Its chain does not get the keys, and the tenant is held with none (`tenant_audit_key_replaced`). The others are served. Keys that a chain has already are not compared again.
+- **The platform chain** has a rule of its own, held to the first record of the chain and to its marker (3.3).
+- **A key that must go.** `[issuer] dropped_audit_kids` and `[tenancy] dropped_audit_kids` name the keys that no check asks for. A held tenant's routes answer 404, its keys reload too, so no caller can lift the hold: the platform's operator puts the key back among the retired ones and reloads the tenants, or lists it and restarts. A start or a tenants reload that takes a chain for an entry writes the record `admin.keys.drop_audit_key`, and then the head is signed. The record comes first for two reasons. A head that has a checkpoint is not signed a second time, so without a new entry the old key's checkpoint would stay the newest. And once a checkpoint of the new key is the newest, no later start asks about the old one, so a record left for later could be lost at a stop. So the record is held to no bound of unsigned entries (`held_to_no_bound`), its append starts no signer, and a start whose log does not take it is refused. A tenant whose chain does not take it is held. A tenant whose keys hold a listed key is held too, whatever its chain holds.
+- **A keys reload that drops a key** leaves the newest checkpoint one that verifies under the keys in force, by the same steps (`settle_reload`). Its own record can be signed with the key that goes.
+- **A signature that does not verify under a key at hand** is damage and no change of keys: no list lets it pass.
+- **With an external signer** a start asks for every key that signed the log, as before, but for those listed (`check_external`).
+- **On Postgres** the digests in force hold the keys of the default tenant and of each tenant, and a node compares them before it serves. `chain_newest_checkpoint` answers that there is nothing to compare.
+- **What it is not.** The check finds mistakes with the files. It is no guard against someone who can write them. A start whose newest checkpoint is of a retired key logs both keys.
+- **Tests.** `key_change_tests.rs`, on a real start with files; `a_node_started_again_with_a_replaced_signing_key_does_not_serve` on Postgres; `a_version_that_signed_the_log_cannot_leave_without_notice` with an external signer; in `attenuo-audit`, `the_newest_checkpoint_is_the_chains_own_and_is_judged_under_the_keys_given` and two tests of an imported chain.
+
+Mutations (each made, a test seen to fail, then put back):
+
+| Mutation | Test that fails |
+|---|---|
+| The rule of the default chain does not run | `a_listed_kid_does_not_let_another_key_go`, `a_listed_kid_is_recorded_on_a_chain_at_its_bound`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key` and 6 more |
+| A signature that does not verify under a key at hand goes the way of an unknown key | `a_newest_checkpoint_that_does_not_verify_under_its_own_key_refuses_the_start` |
+| A list that names any key lets every key go | `a_listed_kid_does_not_let_another_key_go` |
+| A start that makes its own key is refused as any other | `a_start_with_a_key_of_its_own_says_what_that_costs` |
+| The head is signed and no record is written | `a_listed_kid_is_recorded_on_a_chain_at_its_bound`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_newest_checkpoint_that_does_not_verify_under_its_own_key_refuses_the_start` and 6 more |
+| The head is not signed after the record | `a_start_takes_a_key_for_a_listed_kid_and_records_it` |
+| The append of the record starts the signer | `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `the_record_of_a_dropped_key_starts_no_signer` |
+| The record is held to the bound of unsigned entries | `a_listed_kid_is_recorded_on_a_chain_at_its_bound`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_tenants_listed_kid_is_recorded_on_a_chain_at_its_bound` and 3 more |
+| A start goes on without its record | `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key` |
+| A key that is listed and among a tenant's keys is looked for only when the chain has a checkpoint | `a_tenant_with_no_checkpoint_is_held_for_a_listed_key` |
+| A tenant gets its keys without the record | `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_tenants_reload_gives_no_key_without_the_record` |
+| One limit for both lists | `the_list_for_the_tenants_takes_more_entries` |
+| A keys reload takes a damaged checkpoint for one of a dropped key | `a_reload_does_not_take_damage_for_a_dropped_key` |
+| The record of a tenant names the setting of the default chain | `a_start_takes_a_tenants_key_for_a_listed_kid_and_records_it` |
+| A listed key lets a damaged checkpoint of an import's source pass | `the_checkpoint_of_a_source_is_no_change_of_the_tenants_key` |
+| The checkpoint of an import's source counts as a change of the tenant's key | `the_checkpoint_of_a_source_is_no_change_of_the_tenants_key` |
+| A keys reload that drops a key leaves the newest checkpoint as it is | `a_reload_does_not_take_damage_for_a_dropped_key`, `a_reload_settles_a_head_that_the_old_key_signed`, `a_reload_leaves_a_listed_kid_out_of_its_check` and 2 more |
+| A keys reload signs the head and writes no record | `a_reload_settles_a_head_that_the_old_key_signed` |
+| A key can be listed and be among the keys read, for the default chain | `a_listed_kid_does_not_let_another_key_go`, `a_reload_leaves_a_listed_kid_out_of_its_check` |
+| The same for a tenant | `a_start_takes_a_tenants_key_for_a_listed_kid_and_records_it`, `a_tenant_with_no_checkpoint_is_held_for_a_listed_key` |
+| The rule of a tenant's chain does not run | `a_held_tenant_is_served_once_its_old_key_is_a_retired_one`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_never_used_tenant_is_held_to_the_key_of_its_first_checkpoint` and 6 more |
+| `[tenancy] dropped_audit_kids` is not looked at | `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_never_used_tenant_is_held_to_the_key_of_its_first_checkpoint`, `a_start_takes_a_tenants_key_for_a_listed_kid_and_records_it` and 3 more |
+| The check with an external signer asks for a listed key | `a_version_that_signed_the_log_cannot_leave_without_notice` |
+| The other keys that the log names and the server does not have are not named | `a_reload_that_drops_a_key_leaves_a_log_the_next_start_takes`, `a_start_takes_a_key_for_a_listed_kid_and_records_it`, `other_unknown_keys_are_named_and_stop_nothing` |
+| The key of the anchor that the log starts from is not told apart | `other_unknown_keys_are_named_and_stop_nothing` |
+| No line says that the signing key changed | `a_start_refuses_a_key_the_newest_checkpoint_does_not_verify_under` |
+| The same for the tenants | `the_tenants_whose_key_changed_are_one_line` |
+| Something is written before the check | `a_listed_kid_is_recorded_on_a_chain_at_its_bound`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_start_refuses_a_key_the_newest_checkpoint_does_not_verify_under` and 3 more |
+| A start does not sign the heads of the tenants whose key went | `a_never_used_tenant_is_held_to_the_key_of_its_first_checkpoint`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key`, `a_start_takes_a_tenants_key_for_a_listed_kid_and_records_it` and 1 more |
+| A tenants reload does not | `a_tenants_reload_gives_no_key_without_the_record`, `a_tenants_reload_that_gives_replaced_keys_holds_the_tenant` |
+| A keys reload of the default tenant asks for a listed key | `a_reload_leaves_a_listed_kid_out_of_its_check` |
+| A keys reload of a tenant asks for a listed key | `a_start_takes_a_tenants_key_for_a_listed_kid_and_records_it` |
+| No warning names the keys the check left out, for the default chain | `a_reload_leaves_a_listed_kid_out_of_its_check` |
+| The same for a tenant | `a_start_takes_a_tenants_key_for_a_listed_kid_and_records_it` |
+| The newest checkpoint is judged in the wrong form of the chain | `the_newest_checkpoint_of_an_import_is_judged_under_its_sources_keys` |
+| The signature of the newest checkpoint is not checked | `a_listed_kid_does_not_let_another_key_go`, `a_listed_kid_is_recorded_on_a_chain_at_its_bound`, `a_chain_that_does_not_take_the_record_is_not_signed_with_the_new_key` and 20 more |
+| The store's list of signing keys includes chains that need a key of their own | `the_store_wide_signing_kids_leave_out_chains_that_need_their_own_key` |
+| A tenants reload does not compare the keys | `a_tenant_with_a_replaced_key_is_held_and_the_others_are_served`, `a_tenants_reload_gives_no_key_without_the_record` |
+| The record of a keys reload names the config as its author | `a_reload_settles_a_head_that_the_old_key_signed` |
+| The numbers of the check of a start on Postgres are not given to the node | `what_a_start_tells_is_counted_when_the_node_gets_the_check` |
+
 ## 5. Schema numbers and order
 
 Main is at 17. Only one schema-changing pull request is in flight at a time; a number is taken when its pull request starts and is merged in this order. If other work takes a number first, these move up by one each, in the same order.
