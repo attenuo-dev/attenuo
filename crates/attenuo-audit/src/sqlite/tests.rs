@@ -2,9 +2,10 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use attenuo_core::{Charge, DecisionRecord, LeaseId, LimitKind};
+use attenuo_core::{Charge, DecisionRecord, LeaseId, LimitKind, TenantId};
 use rusqlite::Connection;
 
+use crate::approval::{Approval, ApprovalState};
 use crate::audit_store::{AuditLog, AuditRetention};
 use crate::budget::ChargeOutcome;
 use crate::checkpoint::Checkpoint;
@@ -12,7 +13,7 @@ use crate::error::AuditError;
 use crate::export::RecordFilter;
 use crate::log::{AuditSink, ENTRY_HASH_VERSION};
 use crate::query::{EntryFilter, Order};
-use crate::store::{LeaseRegistry, LeaseTree, RunLimits, RunState};
+use crate::store::{ApprovalStoreIn, LeaseRegistry, LeaseTree, RunLimits, RunState};
 
 use super::connection::{
     open_connection, with_full_sync, Durability, Ticket, WriteGate, SYNC_FULL, SYNC_NORMAL,
@@ -3058,11 +3059,22 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
             ],
         ),
         (
-            "approvals listing: a page down from a position",
+            "approvals listing: the floor of a slice, below a position",
+            "SELECT min(position) FROM (SELECT position FROM approvals \
+             WHERE position < ?1 ORDER BY position DESC LIMIT ?2)",
+            &[
+                "CO-ROUTINE (subquery-1)",
+                "SEARCH approvals USING INTEGER PRIMARY KEY (rowid<?)",
+                "SEARCH (subquery-1)",
+            ],
+        ),
+        (
+            "approvals listing: one slice, down from a position to its floor",
             "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
-             WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
-             AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4",
-            &["SEARCH approvals USING INTEGER PRIMARY KEY (rowid<?)"],
+             WHERE position < ?1 AND position >= ?2 AND +tenant = ?3 \
+             AND (?4 IS NULL OR chain_id = ?4) AND (?5 IS NULL OR state = ?5) \
+             ORDER BY position DESC LIMIT ?6",
+            &["SEARCH approvals USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"],
         ),
         (
             "tenant retention: the first record of a live run, by the root leases",
@@ -3191,24 +3203,62 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
             "{n} ids"
         );
     }
-    // The admin's page of pending approvals reads the tenant's pending rows (the partial
-    // index of schema 16) and sorts them, rather than every approval of the store.
-    let pending =
-        "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
-             ORDER BY rowid LIMIT ?1";
-    assert!(
-        source.contains(pending),
-        "not in the store's source: {pending}"
-    );
-    let pending = pending.replace("{APPROVAL_COLUMNS}", super::approvals::APPROVAL_COLUMNS);
-    let got = store.with_connection(|c| Ok(plan_of(c, &pending))).unwrap();
-    assert_eq!(
-        got,
-        [
+    // The statements that read a run's approvals, or the tenant's pending ones (the partial
+    // index of schema 16), and sort them, rather than read every approval of the store.
+    for (what, sql, search) in [
+        (
+            "the pending approvals, oldest first",
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
+             ORDER BY rowid LIMIT ?1",
             "SEARCH approvals USING INDEX approvals_tenant_pending_idx (tenant=?)",
-            "USE TEMP B-TREE FOR ORDER BY"
-        ]
-    );
+        ),
+        (
+            "approvals listing: of one run",
+            "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
+             WHERE chain_id = ?1 AND +tenant = ?2 AND +position < ?3 \
+             AND (?4 IS NULL OR state = ?4) ORDER BY position DESC LIMIT ?5",
+            "SEARCH approvals USING INDEX approvals_call_idx (chain_id=?)",
+        ),
+        (
+            "approvals listing: the pending ones",
+            "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
+             WHERE state = 'pending' AND tenant = ?1 AND +position < ?2 \
+             ORDER BY position DESC LIMIT ?3",
+            "SEARCH approvals USING INDEX approvals_tenant_pending_idx (tenant=?)",
+        ),
+    ] {
+        assert!(
+            source.contains(sql),
+            "{what}: not in the store's source: {sql}"
+        );
+        let sql = sql.replace("{APPROVAL_COLUMNS}", super::approvals::APPROVAL_COLUMNS);
+        let got = store.with_connection(|c| Ok(plan_of(c, &sql))).unwrap();
+        assert_eq!(got, [search, "USE TEMP B-TREE FOR ORDER BY"], "{what}");
+    }
+    // The counts that choose between those two and the walk: from the index alone, no row of
+    // the table. The subquery is a step of its own (its `LIMIT` keeps it one), and the scan is
+    // of what it yields.
+    for (what, sql, search) in [
+        (
+            "approvals listing: the rows of one run, up to a cap",
+            "SELECT count(*) FROM (SELECT 1 FROM approvals WHERE chain_id = ?1 LIMIT ?2)",
+            "SEARCH approvals USING COVERING INDEX approvals_call_idx (chain_id=?)",
+        ),
+        (
+            "approvals listing: the pending rows, up to a cap",
+            "SELECT count(*) FROM (SELECT 1 FROM approvals \
+             WHERE state = 'pending' AND tenant = ?1 LIMIT ?2)",
+            "SEARCH approvals USING COVERING INDEX approvals_tenant_pending_idx (tenant=?)",
+        ),
+    ] {
+        assert!(
+            source.contains(sql),
+            "{what}: not in the store's source: {sql}"
+        );
+        let got = store.with_connection(|c| Ok(plan_of(c, sql))).unwrap();
+        let want = ["CO-ROUTINE (subquery-1)", search, "SCAN (subquery-1)"];
+        assert_eq!(got, want, "{what}");
+    }
     let got = store.with_connection(|c| Ok(plan_of(c, subtree))).unwrap();
     assert!(
         got.contains(&"SEARCH l USING INDEX leases_parent_idx (parent=?)".to_string())
@@ -3246,4 +3296,449 @@ fn a_store_overwrites_what_it_deletes_once_told_to() {
     store.secure_delete().unwrap();
     assert_eq!(setting(&log.inner.conn.lock().unwrap()), 1);
     assert_eq!(setting(&store.conn.lock().unwrap()), 1);
+}
+
+/// The tenants of [`listing_store`]: `low` has only the oldest rows, `none` has no row.
+const LISTING_TENANTS: [&str; 5] = ["default", "alpha", "beta", "low", "none"];
+
+fn listing_tenant(name: &str) -> TenantId {
+    match name {
+        "default" => TenantId::default_tenant(),
+        name => TenantId::parse(name).unwrap(),
+    }
+}
+
+/// A store with `n` approvals of several tenants, runs and states in a mixed order, and a
+/// position missing here and there; the first 40 rows are the only ones of the tenant `low`.
+/// Runs have the same names in every tenant, so that only the tenant filter tells them apart.
+/// With it, each approval's tenant and position and the approval as a read by id gives it,
+/// newest first.
+fn listing_store(n: usize) -> (SqliteLeaseStore, Vec<(TenantId, u64, Approval)>) {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let chain = DelegationChain::root(
+        OriginatingUser {
+            subject: "alice".into(),
+            issuer: "https://idp.example".into(),
+            authenticated_at: datetime!(2026-10-23 12:00 UTC),
+            attributes: Default::default(),
+        },
+        AgentId::new("agent:planner"),
+        CapabilitySet::from_iter([Capability::new("github", "*")]),
+        datetime!(2026-10-23 12:00 UTC),
+        time::Duration::hours(1),
+        LeaseId::new("r0"),
+    )
+    .unwrap();
+    let chain = serde_json::to_string(&chain).unwrap();
+    // A fixed sequence of numbers with no period the slices could fall in step with.
+    let mut x = 12_345_u64;
+    let mut pick = |of: usize| {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(x >> 33).unwrap() % of
+    };
+    let mut kept = Vec::new();
+    store
+        .with_connection(|c| {
+            let tx = c.transaction()?;
+            for i in 0..n {
+                let tenant = if i < 40 {
+                    "low"
+                } else {
+                    LISTING_TENANTS[pick(3)]
+                };
+                let id = format!("a{i}");
+                let state = ["pending", "granted", "declined", "consumed"][pick(4)];
+                // One expiry in three is not in UTC: `approvals_tenant_pending_offset_idx`
+                // holds those pending rows alone.
+                let expires = [
+                    "2026-10-23T12:10:00Z",
+                    "2026-10-23T12:20:00Z",
+                    "2026-10-23T14:10:00+02:00",
+                ][pick(3)];
+                tx.execute(
+                    "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, \
+                     arguments, labels, decision_id, chain, created_at, expires_at, state, tenant) \
+                     VALUES (?1, ?2, ?2, ?3, 'github', 'delete_repo', '{}', '[]', 'd', ?4, \
+                     '2026-10-23T12:00:00Z', ?5, ?6, ?7)",
+                    rusqlite::params![
+                        id,
+                        format!("r{}", pick(3)),
+                        format!("h{}", pick(5)),
+                        chain,
+                        expires,
+                        state,
+                        tenant
+                    ],
+                )?;
+                if pick(9) == 0 {
+                    tx.execute("DELETE FROM approvals WHERE id = ?1", [&id])?;
+                } else {
+                    kept.push((listing_tenant(tenant), tx.last_insert_rowid(), id));
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    let rows = kept
+        .into_iter()
+        .rev()
+        .map(|(t, pos, id)| {
+            let a = ApprovalStoreIn::approval(&store, &t, &id).unwrap().unwrap();
+            (t, u64::try_from(pos).unwrap(), a)
+        })
+        .collect();
+    (store, rows)
+}
+
+/// What the listing must answer: `rows` (newest first) filtered one by one.
+fn listing_wanted(
+    rows: &[(TenantId, u64, Approval)],
+    tenant: &TenantId,
+    chain: Option<&LeaseId>,
+    state: Option<ApprovalState>,
+    before: Option<u64>,
+    limit: usize,
+) -> Vec<(u64, Approval)> {
+    rows.iter()
+        .filter(|(t, pos, a)| {
+            t == tenant
+                && chain.is_none_or(|c| a.chain_id == *c)
+                && state.is_none_or(|s| a.state == s)
+                && before.is_none_or(|b| *pos < b)
+        })
+        .take(limit)
+        .map(|(_, pos, a)| (*pos, a.clone()))
+        .collect()
+}
+
+const LISTING_STATES: [Option<ApprovalState>; 5] = [
+    None,
+    Some(ApprovalState::Pending),
+    Some(ApprovalState::Granted),
+    Some(ApprovalState::Declined),
+    Some(ApprovalState::Consumed),
+];
+
+/// The approvals listing answers as a filter over every row does, for each way it finds its
+/// rows (a run's index, the pending index, slices of the table), whatever the slice size and
+/// however many rows an index may be read for.
+#[test]
+fn the_approvals_listing_is_a_filter_over_every_row() {
+    let (store, rows) = listing_store(160);
+    let newest = rows[0].1;
+    let befores = [
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(30),
+        Some(rows[60].1),
+        Some(newest),
+        Some(newest + 1),
+        Some(u64::MAX),
+    ];
+    let chains = [None, Some("r0"), Some("r2"), Some("unknown")].map(|c| c.map(LeaseId::new));
+    let mut listed = 0;
+    for tenant in LISTING_TENANTS.map(listing_tenant) {
+        for state in LISTING_STATES {
+            for before in befores {
+                for limit in [0, 1, 7, usize::MAX] {
+                    for chain in &chains {
+                        let chain = chain.as_ref();
+                        let want = listing_wanted(&rows, &tenant, chain, state, before, limit);
+                        let got = ApprovalStoreIn::approvals(
+                            &store, &tenant, chain, state, before, limit,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            got, want,
+                            "{tenant:?} {chain:?} {state:?} before {before:?} limit {limit}"
+                        );
+                        listed += got.len();
+                    }
+                    let from = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
+                    for chain in &chains {
+                        let chain = chain.as_ref();
+                        let want: Vec<(u64, String)> =
+                            listing_wanted(&rows, &tenant, chain, state, before, limit)
+                                .into_iter()
+                                .map(|(pos, a)| (pos, a.id))
+                                .collect();
+                        let ids = |rows: Vec<super::approvals::Listed>| -> Vec<(u64, String)> {
+                            rows.into_iter().map(|(pos, row)| (pos, row.id)).collect()
+                        };
+                        let what = format!(
+                            "{tenant:?} {chain:?} {state:?} before {before:?} limit {limit}"
+                        );
+                        for cap in [0, 1, 7] {
+                            let got = store
+                                .list_approvals(&tenant, chain, state, from, limit, cap)
+                                .unwrap();
+                            assert_eq!(ids(got), want, "{what} index rows {cap}");
+                        }
+                        // One row at a time is slow, and once from the top crosses every row.
+                        let slices = if before.is_none() {
+                            &[1, 7, 64][..]
+                        } else {
+                            &[7, 64]
+                        };
+                        for &slice in slices {
+                            let got = store
+                                .list_in_slices(&tenant, chain, state, from, limit, slice)
+                                .unwrap();
+                            assert_eq!(ids(got), want, "{what} slice {slice}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(listed > 2_000, "the cases list rows: {listed}");
+}
+
+/// The same over more rows than one slice of the store's own size passes: a tenant whose few
+/// rows are under all the others', one with rows all over, and one with none.
+#[test]
+fn the_approvals_listing_crosses_the_stores_own_slices() {
+    let (store, rows) = listing_store(3_500);
+    assert!(rows.len() > 3_000, "{}", rows.len());
+    for tenant in ["alpha", "low", "none"].map(listing_tenant) {
+        for state in LISTING_STATES {
+            for before in [None, Some(rows[1_500].1)] {
+                for limit in [1, 501, usize::MAX] {
+                    let got =
+                        ApprovalStoreIn::approvals(&store, &tenant, None, state, before, limit)
+                            .unwrap();
+                    let want = listing_wanted(&rows, &tenant, None, state, before, limit);
+                    assert!(
+                        got == want,
+                        "{tenant:?} {state:?} before {before:?} limit {limit}: {} rows, not {}",
+                        got.len(),
+                        want.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Set `store` to count the gaps between the slices of its next listing in `gaps`, and to do
+/// work on the store from another thread in each: write a lease, read it back, and create an
+/// approval row for the tenant `low`.
+fn work_in_each_gap(store: &Arc<SqliteLeaseStore>, gaps: &Arc<Mutex<usize>>) {
+    let (own, gaps) = (Arc::clone(store), Arc::clone(gaps));
+    store.after_next_listing_slice(move || {
+        let n = {
+            let mut n = gaps.lock().unwrap();
+            *n += 1;
+            *n
+        };
+        let (tx, rx) = mpsc::channel();
+        let other = Arc::clone(&own);
+        std::thread::spawn(move || {
+            let lease = LeaseId::new(format!("gap{n}"));
+            let done = other
+                .register(&lease, None, datetime!(2099-01-01 0:00 UTC))
+                .and_then(|()| other.get(&lease))
+                .and_then(|row| {
+                    other.with_connection(|c| {
+                        Ok(c.execute(
+                            "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, \
+                             arguments, labels, decision_id, chain, created_at, expires_at, state, \
+                             tenant) SELECT 'gap' || ?1, chain_id, lease, call_hash, server, tool, \
+                             arguments, labels, decision_id, chain, created_at, expires_at, state, \
+                             'low' FROM approvals LIMIT 1",
+                            [n.to_string()],
+                        )?)
+                    })?;
+                    Ok(row.is_some())
+                });
+            let _ = tx.send(done);
+        });
+        // The listing waits here for that work, so with the lock held it would never be done.
+        let done = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the store is free between two slices");
+        assert!(done.unwrap());
+        work_in_each_gap(&own, &gaps);
+    });
+}
+
+/// The page `tenant` gets from `store` while another thread works in every gap, which must be
+/// what a filter over `rows` gives, and how many gaps there were. Afterwards the rows the gaps
+/// added are gone.
+fn gaps_of_listing(
+    store: &Arc<SqliteLeaseStore>,
+    rows: &[(TenantId, u64, Approval)],
+    tenant: &TenantId,
+    chain: Option<&LeaseId>,
+    state: Option<ApprovalState>,
+    limit: usize,
+) -> usize {
+    let gaps = Arc::new(Mutex::new(0));
+    work_in_each_gap(store, &gaps);
+    let got = ApprovalStoreIn::approvals(&**store, tenant, chain, state, None, limit).unwrap();
+    let want = listing_wanted(rows, tenant, chain, state, None, limit);
+    assert!(
+        got == want,
+        "{tenant:?} {chain:?} {state:?}: {} rows, not {}",
+        got.len(),
+        want.len()
+    );
+    // Drop the hook, which holds the store, and the rows the gaps added.
+    store.after_next_listing_slice(|| {});
+    store
+        .with_connection(|c| {
+            c.execute("DELETE FROM approvals WHERE id LIKE 'gap%'", [])?;
+            c.execute("DELETE FROM leases WHERE id LIKE 'gap%'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let n = *gaps.lock().unwrap();
+    n
+}
+
+/// The listing gives the connection back between slices: work of another thread that needs it
+/// runs to its end in every gap, and what it writes does not change the page.
+#[test]
+fn the_approvals_listing_leaves_the_store_free_between_slices() {
+    let (store, rows) = listing_store(3_500);
+    let store = Arc::new(store);
+    let slices = rows.len().div_ceil(1_000);
+    assert_eq!(slices, 4);
+    for (tenant, limit, want) in [("none", 50, slices), ("low", 500, slices), ("alpha", 5, 1)] {
+        let gaps = gaps_of_listing(&store, &rows, &listing_tenant(tenant), None, None, limit);
+        assert_eq!(gaps, want, "{tenant}");
+    }
+}
+
+/// A run, and a tenant's pending set, of more than 2,000 approvals is listed in slices, with
+/// the store free between them; with one approval fewer it is read by its index at once.
+#[test]
+fn a_run_or_a_pending_set_over_the_cap_leaves_the_store_free() {
+    let (store, mut rows) = listing_store(3_500);
+    let alpha = listing_tenant("alpha");
+    let big = LeaseId::new("big");
+    let pending = Some(ApprovalState::Pending);
+    // 2,001 rows from the middle of the table are the run `big` and all that alpha has pending.
+    store
+        .with_connection(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE approvals SET state = 'granted' \
+                 WHERE tenant = 'alpha' AND state = 'pending'",
+                [],
+            )?;
+            for (i, (t, _, a)) in rows.iter_mut().enumerate() {
+                if (500..2_501).contains(&i) {
+                    *t = alpha.clone();
+                    a.chain_id = big.clone();
+                    a.state = ApprovalState::Pending;
+                    tx.execute(
+                        "UPDATE approvals SET tenant = 'alpha', chain_id = 'big', \
+                         state = 'pending' WHERE id = ?1",
+                        [&a.id],
+                    )?;
+                } else if *t == alpha && a.state == ApprovalState::Pending {
+                    a.state = ApprovalState::Granted;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    let store = Arc::new(store);
+    let lists = [(Some(&big), None), (Some(&big), pending), (None, pending)];
+    for (chain, state) in lists {
+        let gaps = gaps_of_listing(&store, &rows, &alpha, chain, state, usize::MAX);
+        assert_eq!(gaps, 4, "2,001 rows: {chain:?} {state:?}");
+    }
+    let (_, _, gone) = rows.remove(2_500);
+    store
+        .with_connection(|c| Ok(c.execute("DELETE FROM approvals WHERE id = ?1", [&gone.id])?))
+        .unwrap();
+    for (chain, state) in lists {
+        let gaps = gaps_of_listing(&store, &rows, &alpha, chain, state, usize::MAX);
+        assert_eq!(gaps, 0, "2,000 rows: {chain:?} {state:?}");
+    }
+}
+
+/// Whether the listing `list` walks the table of `store`.
+fn walks(store: &SqliteLeaseStore, list: impl FnOnce()) -> bool {
+    let walked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&walked);
+    store.after_next_listing_slice(move || {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    list();
+    walked.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A run's list and the list of pending approvals are read by their index, not by the walk:
+/// no slice of it runs, also for a tenant with no such row.
+#[test]
+fn the_approvals_listing_walks_the_table_only_where_no_index_serves() {
+    let (store, _) = listing_store(160);
+    let run = LeaseId::new("r1");
+    let pending = Some(ApprovalState::Pending);
+    let granted = Some(ApprovalState::Granted);
+    for (chain, state, want) in [
+        (Some(&run), None, false),
+        (Some(&run), pending, false),
+        (Some(&run), granted, false),
+        (None, pending, false),
+        (None, granted, true),
+        (None, None, true),
+    ] {
+        for tenant in LISTING_TENANTS.map(listing_tenant) {
+            let walked = walks(&store, || {
+                ApprovalStoreIn::approvals(&store, &tenant, chain, state, None, 50).unwrap();
+            });
+            assert_eq!(walked, want, "{tenant:?} {chain:?} {state:?}");
+        }
+    }
+}
+
+/// The index of a run or of a pending set is read when it has as many rows as the cap or
+/// fewer, and the table is walked when it has one more. The counts stop where they are told.
+#[test]
+fn the_approvals_listing_walks_for_a_run_or_a_pending_set_over_the_cap() {
+    use super::approvals::{count_of_pending, count_of_run};
+    let (store, rows) = listing_store(160);
+    let run = LeaseId::new("r1");
+    let alpha = listing_tenant("alpha");
+    let pending = Some(ApprovalState::Pending);
+    let count = |keep: &dyn Fn(&(TenantId, u64, Approval)) -> bool| {
+        i64::try_from(rows.iter().filter(|r| keep(r)).count()).unwrap()
+    };
+    // The run's rows are counted in every tenant, since the names of the runs are shared here.
+    let of_run = count(&|r| r.2.chain_id == run);
+    let of_pending = count(&|r| r.0 == alpha && r.2.state == ApprovalState::Pending);
+    assert!(of_run > 10 && of_pending > 5, "{of_run} {of_pending}");
+    for (chain, state, n) in [
+        (Some(&run), None, of_run),
+        (Some(&run), pending, of_run),
+        (None, pending, of_pending),
+    ] {
+        for (cap, want) in [(0, true), (n - 1, true), (n, false), (n + 1, false)] {
+            let walked = walks(&store, || {
+                store
+                    .list_approvals(&alpha, chain, state, i64::MAX, 50, cap)
+                    .unwrap();
+            });
+            assert_eq!(walked, want, "{chain:?} {state:?}: {n} rows, cap {cap}");
+        }
+    }
+    store
+        .with_connection(|c| {
+            for most in [0, 1, 5, i64::MAX] {
+                assert_eq!(count_of_run(c, &run, most)?, of_run.min(most));
+                assert_eq!(count_of_pending(c, "alpha", most)?, of_pending.min(most));
+            }
+            Ok(())
+        })
+        .unwrap();
 }

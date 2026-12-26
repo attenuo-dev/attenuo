@@ -213,6 +213,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - `attenuo` and the Python SDK connect to a server on a loopback host (`localhost`, an address in `127.0.0.0/8`, `[::1]`) directly, and never through the proxy that `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` names; every other host is reached as these and `NO_PROXY` say, as before ([CLI reference](docs/reference/cli.md#global-options)). The TypeScript SDK reads none of them itself. The Python SDK refuses to make a client with an `httpx` that has no hook for this choice; every version it supports today has it.
 - `attenuo`: a name under `.localhost` counts as another host for the cleartext warning, since a resolver may send it elsewhere, so an `http://` URL with one prints the warning.
 - The release image is built with a Dockerfile frontend, a BuildKit and a QEMU that are named by digest, as its base images are.
+- On SQLite the list of approvals (`GET /admin/approvals`, `attenuo approval`) reads a run's approvals, and a tenant's pending ones, through their index when there are at most 2,000 of them. Any other list, and one of more than that, reads the table in slices of 1,000 rows and lets other work use the store between slices. What it answers is unchanged.
 
 ### Fixed
 
