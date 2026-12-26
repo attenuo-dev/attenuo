@@ -357,10 +357,12 @@ pub(crate) enum StoreCmd {
     /// transaction, rows as stored, nothing hashed or signed again; read it all back, compare each
     /// table's digest and verify the copy with the same keys; then commit and mark it `done`. The
     /// file is never written to. With `--dry-run` it does every step and rolls back: the schema is
-    /// left as it was, and the time it took is an estimate of the downtime. Exits 0 when the copy
-    /// is committed (or the dry run passed), 2 when a check refused and nothing was written, 3 when
-    /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
-    /// again), 4 when the copy's commit was not confirmed (it may be in the schema: read the
+    /// left as it was, and the time it took is an estimate of the downtime. A copy as
+    /// `audit backup` made it is taken by a dry run only, until a server ended the old access in it
+    /// or `audit restore-mark --keep-access` had it kept. Exits 0 when the copy is committed (or
+    /// the dry run passed), 2 when a check refused and nothing was written, 3 when the copy failed
+    /// after the schema was marked (run it again, or drop the schema and migrate it again), 4 when
+    /// the copy's commit was not confirmed (it may be in the schema: read the
     /// marker before anything else), 1 on an error.
     Import(StoreImportArgs),
     /// Raise the schema's `min_reader_version`.
@@ -496,7 +498,8 @@ pub(crate) struct StoreImportArgs {
     /// is refused in this release, as a server refuses to start with it.
     #[arg(long, value_name = "PATH")]
     pub config: Option<std::path::PathBuf>,
-    /// Do every step and every check, then roll the copy back. Changes nothing.
+    /// Do every step and every check, then roll the copy back. Changes nothing. It takes a copy
+    /// as `audit backup` made it, which a real import refuses, and says so.
     #[arg(long)]
     pub dry_run: bool,
     /// Rows per insert statement.
@@ -1914,6 +1917,31 @@ pub(crate) enum AuditCmd {
         /// Also accept a marker row that does not parse as one (it was planted or damaged).
         #[arg(long, requires = "acknowledge_head_seq")]
         acknowledge_unreadable: bool,
+    },
+    /// Show the mark of a restored backup, and set or change it, offline, with every server
+    /// stopped. Talks to no server and needs no token.
+    ///
+    /// `audit backup` marks the copy it writes. The first server that starts on a marked file
+    /// revokes every lease and ends every console session, because the file cannot say what was
+    /// revoked after the copy was taken. `--end-access` sets the mark on a file that was restored
+    /// from a copy without one: stop and copy, a volume snapshot, or a backup made by an older
+    /// attenuo. It also takes back a `--keep-access`. `--keep-access` has the next server keep the
+    /// leases and sessions of a marked file: only for a copy taken after the server stopped for
+    /// good, so that nothing was written after it. The next server writes an audit record either
+    /// way. `store import` refuses a marked file until a server ended the access and recorded that,
+    /// or it was kept. This command refuses while a server holds the file (its `<db>.lock`), and
+    /// changes nothing but the mark. Exits 0 when it did what was asked, 2 when `--keep-access`
+    /// found nothing to keep or the file is in use, 1 on an error.
+    RestoreMark {
+        /// The database file: the server's `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        db: std::path::PathBuf,
+        /// Mark the file: the next server ends the access in it.
+        #[arg(long, conflicts_with = "keep_access")]
+        end_access: bool,
+        /// Let the next server keep the access in a marked file.
+        #[arg(long)]
+        keep_access: bool,
     },
     /// Export entries `--from` to `--to` (inclusive) and the checkpoints inside that range.
     /// Defaults to the whole log. Writes to stdout unless `--out` is given.

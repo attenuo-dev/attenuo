@@ -497,6 +497,30 @@ async fn a_step_up_cannot_attach_to_another_session() {
     );
 }
 
+/// A session made with another client id than the configured one ends at the start of a step-up.
+#[tokio::test]
+async fn a_session_of_another_client_id_starts_no_step_up() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+        .unwrap()
+        .execute("UPDATE console_sessions SET client_id = 'another'", [])
+        .unwrap();
+    let r = h
+        .session_req(reqwest::Method::POST, super::super::STEP_UP_PATH, &session)
+        .header("origin", &h.origin)
+        .header(super::super::CSRF_HEADER, csrf)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "console_session_invalid", "{v}");
+    assert_eq!(h.live().await, 0);
+}
+
 /// A step-up callback is used once: replayed with the same `state`, code and cookie, it is
 /// refused and raises nothing.
 #[tokio::test]
