@@ -26,6 +26,7 @@
 //! ([`ReadReference::newest_of`]) uses one client for all of them, whose connections are used
 //! again, and reads [`READS_AT_ONCE`] chains at a time.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant, SystemTime};
 
 use attenuo_audit::ShippedCheckpoint;
@@ -163,11 +164,16 @@ pub fn from_config(cfg: &SinkSection) -> anyhow::Result<Option<Box<dyn ReadRefer
 }
 
 /// The id of the sink `cfg` names in `checkpoint_deliveries` and `sink_notes`: hex SHA-256 of its
-/// kind and destination (a webhook's URL, an S3 endpoint, bucket and prefix, a file's path), so
-/// a delivery to another sink never counts for this one. No credential goes into it.
+/// kind and destination (a webhook's URL without its user name and password, an S3 endpoint,
+/// bucket and prefix, a file's path), so a delivery to another sink never counts for this one.
+/// No key, token or password of the section goes into it. The path and the query of a URL are
+/// part of the destination, whatever they hold.
 pub fn sink_id(cfg: &SinkSection) -> String {
     let dest = match cfg.kind {
-        SinkKind::Webhook => format!("webhook\n{}", cfg.url.clone().unwrap_or_default()),
+        SinkKind::Webhook => format!(
+            "webhook\n{}",
+            without_user_info(cfg.url.as_deref().unwrap_or_default())
+        ),
         SinkKind::S3 => format!(
             "s3\n{}\n{}\n{}",
             cfg.endpoint
@@ -188,6 +194,31 @@ pub fn sink_id(cfg: &SinkSection) -> String {
         ),
     };
     hex::encode(Sha256::digest(dest.as_bytes()))
+}
+
+/// `url` as it is written, without the user name and password that the HTTP client reads in it.
+/// A URL that has none, or that the client cannot parse, is given back as it is: the id of its
+/// sink must stay the one stored with earlier deliveries.
+fn without_user_info(url: &str) -> Cow<'_, str> {
+    let Ok(mut bare) = reqwest::Url::parse(url) else {
+        return url.into();
+    };
+    if bare.username().is_empty() && bare.password().is_none() {
+        return url.into();
+    }
+    // Neither fails for a URL that has them.
+    let _ = bare.set_username("");
+    let _ = bare.set_password(None);
+    let written = url.split_once("://").and_then(|(scheme, rest)| {
+        let host_ends = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+        let user_info_ends = rest[..host_ends].rfind('@')?;
+        Some(format!("{scheme}://{}", &rest[user_info_ends + 1..]))
+    });
+    // The text without them, as someone would write it, if the client reads the same URL in it.
+    match written {
+        Some(w) if reqwest::Url::parse(&w).is_ok_and(|u| u == bare) => w.into(),
+        _ => String::from(bare).into(),
+    }
 }
 
 /// Run `fut` on a runtime of its own. On a thread inside a Tokio runtime (where `block_on`
@@ -1201,5 +1232,76 @@ mod tests {
         b.url = Some("https://r.example/other".into());
         assert_ne!(sink_id(&a), sink_id(&b));
         assert_eq!(sink_id(&a).len(), 64);
+    }
+
+    /// The id of the webhook sink at `url`.
+    fn webhook_id(url: &str) -> String {
+        let mut sink = SinkSection::new(SinkKind::Webhook);
+        sink.url = Some(url.into());
+        sink_id(&sink)
+    }
+
+    /// The id is stored with each delivery, so the one of a URL without user info never changes:
+    /// it is made of the text as it is written, with nothing normalised.
+    #[test]
+    fn the_id_of_a_url_without_user_info_is_pinned() {
+        for (url, id) in [
+            (
+                "https://r.example/cp",
+                "17ecb297f7dd4557d7dd95a4c1b135999b733d5611480eeec74b432674dd6c0d",
+            ),
+            (
+                "HTTPS://R.Example:443/a/../cp?for=ops@r.example",
+                "cd9e6c1d582c2394b3278f6a8a139b16c3639fe9e35071ba31882fc6b46c068e",
+            ),
+            (
+                "https://r.example",
+                "cbf249f04134171ac7b715931ac1f8d999ad5fb424f1e44a06a7e2042539a72b",
+            ),
+            // Nothing before the `@`: no user name and no password.
+            (
+                "https://@r.example/cp",
+                "f164039fcc77453180a25c1e51a2bdaca0a912c26fe954bee23bb64ec92f4d60",
+            ),
+        ] {
+            assert_eq!(webhook_id(url), id, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_user_name_and_a_password_in_the_url_leave_the_id_alone() {
+        for (plain, with) in [
+            (
+                "https://r.example/cp",
+                [
+                    "https://ops:one@r.example/cp",
+                    "https://ops:two@r.example/cp",
+                    "https://ops@r.example/cp",
+                    "https://:one@r.example/cp",
+                    "https://ops:p@ss@r.example/cp",
+                    "https:///ops:one@r.example/cp",
+                ],
+            ),
+            (
+                "https://R.example:443?for=ops@r.example",
+                [
+                    "https://ops:one@R.example:443?for=ops@r.example",
+                    "https://ops:two@R.example:443?for=ops@r.example",
+                    "https://ops@R.example:443?for=ops@r.example",
+                    "https://:one@R.example:443?for=ops@r.example",
+                    "https://ops:p@ss@R.example:443?for=ops@r.example",
+                    "https://o%40ps:one@R.example:443?for=ops@r.example",
+                ],
+            ),
+        ] {
+            for url in with {
+                assert_eq!(webhook_id(url), webhook_id(plain), "{url}");
+            }
+        }
+        // The host and the path still tell two sinks apart.
+        assert_ne!(
+            webhook_id("https://ops:one@r.example/cp"),
+            webhook_id("https://ops:one@r.example/other")
+        );
     }
 }

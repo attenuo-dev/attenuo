@@ -93,13 +93,18 @@ async fn an_audit_sink_on_loopback_is_reached_directly() {
     let proxy = proxy().await;
     let here = redirecting(&proxy).await;
     for host in ["127.0.0.1", "localhost"] {
+        // `localhost` is a name to the rule for plain http.
+        let start = |mut cfg: SinkSection| {
+            cfg.allow_insecure_http = host == "localhost";
+            cfg
+        };
         let url = format!("http://{host}:{}/hook", here.port);
-        let [direct, proxied] = delivered(&webhook(&url, &url), &here, &proxy).await;
+        let [direct, proxied] = delivered(&start(webhook(&url, &url)), &here, &proxy).await;
         assert_eq!(direct, ["POST /hook"; 2], "{host}");
         assert_eq!(proxied, [""; 0], "{host}");
 
         let url = format!("http://{host}:{}", here.port);
-        let [direct, proxied] = delivered(&s3(&url), &here, &proxy).await;
+        let [direct, proxied] = delivered(&start(s3(&url)), &here, &proxy).await;
         assert_eq!(direct.len(), 2, "{host}");
         for put in direct {
             assert!(put.starts_with("PUT /b/attenuo/checkpoints/"), "{put}");

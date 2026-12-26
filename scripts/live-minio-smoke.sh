@@ -191,6 +191,7 @@ secret_access_key = "$(cat "$3")"
 initial_backoff_ms = 200
 max_backoff_seconds = 1
 max_lag_seconds = $5
+${SINK_EXTRA:-}
 
 [[upstreams]]
 name = "github"
@@ -426,7 +427,9 @@ wait_objects() {  # alias/path -> succeeds once one object is there
   done
   return 1
 }
-ENDPOINT="http://LOCALHOST:$S3_PORT/" write_config "$OB3_PORT" audit-c.sqlite "$WORK/sink.secret" \
+# A name, `localhost` included, needs the key; the literal addresses above do not.
+ENDPOINT="http://LOCALHOST:$S3_PORT/" SINK_EXTRA="allow_insecure_http = true" \
+  write_config "$OB3_PORT" audit-c.sqlite "$WORK/sink.secret" \
   "spelling/" 300 > "$WORK/config-c.toml"
 start_server "$WORK/config-c.toml" "$WORK/server-c.log" "$OB3_PORT"
 ATTENUO_SERVER="http://127.0.0.1:$OB3_PORT" decisions

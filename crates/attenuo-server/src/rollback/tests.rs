@@ -3056,7 +3056,13 @@ fn close(audit: &PostgresAudit, name: &str) {
 
 /// Prune the chain of `name` through `through`, all of its rows removed.
 fn prune(audit: &PostgresAudit, name: &str, through: u64) {
-    let retention = audit.chain_retention(&t(name)).unwrap();
+    let own;
+    let retention: &dyn attenuo_audit::AuditRetention = if t(name).is_default() {
+        audit
+    } else {
+        own = audit.chain_retention(&t(name)).unwrap();
+        own.as_ref()
+    };
     retention
         .prune_through_expecting(
             through,
@@ -3071,6 +3077,117 @@ fn prune(audit: &PostgresAudit, name: &str, through: u64) {
         )
         .unwrap();
     while !retention.prune_step(100).unwrap().done {}
+}
+
+/// A database whose deliveries are recorded under the id of a webhook's whole URL, opened with
+/// the id of the URL without its user name and password: that is a sink with no delivery yet,
+/// until the first one. The newest checkpoint is owed once more, and an anchor whose delivery
+/// only a row records. A prune waits for both. The check still holds the database to what the
+/// sink answers, and holds the sink to no delivery.
+#[test]
+fn deliveries_recorded_under_the_whole_url_are_made_once_more() {
+    let test = "deliveries_recorded_under_the_whole_url_are_made_once_more";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let id_of = |url: &str| {
+        let mut sink = crate::config::SinkSection::new(crate::config::SinkKind::Webhook);
+        sink.url = Some(url.into());
+        crate::sink::reference::sink_id(&sink)
+    };
+    let url = "https://ops:one@r.example/cp";
+    let whole = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(format!(
+        "webhook\n{url}"
+    )));
+    bed.admin
+        .execute_batch("UPDATE cluster_lease SET lease_until = '-infinity'")
+        .unwrap();
+    let fence = lead_for_tests(&bed.config).unwrap();
+    let node = |bed: &Bed, sink: String| {
+        let log = PostgresAudit::open(&bed.config, &fence).unwrap();
+        let signer = bed.platform.detached_signer();
+        Arc::new(log.with_checkpointing(signer, 4).with_delivery_sink(sink))
+    };
+    let run = |bed: &Bed, holds: Option<&ShippedCheckpoint>| {
+        let holds = holds.map(|cp| ("default".to_owned(), cp.clone()));
+        let sink = Sink {
+            holds: holds.into_iter().collect(),
+            ..Sink::default()
+        };
+        bed.check(sink, true, &[]).run(When::Start)
+    };
+    let default = TenantId::default_tenant();
+    let owed = |bed: &Bed| {
+        let keys = uncapped(&bed.platform);
+        let read = bed.audit.chains_owed(std::slice::from_ref(&default), &keys);
+        let o = read.unwrap().remove(0).unwrap();
+        let anchors: Vec<u64> = o.anchors.iter().map(|a| a.anchor.through_seq).collect();
+        (anchors, o.checkpoint.map(|cp| cp.seq))
+    };
+    let limits = attenuo_audit::PruneLimits {
+        min_age: time::Duration::ZERO,
+        sink: Some(attenuo_audit::SinkProgress {
+            degraded: false,
+            delivered_through: None,
+        }),
+        now: time::OffsetDateTime::now_utc(),
+    };
+    let waits = |bed: &Bed, through| {
+        let bound = attenuo_audit::PlanBound::Through(through);
+        let plan = attenuo_audit::AuditRetention::prune_plan(&*bed.audit, bound, &limits);
+        let guards = plan.unwrap().guards;
+        (guards.sink_delivered_through, guards.anchor_undelivered)
+    };
+    let anchor_delivered = |bed: &Bed, hash: &str| {
+        let chain = ChainRef::default_chain();
+        let row = bed
+            .audit
+            .record_delivery_in(&chain, DeliveryKind::Anchor, 4, hash);
+        row.unwrap();
+    };
+
+    // Under the id of the whole URL: all is delivered, and the anchor is not marked as shipped.
+    bed.audit = node(&bed, whole);
+    let first = bed.write("default", 4);
+    prune(&bed.audit, "default", 4);
+    let newest = bed.write("default", 4);
+    let seq = newest.checkpoint.seq;
+    bed.delivered("default", &newest);
+    anchor_delivered(&bed, &first.checkpoint.head_hash);
+    assert_eq!(owed(&bed), (vec![], None));
+    assert_eq!(waits(&bed, seq), (Some(seq), false));
+    let behind = run(&bed, None);
+    assert!(unavailable(&behind).contains("holds no checkpoint"));
+    let behind = run(&bed, Some(&first));
+    assert!(unavailable(&behind).contains("the reference is behind"));
+    assert_eq!(run(&bed, Some(&newest)), Ok(Some(seq)));
+
+    // The new one, before its first delivery.
+    bed.audit = node(&bed, id_of(url));
+    assert_eq!(owed(&bed), (vec![4], Some(seq)));
+    assert_eq!(waits(&bed, seq), (None, true));
+    assert_eq!(run(&bed, None), Ok(None));
+    assert_eq!(run(&bed, Some(&first)), Ok(Some(4)));
+    assert_eq!(run(&bed, Some(&newest)), Ok(Some(seq)));
+    let own = bed.platform.detached_signer();
+    let now = time::OffsetDateTime::now_utc();
+    let chain = ChainRef::default_chain();
+    let lost = Checkpoint::sign_in(&own, &chain, seq + 9, &"ab".repeat(32), now).unwrap();
+    let out = run(&bed, Some(&ShippedCheckpoint::new(&lost, None)));
+    assert!(rollback(&out).contains("lost commits"), "{out:?}");
+
+    // After it, and with another password.
+    bed.delivered("default", &newest);
+    anchor_delivered(&bed, &first.checkpoint.head_hash);
+    for sink in [url, "https://ops:two@r.example/cp"] {
+        bed.audit = node(&bed, id_of(sink));
+        assert_eq!(owed(&bed), (vec![], None));
+        assert_eq!(waits(&bed, seq), (Some(seq), false));
+        assert!(unavailable(&run(&bed, None)).contains("holds no checkpoint"));
+        let behind = run(&bed, Some(&first));
+        assert!(unavailable(&behind).contains("the reference is behind"));
+        assert_eq!(run(&bed, Some(&newest)), Ok(Some(seq)));
+    }
 }
 
 /// How a run of the check comes to read the deliveries a dropped key signed.
