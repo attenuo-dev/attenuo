@@ -95,6 +95,7 @@ pub use chain::{
     genesis_v2, ChainMeta, ChainRef, CHAIN_GENESIS_VERSION, GENESIS_V2, IMPORTED_GENESIS_VERSION,
     IMPORTED_HEAD_MAX,
 };
+pub use chain_engine::{CONFIG_SUBJECT, KEY_DROP_TOOL};
 pub use chain_share::{
     is_load, is_tenant_share, key_step, platform_work, BackgroundJob, ChainShare, ChainShares,
     InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
@@ -102,6 +103,7 @@ pub use chain_share::{
 };
 pub use chains::{
     stored_chain_tenant, tenant_chain, AuditChainsIn, ChainImport, ChainOwed, GiveKeys,
+    NewestCheckpoint,
 };
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,

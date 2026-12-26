@@ -93,6 +93,10 @@ private_key_pem_path = "data/issuer.pem"
 # Retired keys that verify the audit log only: no token, and not in the JWKS. Move a key here once
 # every token it signed has expired. /.well-known/attenuo-audit-keys.json lists it.
 # previous_audit_key_paths = ["data/issuer-older.pub"]
+# Keys that signed the audit log and must not be trusted any more, by kid. Without the old key in
+# one of the two lists above, a start on SQLite with another signing key is refused; an entry here
+# lets it pass and is recorded in the log. Keep it while the log holds what the key signed.
+# dropped_audit_kids = ["<kid of the key>"]
 
 # Hold the signing key in HashiCorp Vault's Transit engine instead (ADR-0035): the private key
 # never exists on this host. Remove private_key_pem_path above (both refuse to start) and list

@@ -709,12 +709,42 @@ fn a_source_key_vouches_for_the_imported_section_only() {
         vec![(8, true)],
         "{report:?}"
     );
+    // As the newest checkpoint it is not one of the tenant's keys either.
+    let newest = |keys| log.chain_newest_checkpoint(&a, keys).unwrap().unwrap();
+    let seen = newest(&log.chain_trust(&a).uncapped_keys());
+    assert_eq!((seen.seq, seen.kid), (8, source_issuer.key_id()));
+    let why = seen.refused.expect("refused");
+    assert_eq!(why.matches("for the imported section only").count(), 1);
     // Under keys that trust the source's key for every row, the same row counts.
     assert!(
         log.chain_verify_signed(&a, &checkpoint_keys(&[&source_issuer, &target]))
             .unwrap()
             .ok
     );
+}
+
+/// The newest checkpoint of a chain that was only imported is one of its source: it passes under
+/// the source's key, as the key of the imported section, and under no other.
+#[test]
+fn the_newest_checkpoint_of_an_import_is_judged_under_its_sources_keys() {
+    let (source_issuer, import) = source(true);
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let a = t("chain-a");
+    let source_keys = checkpoint_keys(&[&source_issuer]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    let own = checkpoint_keys(&[&target]);
+    let with_source = crate::CheckpointTrust::of_keys(&own).with_source_keys(&source_keys);
+    let trusted = with_source.uncapped_keys();
+    let newest = |keys| log.chain_newest_checkpoint(&a, keys).unwrap().unwrap();
+    let seen = newest(&trusted);
+    assert_eq!(
+        (seen.seq, seen.kid, seen.refused),
+        (7, source_issuer.key_id(), None)
+    );
+    assert!(newest(&own).refused.is_some());
 }
 
 /// A checkpoint at a seq that has one: ignored when it names the same hash, refused when it

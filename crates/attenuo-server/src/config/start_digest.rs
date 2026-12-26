@@ -248,6 +248,7 @@ fn issuer_table(section: &IssuerSection) -> Table {
         default_ttl_seconds,
         max_ttl_seconds,
         lease_interval_seconds,
+        dropped_audit_kids,
         // In the `keys` digest: the keys these give. The settings of delegated token keys in the
         // last three (`token_signing` and its times) are in no digest. No section takes
         // `"delegated"` yet (`token_signing::ACCEPTED_BY`); once one does, they belong here.
@@ -273,6 +274,11 @@ fn issuer_table(section: &IssuerSection) -> Table {
         "lease_interval_seconds",
         lease_interval_seconds,
         &d.lease_interval_seconds,
+    );
+    t.put(
+        "dropped_audit_kids",
+        dropped_audit_kids,
+        &d.dropped_audit_kids,
     );
     t
 }
@@ -1070,6 +1076,7 @@ fn tenancy_table(section: &TenancySection) -> Table {
         max_policy_bytes,
         max_policy_checks,
         max_sessions,
+        dropped_audit_kids,
         overrides,
         // In the digests of the guard, of the tenants and of their keys, which are there only
         // with tenancy on.
@@ -1097,6 +1104,11 @@ fn tenancy_table(section: &TenancySection) -> Table {
     t.put("max_policy_bytes", max_policy_bytes, &d.max_policy_bytes);
     t.put("max_policy_checks", max_policy_checks, &d.max_policy_checks);
     t.opt("max_sessions", max_sessions.as_ref());
+    t.put(
+        "dropped_audit_kids",
+        dropped_audit_kids,
+        &d.dropped_audit_kids,
+    );
     let overrides = named(overrides, override_table);
     t.put("overrides", &overrides, &BTreeMap::new());
     t

@@ -2490,7 +2490,11 @@ impl AuditLog for SqliteAudit {
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut kids: std::collections::BTreeSet<String> = rows.collect::<Result<_, _>>()?;
         // The tenants' chains that the store's signer signs (plan PR 7): a chain under its own
-        // keys answers for its own.
+        // keys answers for its own. Where own keys are required there is no other, so their
+        // tables are not read.
+        if self.inner.chain_keys.own_required() {
+            return Ok(kids);
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT tenant, kid FROM tenant_checkpoints \
              UNION SELECT tenant, kid FROM tenant_audit_anchors",
@@ -3235,7 +3239,8 @@ impl SqliteAudit {
     /// Start the checkpoint signer's thread now, if it is not running yet: its first pass
     /// signs whatever the store owes from before (a crash between an append's commit and its
     /// checkpoint), with no append needed. The first append or checkpoint request starts it
-    /// otherwise. Call it after the builders. No effect without
+    /// otherwise, but for the record of [`KEY_DROP_TOOL`](crate::KEY_DROP_TOOL) that a setting
+    /// of the config file causes. Call it after the builders. No effect without
     /// [`with_checkpointing`](Self::with_checkpointing).
     pub fn start_checkpoint_signer(&self) {
         self.ensure_signer();
@@ -3320,7 +3325,10 @@ impl SqliteAudit {
         sync: bool,
         slack: bool,
     ) -> Result<AuditEntry, AuditError> {
-        self.ensure_signer();
+        // Written before the key in force signs anything: the caller starts the signer after it.
+        if !chain_engine::is_key_drop_of_config(&record) {
+            self.ensure_signer();
+        }
         // A tenant's chain at its share of the writer is refused here, before its keys are
         // asked for, and before the record queues or takes the connection
         // (`crate::chain_share`); the place is given back on return.

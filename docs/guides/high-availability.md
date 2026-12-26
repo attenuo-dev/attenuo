@@ -224,11 +224,11 @@ With tenancy on, another setting can refuse a takeover all the same, by way of a
 - `[policy]` but for `policies_path` (a set of its own), with the content of the files at `catalog_path` and `schema_path`;
 - `[token]`, `[authzen]`, `[proxy]`, `[limits]`, `[dev]`, `[oauth_discovery]`, `[[idps]]`, `[[wag_issuers]]`, `[[actor_trust]]`, `[[root_grants]]`, `[[upstreams]]`, `[[token_brokers]]`, `[[ext_authz]]`;
 - `[approvals]` and `[leases]`, and whether each has a `notify` section;
-- of `[issuer]`: `issuer`, `audience`, `max_depth`, `default_ttl_seconds`, `max_ttl_seconds` and `lease_interval_seconds`;
+- of `[issuer]`: `issuer`, `audience`, `max_depth`, `default_ttl_seconds`, `max_ttl_seconds`, `lease_interval_seconds` and `dropped_audit_kids`;
 - of `[audit]`: `checkpoint_every`, `checkpoint_interval_seconds`, `[audit.retention]`, whether there is a `[audit.sink]`, and the names of the `[[audit.export]]` entries;
 - of `[server]`: `public_url`, and whether there is a `[server.forwarded_client_cert]`. Clients reach the leader by one URL, whichever node it is: DPoP proofs are checked against it, and with tenancy on it is in the `iss` and the `aud` of the tenants' tokens;
 - of `[admin]` and `[admin_ui]`: whether `[admin] token` is set, `serve_on_main_listener` and `allow_write` (with `[admin_ui.oidc]` on, `allow_write` is in the set `console_roles` too, and there a difference refuses the takeover);
-- of `[tenancy]`: `egress_allow`, the limits and `[tenancy.overrides]`.
+- of `[tenancy]`: `egress_allow`, the limits, `dropped_audit_kids` and `[tenancy.overrides]`.
 
 **What is not:**
 

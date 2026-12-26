@@ -558,8 +558,16 @@ mod held_to_no_bound_tests {
         r
     }
 
-    /// The default chain's record of turning tenancy on and a tenant chain's records of a retire,
-    /// of one not made and of a reuse are written at the bound of unsigned entries and far past
+    /// The record that a setting of the config file drops a key of the chain of `tenant`.
+    fn key_dropped(i: u128, tenant: Option<&str>) -> DecisionRecord {
+        let mut r = plain(i);
+        r.tool = crate::KEY_DROP_TOOL.into();
+        r.originating_subject = crate::CONFIG_SUBJECT.into();
+        on(tenant, r)
+    }
+
+    /// The default chain's record of turning tenancy on, a tenant chain's records of a retire,
+    /// of one not made and of a reuse, and the record of a dropped key on either are written at the bound of unsigned entries and far past
     /// it, with the slack asked for or not; an ordinary record is refused there before them and
     /// after them.
     #[test]
@@ -572,6 +580,8 @@ mod held_to_no_bound_tests {
                 retired_unsigned(1),
                 not_retired(1),
                 reused(1),
+                key_dropped(1, None),
+                key_dropped(1, Some("acme")),
             ] {
                 for slack in [false, true] {
                     let mut chain = unsigned(tail);
@@ -645,6 +655,18 @@ mod held_to_no_bound_tests {
                 r.reason = crate::TENANT_RETIRED_UNSIGNED.into();
             }),
         ];
+        // The same tool in a request of an operator, a keys reload, is an ordinary record.
+        let of_a_key: [(&str, Edit); 7] = [
+            ("the platform chain", |r| r.tenant = Some("platform".into())),
+            ("deny", |r| r.decision = Decision::Deny),
+            ("reason", |r| r.reason = "other".into()),
+            ("server", |r| r.server = "github".into()),
+            ("kind", |r| r.kind = RecordKind::Decision),
+            ("tool", |r| r.tool = "admin.keys.reload_other".into()),
+            ("an operator", |r| {
+                r.originating_subject = "urn:attenuo:admin:config".into();
+            }),
+        ];
         let step = turned_on(1, TenancyStep::DefaultMark);
         let cases = (of_a_tenant.map(|(what, edit)| (what, edit, retired(1))))
             .into_iter()
@@ -652,7 +674,9 @@ mod held_to_no_bound_tests {
             .chain(of_a_tenant.map(|(what, edit)| (what, edit, not_retired(1))))
             .chain(of_a_tenant.map(|(what, edit)| (what, edit, reused(1))))
             .chain(other_reuses.map(|(what, edit)| (what, edit, reused(1))))
-            .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())));
+            .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())))
+            .chain(of_a_key.map(|(what, edit)| (what, edit, key_dropped(1, None))))
+            .chain(of_a_key.map(|(what, edit)| (what, edit, key_dropped(1, Some("acme")))));
         let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
         for (what, edit, mut record) in cases {
             assert!(crate::held_to_no_bound(&record));

@@ -457,12 +457,13 @@ async fn the_read_of_a_tenants_key_waits_for_its_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keys_reload_passes_whatever_the_audit_log_asks_for() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let f = Fixture::new(&["alpha"], Some(5));
     for (key, limit) in [
         ("issuer-next", Some(5)),
         (DEFAULT_KEY, Some(500)),
         (DEFAULT_KEY, None),
     ] {
+        // A store of its own: after the first reload the log is one of the new key.
+        let f = Fixture::new(&["alpha"], Some(5));
         f.write(&f.vault_issuer(Some(5)));
         let s = f.start();
         let limiter = Arc::clone(&s.state.signature_limiter);

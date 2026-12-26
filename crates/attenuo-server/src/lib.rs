@@ -144,6 +144,7 @@ pub mod in_force;
 pub mod issuer_keys;
 mod issuer_load;
 mod join_settings;
+pub mod key_change;
 pub(crate) mod limits;
 pub(crate) mod listen;
 // Used by `main` and the integration tests.

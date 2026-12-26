@@ -212,6 +212,27 @@ fn is_platform_operator(subject: &str) -> bool {
     !name.is_empty() && !name.contains(':')
 }
 
+/// The tool of the record that a key which signed the newest checkpoint of a chain is trusted no
+/// more, where the record of no keys reload says it.
+pub const KEY_DROP_TOOL: &str = "admin.keys.drop_audit_key";
+
+/// The subject of a [`KEY_DROP_TOOL`] record that a server writes for a setting of its config
+/// file, not for a request.
+pub const CONFIG_SUBJECT: &str = "urn:attenuo:operator:config";
+
+/// Whether `record` is the [`KEY_DROP_TOOL`] record of a setting of the config file, on any chain
+/// but the platform's. The new key signs the chain only after it: an append of it starts no
+/// signer, and it is [`held_to_no_bound`].
+pub(crate) fn is_key_drop_of_config(record: &DecisionRecord) -> bool {
+    record.tool == KEY_DROP_TOOL
+        && record.decision == attenuo_core::Decision::Allow
+        && record.reason == ADMIN_ACTION
+        && record.server == "attenuo"
+        && record.kind == attenuo_core::RecordKind::Admin
+        && record.originating_subject == CONFIG_SUBJECT
+        && record.tenant.as_deref() != Some(attenuo_core::tenant::PLATFORM)
+}
+
 /// Whether `record` is written whatever the unsigned tail of its chain, because the chain can
 /// have no signer when it is due, and no wait would end:
 ///
@@ -228,7 +249,12 @@ fn is_platform_operator(subject: &str) -> bool {
 /// - the allowed record of a retired name served again
 ///   ([`TOOL_TENANT_NAME_REUSED`](crate::TOOL_TENANT_NAME_REUSED)), reason `admin_action`, on
 ///   the tenant's own chain. It is due before the tenants reload that serves the name gives the
-///   chain its keys.
+///   chain its keys;
+/// - the record that a key of the chain is trusted no more, for a setting of the config file
+///   ([`KEY_DROP_TOOL`], subject [`CONFIG_SUBJECT`]), on every chain but the platform's. It is
+///   due before the new key signs the chain. A start or a tenants reload writes one for a chain
+///   whose newest checkpoint is of a key the setting names, and then has the head signed, so
+///   there is a second one only when the head could not be signed.
 ///
 /// The records of a tenant's chain are of server `attenuo` and kind `admin`, with a subject a
 /// platform operator can have: the token of a tenant's own operator does not qualify. The same
@@ -250,6 +276,9 @@ fn is_platform_operator(subject: &str) -> bool {
 /// chooses.
 pub fn held_to_no_bound(record: &DecisionRecord) -> bool {
     use attenuo_core::Decision;
+    if is_key_drop_of_config(record) {
+        return true;
+    }
     let on_own_chain = record
         .tenant
         .as_deref()

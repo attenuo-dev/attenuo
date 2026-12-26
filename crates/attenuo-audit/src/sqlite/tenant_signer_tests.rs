@@ -434,6 +434,67 @@ fn the_store_wide_signing_kids_include_the_tenant_checkpoints() {
     assert!(log.checkpoints_between(0, u64::MAX).unwrap().is_empty());
 }
 
+/// Where each tenant's chain needs a key of its own, a chain with none is not the store's either:
+/// what signed it is no key of the store's log.
+#[test]
+fn the_store_wide_signing_kids_leave_out_chains_that_need_their_own_key() {
+    let own = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer().detached_signer(), 1000);
+    log.chains_require_own_keys();
+    let a = t("acme");
+    log.chain_set_signer(&a, Some(own.detached_signer()))
+        .unwrap();
+    log.chain_append(&a, record(0), PLAIN).unwrap();
+    log.chain_checkpoint_signed(&a, now()).unwrap();
+    log.chain_set_signer(&a, None).unwrap();
+    assert!(log.signing_kids().unwrap().is_empty());
+    assert_eq!(
+        log.chain_signing_kids(&a)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [own.key_id()]
+    );
+}
+
+/// The newest checkpoint of each chain, judged as one of that chain under the keys given.
+#[test]
+fn the_newest_checkpoint_is_the_chains_own_and_is_judged_under_the_keys_given() {
+    let (one, two) = (issuer(), issuer());
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(one.detached_signer(), 1000);
+    let (d, a, b) = (TenantId::default_tenant(), t("acme"), t("beta"));
+    log.chain_set_signer(&a, Some(two.detached_signer()))
+        .unwrap();
+    let newest = |tenant: &TenantId, key| {
+        log.chain_newest_checkpoint(tenant, &checkpoint_keys(&[key]))
+            .unwrap()
+    };
+    for tenant in [&d, &a, &b] {
+        assert_eq!(newest(tenant, &one), None);
+    }
+    for i in 0..2 {
+        log.append(record(i)).unwrap();
+        log.checkpoint_signed(now()).unwrap();
+    }
+    log.chain_append(&a, record(5), PLAIN).unwrap();
+    log.chain_checkpoint_signed(&a, now()).unwrap();
+    for (tenant, seq, key, other) in [(&d, 2, &one, &two), (&a, 1, &two, &one)] {
+        let seen = newest(tenant, key).unwrap();
+        assert_eq!(
+            (seen.seq, seen.kid, seen.refused),
+            (seq, key.key_id(), None)
+        );
+        let seen = newest(tenant, other).unwrap();
+        assert_eq!((seen.seq, seen.kid), (seq, key.key_id()));
+        assert!(seen.refused.is_some());
+    }
+    assert_eq!(newest(&b, &one), None);
+}
+
 /// Plan PR 7: a chain with no key fails closed on its own and is no failure of the signer:
 /// its waiters are answered `NoCheckpointSigner`, and the signer is not reported failing
 /// (`audit_checkpoint_signer_failing` stays 0) while the other chains are signed.

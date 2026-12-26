@@ -1021,6 +1021,21 @@ pub(crate) fn admin_record(
     arguments: Value,
     now: OffsetDateTime,
 ) -> DecisionRecord {
+    let subject = actor.subject();
+    admin_record_by(subject, tool, decision, reason, leases, arguments, now)
+}
+
+/// [`admin_record`] of the originating subject `subject`: for a change that no caller of the
+/// admin API made.
+pub(crate) fn admin_record_by(
+    subject: String,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> DecisionRecord {
     let call = ToolCall::new(AUDIT_SERVER, tool, arguments);
     DecisionRecord {
         id: uuid::Uuid::new_v4(),
@@ -1033,7 +1048,7 @@ pub(crate) fn admin_record(
         chain_id: None,
         decision,
         reason: reason.to_string(),
-        originating_subject: actor.subject(),
+        originating_subject: subject,
         agents: Vec::new(),
         chain_depth: 0,
         chain_digest: attenuo_core::digest::sha256_json(&Value::Null),
