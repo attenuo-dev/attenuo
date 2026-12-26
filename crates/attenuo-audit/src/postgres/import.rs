@@ -836,8 +836,9 @@ pub fn import_sqlite(
             "source_unverified",
             format!(
                 "the SQLite audit log does not verify with the keys given ({}); nothing was \
-                 written. Run `attenuo audit verify` on it, and give the server's JWKS with \
-                 every retired key",
+                 written. Run `attenuo audit verify` on it, and give the server's audit keys \
+                 document (`/.well-known/attenuo-audit-keys.json`; the JWKS of a server that has \
+                 none) with every retired key",
                 why.join("; ")
             ),
         ));

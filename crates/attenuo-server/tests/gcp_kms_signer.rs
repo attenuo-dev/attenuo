@@ -919,13 +919,21 @@ async fn a_rotation_goes_in_force_by_keys_reloads() {
         )
         .unwrap();
     let err = start_error_in(copy.path(), &Opts::versions(&h.gcp, 2, &[]));
-    let list = "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)";
+    let list = "previous_audit_key_paths (previous_key_paths only if the tokens it signed must go on verifying)";
     for part in [&kid(pk1), "verify_versions", "[issuer.gcp_kms]", list] {
         assert!(err.contains(part), "{err}");
     }
-    let path = write_config(copy.path(), &h.admin, &with_file);
-    let _started =
-        attenuo_server::build(&Config::load(&path).unwrap()).expect("the start goes through");
+    // Each list the refusal names is enough, though Google still has the version enabled.
+    let for_the_log = Opts {
+        issuer_extra: format!("previous_audit_key_paths = [\"{}\"]\n", file.display()),
+        ..Opts::versions(&h.gcp, 2, &[])
+    };
+    for opts in [&for_the_log, &with_file] {
+        let path = write_config(copy.path(), &h.admin, opts);
+        attenuo_server::build(&Config::load(&path).unwrap())
+            .map(drop)
+            .expect("the start goes through");
+    }
 }
 
 /// A reload that cannot use Google changes nothing.

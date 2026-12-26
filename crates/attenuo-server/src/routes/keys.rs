@@ -526,7 +526,7 @@ async fn reload_from_file(
         let mut args = kid_args();
         args["dropped_audit_kids"] = json!(dropped_audit);
         let lists = if audit_list {
-            "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)"
+            "previous_audit_key_paths (previous_key_paths only if the tokens it signed must go on verifying)"
         } else {
             "previous_key_paths"
         };

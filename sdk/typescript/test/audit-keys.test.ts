@@ -71,6 +71,8 @@ describe("auditKeys", () => {
   });
 
   const text = (body: string) => () => new Response(body, { status: 200 });
+  /** The document with `keys` twice; a reader that takes the last one finds nothing wrong. */
+  const twice = `{"keys": [], ${JSON.stringify(document(jwks.keys)).slice(1)}`;
   const fails = (error: Error) => (): Response => {
     throw error;
   };
@@ -78,6 +80,10 @@ describe("auditKeys", () => {
     ["503", () => jsonResponse({ error: "not_leader", code: "not_leader" }, 503), ApiError],
     ["500", () => new Response(null, { status: 500 }), ApiError],
     ["401", () => new Response(null, { status: 401 }), ApiError],
+    ["403", () => new Response(null, { status: 403 }), ApiError],
+    ["410", () => new Response(null, { status: 410 }), ApiError],
+    ["a 202", () => jsonResponse(document(jwks.keys), 202), AttenuoError],
+    ["a member twice", text(twice), AttenuoError],
     ["a cut body", text('{"format": "attenuo-audit'), AttenuoError],
     ["not JSON", text("<html></html>"), AttenuoError],
     ["an array", () => jsonResponse([]), AttenuoError],
@@ -99,6 +105,25 @@ describe("auditKeys", () => {
     const { ob, asked } = server({ [DOCUMENT]: answer, [JWKS]: () => jsonResponse(jwks) });
     await expect(ob.auditKeys()).rejects.toThrow(error);
     expect(asked).toEqual([DOCUMENT]);
+  });
+
+  it("does not send the token of the client", async () => {
+    const sent: (string | null)[] = [];
+    const fetch: FetchLike = async (input, init) => {
+      sent.push(new Headers(init?.headers).get("authorization"));
+      const old = new URL(input).pathname === JWKS;
+      return old ? jsonResponse(jwks) : new Response(null, { status: 404 });
+    };
+    await new AttenuoClient("http://ob.test", { fetch, token: "secret" }).auditKeys();
+    expect(sent).toEqual([null, null]);
+  });
+
+  it.each([
+    ["a 203", () => jsonResponse(jwks, 203)],
+    ["a member twice", text(twice)],
+  ])("holds the JWKS to the same rules: %s", async (_, answer) => {
+    const { ob } = server({ [JWKS]: answer });
+    await expect(ob.auditKeys()).rejects.toThrow(/no JWKS/);
   });
 
   it("wants a JWKS from the older server", async () => {

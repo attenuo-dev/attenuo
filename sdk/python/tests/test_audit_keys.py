@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +30,10 @@ Handler = Callable[[httpx.Request], httpx.Response]
 
 def document(keys: list[Any], authorities: list[Any] | None = None) -> dict[str, Any]:
     return {"format": FORMAT, "keys": keys, "authorities": authorities or []}
+
+
+#: The document with `keys` twice; a reader that takes the last one finds nothing wrong.
+TWICE = b'{"keys": [], ' + json.dumps(document(JWKS["keys"])).encode()[1:]
 
 
 class Server:
@@ -102,6 +107,10 @@ async def test_a_tenants_client_asks_below_the_tenants_path(mode: str) -> None:
         (says(503, json={"error": "not_leader", "code": "not_leader"}), ApiError),
         (says(500), ApiError),
         (says(401), ApiError),
+        (says(403), ApiError),
+        (says(410), ApiError),
+        (says(202, json=document(JWKS["keys"])), AttenuoError),
+        (says(200, content=TWICE), AttenuoError),
         (says(200, content=b'{"format": "attenuo-audit'), AttenuoError),
         (says(200, content=b"<html></html>"), AttenuoError),
         (says(200, json=[]), AttenuoError),
@@ -126,3 +135,27 @@ async def test_an_old_servers_jwks_must_be_one(mode: str) -> None:
     server = Server({JWKS_PATH: says(200, json={"error": "no"})})
     with pytest.raises(AttenuoError, match="no JWKS"):
         await audit_keys(mode, server)
+
+
+@pytest.mark.parametrize("answer", [says(203, json=JWKS), says(200, content=TWICE)])
+async def test_the_jwks_is_held_to_the_same_rules(mode: str, answer: Handler) -> None:
+    with pytest.raises(AttenuoError, match="no JWKS"):
+        await audit_keys(mode, Server({JWKS_PATH: answer}))
+
+
+async def test_the_token_of_the_client_is_not_sent(mode: str) -> None:
+    sent: list[str | None] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("authorization"))
+        return httpx.Response(200, json=JWKS) if request.url.path == JWKS_PATH else gone
+
+    gone = httpx.Response(404)
+    transport = httpx.MockTransport(answer)
+    if mode == "sync":
+        with Client("http://ob.test", token="secret", transport=transport) as ob:
+            ob.audit_keys()
+    else:
+        async with AsyncClient("http://ob.test", token="secret", transport=transport) as aob:
+            await aob.audit_keys()
+    assert sent == [None, None]

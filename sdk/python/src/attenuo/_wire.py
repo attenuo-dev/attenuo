@@ -395,11 +395,26 @@ def json_body(resp: httpx.Response) -> Any:
 AUDIT_KEYS_FORMAT = "attenuo-audit-keys-v1"
 
 
+def _each_member_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("an object has a member twice")
+    return out
+
+
 def audit_keys_from_response(resp: httpx.Response, *, jwks: bool = False) -> dict[str, Any]:
     """The audit keys document of ``resp``, or with ``jwks`` the JWK Set that a server from
-    before the document has in its place. Anything else raises."""
-    body = json_body(resp)
+    before the document has in its place. Anything else raises: a status other than 200 too, and
+    an object with a member twice, of which another reader may take the other one."""
     what = "JWKS" if jwks else "audit keys document"
+    if not resp.is_success:
+        raise error_from_response(resp)
+    if resp.status_code != 200:
+        raise AttenuoError(f"server sent no {what}: it answered {resp.status_code}, not 200")
+    try:
+        body = resp.json(object_pairs_hook=_each_member_once)
+    except (ValueError, RecursionError) as e:
+        raise AttenuoError(f"server sent no {what}: its answer cannot be read ({e})") from e
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise AttenuoError(f"server sent no {what}: it has no `keys` list")
     if not jwks and body.get("format") != AUDIT_KEYS_FORMAT:

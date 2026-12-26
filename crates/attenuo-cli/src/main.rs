@@ -2328,9 +2328,9 @@ async fn issuer_keys(
     chain_keys(client, jwks, &AuditChain::Default).await
 }
 
-/// A JWK Set file's keys.
+/// A JWK Set file's keys. As in an answer of the server, no object may have a member twice.
 fn jwks_file(p: &std::path::Path) -> Result<attenuo_audit::CheckpointKeys> {
-    let jwks: Value = serde_json::from_str(
+    let jwks = attenuo_audit::strict_json(
         &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
     )
     .with_context(|| format!("{} is not JSON", p.display()))?;
@@ -2355,7 +2355,7 @@ async fn chain_keys(
         AuditChain::Default => published_audit_keys(client, "").await,
         AuditChain::Tenant(t) => published_audit_keys(client, &format!("/t/{t}")).await,
         AuditChain::Platform => client
-            .admin_get("/admin/platform/audit/keys")
+            .get_keys("/admin/platform/audit/keys", true)
             .await
             .and_then(|keys| Ok(attenuo_audit::CheckpointKeys::from_jwks(&keys)?)),
     }
@@ -2373,7 +2373,7 @@ async fn published_audit_keys(
     prefix: &str,
 ) -> Result<attenuo_audit::CheckpointKeys> {
     let path = format!("{prefix}/.well-known/attenuo-audit-keys.json");
-    let published = match client.get(&path).await {
+    let published = match client.get_keys(&path, false).await {
         Ok(document) => {
             let format = attenuo_server::issuer_keys::AUDIT_KEYS_FORMAT;
             if document["format"].as_str() != Some(format) {
@@ -2386,7 +2386,7 @@ async fn published_audit_keys(
                 .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) =>
         {
             let jwks = client
-                .get(&format!("{prefix}/.well-known/jwks.json"))
+                .get_keys(&format!("{prefix}/.well-known/jwks.json"), false)
                 .await?;
             errln!(
                 "the server answers 404 for {path}; using its JWKS, which has no key that is \

@@ -556,7 +556,7 @@ async fn a_reload_rotates_the_key_and_refuses_another_module() {
         ..rotated
     });
     let text = hsm.refused();
-    let list = "previous_audit_key_paths (or previous_key_paths, while tokens it signed are alive)";
+    let list = "previous_audit_key_paths (previous_key_paths only if the tokens it signed must go on verifying)";
     for part in [
         &first,
         "[issuer.pkcs11]: the audit log holds checkpoints",

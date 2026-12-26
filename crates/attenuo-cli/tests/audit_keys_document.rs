@@ -124,6 +124,20 @@ async fn an_export_verifies_with_the_saved_document_and_not_with_the_jwks() {
         assert_eq!(got, Some(code), "{path}: {text}");
         assert_eq!(text.contains(&by_k1.kid), code != 0, "{path}: {text}");
     }
+    // The keys twice: a reader that takes the last ones finds nothing wrong.
+    let body = reqwest::get(server.url(DOCUMENT)).await.unwrap();
+    let twice = body
+        .text()
+        .await
+        .unwrap()
+        .replacen('{', r#"{"keys":[],"#, 1);
+    let saved = dir.path().join("twice.json");
+    std::fs::write(&saved, twice).unwrap();
+    let verify = ["audit", "verify", "--file", export, "--jwks"];
+    let verify = [&verify[..], &[saved.to_str().unwrap()]].concat();
+    let (got, text) = run(cli("http://127.0.0.1:1", &verify)).await;
+    assert_eq!(got, Some(1), "{text}");
+    assert!(text.contains("duplicate member"), "{text}");
     for (token, ok) in [(&new, true), (&old, false)] {
         let (code, text) = run(cli(&url, &["token", "inspect", "--verify", token])).await;
         assert_eq!(code == Some(0), ok, "{text}");
@@ -339,6 +353,18 @@ async fn the_jwks_is_taken_on_a_404_only() {
         ("503", Answer::Is(503, not_leader.into()), "not_leader"),
         ("500", Answer::Is(500, String::new()), "500"),
         ("401", Answer::Is(401, String::new()), "401"),
+        ("403", Answer::Is(403, String::new()), "403"),
+        ("410", Answer::Is(410, String::new()), "410"),
+        (
+            "a member twice",
+            ok(&document.replacen('{', r#"{"keys":[],"#, 1)),
+            "cannot be read",
+        ),
+        (
+            "202",
+            Answer::Is(202, document.clone()),
+            "answered 202 Accepted",
+        ),
         ("cut body", ok(&document[..40]), "cannot be read"),
         ("not JSON", ok("<html></html>"), "cannot be read"),
         (

@@ -184,7 +184,7 @@ mod imp {
 
     /// `store import` with `args`.
     fn import_file(args: &StoreImportArgs, json: bool) -> Result<Outcome> {
-        let keys = keys(&args.jwks)?;
+        let keys = crate::jwks_file(&args.jwks)?;
         let options = match import_options(
             args,
             std::env::vars_os(),
@@ -240,14 +240,6 @@ mod imp {
             };
         }
         c
-    }
-
-    fn keys(path: &std::path::Path) -> Result<CheckpointKeys> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let jwks: Value = serde_json::from_str(&text)
-            .with_context(|| format!("{} is not JSON", path.display()))?;
-        Ok(CheckpointKeys::from_jwks(&jwks)?)
     }
 
     fn migrate(c: &PostgresConfig, step: std::time::Duration, json: bool) -> Result<Outcome> {

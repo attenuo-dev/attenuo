@@ -698,6 +698,13 @@ fn what_the_checks_refuse_changes_nothing() {
         place.at(name)
     };
     refuses(&["--jwks", &written("a", b"not json")], codes::JWKS_INVALID);
+    // The keys twice: a reader that takes the last ones finds nothing wrong.
+    let source = std::fs::read_to_string(place.root.join("source.jwks.json")).unwrap();
+    let twice = source.replacen('{', r#"{"keys":[],"#, 1);
+    refuses(
+        &["--jwks", &written("twice", twice.as_bytes())],
+        codes::JWKS_INVALID,
+    );
     refuses(&["--jwks", &written("b", b"[]")], codes::JWKS_INVALID);
     let large = format!("{{\"keys\":[]{}}}", " ".repeat(1024 * 1024));
     let large = written("c", large.as_bytes());

@@ -168,8 +168,11 @@ export interface AuditKeys extends Jwks {
   authorities?: NonNullable<Jwks["keys"]>;
 }
 
-function auditKeysOf(body: unknown, what: "audit keys document" | "JWKS"): AuditKeys {
-  const b = w.asObject(body, what);
+async function auditKeysOf(
+  res: Response,
+  what: "audit keys document" | "JWKS",
+): Promise<AuditKeys> {
+  const b = w.asObject(await w.keysBody(res, what), what);
   if (!Array.isArray(b.keys)) {
     throw new AttenuoError(`server sent no ${what}: it has no \`keys\` list`);
   }
@@ -783,9 +786,9 @@ export class AttenuoClient {
   async auditKeys(): Promise<AuditKeys> {
     const get = (path: string) => this.retrying(() => this.http.get(path));
     const res = await get("/.well-known/attenuo-audit-keys.json");
-    if (res.status !== 404) return auditKeysOf(await w.jsonBody(res), "audit keys document");
+    if (res.status !== 404) return auditKeysOf(res, "audit keys document");
     await res.body?.cancel().catch(() => undefined);
-    return auditKeysOf(await w.jsonBody(await get("/.well-known/jwks.json")), "JWKS");
+    return auditKeysOf(await get("/.well-known/jwks.json"), "JWKS");
   }
 
   /** `GET /.well-known/jwks.json`. */
