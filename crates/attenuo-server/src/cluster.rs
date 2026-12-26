@@ -3465,7 +3465,7 @@ mod tests {
             ("tenancy/taken_out.rs", 3, "the drop of a tenant's state that is out of force, on the blocking pool or a thread of its own, and the watch over an open stream of one: no store, no scope"),
             ("routes/opened_export.rs", 1, "the lines of an opened copy: a task under the Scope of its request (cluster::scoped)"),
             ("tenancy/policy_checks.rs", 1, "the threads that check the tenants' files and policies, which the reload that starts them waits for: no store, no scope"),
-            ("tenancy/egress.rs", 1, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope"),
+            ("tenancy/egress.rs", 2, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope; the lookup of a name, a call of the system resolver, with the place of its request; no store"),
             ("tenancy/readiness.rs", 1, "the read of a tenant's chain head for its readiness: a task under the Scope of the request that started it (cluster::scoped), whose result every request that asks meanwhile shares"),
             (
                 "console_oidc/mod.rs",
