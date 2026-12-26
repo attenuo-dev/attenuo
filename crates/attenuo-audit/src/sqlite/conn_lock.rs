@@ -17,8 +17,7 @@ use rusqlite::Connection;
 #[derive(Debug)]
 pub(super) struct ConnLock {
     conn: Mutex<Connection>,
-    /// The callers inside [`Self::lock`] that do not have the lock yet, or have only just got it
-    /// and are counted in `taken` already.
+    /// The callers inside [`Self::lock`] that do not have the lock yet, or have only just got it.
     waiting: AtomicUsize,
     /// How often the lock was taken. Changed only with the lock held.
     taken: AtomicU64,
@@ -57,8 +56,8 @@ impl ConnLock {
     }
 
     /// For a caller that held the lock, read `seen` ([`Self::taken`]) under it and has released
-    /// it: wait until the lock was taken as often as callers waited for it when the hold ended,
-    /// or until nobody waits. Returns at once when nobody waits.
+    /// it: wait until the lock was taken at least as often as callers waited for it when the
+    /// hold ended, or until nobody waits. Returns at once when nobody waits.
     ///
     /// So this caller does not take the lock again before others have had it as often as there
     /// were callers waiting. The lock is still not fair among those others: one that comes
@@ -68,8 +67,8 @@ impl ConnLock {
     /// It ends: a caller that waits takes the free lock as soon as it runs, and this caller
     /// holds nothing meanwhile. There is no clock in the rule, only in how this thread waits.
     pub(super) fn let_waiters_in(&self, seen: u64) {
-        // The waiters first, then the takes: a caller that gets the lock between the two reads
-        // is then counted twice, which waits for one take more, and never once too few.
+        // The waiters first, then the takes: a caller that has just got the lock may be counted
+        // in both, which can wait for a take more, never for one too few.
         let waited = u64::try_from(self.waiting.load(SeqCst)).unwrap_or(u64::MAX);
         let enough = self.taken.load(SeqCst).max(seen).saturating_add(waited);
         let mut rounds = 0_u32;
