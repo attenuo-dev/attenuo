@@ -6,9 +6,10 @@
 //! `row_security.rs`.
 //!
 //! The tests of the runtime role need `ATTENUO_TEST_POSTGRES_THROWAWAY=1` (a cluster made for
-//! the tests). The test login itself is a superuser: the guard holds it too, row-level
+//! the tests), and those of the repairs `psql` too. The test login itself is a superuser: the guard holds it too, row-level
 //! security and grants do not.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use attenuo_audit::key_history::KEY_HISTORY_SCHEMA;
@@ -25,8 +26,9 @@ use crate::audit::{issuer, limits, log, prune_record, refused_with, signed, sql,
 use crate::cluster::Bare;
 use crate::cluster_tables::led;
 use crate::common::history::{
-    insert_sql, kid_sql, other_values, refused, refused_of_a_file, row, taken, tokens_row,
-    UNKNOWN_EVENTS,
+    correcting, history_sql, insert_sql, kept, kid_sql, log_names_sql, other_values, printed,
+    psql_line, refused, refused_of_a_file, repaired, row, statements, taken, tenant_id, tokens_row,
+    Repair, Stored, UNKNOWN_EVENTS,
 };
 use crate::common::record;
 use crate::privileges::TestLogin;
@@ -252,47 +254,428 @@ fn a_migrate_run_takes_back_wider_grants_on_the_history() {
     assert_eq!(held(), "INSERT SELECT");
 }
 
-/// The repair of a history that `docs/design/server.md` gives the owner of the database, as it
-/// stands there: a full history is shortened, keeps its order and takes rows again, and the
-/// store opens after it, which refuses a trigger that is off.
-#[test]
-fn the_owner_shortens_a_history_as_the_design_says() {
-    let Some(schema) = ready("the_owner_shortens_a_history_as_the_design_says") else {
-        return;
-    };
-    let design =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/server.md");
-    let design = std::fs::read_to_string(design).unwrap();
-    let repair = crate::common::history::repair_of(&design, true);
-    let tenant = TenantId::parse("acme").unwrap();
-    let store = log(&schema);
-    store.add_key_history(&tenant, &[row(1, 1)]).unwrap();
+/// Run `stmts` past the guards of the tables.
+fn past_the_guards(schema: &Schema, stmts: &str) {
     sql(
-        &schema,
-        "SET LOCAL session_replication_role = replica; \
-         INSERT INTO key_history SELECT tenant, i, event, kid, public_key, source, i, longest, \
-         first_known, epoch FROM key_history, generate_series(2, 10000) i",
+        schema,
+        &format!("SET LOCAL session_replication_role = replica; {stmts}"),
     )
     .unwrap();
-    let before = store.key_history(&tenant).unwrap();
-    assert_eq!(before.len(), 10_000);
-    let owner = crate::row_security::owner_member_role(&schema.admin);
-    // The test's own transaction stands for its two ends.
-    let repair = repair.replace("BEGIN;", "").replace("COMMIT;", "");
-    // The second run finds 1,000 rows and changes nothing.
-    for _ in 0..2 {
-        sql(&schema, &format!("SET LOCAL ROLE {owner}; {repair}")).unwrap();
-        let after = store.key_history(&tenant).unwrap();
-        assert_eq!(after.len(), 1_000);
-        assert!(after.iter().zip(&before[9000..]).all(|(a, b)| a.at == b.at));
+}
+
+fn history(tenant: &str, numbers: impl Iterator<Item = u64>) -> String {
+    history_sql(true, tenant, numbers)
+}
+
+/// A schema with these rows past the store, and a directory to run `psql` in. `None` after
+/// saying why the test is skipped.
+fn schema_with(test: &str, stmts: &str) -> Option<(Schema, tempfile::TempDir)> {
+    let schema = ready(test)?;
+    let psql = std::process::Command::new("psql").arg("--version").output();
+    if !psql.is_ok_and(|o| o.status.success()) {
+        let required = std::env::var(crate::REQUIRE_ENV).is_ok_and(|v| v == "1");
+        assert!(!required, "{test} needs psql in the path");
+        eprintln!("{test}: skipped, there is no psql in the path");
+        return None;
     }
-    store.add_key_history(&tenant, &[row(1_001, 2)]).unwrap();
-    PostgresAudit::open(&schema.config, &schema.fence).expect("the guards are in force again");
-    refused_with(
-        sql(&schema, "DELETE FROM key_history"),
-        "P0001",
-        "key_history rows are only added",
+    past_the_guards(&schema, stmts);
+    Some((schema, tempfile::tempdir().unwrap()))
+}
+
+/// Every row of the table, and what the repairs may not change of the schema: its tables, the
+/// row security of `key_history`, and the triggers of it with whether they are on.
+type State = (Vec<Stored>, String);
+
+fn state(schema: &Schema) -> State {
+    let text = |q: &str| schema.admin.with_raw_tx(|tx| tx.value_text(q)).unwrap();
+    let rows = text(
+        "SELECT coalesce(string_agg(concat_ws('|', tenant, n, \
+         ROW(event, kid, public_key, source, at, longest, first_known, epoch)), \
+         chr(10) ORDER BY tenant, n), '') FROM key_history",
     );
+    let rows = rows
+        .lines()
+        .map(|line| {
+            let mut parts = line.splitn(3, '|');
+            let mut next = || parts.next().unwrap().to_owned();
+            (next(), next().parse().unwrap(), next())
+        })
+        .collect();
+    let objects = text(
+        "SELECT (SELECT string_agg(concat_ws(' ', relname, relrowsecurity, relforcerowsecurity), \
+         ', ' ORDER BY relname) FROM pg_class \
+         WHERE relkind = 'r' AND relnamespace = current_schema()::regnamespace) || '; ' || \
+         (SELECT string_agg(concat_ws(' ', tgenabled, pg_get_triggerdef(oid)), ', ' \
+         ORDER BY tgname) FROM pg_trigger WHERE tgrelid = 'key_history'::regclass)",
+    );
+    (rows, objects)
+}
+
+/// Who runs a repair: a member of the schema's owner, whom row-level security holds, or a
+/// superuser, whom it does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum As {
+    Owner,
+    Superuser,
+}
+
+/// Run a line of the design that calls `psql`, in `dir`: the login, the host, the database and
+/// the name of the schema are those of the test, and nothing else is another.
+fn psql(schema: &Schema, dir: &Path, line: &str, who: As) -> std::process::Output {
+    let owner = crate::row_security::owner_member_role(&schema.admin);
+    let role = match who {
+        As::Owner => format!(" -c role={owner}"),
+        As::Superuser => String::new(),
+    };
+    let mut mine = line.replacen(
+        "search_path=attenuo",
+        &format!("search_path={}{role}", schema.config.schema),
+        1,
+    );
+    assert_ne!(mine, line);
+    let from = mine.find("-h db.internal ").expect("the host");
+    let (_, after) = mine[from..].split_once("-d ").expect("the database");
+    let after = after.split_once(' ').expect("more after it").1.to_owned();
+    mine.truncate(from);
+    // The settings of a person who has some, which the commands do not read.
+    let settings = dir.join("psqlrc");
+    std::fs::write(&settings, "\\echo psqlrc\n\\set ON_ERROR_ROLLBACK on\n").unwrap();
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("{mine}-d \"$URL\" {after}")])
+        .env("URL", &schema.config.url)
+        .env("PSQLRC", settings)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(!out.stdout.starts_with(b"psqlrc"), "{out:?}");
+    out
+}
+
+/// Run `script` with the command of the design, or without its `ON_ERROR_STOP`, so that `psql`
+/// goes on after an error. What it prints, or its errors.
+fn run(schema: &Schema, dir: &Path, script: &str, stop: bool, who: As) -> Result<String, String> {
+    std::fs::write(dir.join("repair.sql"), script).unwrap();
+    let mut line = psql_line("-f repair.sql");
+    if !stop {
+        line = line.replacen("-v ON_ERROR_STOP=1 ", "", 1);
+    }
+    assert_eq!(stop, line.contains("ON_ERROR_STOP"));
+    let out = psql(schema, dir, &line, who);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let errors = text(&out.stderr);
+    if errors.contains("ERROR") {
+        assert_eq!(out.status.success(), !stop, "{errors}");
+        return Err(errors);
+    }
+    assert!(out.status.success(), "{errors}");
+    Ok(text(&out.stdout))
+}
+
+/// Run `script`, which must end without an error and print the rows of every tenant. The schema
+/// is what it was, and a store opens on it, which refuses a trigger that is off. The rows after
+/// it.
+#[track_caller]
+fn repair(schema: &Schema, dir: &Path, script: &str, who: As) -> Vec<Stored> {
+    let objects = state(schema).1;
+    let out = run(schema, dir, script, true, who).unwrap();
+    let after = state(schema);
+    assert_eq!(after.1, objects);
+    PostgresAudit::open(&schema.config, &schema.fence).expect("the guards are in force");
+    let lines: Vec<String> = out.lines().map(|l| l.replace(' ', "")).collect();
+    for line in printed(&after.0) {
+        assert!(lines.contains(&line), "{line} is not in {out}");
+    }
+    after.0
+}
+
+/// The store reads the history of `tenant` and adds the next row to it.
+#[track_caller]
+fn next_row_is_taken(schema: &Schema, tenant: &str, rows: usize) {
+    let store = log(schema);
+    let tenant = tenant_id(tenant);
+    assert_eq!(store.key_history(&tenant).unwrap().len(), rows);
+    let next = row(rows as u64 + 1, 2);
+    store.add_key_history(&tenant, &[next]).unwrap();
+}
+
+/// A full history is shortened to its newest 1,000 rows and the older ones that are needed: of a
+/// tenant, of the default tenant and of the platform, with one script. Every column of the rows
+/// that stay is as it was, but for the number, and so is every row of the other tenants. A second
+/// run changes nothing, and the history takes rows again.
+#[test]
+fn the_owner_shortens_a_history_as_the_design_says() {
+    let Some((schema, dir)) = schema_with(
+        "the_owner_shortens_a_history_as_the_design_says",
+        &[
+            log_names_sql(),
+            history("acme", 1..=10_000),
+            history("default", 1..=10_000),
+            history("platform", 1..=1_200),
+            history("zeta", 1..=1_300),
+        ]
+        .concat(),
+    ) else {
+        return;
+    };
+    for (tenant, rows) in [("acme", 10_000), ("default", 10_000), ("platform", 1_200)] {
+        let script = Repair::Shorten.script(true, tenant);
+        let want = repaired(&state(&schema).0, tenant, |n| kept(rows, n));
+        for who in [As::Owner, As::Superuser] {
+            assert!(
+                repair(&schema, dir.path(), &script, who) == want,
+                "{tenant}"
+            );
+        }
+        let left = want.iter().filter(|r| r.0 == tenant).count();
+        assert_eq!(left, 1_000 + if rows == 1_200 { 2 } else { 9 });
+        next_row_is_taken(&schema, tenant, left);
+    }
+}
+
+/// The newest 1,000 rows are counted as rows. A history with a gap keeps all of them, and is
+/// whole again.
+#[test]
+fn a_shortened_history_counts_its_rows_and_not_their_numbers() {
+    let few = || (1..=499).chain([5_000]);
+    let many = || (1_001..=2_200).chain(5_001..=5_300);
+    let Some((schema, dir)) = schema_with(
+        "a_shortened_history_counts_its_rows_and_not_their_numbers",
+        &[
+            history("acme", few()),
+            history("beta", many()),
+            history("zeta", few()),
+        ]
+        .concat(),
+    ) else {
+        return;
+    };
+    for (tenant, first, left) in [("acme", 1, 500), ("beta", 1_501, 1_000)] {
+        let want = repaired(&state(&schema).0, tenant, |n| n >= first);
+        let script = Repair::Shorten.script(true, tenant);
+        for who in [As::Owner, As::Superuser] {
+            assert!(
+                repair(&schema, dir.path(), &script, who) == want,
+                "{tenant}"
+            );
+        }
+        next_row_is_taken(&schema, tenant, left);
+    }
+}
+
+/// One row is taken out or corrected, also in a history that is full, and a gap is closed. A
+/// second run takes another row out, as the text warns. The only row of a history stays.
+#[test]
+fn the_owner_takes_one_row_out_or_corrects_it() {
+    let rows = [
+        history("acme", 1..=20),
+        history("default", 1..=10_000),
+        history("zeta", 1..=5),
+    ];
+    let test = "the_owner_takes_one_row_out_or_corrects_it";
+    let Some((schema, dir)) = schema_with(test, &rows.concat()) else {
+        return;
+    };
+    let dir = dir.path();
+    let whole = state(&schema).0;
+    let script = Repair::OneRow.script(true, "acme");
+    // The table takes no row that a read refuses, so the damage is a wrong word.
+    let damage = "UPDATE key_history SET source = 'file' WHERE tenant = 'acme' AND n = 3";
+    past_the_guards(&schema, damage);
+    assert!(repair(&schema, dir, &correcting(&script), As::Owner) == whole);
+
+    past_the_guards(&schema, damage);
+    let mut want = state(&schema).0;
+    for who in [As::Owner, As::Superuser] {
+        want = repaired(&want, "acme", |n| n != 3);
+        assert!(repair(&schema, dir, &script, who) == want);
+    }
+    next_row_is_taken(&schema, "acme", 18);
+    let want = repaired(&state(&schema).0, "default", |n| n != 3);
+    let full = Repair::OneRow.script(true, "default");
+    assert!(repair(&schema, dir, &full, As::Owner) == want);
+
+    past_the_guards(
+        &schema,
+        "DELETE FROM key_history WHERE tenant = 'default' OR (tenant = 'acme' AND n = 3)",
+    );
+    let want = repaired(&state(&schema).0, "acme", |_| true);
+    assert_eq!(repair(&schema, dir, &script, As::Owner), want);
+    next_row_is_taken(&schema, "acme", 18);
+
+    past_the_guards(
+        &schema,
+        "DELETE FROM key_history WHERE tenant = 'acme' AND n <> 3",
+    );
+    let before = state(&schema);
+    for stop in [true, false] {
+        let e = run(&schema, dir, &script, stop, As::Owner).unwrap_err();
+        assert!(
+            e.contains("the key history of tenant acme has no rows"),
+            "{e}"
+        );
+        assert_eq!(state(&schema), before);
+    }
+}
+
+/// The rows of a backup are put back, and those younger than it stay and close up. Other tenants
+/// keep the rows they have now. A second run changes nothing. A backup with a gap is refused, and
+/// so is a file without the rows of the tenant.
+#[test]
+fn the_owner_takes_a_history_from_a_backup() {
+    let test = "the_owner_takes_a_history_from_a_backup";
+    let Some((schema, dir)) = schema_with(test, "") else {
+        return;
+    };
+    let dir = dir.path();
+    let write_backup = || {
+        let out = psql(&schema, dir, &psql_line("\\copy key_history TO"), As::Owner);
+        assert!(out.status.success(), "{out:?}");
+    };
+    for tenant in ["acme", "default", "platform"] {
+        past_the_guards(
+            &schema,
+            &[
+                "DELETE FROM key_history;".into(),
+                history(tenant, 1..=30),
+                history("zeta", 1..=40),
+                history("beta", 1..=5),
+            ]
+            .concat(),
+        );
+        write_backup();
+        past_the_guards(
+            &schema,
+            &[
+                history(tenant, (31..=33).chain([40])),
+                history("zeta", 41..=44),
+                "UPDATE key_history SET epoch = 8 WHERE tenant = 'beta';".into(),
+            ]
+            .concat(),
+        );
+        let want = repaired(&state(&schema).0, tenant, |_| true);
+        past_the_guards(
+            &schema,
+            &format!(
+                "DELETE FROM key_history WHERE tenant = '{tenant}' AND n IN (1, 17); \
+                 UPDATE key_history SET kid = 'k' WHERE tenant = '{tenant}' AND n = 5;"
+            ),
+        );
+        let script = Repair::FromBackup.script(true, tenant);
+        for who in [As::Owner, As::Superuser] {
+            assert_eq!(repair(&schema, dir, &script, who), want);
+        }
+        next_row_is_taken(&schema, tenant, 34);
+        let other = Repair::FromBackup.script(true, "gamma");
+        let e = run(&schema, dir, &other, true, As::Owner).unwrap_err();
+        assert!(
+            e.contains("the key history of tenant gamma has no rows"),
+            "{e}"
+        );
+
+        past_the_guards(&schema, "DELETE FROM key_history WHERE n = 9");
+        write_backup();
+        let before = state(&schema);
+        for stop in [true, false] {
+            let e = run(&schema, dir, &script, stop, As::Owner).unwrap_err();
+            assert!(e.contains("is not the next one"), "{e}");
+            assert_eq!(state(&schema), before);
+        }
+    }
+}
+
+/// A schema with a history that each script changes, and the backup of it from before.
+fn damaged_schema(test: &str) -> Option<(Schema, tempfile::TempDir)> {
+    let (schema, dir) = schema_with(
+        test,
+        &[
+            log_names_sql(),
+            history("acme", 1..=1_100),
+            history("default", 1..=5),
+            history("platform", 1..=5),
+            history("zeta", 1..=5),
+        ]
+        .concat(),
+    )?;
+    let out = psql(
+        &schema,
+        dir.path(),
+        &psql_line("\\copy key_history TO"),
+        As::Owner,
+    );
+    assert!(out.status.success(), "{out:?}");
+    past_the_guards(
+        &schema,
+        &[
+            history("acme", 1_101..=1_102),
+            "UPDATE key_history SET source = 'file' WHERE tenant = 'acme' AND n = 3;".into(),
+        ]
+        .concat(),
+    );
+    Some((schema, dir))
+}
+
+/// The name of a tenant with no rows changes nothing and is an error, for a client that stops at
+/// it and for one that goes on.
+#[test]
+fn a_tenant_name_written_wrong_is_an_error() {
+    let test = "a_tenant_name_written_wrong_is_an_error";
+    let Some((schema, dir)) = damaged_schema(test) else {
+        return;
+    };
+    let before = state(&schema);
+    for repair in Repair::ALL {
+        let script = repair.script(true, "acne");
+        for stop in [true, false] {
+            let e = run(&schema, dir.path(), &script, stop, As::Owner).unwrap_err();
+            assert!(
+                e.contains("the key history of tenant acne has no rows"),
+                "{e}"
+            );
+            assert_eq!(state(&schema), before, "{repair:?}");
+        }
+    }
+}
+
+/// Each script with each of its statements broken in turn, and with a row that the guard does
+/// not take: everything is as it was, whether `psql` stops at the first error or goes on.
+#[test]
+fn a_repair_that_fails_half_way_changes_nothing() {
+    let test = "a_repair_that_fails_half_way_changes_nothing";
+    let Some((schema, dir)) = damaged_schema(test) else {
+        return;
+    };
+    let before = state(&schema);
+    let fails = |script: &str, before: &State, what: &str| {
+        for stop in [true, false] {
+            for who in [As::Owner, As::Superuser] {
+                run(&schema, dir.path(), script, stop, who).unwrap_err();
+                assert!(state(&schema) == *before, "{who:?}, stop {stop}: {what}");
+            }
+        }
+    };
+    for repair in Repair::ALL {
+        let script = repair.script(true, "acme");
+        let mut scripts = vec![script.clone()];
+        if repair == Repair::OneRow {
+            scripts.push(correcting(&script));
+        }
+        for script in scripts {
+            let all = statements(&script);
+            for i in 0..all.len() {
+                let mut broken = all.clone();
+                broken[i] = "BROKEN;\n".into();
+                fails(&broken.concat(), &before, &all[i]);
+            }
+        }
+    }
+    past_the_guards(
+        &schema,
+        "UPDATE key_history SET kid = 'k' WHERE tenant = 'acme' AND n = 1101",
+    );
+    let damaged = state(&schema);
+    for repair in Repair::ALL {
+        fails(&repair.script(true, "acme"), &damaged, "a wrong kid");
+    }
 }
 
 /// The runtime role adds a row of its tenant and has no grant for anything else; the prune

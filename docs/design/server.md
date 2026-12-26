@@ -529,51 +529,229 @@ Added for audit finding C-7. Before it, each store ran `CREATE TABLE IF NOT EXIS
 
 #### Repairing the key history
 
-A read of `key_history` that fails names the row. Where there is a backup from before, take the rows of this table from it: they are the rows as they were written, and the rest of the store stays as it is now, with the audit log, the revocations and the approvals since then. Where there is none, or where the history is full, the owner of the database can write the history again: the owner of the schema on Postgres, whoever may write the file on SQLite. Stop every server first and make a backup.
+A read of `key_history` that fails names the tenant and the row, and a full history takes no further row. The owner of the database repairs both with a script of this section: the owner of the schema on Postgres, whoever may write the file on SQLite.
 
-The statements below shorten the history of the tenant `acme` to its newest 1,000 rows and number them from 1 again. Keep the last `audit` row of every key that a checkpoint or a prune anchor of the log still names as well, and the last row of the tokens (`tokens_direct` or `tokens_delegated`): add their numbers to the condition of the second statement, `AND (n > (SELECT ...) OR n IN (17, 42))`. To take a damaged row out, name it there instead (`AND n <> 3`). To correct one, change it in `key_history_kept` before the insert. A history of 1,000 rows or fewer stays as it is, so a second run changes nothing.
+| The history | The script |
+|---|---|
+| is full | [Shorten it](#shorten-a-full-history) |
+| has a damaged or missing row, and a backup from before holds the rows | [Take the rows from the backup](#take-the-rows-from-a-backup) |
+| has one damaged or missing row, and no backup holds it | [Take the row out or correct it](#take-one-row-out-or-correct-it) |
 
-Put the statements in a file and run them with a client that stops at the first error: `psql -v ON_ERROR_STOP=1 -f repair.sql`, or `sqlite3 -bail audit.sqlite < repair.sql`. The rows go in through the same guards as any other. On either store a row that is not of the stored form ends the transaction with nothing changed, and rows are deleted only when there are rows to put in their place. On SQLite the guards do not compare a `kid` with its key: the next read does, so start one server and look at its log before the others.
+1. Stop every server.
+2. Make a backup. On SQLite, `attenuo audit backup`. On Postgres, `pg_dump` as a superuser or a role with `BYPASSRLS`: row-level security holds the owner of the schema too, so a dump as `attenuo_migrate` stops with an error.
+3. Copy the script into a file `repair.sql`, and put the name of the tenant in the place of `acme`, which stands there once. The name is `default` for a server without tenants, and `platform` for the platform's own chain.
+4. Run it. On Postgres `attenuo` in the search path is the name of the schema; use your own host and database. On SQLite `attenuo.sqlite` is the file of `[audit] sqlite_path`.
+
+   ```sh
+   PGOPTIONS='-c search_path=attenuo' psql -X -v ON_ERROR_STOP=1 -h db.internal -U attenuo_migrate -d attenuo -f repair.sql
+   ```
+
+   ```sh
+   sqlite3 -bail attenuo.sqlite < repair.sql
+   ```
+
+5. Read the last lines. They show the number of rows of every tenant and its highest `n`. The two are equal in a history without a gap. On SQLite the three triggers of the table follow: `key_history_next`, `key_history_no_delete` and `key_history_no_update`.
+
+After an error everything is as it was. A name that has no rows is an error too: `the key history of tenant acne has no rows` on Postgres, `CHECK constraint failed: rows_and_trigger_are_there` on SQLite. The rows go in through the same guards as any other, so a row that is not of the stored form is refused. On SQLite the guards do not compare a `kid` with its key; only a read by attenuo does. Servers read the table from the step on that also writes it ([plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4d). Such a server shows after a repair whether the history is whole, so start one and look at its log before you start the others. A server from before that step says nothing about the table.
+
+**Every script numbers the rows from 1 again.** A script that names a row by its number (`n = 3`) is therefore run once: after the first run another row, a good one, has that number. Read the number anew before each run. The other scripts change nothing when they run again.
+
+##### Shorten a full history
+
+This keeps the newest 1,000 rows, counted as rows and not by their numbers. Of the older ones it keeps those that are still needed: the last row of each audit event for every key that a checkpoint or a prune anchor still names, and the last `tokens_direct` and the last `tokens_delegated` row. It asks the chains of all tenants for the names, because the key of the default tenant also signs the chains of tenants without a key of their own. So a few rows more than needed may stay. The period of an older row that stays seems to last until the next row of its kind that stays.
 
 ```sql
--- Shorten a full key history, Postgres. The search path is the schema of attenuo.
+-- Shorten a full key history, Postgres.
 BEGIN;
 SET LOCAL attenuo.tenant = 'acme';
+SET LOCAL attenuo.scope = 'platform';
 CREATE TABLE key_history_kept AS
-    SELECT * FROM key_history WHERE tenant = 'acme'
-        AND n > (SELECT max(n) - 1000 FROM key_history WHERE tenant = 'acme');
+    SELECT * FROM (
+        SELECT *, row_number() OVER (ORDER BY n DESC) AS newest,
+               row_number() OVER (PARTITION BY event, CASE WHEN event LIKE 'audit%' THEN kid END
+                                  ORDER BY n DESC) AS last_of_its_kind
+        FROM key_history WHERE tenant = current_setting('attenuo.tenant')) h
+    WHERE newest <= 1000 OR (last_of_its_kind = 1 AND (event LIKE 'tokens%' OR kid IN (
+        SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors
+        UNION SELECT kid FROM tenant_checkpoints UNION SELECT kid FROM tenant_audit_anchors)));
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM key_history_kept) THEN
+        RAISE EXCEPTION 'the key history of tenant % has no rows', current_setting('attenuo.tenant');
+    END IF;
+END $$;
 ALTER TABLE key_history DISABLE TRIGGER key_history_changes;
-DELETE FROM key_history WHERE tenant = 'acme' AND EXISTS (SELECT 1 FROM key_history_kept);
+DELETE FROM key_history WHERE tenant = current_setting('attenuo.tenant');
 ALTER TABLE key_history ENABLE TRIGGER key_history_changes;
 INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
     SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
            first_known, epoch
     FROM key_history_kept ORDER BY n;
 DROP TABLE key_history_kept;
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
 COMMIT;
 ```
 
 ```sql
 -- Shorten a full key history, SQLite.
 BEGIN IMMEDIATE;
-CREATE TABLE key_history_kept AS
-    SELECT * FROM key_history WHERE tenant = 'acme'
-        AND n > (SELECT max(n) - 1000 FROM key_history WHERE tenant = 'acme');
-DROP TRIGGER key_history_no_delete;
-DELETE FROM key_history WHERE tenant = 'acme' AND EXISTS (SELECT 1 FROM key_history_kept);
+CREATE TEMP TABLE key_history_kept AS
+    SELECT * FROM (
+        SELECT *, row_number() OVER (ORDER BY n DESC) AS newest,
+               row_number() OVER (PARTITION BY event, CASE WHEN event LIKE 'audit%' THEN kid END
+                                  ORDER BY n DESC) AS last_of_its_kind
+        FROM key_history WHERE tenant = 'acme') h
+    WHERE newest <= 1000 OR (last_of_its_kind = 1 AND (event LIKE 'tokens%' OR kid IN (
+        SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors
+        UNION SELECT kid FROM tenant_checkpoints UNION SELECT kid FROM tenant_audit_anchors)));
+DROP TRIGGER IF EXISTS key_history_no_delete;
+DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
 CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
     SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
 END;
-INSERT OR ROLLBACK INTO key_history
-    (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
+           first_known, epoch
+    FROM key_history_kept ORDER BY n;
+-- Take all of it back unless the tenant has rows and the trigger is there.
+CREATE TEMP TABLE repaired (ok INTEGER CONSTRAINT rows_and_trigger_are_there CHECK (ok));
+INSERT OR ROLLBACK INTO repaired
+    SELECT count(*) > 0 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'key_history_no_delete')
+    FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'key_history' ORDER BY name;
+COMMIT;
+```
+
+##### Take the rows from a backup
+
+This puts the rows of the backup back and keeps the rows that are younger than it. The rest of the store stays as it is now, with the audit log, the revocations and the approvals since then. Use it only when no script of this section ran after the backup was made, since the numbers of the rows are others then.
+
+On Postgres, restore the backup into a database of its own, here `attenuo_restored`, and write the table to a file in the directory where you run the script:
+
+```sh
+PGOPTIONS='-c search_path=attenuo -c attenuo.scope=platform' psql -X -v ON_ERROR_STOP=1 -h db.internal -U attenuo_migrate -d attenuo_restored -c "\copy key_history TO 'key_history.csv' CSV"
+```
+
+```sql
+-- Take a key history from a backup, Postgres.
+BEGIN;
+SET LOCAL attenuo.tenant = 'acme';
+SET LOCAL attenuo.scope = 'platform';
+CREATE TABLE key_history_backup (LIKE key_history);
+\copy key_history_backup FROM 'key_history.csv' CSV
+CREATE TABLE key_history_kept AS
+    WITH old AS (SELECT * FROM key_history_backup WHERE tenant = current_setting('attenuo.tenant')),
+         old_end AS (SELECT tenant, max(n) AS n FROM old GROUP BY tenant)
+    SELECT * FROM old
+    UNION ALL
+    SELECT h.tenant, e.n + row_number() OVER (ORDER BY h.n), h.event, h.kid, h.public_key, h.source,
+           h.at, h.longest, h.first_known, h.epoch
+    FROM key_history h JOIN old_end e ON h.tenant = e.tenant AND h.n > e.n;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM key_history_kept) THEN
+        RAISE EXCEPTION 'the key history of tenant % has no rows', current_setting('attenuo.tenant');
+    END IF;
+END $$;
+ALTER TABLE key_history DISABLE TRIGGER key_history_changes;
+DELETE FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+ALTER TABLE key_history ENABLE TRIGGER key_history_changes;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, n, event, kid, public_key, source, at, longest, first_known, epoch
+    FROM key_history_kept ORDER BY n;
+DROP TABLE key_history_kept, key_history_backup;
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+COMMIT;
+```
+
+On SQLite, `backup.sqlite` is the backup, in the directory where you run the script:
+
+```sql
+-- Take a key history from a backup, SQLite.
+ATTACH 'backup.sqlite' AS backup;
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE key_history_kept AS
+    WITH old AS (SELECT * FROM backup.key_history WHERE tenant = 'acme'),
+         old_end AS (SELECT tenant, max(n) AS n FROM old GROUP BY tenant)
+    SELECT * FROM old
+    UNION ALL
+    SELECT h.tenant, e.n + row_number() OVER (ORDER BY h.n), h.event, h.kid, h.public_key, h.source,
+           h.at, h.longest, h.first_known, h.epoch
+    FROM main.key_history h JOIN old_end e ON h.tenant = e.tenant AND h.n > e.n;
+DROP TRIGGER IF EXISTS key_history_no_delete;
+DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, n, event, kid, public_key, source, at, longest, first_known, epoch
+    FROM key_history_kept ORDER BY n;
+-- Take all of it back unless the tenant has rows and the trigger is there.
+CREATE TEMP TABLE repaired (ok INTEGER CONSTRAINT rows_and_trigger_are_there CHECK (ok));
+INSERT OR ROLLBACK INTO repaired
+    SELECT count(*) > 0 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'key_history_no_delete')
+    FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'key_history' ORDER BY name;
+COMMIT;
+```
+
+##### Take one row out or correct it
+
+**Run this script once** (see above). It takes out row 3, prints it, and closes the gap. For a row that is missing, put its number there: no row is taken out, and the gap is closed. To correct a row instead, delete the line with `DELETE FROM key_history_kept` and take the two dashes away before the `UPDATE`, with your column and value. The only row of a history cannot be taken out, only corrected. When the history is also full, run this script first and then the one that shortens it.
+
+```sql
+-- Take one row out of a key history or correct it, Postgres. Run this once.
+BEGIN;
+SET LOCAL attenuo.tenant = 'acme';
+SET LOCAL attenuo.scope = 'platform';
+CREATE TABLE key_history_kept AS
+    SELECT * FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+DELETE FROM key_history_kept WHERE n = 3 RETURNING n, event, kid, source, at;
+-- UPDATE key_history_kept SET source = 'vault' WHERE n = 3 RETURNING n, event, kid, source, at;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM key_history_kept) THEN
+        RAISE EXCEPTION 'the key history of tenant % has no rows', current_setting('attenuo.tenant');
+    END IF;
+END $$;
+ALTER TABLE key_history DISABLE TRIGGER key_history_changes;
+DELETE FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+ALTER TABLE key_history ENABLE TRIGGER key_history_changes;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
     SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
            first_known, epoch
     FROM key_history_kept ORDER BY n;
 DROP TABLE key_history_kept;
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
 COMMIT;
 ```
 
-`the_owner_shortens_a_history_as_the_design_says` runs both as they stand here, twice, and `a_repair_that_fails_half_way_changes_nothing` those for SQLite with a damaged row and with a slip in the condition, sent by a client that goes on after an error.
+```sql
+-- Take one row out of a key history or correct it, SQLite. Run this once.
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE key_history_kept AS
+    SELECT * FROM key_history WHERE tenant = 'acme';
+DELETE FROM key_history_kept WHERE n = 3 RETURNING n, event, kid, source, at;
+-- UPDATE key_history_kept SET source = 'vault' WHERE n = 3 RETURNING n, event, kid, source, at;
+DROP TRIGGER IF EXISTS key_history_no_delete;
+DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
+           first_known, epoch
+    FROM key_history_kept ORDER BY n;
+-- Take all of it back unless the tenant has rows and the trigger is there.
+CREATE TEMP TABLE repaired (ok INTEGER CONSTRAINT rows_and_trigger_are_there CHECK (ok));
+INSERT OR ROLLBACK INTO repaired
+    SELECT count(*) > 0 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'key_history_no_delete')
+    FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'key_history' ORDER BY name;
+COMMIT;
+```
+
+The tests in `tests/key_history.rs` and `tests/postgres/key_history.rs` of `attenuo-audit` run every script and both commands of `psql` as they stand here, and each script with each of its statements broken in turn. The tests have no `sqlite3` shell: they send its statements one by one, as it does.
 
 ### Upstream deadlines
 
