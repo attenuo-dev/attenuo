@@ -276,6 +276,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - An answer about a granted approval carries `approval_token` only while every lease of the run's hops, down to the one that made the call, is live. An agent cannot use the token of an ended lease, so only a client that shows it sees a difference.
 - `attenuo tenant import` refuses a source that holds a granted approval that no call has used and that has not expired (`granted_approvals`), as it refuses a pending one. Let it expire, then import ([guide](docs/guides/importing-a-tenant.md)).
 - With `[audit.sink]`, on one node: a prune whose commit was confirmed hands its anchor to the sink before the log hands over any checkpoint at or past its prune record, and after the anchor of an earlier prune whose commit was confirmed ([design](docs/design/audit-retention.md#42-the-prune-step-by-step)). Before, a pass of the checkpoint signer that ran right after the commit could hand that checkpoint over first. An anchor that the server queues later from the log, after a restart or a failed delivery, is not ordered by this.
+- A server that gets `SIGTERM` or `SIGINT` right after it began to listen stops cleanly, as it does later: the last checkpoint of the database file is made and a leader gives its lease up. The handlers of the two signals are now installed before the port is bound. Before, a signal in the first moments ended the process at once. In the Rust API, `attenuo_server::shutdown_signal()` installs them when it is called and no longer at the first poll.
 
 ### Security
 
