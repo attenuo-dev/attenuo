@@ -251,6 +251,25 @@ async fn a_step_up_whose_commit_is_unknown_records_what_happened() {
     assert_ran(st, &v, "after the unknown commit");
 }
 
+/// A step-up whose write the store refused, on a session that holds the same raise already, is
+/// answered as made. It leaves no sign-in behind.
+#[tokio::test]
+async fn a_step_up_found_on_its_session_leaves_no_sign_in() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    h.clock.advance(Duration::from_secs(301));
+    assert_eq!(h.step_up(&session).await.status(), StatusCode::SEE_OTHER);
+    add_trigger(
+        &h,
+        "refuse_raise",
+        "BEFORE UPDATE OF auth_time ON console_sessions \
+         BEGIN SELECT RAISE(ABORT, 'test'); END;",
+    );
+    assert_eq!(h.step_up(&session).await.status(), StatusCode::SEE_OTHER);
+    assert!(h.sign_ins().is_empty(), "{:?}", h.sign_ins());
+    drop_trigger(&h, "refuse_raise");
+}
+
 /// A step-up whose commit the store could not report, and whose session does not hold what it
 /// wrote (a trigger writes another `acr`, as another step-up would): the session ends, and the
 /// refusal is recorded.

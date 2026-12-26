@@ -19,15 +19,20 @@
 //!   The sign-in is kept for [`LOGIN_TTL_SECONDS`]; one client address keeps at most
 //!   [`MAX_PENDING_LOGINS_PER_ADDRESS`] sign-ins in progress (its oldest gives way), and when
 //!   [`MAX_PENDING_LOGINS`] are in progress the oldest of the address holding the most gives
-//!   way. Then it redirects to the provider's `authorization_endpoint`.
-//! - `GET /admin/ui/callback` ([`callback`]): takes the sign-in by `state` (once), checks the
-//!   login cookie against it in constant time, derives the verifier and the `nonce` from the
-//!   cookie, redeems the code with the verifier and the client secret, checks the ID token with
-//!   the `[[idps]]` verifier (`IdpRegistry`: JWKS signature and algorithm allow-list, `iss`,
-//!   `aud`, `azp`, `exp`, `iat`), then `nonce` in constant time, maps its claims to a role,
-//!   makes a session and sets [`SESSION_COOKIE`]. The take keeps the sign-in under a taken
+//!   way. One whose callback is under way counts and never gives way: when only such are left at
+//!   either bound, the new sign-in is refused (`console_sign_ins_full`). Then it redirects to
+//!   the provider's `authorization_endpoint`.
+//! - `GET /admin/ui/callback` ([`callback`]): takes the sign-in by `state` and the SHA-256 of
+//!   the login cookie (once; a callback without the cookie of its `state` changes nothing in
+//!   the store), derives the verifier and the `nonce` from the cookie, redeems the code with
+//!   the verifier and the client secret, checks the ID token with the `[[idps]]` verifier
+//!   (`IdpRegistry`: JWKS signature and algorithm allow-list, `iss`, `aud`, `azp`, `exp`,
+//!   `iat`), then `nonce` in constant time, maps its claims to a role, makes a session and sets
+//!   [`SESSION_COOKIE`]. The take keeps the sign-in under a taken
 //!   key, and the session is made in the transaction that deletes it: a revocation in between
-//!   deleted it, and the callback then makes no session (`console_login_state_invalid`).
+//!   deleted it, and the callback then makes no session (`console_login_state_invalid`). A
+//!   callback that is refused after the take deletes the taken sign-in before it answers. All of
+//!   it is one task, which goes on when the client goes away.
 //! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
 //!   cookie and answers the provider's `end_session_endpoint` when it has one. It needs no key
 //!   on an encrypted platform, so it also ends a session that cannot be opened.
@@ -156,7 +161,8 @@ pub const LOGIN_TTL_SECONDS: i64 = 600;
 /// Most sign-ins in progress at once.
 pub const MAX_PENDING_LOGINS: usize = 1024;
 /// Most sign-ins in progress started from one client address (the TCP peer's IPv4 address, or
-/// its IPv6 /64): one more makes that address's oldest give way.
+/// its IPv6 /64), those whose callback is under way included: one more makes that address's
+/// oldest not yet back from the provider give way.
 pub const MAX_PENDING_LOGINS_PER_ADDRESS: usize = 8;
 /// A session last seen, or a sign-in made, more than this many seconds after the server's
 /// clock reads now was stamped by a clock ahead of it (the clock went back, or another node's
@@ -577,8 +583,9 @@ enum Refusal {
     /// The sign-in's roles all come from tenant files, and such sessions hold their share of
     /// [`MAX_SESSIONS`] ([`sessions::tenant_share`]).
     TenantSessionsFull,
-    /// [`MAX_PENDING_LOGINS`] sign-ins are in progress and every one is a callback redeeming
-    /// its code: none gives way to a new one.
+    /// The client's address has [`MAX_PENDING_LOGINS_PER_ADDRESS`] sign-ins in progress, or all
+    /// together [`MAX_PENDING_LOGINS`], and every one is a callback redeeming its code: none
+    /// gives way to a new one.
     SignInsFull,
     /// The provider cannot be reached, or its discovery document is refused.
     IdpUnavailable,
@@ -698,7 +705,8 @@ impl Refusal {
             Refusal::SignInsFull => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "console_sign_ins_full",
-                "too many console sign-ins are being completed at once; try again later",
+                "too many console sign-ins are being completed at once, from this address or in \
+                 all; try again later",
             ),
             Refusal::IdpUnavailable => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1174,9 +1182,9 @@ fn append_standing(
     None
 }
 
-/// Run `work`, what a route writes to the session store and then records, to its end: it is a
-/// task of its own, under the scope and the span of the request and with its place
-/// ([`crate::place`]), so it goes on when the request's handler is dropped (the client went
+/// Run `work`, a callback or what another route writes to the session store and then records, to
+/// its end: it is a task of its own, under the scope and the span of the request and with its
+/// place ([`crate::place`]), so it goes on when the request's handler is dropped (the client went
 /// away). A panic of it is the caller's.
 async fn to_the_end<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
@@ -1332,13 +1340,15 @@ pub struct CallbackQuery {
     iss: Option<String>,
 }
 
-/// `GET /admin/ui/callback`. See the module docs. Every answer clears the login cookie.
+/// `GET /admin/ui/callback`. See the module docs. Every answer clears the login cookie. The work
+/// runs to its end when the client goes away, so the sign-in it took is used or deleted then too.
 pub async fn callback(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let mut resp = match finish_login(&ctx, &headers, q).await {
+    let done = to_the_end(async move { finish_login(&ctx, &headers, q).await }).await;
+    let mut resp = match done {
         Ok(resp) => resp,
         Err(r) => {
             tracing::info!(reason = r.code(), "console sign-in refused");
@@ -1355,26 +1365,55 @@ async fn finish_login(
     headers: &HeaderMap,
     q: CallbackQuery,
 ) -> Result<Response, Refusal> {
-    let oidc = &ctx.oidc;
+    let sessions = &ctx.oidc.sessions;
     let now = ctx.state.now();
-    // `state` first, so that an `error` answer also uses up its sign-in.
-    let pending = match q.state.as_deref() {
-        Some(s) if !s.is_empty() => {
-            oidc.sessions
-                .take_login(sha256(s.as_bytes()), now.unix_timestamp())
-                .await?
-        }
+    // The take first, so that an `error` answer also uses up its sign-in. Only the browser that
+    // started the sign-in takes it: without its cookie nothing changes.
+    let state = q.state.as_deref().filter(|s| !s.is_empty());
+    let taken = match (state, cookie(headers, LOGIN_COOKIE)) {
+        (Some(state), Some(secret)) => sessions
+            .take_login(
+                sha256(state.as_bytes()),
+                sha256(secret.as_bytes()),
+                now.unix_timestamp(),
+            )
+            .await?
+            .map(|pending| (pending, secret)),
         _ => None,
     };
+    let Some((pending, secret)) = taken else {
+        return Err(match q.error {
+            Some(_) => Refusal::IdpError,
+            None => Refusal::StateInvalid,
+        });
+    };
+    let done = finish_taken(ctx, &pending, secret, q, now).await;
+    // Its place is free before the answer, whatever that is. A session that was made or raised
+    // took the row with it, and what is gone already is no error.
+    if let Err(e) = sessions.drop_taken_login(pending.state_sha256).await {
+        tracing::warn!(
+            error = %e,
+            "console sign-in: a sign-in that ended could not be deleted; it keeps its place \
+             until its time is over"
+        );
+    }
+    done
+}
+
+/// The rest of a callback that took its sign-in `pending` with the login cookie `secret`.
+async fn finish_taken(
+    ctx: &Ctx,
+    pending: &ConsoleLogin,
+    secret: &str,
+    q: CallbackQuery,
+    now: time::OffsetDateTime,
+) -> Result<Response, Refusal> {
+    let oidc = &ctx.oidc;
     // The provider's `error` is never shown or logged: only that there was one.
     if q.error.is_some() {
         return Err(Refusal::IdpError);
     }
-    let pending = pending.ok_or(Refusal::StateInvalid)?;
-    let secret = cookie(headers, LOGIN_COOKIE)
-        .filter(|v| constant_time_eq(&sha256(v.as_bytes()), &pending.binding_sha256))
-        .ok_or(Refusal::StateInvalid)?;
-    // A step-up's cookie names its session after a `.`; the digest just checked covers it.
+    // A step-up's cookie names its session after a `.`; the digest the take compared covers it.
     let step_up = match secret.split_once('.') {
         None => None,
         Some((_, session)) => Some(cookie_bytes(session).ok_or(Refusal::StateInvalid)?),
@@ -1411,11 +1450,7 @@ async fn finish_login(
                 Refusal::IdTokenInvalid(e.description())
             }
         })?;
-    let ctx = ctx.clone();
-    to_the_end(
-        async move { finish_verified(&ctx, &pending, step_up, &verified, &nonce, now).await },
-    )
-    .await
+    finish_verified(ctx, pending, step_up, &verified, &nonce, now).await
 }
 
 /// The rest of a callback, once the ID token verified: what it writes and records. No call to

@@ -95,6 +95,32 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
 /// `(file under crates, snippet, why it needs no tenant)`.
 const NO_TENANT: &[(&str, &str, &str)] = &[
     (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "UPDATE leases SET revoked_at = ?1 WHERE revoked_at IS NULL",
+        "the start of a server on a restored backup: it ends the access of every tenant, before \
+         it serves any",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM run_spans",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM run_span_counts",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM budget_counters WHERE kind IN (?1, ?2, ?3)",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM budget_charges WHERE kind IN (?1, ?2, ?3)",
+        "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
         "attenuo-audit/src/sqlite/approvals.rs",
         "SELECT count(*) FROM (SELECT 1 FROM approvals WHERE chain_id = ?1 LIMIT ?2)",
         "how many approvals a run has, up to a cap, which only chooses how its listing is read: \

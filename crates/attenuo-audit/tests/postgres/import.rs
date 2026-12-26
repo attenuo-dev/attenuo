@@ -669,6 +669,54 @@ fn note_newest_delivered(path: &Path) {
     .unwrap();
 }
 
+/// A real import refuses an unchanged backup before it writes anything, and says both ways on.
+/// A dry run takes it, for the rehearsal. Once an operator had the access kept it is imported:
+/// the mark stays behind, and the report says that the leases came over as they were.
+#[test]
+fn a_backup_is_imported_only_when_its_access_is_kept() {
+    let name = "a_backup_is_imported_only_when_its_access_is_kept";
+    let Some((config, issuer, dir)) = setup(name) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
+    let copy = dir.path().join("copy.db");
+    attenuo_audit::backup(&path, &copy).expect("backup");
+    let target = Target::new(&config);
+    let import = |dry: bool| {
+        let options = ImportOptions::default().dry_run(dry);
+        import_sqlite(&copy, &target.config, &keys(&issuer), options)
+    };
+    let note = |r: &ImportReport| {
+        let mut notes = r.not_copied.iter();
+        let note = notes.find(|n| n.starts_with("the mark of a backup"));
+        note.expect("a line about the mark").to_string()
+    };
+    let refused = import(false).expect_err("an unchanged backup");
+    assert_eq!(refused.code(), Some("restored"), "{refused}");
+    let why = refused.to_string();
+    assert!(
+        why.contains("Start a SQLite server") && why.contains("--keep-access"),
+        "{why}"
+    );
+    assert_eq!(target.int("SELECT count(*) FROM leases"), 0);
+    let pending = "SELECT count(*) FROM audit_meta WHERE key = 'import_from_sqlite'";
+    assert_eq!(target.int(pending), 0);
+    let rehearsal = import(true).expect("a dry run");
+    assert!(note(&rehearsal).contains("only a dry run"), "{rehearsal:?}");
+    assert!(rehearsal.real_import_is_refused());
+
+    attenuo_audit::backup_mark(&copy, attenuo_audit::BackupMarkAsk::KeepAccess).expect("keep");
+    let rehearsal = import(true).expect("a dry run of a kept file");
+    assert!(!rehearsal.real_import_is_refused());
+    let report = import(false).expect("import");
+    assert!(note(&report).contains("copied as they are"), "{report:?}");
+    assert!(!report.real_import_is_refused());
+    assert!(target.int("SELECT count(*) FROM leases") > 0);
+    let mark = attenuo_audit::BACKUP_MARK_KEY;
+    let kept = format!("SELECT count(*) FROM audit_meta WHERE key = '{mark}'");
+    assert_eq!(target.int(&kept), 0);
+}
+
 /// The plan's round trip: a pruned store with approvals, counters and markers is copied,
 /// verifies on Postgres with the same report, every table's digest matches, and the copy is
 /// a working store: a node leads it, its log verifies and takes the next entry, a new
@@ -860,7 +908,7 @@ fn console_accounts_came_over(store: &PostgresLeaseStore, source: &SqliteLeaseSt
             .console_put_login(&console_login(n), &CONSOLE_LIMITS, 1_002)
             .unwrap();
         store
-            .console_take_login(&[n; 32], &CONSOLE_LIMITS, 1_002)
+            .console_take_login(&[n; 32], &[2; 32], &CONSOLE_LIMITS, 1_002)
             .unwrap()
             .expect("the sign-in is there");
         let rule = AccountRule {
@@ -1689,6 +1737,11 @@ fn a_source_this_build_cannot_read_is_refused() {
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),
         "latched",
+    );
+    try_copy(
+        "restored.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('backup_copy', '{\"access\":\"end\",\"by_operator\":true}')"),
+        "restored",
     );
     try_copy(
         "real.db",

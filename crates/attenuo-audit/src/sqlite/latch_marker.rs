@@ -418,6 +418,22 @@ fn acknowledge(tx: &Connection, acks: &[SingleWriterInfo]) -> Result<(), AuditEr
     Ok(())
 }
 
+/// Is there a regular file at `path`, and is it an attenuo database ([`check_attenuo`])? For an
+/// offline command, before it takes the fence.
+pub(super) fn check_file(path: &Path) -> Result<(), AuditError> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => check_attenuo(path),
+        Ok(_) => Err(AuditError::Storage(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Err(e) => Err(AuditError::Storage(format!(
+            "cannot read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 /// Is the file at `path` an attenuo database (it has the `audit` and `audit_meta` tables)?
 /// Read through a read-only connection, before the fence's lock file is made.
 fn check_attenuo(path: &Path) -> Result<(), AuditError> {
@@ -462,22 +478,7 @@ pub fn single_writer_latch(
     ask: SingleWriterAck,
 ) -> Result<SingleWriterReport, AuditError> {
     let path = super::fence::resolve(path);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => {
-            return Err(AuditError::Storage(format!(
-                "{} is not a regular file",
-                path.display()
-            )))
-        }
-        Err(e) => {
-            return Err(AuditError::Storage(format!(
-                "cannot read {}: {e}",
-                path.display()
-            )))
-        }
-    }
-    check_attenuo(&path)?;
+    check_file(&path)?;
     let _fence = super::WriterFence::acquire(&path)?;
     let mut conn = Connection::open_with_flags(
         &path,

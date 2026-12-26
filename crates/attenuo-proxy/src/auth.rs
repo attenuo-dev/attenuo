@@ -182,8 +182,8 @@ pub enum AuthError {
     #[error("lease inactive: {0}")]
     LeaseInactive(String),
     /// The token is sender-constrained (`cnf.jkt`, or the server requires DPoP for every
-    /// token) and the request carries no DPoP proof (SR-24).
-    #[error("a DPoP proof is required with this token")]
+    /// token) and the request carries no DPoP proof (SR-24), or it was sent as `Bearer`.
+    #[error("this token must be sent as `Authorization: DPoP` with a DPoP proof")]
     DpopRequired,
     /// The request's DPoP proof is malformed, signed by the wrong key, made for another
     /// method, URL or token, outside the accepted time window, or replayed.
