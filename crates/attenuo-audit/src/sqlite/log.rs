@@ -3021,6 +3021,10 @@ impl SqliteAudit {
     /// `synchronous=FULL`: the checkpoint and every entry it covers are on disk (SR-50). For
     /// metrics, or to ship checkpoints off the host. No effect before
     /// [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs on the signer's thread, or in a prune for the checkpoint that the prune
+    /// signs itself, and should only queue: while it runs, nothing else of the log is signed.
+    /// It must not prune this log, and must not wait for a checkpoint of it.
     pub fn with_checkpoint_hook(
         mut self,
         hook: impl Fn(&Checkpoint) + Send + Sync + 'static,
@@ -3035,6 +3039,11 @@ impl SqliteAudit {
     /// ([`prune_through`](Self::prune_through)), after the commit that wrote it, which ran with
     /// `synchronous=FULL`. The server ships it off the host with the checkpoints. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs in the prune, before any checkpoint of the chain at or past the prune's
+    /// record is handed to the checkpoint hook, and should only queue. It must not prune this
+    /// log, and must not wait for a checkpoint of it: the signer hands none of this chain over
+    /// until the hook has returned.
     pub fn with_anchor_hook(
         mut self,
         hook: impl Fn(&crate::checkpoint::Anchor) + Send + Sync + 'static,

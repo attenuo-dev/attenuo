@@ -555,6 +555,10 @@ impl PostgresAudit {
 
     /// Call `hook` once for every checkpoint this handle stores, after its commit. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs on the signer's thread, or in a prune for the checkpoint that the prune
+    /// signs itself, and should only queue: while it runs, this handle signs nothing else. It
+    /// must not prune this log, and must not wait for a checkpoint of it.
     pub fn with_checkpoint_hook(
         mut self,
         hook: impl Fn(&Checkpoint) + Send + Sync + 'static,
@@ -567,6 +571,11 @@ impl PostgresAudit {
 
     /// Call `hook` once for every prune anchor this handle stores, after its commit. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs in the prune, before any checkpoint of the chain at or past the prune's
+    /// record is handed to the checkpoint hook, and should only queue. It must not prune this
+    /// log, and must not wait for a checkpoint of it: this handle's signer hands none of this
+    /// chain over until the hook has returned.
     pub fn with_anchor_hook(
         mut self,
         hook: impl Fn(&crate::checkpoint::Anchor) + Send + Sync + 'static,
