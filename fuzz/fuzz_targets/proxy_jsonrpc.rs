@@ -24,6 +24,8 @@
 //!   Without a session id, no other `POST` and no listen stream takes it;
 //! - every relayed answer to an allowed call the upstream received is recorded for that call
 //!   of that agent, once;
+//! - every relayed error of the upstream's with a null or missing id is recorded, whole, as a
+//!   message the upstream sent on its own;
 //! - in a session, the upstream never receives a request whose id a client may read as that
 //!   of a request it received in the same session (from any agent of the run) whose `POST` is
 //!   still open, or that waits for a call whose `POST` ended without its answer within its
@@ -85,6 +87,8 @@ fn caps() -> CapabilitySet {
         Capability::new(SERVER, "completion/complete")
             .with_constraint("ref", ArgConstraint::Equals(json!("ok"))),
         Capability::new(SERVER, "resources/read")
+            .with_constraint("uri", ArgConstraint::Prefix("file:///pub/".into())),
+        Capability::new(SERVER, "resources/subscribe")
             .with_constraint("uri", ArgConstraint::Prefix("file:///pub/".into())),
     ])
 }
@@ -187,12 +191,27 @@ impl Authorizer for FuzzAuth {
         records().lock().unwrap().push((agent, call.tool.clone()));
         Ok(())
     }
+    async fn record_upstream_message(
+        &self,
+        _message: &ResultCall,
+        value: &Value,
+        _now: OffsetDateTime,
+    ) -> std::result::Result<(), String> {
+        upstream_messages().lock().unwrap().push(value.clone());
+        Ok(())
+    }
 }
 
 /// The results the proxy recorded for the current input: (agent, tool).
 fn records() -> &'static Mutex<Vec<(String, String)>> {
     static R: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
     R.get_or_init(Mutex::default)
+}
+
+/// What the proxy recorded for the current input as sent by the upstream on its own.
+fn upstream_messages() -> &'static Mutex<Vec<Value>> {
+    static M: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
+    M.get_or_init(Mutex::default)
 }
 
 /// What the upstream does with the next request.
@@ -325,9 +344,8 @@ fn well_formed(msg: &Value) -> bool {
     o.get("jsonrpc") == Some(&json!("2.0"))
         && id_ok
         && shape
-        && o.keys().all(|k| {
-            ["jsonrpc", "id", "method", "params", "result", "error"].contains(&k.as_str())
-        })
+        && o.keys()
+            .all(|k| ["jsonrpc", "id", "method", "params", "result", "error"].contains(&k.as_str()))
 }
 
 fn check_received(msg: &Value, out: &mut Vec<String>) {
@@ -600,6 +618,7 @@ const METHODS: &[&str] = &[
     "tools/call",
     "tools/list",
     "resources/read",
+    "resources/subscribe",
     "resources/list",
     "prompts/get",
     "completion/complete",
@@ -950,13 +969,11 @@ fn model() -> &'static Mutex<Model> {
     M.get_or_init(|| Mutex::new(Model::default()))
 }
 
-/// The methods whose answers the proxy records (`LABELLED_METHODS`).
-const LABELLED: &[&str] = &[
-    "tools/call",
-    "resources/read",
-    "prompts/get",
-    "completion/complete",
-];
+/// Does the proxy record the answer to a request of `method`? It does for every method it
+/// decides (`label::is_labelled_method`).
+fn labelled(method: &str) -> bool {
+    !is_passthrough_method(method)
+}
 
 /// May a client read the ids `a` and `b` as one: the same value, or two numbers equal as
 /// doubles.
@@ -969,7 +986,7 @@ fn loosely_same(a: &Value, b: &Value) -> bool {
 fn awaited_of(msg: &Value) -> Option<(Value, Kind)> {
     let method = msg.get("method").and_then(Value::as_str)?;
     let id = msg.get("id").filter(|i| !i.is_null())?;
-    let kind = if LABELLED.contains(&method) {
+    let kind = if labelled(method) {
         Kind::Call(call_of(msg, method).tool)
     } else {
         Kind::Other
@@ -1124,6 +1141,42 @@ fn messages_in(body: &[u8]) -> Vec<Value> {
         }
     }
     msgs
+}
+
+/// The upstream's errors with a null or missing id in a client response: the JSON body, or the
+/// data of each SSE event, alone or in a batch. The proxy's own say so in their message, and so
+/// does an upstream's in the shape of a stream end, which the proxy rewrote and recorded.
+fn errors_without_id(body: &[u8]) -> Vec<Value> {
+    let docs: Vec<Value> = match serde_json::from_slice(body) {
+        Ok(v) => vec![v],
+        Err(_) => String::from_utf8_lossy(body)
+            .split("\n\n")
+            .filter_map(|event| {
+                let data: Vec<&str> = event
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .map(|d| d.strip_prefix(' ').unwrap_or(d))
+                    .collect();
+                serde_json::from_str(&data.join("\n")).ok()
+            })
+            .collect(),
+    };
+    docs.into_iter()
+        .flat_map(|d| match d {
+            Value::Array(items) => items,
+            one => vec![one],
+        })
+        .filter(|m| {
+            m.get("error").is_some()
+                && !m.get("method").is_some_and(Value::is_string)
+                && m.get("id").is_none_or(Value::is_null)
+                && (m.pointer("/error/data/reason") == Some(&json!("upstream_stream_end_shape"))
+                    || !m
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.starts_with("attenuo:")))
+        })
+        .collect()
 }
 
 /// Every JSON document in a client response: the body, or the data of each SSE event.
@@ -1452,6 +1505,7 @@ fuzz_target!(|input: Input| {
         sh.split_release = None;
     }
     records().lock().unwrap().clear();
+    upstream_messages().lock().unwrap().clear();
     let (req1, sent1) = build(&input.first);
     let second = input.second.as_ref().map(build);
     let router = w.routers[input.router].clone();
@@ -1609,6 +1663,19 @@ fuzz_target!(|input: Input| {
     );
     model.leave(n, since);
     drop(model);
+    let mut messages = std::mem::take(&mut *upstream_messages().lock().unwrap());
+    for body in reqs
+        .iter()
+        .map(|(_, (_, b))| b)
+        .chain(got.first_rest.iter())
+    {
+        for error in errors_without_id(body) {
+            let Some(i) = messages.iter().position(|m| *m == error) else {
+                panic!("an error with no id was relayed unrecorded: {error}");
+            };
+            messages.swap_remove(i);
+        }
+    }
     if matches!(
         input.upstream,
         Upstream::Echo { .. } | Upstream::Answers { .. } | Upstream::Split { .. }

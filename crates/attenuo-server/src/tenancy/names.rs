@@ -48,7 +48,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, AuditStore, NameCounts, NameState, TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
+    AuditError, AuditStore, ChainSigned, NameCounts, NameState, TOOL_TENANT_NAME_REUSED,
+    TOOL_TENANT_RETIRED,
 };
 use attenuo_core::{Decision, RecordKind, TenantId};
 use axum::extract::State;
@@ -1227,9 +1228,43 @@ struct RetireBody {
     /// Why the name is retired: as an access's reason
     /// ([`crate::tenancy::access::reason_problem`]).
     reason: String,
+    /// Retire the name although nothing signed the tenant's chain ([`ChainSigned`]).
+    #[serde(default, deserialize_with = "accepted")]
+    accept_unsigned: Option<Accepted>,
 }
 
-/// `POST /admin/tenants/{tenant}/retire` with `{"reason": "..."}` (role `admin`, a platform
+/// A member that is `true` when it is there: any other value is refused, so that nobody takes a
+/// `false` or a `"true"` for something the server read.
+#[derive(Debug)]
+struct Accepted;
+
+impl<'de> Deserialize<'de> for Accepted {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        if matches!(Value::deserialize(from)?, Value::Bool(true)) {
+            Ok(Self)
+        } else {
+            let must = "`accept_unsigned` must be `true` or left out";
+            Err(serde::de::Error::custom(must))
+        }
+    }
+}
+
+/// `null` is no way to leave the member out.
+fn accepted<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Accepted>, D::Error> {
+    Accepted::deserialize(from).map(Some)
+}
+
+/// What a retire made.
+struct Retire {
+    audit_id: String,
+    /// The seq of the retire's record, the last of the tenant's chain.
+    head_seq: u64,
+    /// How far the chain was signed when the retire began.
+    signed_through: Option<u64>,
+}
+
+/// `POST /admin/tenants/{tenant}/retire` with `{"reason": "...", "accept_unsigned": true}`, the
+/// second member only for a chain that nothing signed (role `admin`, a platform
 /// route, leader only, mounted only with tenancy on): retire the name of a tenant that is
 /// disabled or has no directory, so that no directory is served under it again by mistake
 /// ([module docs](self)). Under the tenants reload's lock, so no reload loads the tenant
@@ -1244,7 +1279,15 @@ struct RetireBody {
 /// directory of that name, or by the next retire of it: each reads the record back). The
 /// tenant leaves the registry at once, as a reload that refuses its directory leaves it. The tenant's rows and chain stay.
 ///
-/// Answers `{tenant, state: "retired", audit_id}`.
+/// Answers `{tenant, state: "retired", audit_id, head_seq, signed_through}`: the last seq of the
+/// tenant's chain, which is the retire's own record, and how far the store's checkpoints and anchors
+/// cover the chain (`null` for not at all). Nothing signs a chain after its tenant is disabled, so
+/// what is above `signed_through` stays unsigned.
+///
+/// A chain with no signature of its own cannot be shown to be the tenant's later, and its name is
+/// never served again (`tenant_name_reuse_keys`). So its retire is refused, unless the operator
+/// accepts that: both records then have the reason
+/// [`TENANT_RETIRED_UNSIGNED`](attenuo_audit::TENANT_RETIRED_UNSIGNED).
 ///
 /// # Errors
 ///
@@ -1254,15 +1297,17 @@ struct RetireBody {
 /// since, whatever its row says; `409 tenant_name_retired` for a name retired already, by its
 /// row or, on SQLite, by its last act in the chains (its row is then put right);
 /// `409 tenant_not_disabled` for a tenant whose directory the last tenants reload found
-/// enabled or could not load. `400 invalid_request` for a body that is not `{"reason"}` with a
+/// enabled or could not load; `409 tenant_chain_unsigned` for a chain with no signature of its own,
+/// without `accept_unsigned`. `400 invalid_request` for a body that has another member, an
+/// `accept_unsigned` that is not `true`, or no
 /// reason of 1 to 500 characters with no control or invisible formatting character;
 /// `503 not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
 /// retired; when the store gave no clear answer this is read back first, and only when it
 /// cannot be told may the name be retired: the answer says so, the tenant is dropped, and a
 /// tenants reload reads the name again), or when the tenant's import does not agree or cannot
 /// be read (`503` then: [`crate::tenancy::imports::finish_before_record`]);
-/// `500 tenant_names_unavailable` when the row or, on SQLite, the name's last act cannot be
-/// read (nothing is written then), or when the row cannot be written after the records (a start
+/// `500 tenant_names_unavailable` when the row, what signs the chain or, on SQLite, the name's last
+/// act cannot be read (nothing is written then), or when the row cannot be written after the records (a start
 /// or a tenants reload that finds a directory of that name puts it right, or the next retire).
 pub(crate) async fn retire(
     State(state): State<Arc<AppState>>,
@@ -1280,6 +1325,7 @@ pub(crate) async fn retire(
         .filter(|t| !t.is_default() && !t.is_platform())
         .ok_or_else(crate::tenancy::routes::tenant_unknown)?;
     let parsed: RetireBody = crate::routes::parse_json(&body)?;
+    let accept_unsigned = parsed.accept_unsigned.is_some();
     let reason = parsed.reason;
     if let Some(problem) = crate::tenancy::access::reason_problem(&reason) {
         return Err(ApiError::bad_request(
@@ -1294,19 +1340,56 @@ pub(crate) async fn retire(
     let reloading = tenancy.reload.whole().await;
     let now = state.now();
     let t = tenant.clone();
-    let audit_id = state
+    let made = state
         .blocking(move |s| {
             let _reloading = reloading;
             s.leadership.may_change()?;
-            retire_under_lock(s, &tenancy, &who, &t, &reason, now)
+            retire_under_lock(s, &tenancy, &who, &t, &reason, accept_unsigned, now)
         })
         .await?;
-    tracing::warn!(tenant = %tenant, "a tenant's name was retired");
+    tracing::warn!(
+        tenant = %tenant,
+        head_seq = made.head_seq,
+        signed_through = made.signed_through,
+        "a tenant's name was retired"
+    );
     Ok(Json(json!({
         "tenant": tenant.as_str(),
         "state": NameState::Retired.as_str(),
-        "audit_id": audit_id,
+        "audit_id": made.audit_id,
+        "head_seq": made.head_seq,
+        "signed_through": made.signed_through,
     })))
+}
+
+/// How far the chain of `tenant`, which is to be retired, is signed.
+///
+/// # Errors
+///
+/// `409 tenant_chain_unsigned` for a chain with no signature of its own, unless the operator
+/// accepted that; `500 tenant_names_unavailable` when it cannot be read.
+fn signed_enough(
+    s: &AppState,
+    tenant: &TenantId,
+    accept_unsigned: bool,
+) -> Result<ChainSigned, ApiError> {
+    let signed = s
+        .unscoped_audit()
+        .tenant_chain_signed(tenant)
+        .map_err(|e| {
+            tracing::error!(tenant = %tenant, error = %e, "retire: what signs the chain cannot be read");
+            names_unavailable()
+        })?;
+    if signed.signed_through.is_some() || accept_unsigned {
+        return Ok(signed);
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "tenant_chain_unsigned",
+        "no checkpoint signs the tenant's audit chain, so the name could never be served again; \
+         nothing was retired. To have it signed, enable the tenant and disable it again, with a \
+         tenants reload after each. To retire the name all the same, send \"accept_unsigned\": true",
+    ))
 }
 
 /// [`retire`]'s checks and writes, under the tenants reload's lock.
@@ -1316,8 +1399,9 @@ fn retire_under_lock(
     who: &AdminIdentity,
     tenant: &TenantId,
     reason: &str,
+    accept_unsigned: bool,
     now: OffsetDateTime,
-) -> Result<String, ApiError> {
+) -> Result<Retire, ApiError> {
     let rows = s.unscoped_audit().tenant_names().map_err(|e| {
         tracing::error!(error = %e, "retire: the tenant names cannot be read");
         names_unavailable()
@@ -1363,6 +1447,8 @@ fn retire_under_lock(
             ));
         }
     }
+    // Before anything is written: the import's records below too.
+    let signed = signed_enough(s, tenant, accept_unsigned)?;
     let platform = crate::routes::platform_audit(s)?;
     // A leader on Postgres writes the platform's record and the row in one change unit of the
     // platform chain, under the lock on the row that a tenants reload waits for. The store's
@@ -1433,7 +1519,7 @@ fn retire_under_lock(
         r
     };
     let append = |audit: &attenuo_audit::TenantScoped<dyn AuditStore>, r| {
-        attenuo_audit::AuditSink::append(audit, r).map(drop)
+        attenuo_audit::AuditSink::append(audit, r).map(|entry| entry.seq)
     };
     let refused =
         |e: AuditError| crate::routes::not_audited(TOOL_TENANT_RETIRED, &ApiError::from(e));
@@ -1471,19 +1557,29 @@ fn retire_under_lock(
     };
     // The tenant's own chain first: its history ends with the retire.
     let tenant_chain = s.stores_of(tenant.clone()).audit;
-    if let Err(e) = append(
-        &tenant_chain,
-        record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION),
-    ) {
-        #[cfg(feature = "postgres")]
-        in_force_settled(in_force);
-        if e.may_be_in_log() {
-            follow_up(&tenant_chain);
+    // A chain nothing signed is retired only on the operator's word, and both records say so.
+    let why = match signed.signed_through {
+        Some(_) => crate::routes::REASON_ADMIN_ACTION,
+        None => attenuo_audit::TENANT_RETIRED_UNSIGNED,
+    };
+    let allow = || record(Decision::Allow, why);
+    let head_seq = match append(&tenant_chain, allow()) {
+        Ok(seq) => seq,
+        Err(e) => {
+            #[cfg(feature = "postgres")]
+            in_force_settled(in_force);
+            if e.may_be_in_log() {
+                follow_up(&tenant_chain);
+            }
+            return Err(refused(e));
         }
-        return Err(refused(e));
-    }
+    };
     let id_text = id.to_string();
-    let allow = || record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
+    let retire = |audit_id: String| Retire {
+        audit_id,
+        head_seq,
+        signed_through: signed.signed_through,
+    };
     // On Postgres: the platform chain's record and the row in one change unit.
     #[cfg(feature = "postgres")]
     if let Some(store) = unit {
@@ -1496,7 +1592,7 @@ fn retire_under_lock(
             drop_retired(s, tenancy, tenant, None);
             crate::cluster_status::forget_kept(s, tenant.as_str());
             in_force_settled(in_force);
-            return Ok(id_text);
+            return Ok(retire(id_text));
         }
         if settled == Settled::Unknown {
             // The tenant is dropped as retired (fail closed), under the in-force lock.
@@ -1559,7 +1655,7 @@ fn retire_under_lock(
     }
     // After the row: the kept keys of a name go only once its row says retired.
     crate::cluster_status::forget_kept(s, tenant.as_str());
-    Ok(id_text)
+    Ok(retire(id_text))
 }
 
 /// Where a retire's records and row are written one by one, a row that says served may be

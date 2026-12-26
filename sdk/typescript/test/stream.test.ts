@@ -583,14 +583,62 @@ describe("callToolStream", () => {
     expect(events[2]!.result?.text).toBe("mine");
   });
 
-  it("does not end the stream on an error with a null id", async () => {
-    const stray = { jsonrpc: "2.0", id: null, error: { code: -32000, message: "stray" } };
+  // An error that names no request. The proxy records it as text of the upstream before it
+  // relays it, or sends a `label_error` in its place (JSON) or nothing (an event).
+  const noId = { jsonrpc: "2.0", error: { code: -32000, message: "stray" } };
+  const strays: [string, unknown][] = [
+    ["a null id", { ...noId, id: null }],
+    ["no id", noId],
+  ];
+
+  it.each(strays)("does not end the stream on an error with %s", async (_, stray) => {
     const { fetch } = mockFetch(() => sse(event(stray) + event(result("mine"))));
     const events = await collect(
       new AttenuoClient(URL_, { fetch }).callToolStream("TOK", "github", "read_file"),
     );
     expect(events.map((e) => e.isFinal)).toEqual([false, true]);
+    expect(events[0]!.message).toEqual(stray);
     expect(events[1]!.result?.text).toBe("mine");
+  });
+
+  it.each(strays)("throws an error with %s as the upstream's own", async (_, stray) => {
+    const answers = [
+      () => jsonResponse(stray),
+      () => sse(event(stray)),
+      () => sse(event(stray) + event(result("mine"))),
+    ];
+    for (const answer of answers) {
+      const { fetch } = mockFetch(answer);
+      const err = await new AttenuoClient(URL_, { fetch })
+        .callTool("TOK", "github", "read_file")
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RpcError);
+      expect(err).not.toBeInstanceOf(DeniedError);
+      expect((err as RpcError).code).toBe(-32000);
+      expect((err as RpcError).message).toContain("stray");
+    }
+  });
+
+  it("throws for what stands in for a withheld error without an id", async () => {
+    const denial = {
+      jsonrpc: "2.0",
+      id: 1,
+      error: {
+        code: -32003,
+        message: "attenuo: denied: label_error",
+        data: { reason: "label_error", decision_id: CUT_ID },
+      },
+    };
+    const json = mockFetch(() => jsonResponse(denial, 200, { "x-attenuo-decision-id": CUT_ID }));
+    const err = await new AttenuoClient(URL_, { fetch: json.fetch })
+      .callTool("TOK", "github", "read_file")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DeniedError);
+    expect((err as DeniedError).reason).toBe("label_error");
+    const empty = mockFetch(() => sse(""));
+    await expect(
+      new AttenuoClient(URL_, { fetch: empty.fetch }).callTool("TOK", "github", "read_file"),
+    ).rejects.toThrow(/no JSON-RPC response/);
   });
 
   it("throws for a missing token at the call", () => {

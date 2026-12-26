@@ -585,7 +585,7 @@ async fn without_the_stores_key_no_server_starts_and_no_confirmation_is_given() 
     let f = Fixture::with_loopback();
     f.tenant_with_secrets("acme", false);
     let s = f.start();
-    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("acme").await.0, StatusCode::OK);
     f.tenant_with_secrets("acme", true);
     let short = "UPDATE budget_meta SET value = substr(value, 1, 32) WHERE key = 'value_key'";
     assert_eq!(past_the_guards(&f, "budget_meta", short), 1);
@@ -669,7 +669,7 @@ async fn the_confirmation_of_a_retired_name_is_the_same_after_a_restart() {
     let f = Fixture::with_loopback();
     f.tenant_with_secrets("acme", false);
     let s = f.start();
-    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("acme").await.0, StatusCode::OK);
     f.tenant_with_secrets("acme", true);
     s.reload().await;
     let confirm = confirm_in(&s.last_error("acme").unwrap());

@@ -266,7 +266,10 @@ async fn every_sse_relay_path_relays_only_the_fields_the_proxy_read() {
         ] {
             assert!(!text.contains(hidden), "{path}: {hidden:?} in {text:?}");
         }
-        // The stream-end shape went out rewritten, never as the proxy's own.
+        // The stream-end shape went out rewritten, never as the proxy's own; not at all where the
+        // body answers no request.
+        let answers_none = path.starts_with("GET error") || path.starts_with("DELETE");
+        let want: &[Value] = if answers_none { &[] } else { &[json!(-32005)] };
         let codes: Vec<Value> = text
             .split('\n')
             .filter_map(|l| l.strip_prefix("data: "))
@@ -274,7 +277,7 @@ async fn every_sse_relay_path_relays_only_the_fields_the_proxy_read() {
             .map(|v| v["error"]["code"].clone())
             .filter(|c| !c.is_null())
             .collect();
-        assert_eq!(codes, [json!(-32005)], "{path}: {text}");
+        assert_eq!(codes, want, "{path}: {text}");
         for line in text.split('\n') {
             assert!(
                 line.is_empty()
@@ -338,7 +341,9 @@ impl Drop for Dropped {
 
 /// An event that holds the upstream's credential ends the relayed stream at once, on a `POST`
 /// and on the listen stream: the client gets the error event and the end of the body, and the
-/// upstream's body is closed, though the upstream sends nothing more and keeps it open.
+/// upstream's body is closed, though the upstream sends nothing more and keeps it open. The
+/// error event is the proxy's own: it is not recorded as a message of the upstream, and comes
+/// also when such a message could not be recorded.
 #[tokio::test]
 async fn a_cut_stream_ends_without_another_event_of_the_upstream() {
     let (closed, mut closes) = tokio::sync::mpsc::unbounded_channel();
@@ -359,6 +364,7 @@ async fn a_cut_stream_ends_without_another_event_of_the_upstream() {
         .await
         .unwrap();
     let (proxy, authorizer) = proxy_to(&up.url("/mcp"), true).await;
+    authorizer.fail_messages(attenuo_core::OTHER_METHOD, true);
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "read_file", "arguments": {}}});
     for (n, method) in [reqwest::Method::POST, reqwest::Method::GET]
@@ -374,6 +380,7 @@ async fn a_cut_stream_ends_without_another_event_of_the_upstream() {
         assert!(text.contains("upstream_invalid_response"), "{method}");
         assert!(!text.contains("relay-paths-secret"), "{method}");
         assert_eq!(authorizer.credential_echoes(), n + 1);
+        assert!(authorizer.recorded_messages().is_empty(), "{method}");
         tokio::time::timeout(Duration::from_secs(10), closes.recv())
             .await
             .unwrap_or_else(|_| panic!("{method}: the upstream's body stayed open"));

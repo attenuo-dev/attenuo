@@ -52,7 +52,7 @@ use crate::chain_engine::{
 };
 use crate::chain_keys::KeyHolders;
 use crate::chains::{
-    check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
+    check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport, HeadNeeds,
 };
 use crate::checkpoint::{
     verify_with_checkpoints_in, version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport,
@@ -727,26 +727,71 @@ impl PostgresAudit {
         })
     }
 
-    /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
-    /// checkpoint of each head at `head_request`) and wait for it until `deadline`.
+    /// [`request_chains`](Self::request_chains): the first error of the passes of `tenants`.
     pub(super) fn request_chains_pass(
         &self,
         tenants: &[TenantId],
         deadline: std::time::Instant,
         head_request: Option<OffsetDateTime>,
     ) -> Result<(), AuditError> {
+        let answers = self.request_chains(tenants, deadline, head_request)?;
+        answers.into_iter().collect()
+    }
+
+    /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
+    /// checkpoint of each head at `head_request`) and wait for it until `deadline`: the answer of
+    /// its own pass for each, in their order.
+    fn request_chains(
+        &self,
+        tenants: &[TenantId],
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
         if let Some(held) = self.inner.store.leader_fence().scope_refusal() {
             return Err(AuditError::LeaderFenced {
                 epoch: held.and_then(|e| u64::try_from(e).ok()),
             });
         }
         self.ensure_threads();
-        self.inner.signer.request_and_wait_chains(
+        self.inner.signer.request_chains(
             tenants,
             deadline,
             head_request,
             self.inner.signer_backend(),
         )
+    }
+
+    /// What the head of each tenant's chain, and of the platform chain, needs of the signer, by
+    /// name, read in one platform snapshot. A head is signed when its checkpoint verifies.
+    fn heads_need(&self) -> Result<Vec<(TenantId, HeadNeeds)>, AuditError> {
+        with_chain_heads(&self.inner.store, |tx, heads| {
+            // The imported chains, with the last seq of their imported section: nothing there
+            // is the store's to sign.
+            let mut floors = std::collections::BTreeMap::new();
+            for r in tx.query(
+                "SELECT tenant, v2_from_seq - 1 FROM chain_meta WHERE genesis_version = 1",
+                &[],
+            )? {
+                floors.insert(get::<String>(&r, 0)?, seq_of(get(&r, 1)?)?);
+            }
+            // A chain has one checkpoint at a seq, so its head is signed when that one verifies.
+            let signed = trust::tenants_checkpoints_at(tx, &heads)?;
+            let needs = |(t, head): (TenantId, u64)| {
+                // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
+                // own, and holds up none of the others.
+                let signer = self.inner.chain_keys.signer_for(&t);
+                let key = !matches!(signer, crate::chain_keys::ChainSigner::None);
+                let floor = floors.get(t.as_str()).copied().unwrap_or(0);
+                let verifies = |cp| {
+                    let trust = self.inner.trust_of(&t);
+                    trust.tenant_checkpoint(&ChainRef::of(&t), cp)
+                };
+                let is_signed = || head <= floor || signed.get(&t).is_some_and(verifies);
+                let needs = HeadNeeds::of(head, is_signed, key);
+                (t, needs)
+            };
+            Ok(heads.into_iter().map(needs).collect())
+        })
     }
 
     /// `(head seq, newest row seq, checkpoints and anchors as stored, the chain in its stored
@@ -1929,44 +1974,12 @@ impl AuditChainsIn for PostgresAudit {
         })
     }
 
-    /// The chains whose head is past their newest checkpoint that verifies, read in one
-    /// platform snapshot, then asked of the signer together.
+    /// The chains whose head is past their newest checkpoint that verifies, asked of the signer
+    /// together.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
-        let moved = with_chain_heads(&self.inner.store, |tx, heads| {
-            // The imported chains, with the last seq of their imported section: nothing there
-            // is the store's to sign.
-            let mut floors = std::collections::BTreeMap::new();
-            for r in tx.query(
-                "SELECT tenant, v2_from_seq - 1 FROM chain_meta WHERE genesis_version = 1",
-                &[],
-            )? {
-                floors.insert(get::<String>(&r, 0)?, seq_of(get(&r, 1)?)?);
-            }
-            // A chain has one checkpoint at a seq, so its head is signed when that one verifies.
-            let signed = trust::tenants_checkpoints_at(tx, &heads)?;
-            let mut moved = Vec::new();
-            for (t, head) in heads {
-                // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
-                // own, and holds up none of the others.
-                if head == 0
-                    || matches!(
-                        self.inner.chain_keys.signer_for(&t),
-                        crate::chain_keys::ChainSigner::None
-                    )
-                {
-                    continue;
-                }
-                let floor = floors.get(t.as_str()).copied().unwrap_or(0);
-                let verifies = |cp| {
-                    let trust = self.inner.trust_of(&t);
-                    trust.tenant_checkpoint(&ChainRef::of(&t), cp)
-                };
-                if floor < head && !signed.get(&t).is_some_and(verifies) {
-                    moved.push(t);
-                }
-            }
-            Ok(moved)
-        })?;
+        let heads = self.heads_need()?.into_iter();
+        let moved = heads.filter(|(_, needs)| *needs == HeadNeeds::Checkpoint);
+        let moved: Vec<TenantId> = moved.map(|(t, _)| t).collect();
         if moved.is_empty() {
             return Ok(0);
         }
@@ -1976,6 +1989,24 @@ impl AuditChainsIn for PostgresAudit {
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
+    }
+
+    fn chains_checkpoint_heads(
+        &self,
+        tenants: &[TenantId],
+        now: OffsetDateTime,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
+        tenants.iter().try_for_each(|t| tenant_chain(t).map(drop))?;
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        crate::chains::checkpoint_heads(tenants, self.heads_need()?, |owed| {
+            if self.inner.checkpointing.is_none() {
+                return Ok(owed
+                    .iter()
+                    .map(|_| Err(AuditError::NoCheckpointSigner))
+                    .collect());
+            }
+            self.request_chains(owed, deadline, Some(now))
+        })
     }
 
     fn chain_meta(&self, tenant: &TenantId) -> Result<Option<ChainMeta>, AuditError> {

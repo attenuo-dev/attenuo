@@ -44,7 +44,7 @@ use crate::chain_engine::{self, ChainTx, CheckpointTx, ImportedBy};
 use crate::chain_keys::KeyHolders;
 use crate::chains::{
     check_import, issuance_of, own_entries, refuse_imported_head, signed_floor, stamped,
-    tenant_chain, AuditChainsIn, ChainImport,
+    tenant_chain, AuditChainsIn, ChainImport, HeadNeeds,
 };
 use crate::checkpoint::{version_problem, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
@@ -957,30 +957,52 @@ impl SqliteAudit {
         }
     }
 
-    /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
-    /// checkpoint of each head at `head_request`), and wait until one has, or until
-    /// `deadline`: the first error of those chains' passes.
+    /// What the head of each tenant's chain, and of the platform chain, needs of the signer, by
+    /// name.
+    fn heads_need(&self) -> Result<Vec<(TenantId, HeadNeeds)>, AuditError> {
+        let conn = self.read_conn()?;
+        let needs = |(t, head, last): (TenantId, u64, u64)| {
+            // A chain with no key is signed by nothing (plan PR 7): it fails closed on its own, and
+            // holds up none of the others.
+            let signer = self.inner.chain_keys.signer_for(&t);
+            let key = !matches!(signer, crate::chain_keys::ChainSigner::None);
+            (t, HeadNeeds::of(head, || head <= last, key))
+        };
+        Ok(chain_tails(&conn)?.into_iter().map(needs).collect())
+    }
+
+    /// [`request_chains`](Self::request_chains): the first error of the passes of `tenants`.
     fn request_chains_pass(
         &self,
         tenants: &[TenantId],
         deadline: std::time::Instant,
         head_request: Option<OffsetDateTime>,
     ) -> Result<(), AuditError> {
+        let answers = self.request_chains(tenants, deadline, head_request)?;
+        answers.into_iter().collect()
+    }
+
+    /// Ask the signer for a pass that serves each of the chains of `tenants` (with a
+    /// checkpoint of each head at `head_request`), and wait until one has, or until
+    /// `deadline`: the answer of its own pass for each, in their order.
+    fn request_chains(
+        &self,
+        tenants: &[TenantId],
+        deadline: std::time::Instant,
+        head_request: Option<OffsetDateTime>,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
         #[cfg(test)]
         if self.inner.inline_signer {
             // One pass serves a few chains: as many passes as the chains need, one round.
             let want = self.inner.signer.ask_chains(tenants, head_request);
             let mut last = Ok(());
             for _ in 0..=tenants.len() {
-                let answers: Option<Vec<_>> = tenants
-                    .iter()
-                    .map(|t| self.inner.signer.chain_answer(t, want))
-                    .collect();
-                if let Some(answers) = answers {
-                    return answers
-                        .into_iter()
-                        .collect::<Result<(), _>>()
-                        .map_err(|e| e.to_audit());
+                let answers = tenants.iter().map(|t| {
+                    let answer = self.inner.signer.chain_answer(t, want);
+                    answer.map(|r| r.map_err(|e| e.to_audit()))
+                });
+                if let Some(answers) = answers.collect() {
+                    return Ok(answers);
                 }
                 last = self
                     .inner
@@ -992,7 +1014,7 @@ impl SqliteAudit {
             ));
         }
         self.ensure_signer();
-        self.inner.signer.request_and_wait_chains(
+        self.inner.signer.request_chains(
             tenants,
             deadline,
             head_request,
@@ -1465,22 +1487,9 @@ impl AuditChainsIn for SqliteAudit {
     }
 
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError> {
-        let moved: Vec<TenantId> = {
-            let conn = self.read_conn()?;
-            chain_tails(&conn)?
-                .into_iter()
-                .filter(|(_, head, last)| head > last)
-                .map(|(t, _, _)| t)
-                // A chain with no key is signed by nothing (plan PR 7): it fails closed on its
-                // own, and holds up none of the others.
-                .filter(|t| {
-                    !matches!(
-                        self.inner.chain_keys.signer_for(t),
-                        crate::chain_keys::ChainSigner::None
-                    )
-                })
-                .collect()
-        };
+        let heads = self.heads_need()?.into_iter();
+        let moved = heads.filter(|(_, needs)| *needs == HeadNeeds::Checkpoint);
+        let moved: Vec<TenantId> = moved.map(|(t, _)| t).collect();
         if moved.is_empty() {
             return Ok(0);
         }
@@ -1490,6 +1499,24 @@ impl AuditChainsIn for SqliteAudit {
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
+    }
+
+    fn chains_checkpoint_heads(
+        &self,
+        tenants: &[TenantId],
+        now: OffsetDateTime,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
+        tenants.iter().try_for_each(|t| tenant_chain(t).map(drop))?;
+        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        crate::chains::checkpoint_heads(tenants, self.heads_need()?, |owed| {
+            if self.inner.checkpointing.is_none() {
+                return Ok(owed
+                    .iter()
+                    .map(|_| Err(AuditError::NoCheckpointSigner))
+                    .collect());
+            }
+            self.request_chains(owed, deadline, Some(now))
+        })
     }
 
     fn chain_signing_kids(

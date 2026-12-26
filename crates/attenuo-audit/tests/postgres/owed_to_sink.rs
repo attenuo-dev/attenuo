@@ -6,8 +6,8 @@ use attenuo_audit::postgres::{
     judge_reference, statements_of_this_thread, DeliveryKind, Reference, CHAINS_PER_READ,
 };
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, AuditRetention, AuditSink, ChainOptions, ChainOwed,
-    ChainRef, Checkpoint, CheckpointKeys, CheckpointTrust, LeaderRole, PostgresAudit,
+    AuditChainsIn, AuditError, AuditLog, AuditRetention, AuditSink, AuditTenancy, ChainOptions,
+    ChainOwed, ChainRef, Checkpoint, CheckpointKeys, CheckpointTrust, LeaderRole, PostgresAudit,
 };
 use attenuo_core::TenantId;
 use attenuo_token::Issuer;
@@ -620,4 +620,28 @@ fn a_deposed_node_reads_nothing_owed() {
         let e = read.expect_err(name);
         assert!(matches!(e, AuditError::NotLeader { .. }), "{e}");
     }
+}
+
+/// How far a chain is signed is told by its anchors too: the checkpoints of a pruned chain are
+/// gone, and its newest anchor is the last thing its keys signed.
+#[test]
+fn an_anchor_tells_how_far_a_chain_is_signed() {
+    let Some(db) = Bare::new("an_anchor_tells_how_far_a_chain_is_signed") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    log.chains_require_own_keys();
+    keyed(&log, "acme");
+    write(&log, "acme", 6);
+    prune(&log, "acme", 4);
+    let signed = || log.tenant_chain_signed(&t("acme")).unwrap().signed_through;
+    let by_checkpoint = signed();
+    assert!(by_checkpoint >= Some(6), "{by_checkpoint:?}");
+    db.sql(
+        "ALTER TABLE tenant_checkpoints DISABLE TRIGGER USER; \
+         DELETE FROM tenant_checkpoints WHERE tenant = 'acme'; \
+         ALTER TABLE tenant_checkpoints ENABLE TRIGGER USER;",
+    )
+    .unwrap();
+    assert_eq!(signed(), Some(4));
 }
