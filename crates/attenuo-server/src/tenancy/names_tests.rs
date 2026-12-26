@@ -47,7 +47,11 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     config: Config,
+    /// Resolves when the server started last has let go of the store.
+    last: std::sync::Mutex<Option<Released>>,
 }
+
+type Released = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// A started server: its router and its state.
 struct Server {
@@ -104,6 +108,21 @@ impl Fixture {
             _tmp: tmp,
             root,
             config,
+            last: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Wait until the server before this one, which the test dropped, has let go of the
+    /// store: a tenant's export sink can hold it for a moment longer. A start goes on after
+    /// the wait in any case, and is refused if the store is still held.
+    fn wait_for_the_last(&self) {
+        use futures_util::FutureExt as _;
+        let Some(mut released) = self.last.lock().unwrap().take() else {
+            return;
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while released.as_mut().now_or_never().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -156,7 +175,9 @@ impl Fixture {
     }
 
     fn try_start(&self) -> anyhow::Result<Server> {
+        self.wait_for_the_last();
         let state = Arc::new(AppState::from_config(&self.config)?);
+        *self.last.lock().unwrap() = Some(Box::pin(state.released()));
         let mut plain = self.config.clone();
         plain.tenancy = None;
         Ok(Server {
