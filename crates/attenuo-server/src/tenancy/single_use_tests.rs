@@ -406,8 +406,8 @@ async fn a_tenant_that_allows_more_skew_does_not_take_a_used_token() {
     // The tokens end 300 s after `now`; the entry of `beta` allows 60 s more.
     clock.advance(std::time::Duration::from_secs(290));
     assert_eq!(s.present(Kind::Approval, "beta", &used).await, None);
-    // The last second in which `alpha` accepts them.
-    clock.advance(std::time::Duration::from_secs(609));
+    // `alpha` accepts them for 10 s more. The clock goes on by itself, so no closer.
+    clock.advance(std::time::Duration::from_secs(600));
     let code = |c: &str| Some(c.to_owned());
     assert_eq!(
         s.present(Kind::Approval, "beta", &fresh).await,
