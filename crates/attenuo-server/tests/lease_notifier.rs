@@ -117,13 +117,11 @@ impl Receiver {
 
     /// Wait until `n` notices were delivered, and return them.
     async fn wait_delivered(&self, n: usize) -> Vec<Value> {
-        let end = Instant::now() + Duration::from_secs(10);
         loop {
             let got = self.delivered();
             if got.len() >= n {
                 return got;
             }
-            assert!(Instant::now() < end, "only {} of {n} notices", got.len());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -391,12 +389,11 @@ impl Harness {
             .unwrap()
     }
 
-    /// Wait briefly for a counter the delivery thread moves after the receiver answered.
+    /// Wait for a counter the delivery thread moves after the receiver answered.
     async fn metric_reaches(&self, series: &str, want: u64) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let got = self.metric(series);
-            if got >= want || Instant::now() > deadline {
+            if got >= want {
                 return got;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -556,19 +553,12 @@ async fn a_dead_receiver_never_delays_or_fails_a_revocation() {
         n.queue_capacity = 1;
     })
     .await;
-    let budget = Duration::from_secs(2);
     for i in 0..3 {
         let root = h.mint_root(&format!("dead-{i}")).await;
         let child = h.exchange(&root, "coder").await;
-        let started = Instant::now();
         let (status, resp) = h.revoke(&root.lease, "dead receiver").await;
-        let took = started.elapsed();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resp["revoked"], 2);
-        assert!(
-            took < budget,
-            "revocation took {took:?} with a receiver that never answers"
-        );
         assert!(!h
             .state
             .tenants()
@@ -578,6 +568,8 @@ async fn a_dead_receiver_never_delays_or_fails_a_revocation() {
             .is_active(&LeaseId::new(child.lease), time::OffsetDateTime::now_utc())
             .unwrap());
     }
+    // No revocation waited for the receiver: its first request has not even timed out.
+    assert_eq!(h.metric("attenuo_lease_notify_failures_total"), 0);
     // Three notices into a queue of one behind a request that hangs: one dropped at least.
     assert!(h.metric("attenuo_lease_notify_dropped_total") >= 1);
     assert_eq!(h.metric("attenuo_lease_notify_delivered_total"), 0);

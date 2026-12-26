@@ -1227,7 +1227,7 @@ impl Inner {
     ) -> std::time::Instant {
         let by = deadline
             .get()
-            .unwrap_or_else(|| std::time::Instant::now() + SIGNING_BUDGET);
+            .unwrap_or_else(|| self.signer.caller_deadline());
         deadline.set(Some(by));
         by
     }
@@ -2111,6 +2111,7 @@ impl SqliteAudit {
     /// [`from_connection`](Self::from_connection) for a build that reads records of the format
     /// `reader`.
     fn from_connection_reading(mut conn: Connection, reader: u32) -> Result<Self, AuditError> {
+        crate::signer_wait::store_opens();
         let schema = migrate(&mut conn)?;
         check_entry_hash(&conn, false)?;
         check_reader_version(&conn, reader)?;
@@ -2137,7 +2138,7 @@ impl SqliteAudit {
                 file,
                 append_queue: DEFAULT_APPEND_QUEUE,
                 queued: std::sync::atomic::AtomicUsize::new(0),
-                append_timeout: DEFAULT_APPEND_TIMEOUT,
+                append_timeout: crate::signer_wait::default_append_timeout(),
                 shed: ShedCounters::default(),
                 delivery_sink: None,
                 unfit_notes: Mutex::default(),
@@ -2536,7 +2537,7 @@ impl AuditLog for SqliteAudit {
         };
         // Asked of the signer, which signs the head it reads then (this one or a later one),
         // with `now`; waited for within the signing budget, holding no lock.
-        let deadline = std::time::Instant::now() + SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_pass(deadline, Some(now))?;
         let conn = self.inner.conn.lock()?;
         let signed = conn
@@ -2550,7 +2551,7 @@ impl AuditLog for SqliteAudit {
             AuditError::Signer(attenuo_token::SignerError::new(
                 self.inner.signer_backend(),
                 attenuo_token::SignerErrorKind::Timeout,
-                "no checkpoint of the head was signed within the signing budget",
+                crate::signer_wait::HEAD_NOT_COVERED,
             ))
         })
     }
@@ -2912,6 +2913,23 @@ impl SqliteAudit {
         self
     }
 
+    /// Tests: a caller waits at most `wait` for a pass of the checkpoint signer, in place of
+    /// [`SIGNING_BUDGET`]: for a test about that wait.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_signer_wait(self, wait: Duration) -> Self {
+        self.set_signer_wait(wait);
+        self
+    }
+
+    /// Tests: [`Self::with_signer_wait`] on a log that is in use.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_signer_wait(&self, wait: Duration) {
+        self.inner.signer.set_caller_wait(wait);
+    }
+
     /// How many appends were shed so far ([`with_append_limits`](Self::with_append_limits)).
     pub fn append_stats(&self) -> AppendStats {
         AppendStats {
@@ -3260,7 +3278,7 @@ impl SqliteAudit {
         if self.inner.checkpointing.is_none() {
             return Ok(());
         }
-        self.request_pass(std::time::Instant::now() + SIGNING_BUDGET, None)
+        self.request_pass(self.inner.signer.caller_deadline(), None)
     }
 
     /// Start the signer's thread once, after noting the head it counts from (see

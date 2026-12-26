@@ -859,6 +859,16 @@ impl dyn AuditStore {
             .expect("the test hooks are those of the SQLite audit store")
     }
 
+    /// Tests: a caller waits at most `wait` for a pass of the checkpoint signer from now on, on
+    /// either store.
+    pub fn set_signer_wait(&self, wait: std::time::Duration) {
+        #[cfg(feature = "postgres")]
+        if let Some(log) = self.as_any().downcast_ref::<crate::PostgresAudit>() {
+            return log.set_signer_wait(wait);
+        }
+        self.sqlite().set_signer_wait(wait);
+    }
+
     /// Tests: [`SqliteAudit::len`].
     ///
     /// # Errors

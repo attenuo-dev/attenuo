@@ -4,6 +4,9 @@
 //! `unknown_tools = "deny"`; a hidden tool that is called anyway is decided and audited as
 //! before; a policy reload changes what is hidden; the default mode lists as before.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

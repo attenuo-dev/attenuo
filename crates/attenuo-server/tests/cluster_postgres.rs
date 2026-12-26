@@ -104,7 +104,7 @@ struct Db {
 
 impl Db {
     async fn new(test: &str) -> Option<Self> {
-        common::hang_watchdog::hang_watchdog();
+        common::without_bounds::hang_watchdog::hang_watchdog();
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -1397,11 +1397,7 @@ async fn a_stream_on_a_deposed_leader_ends_with_not_leader() {
     let mut stream = resp.bytes_stream();
     let mut text = String::new();
     while !text.contains("\n\n") {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .expect("first event")
-            .expect("stream open")
-            .unwrap();
+        let chunk = stream.next().await.expect("stream open").unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     db.run_out();
@@ -1750,11 +1746,7 @@ async fn a_stream_opened_in_one_term_ends_in_another() {
     let mut stream = resp.bytes_stream();
     let mut text = String::new();
     while !text.contains("\n\n") {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .expect("first event")
-            .expect("stream open")
-            .unwrap();
+        let chunk = stream.next().await.expect("stream open").unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     lose_and_take_back(&db, &a, &b, BodyComes::AfterTheReload).await;
@@ -3863,9 +3855,7 @@ impl Served {
             run: Some(run),
         };
         for addr in [console, scim] {
-            let begun = Instant::now();
             while tokio::net::TcpStream::connect(addr).await.is_err() {
-                assert!(begun.elapsed() < Duration::from_secs(10), "it listens");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
@@ -7650,32 +7640,24 @@ async fn record_ids_after(node: &Node, head: u64) -> Vec<String> {
         .collect()
 }
 
+/// Revoke what `alice` holds, at `node`: the status and the answer.
+async fn revoke_alice(node: &Node) -> (StatusCode, Value) {
+    let body = json!({"user": "alice", "reason": "test"});
+    node.send("POST", "/admin/leases/revoke", ADMIN, &[], &body)
+        .await
+}
+
 /// An admin revocation whose unit cannot commit is made again with its record pending (plan
 /// PR 7b-2c), and waits for that record to be chained up to the append timeout (ADR-0037
 /// section 5, plan PR 11). Chained in time, the answer names it with `audit_pending` false.
-/// Still pending then (the chain refuses it), the revocation stands, the answer names the
-/// record it will have with `"audit_pending": true`, and the record is chained once the log
-/// takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained() {
-    let Some(db) =
-        Db::new("an_admin_revocation_answers_audit_pending_until_its_record_is_chained").await
-    else {
+async fn an_admin_revocation_waits_for_its_record_to_be_chained() {
+    let Some(db) = Db::new("an_admin_revocation_waits_for_its_record_to_be_chained").await else {
         return;
     };
     let a = db.node("a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(a.ready().await, Some(1));
-    let revoke = || async {
-        a.send(
-            "POST",
-            "/admin/leases/revoke",
-            ADMIN,
-            &[],
-            &json!({"user": "alice", "reason": "test"}),
-        )
-        .await
-    };
 
     // The unit's record is refused once; the pending record's drain passes.
     a.mint_root().await;
@@ -7690,7 +7672,7 @@ async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained()
              WHEN (NEW.tool = 'admin.lease.revoke') EXECUTE FUNCTION test_refuse();",
         )
         .unwrap();
-    let (status, v) = revoke().await;
+    let (status, v) = revoke_alice(&a).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["revoked_count"], json!(1), "{v}");
     assert_eq!(v["audit_pending"], json!(false), "{v}");
@@ -7698,7 +7680,7 @@ async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained()
     assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
     unrefuse(&db, "audit");
 
-    // Refused for 1.5 seconds, well inside the append timeout (10 s): the first drain fails,
+    // Refused for 1.5 seconds, which is within the append timeout: the first drain fails,
     // a later one within the wait chains it, and the answer is not pending.
     a.mint_root().await;
     let head = head_of(&a).await;
@@ -7714,19 +7696,38 @@ async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained()
              WHEN (NEW.tool = 'admin.lease.revoke') EXECUTE FUNCTION test_refuse();",
         )
         .unwrap();
-    let (status, v) = revoke().await;
+    let (status, v) = revoke_alice(&a).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["revoked_count"], json!(1), "{v}");
     assert_eq!(v["audit_pending"], json!(false), "{v}");
     let id = v["audit_id"].as_str().unwrap_or_else(|| panic!("{v}"));
     assert!(record_ids_after(&a, head).await.iter().any(|r| r == id));
     unrefuse(&db, "audit");
+}
 
-    // Refused for as long as the trigger is there: pending past the wait.
+/// Still pending at the end of the append timeout (the chain refuses it), the revocation stands,
+/// the answer names the record it will have with `"audit_pending": true`, and the record is
+/// chained once the log takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_revocation_answers_audit_pending_until_its_record_is_chained() {
+    let Some(db) =
+        Db::new("an_admin_revocation_answers_audit_pending_until_its_record_is_chained").await
+    else {
+        return;
+    };
+    let text = std::fs::read_to_string(db.path("attenuo.toml")).unwrap();
+    let short = text.replace("[audit]\n", "[audit]\nappend_timeout_seconds = 1\n");
+    assert_ne!(short, text);
+    std::fs::write(db.path("attenuo.toml"), short).unwrap();
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+
+    // Refused for as long as the trigger is there.
     a.mint_root().await;
     let head = head_of(&a).await;
     refuse(&db, "audit", "NEW.tool = 'admin.lease.revoke'");
-    let (status, v) = revoke().await;
+    let (status, v) = revoke_alice(&a).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["revoked_count"], json!(1), "{v}");
     assert_eq!(v["audit_pending"], json!(true), "{v}");

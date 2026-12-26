@@ -633,8 +633,7 @@ async fn a_state_goes_before_the_workers_are_looked_at() {
             let (say, said) = mpsc::channel();
             crate::tenancy::workers::WHILE_BUILDING.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    while !alpha.is_gone() && std::time::Instant::now() < deadline {
+                    while !alpha.is_gone() {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     say.send(alpha.is_gone()).unwrap();

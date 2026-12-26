@@ -21,6 +21,9 @@
 //! server's library without its dev-dependencies, where those hooks do not exist; so does
 //! `cargo check -p attenuo-server --lib` locally.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

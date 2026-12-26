@@ -29,7 +29,7 @@ use crate::common::opening::{
     a_log_that_closes_waits_for_keys_for_a_while, a_sealed_chain_grows_past_its_bound,
     a_signer_waits_for_its_sealing, beginnings, many_encrypted,
     more_chains_wait_than_there_are_threads, sealed_entries_are_opened_and_signed, signed_again,
-    Foreign,
+    Foreign, NO_END,
 };
 use crate::common::pruning::{
     a_prune_after_encryption_began_latches, a_prune_below_the_keys_copies_nothing,
@@ -115,7 +115,7 @@ fn a_chain_waits_for_a_thread_when_more_key_services_hang() {
 fn a_log_that_closes_signs_what_has_its_keys_in_time() {
     let test = "a_log_that_closes_signs_what_has_its_keys_in_time";
     check_of(test, &encrypted(), 5, |schema, issuer, s| {
-        let again = || signed(schema, issuer, 5);
+        let again = |wait| signed(schema, issuer, 5).with_signer_wait(wait);
         a_log_that_closes_waits_for_keys_for_a_while(s, 5, again);
     });
 }
@@ -212,6 +212,8 @@ fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
     fails(SignerErrorKind::Unavailable);
     s.sealing.sealer(&acme).hang(true);
     s.append_all(&acme, 4..5);
+    // Long enough for a signer that does not rest between its passes to be told from one that does.
+    s.log.set_signer_wait(Duration::from_secs(2));
     // The head has to be asked for. The boundary fails, now or in the pass before.
     s.checkpoint(&acme).unwrap_err();
     switch.off.store(false, Ordering::SeqCst);
@@ -219,6 +221,7 @@ fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
     fails(SignerErrorKind::Timeout);
     let ran = s.log.signer_passes() - before;
     assert!(ran < 20, "{ran} passes while the chain waits");
+    s.log.set_signer_wait(NO_END);
     s.sealing.sealer(&acme).hang(false);
     assert_eq!(s.checkpoint(&acme).unwrap().seq, 7);
 }

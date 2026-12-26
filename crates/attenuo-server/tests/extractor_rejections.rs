@@ -6,6 +6,9 @@
 
 #![allow(clippy::field_reassign_with_default)]
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use attenuo_server::Config;

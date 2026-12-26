@@ -2094,7 +2094,6 @@ async fn a_pinned_tenant_whose_import_is_gone_from_the_store_is_held() {
 /// after its hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_held_for_its_import_loses_its_built_state() {
-    let soon = std::time::Duration::from_secs(20);
     for path in ["tenants", "keys", "takeover"] {
         let (f, state, _) = gamma_served().await;
         let built = crate::tenancy::routes::resolve(&state, &gamma()).await;
@@ -2107,7 +2106,7 @@ async fn a_tenant_held_for_its_import_loses_its_built_state() {
             "tenants" => {
                 let may_go = std::sync::Mutex::new(may_go);
                 let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
-                    let _ = may_go.lock().unwrap().recv_timeout(soon);
+                    let _ = may_go.lock().unwrap().recv();
                 });
                 *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
                 let state = std::sync::Arc::clone(&state);
@@ -2121,9 +2120,8 @@ async fn a_tenant_held_for_its_import_loses_its_built_state() {
                 .await
                 .unwrap(),
         }
-        let deadline = tokio::time::Instant::now() + soon / 2;
+        // A path that keeps the state waits here for ever.
         while built.strong_count() > 0 {
-            assert!(tokio::time::Instant::now() < deadline, "{path}: it stays");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         not_served(&state, "tenant_import_mismatch", path);

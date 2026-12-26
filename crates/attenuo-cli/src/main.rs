@@ -54,6 +54,11 @@ mod tls;
 mod watch;
 
 #[cfg(test)]
+#[allow(unreachable_pub)]
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
+#[cfg(test)]
 mod reference_doc;
 
 use std::io::Read;

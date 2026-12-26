@@ -47,9 +47,7 @@ use super::pool::Deadline;
 use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, Tx};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain::ChainRef;
-use crate::chain_engine::{
-    self, ChainTx, CheckpointTx, CommitFailure, Committed, Item, Uncertain, SIGNING_BUDGET,
-};
+use crate::chain_engine::{self, ChainTx, CheckpointTx, CommitFailure, Committed, Item, Uncertain};
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
@@ -667,7 +665,7 @@ impl PostgresAudit {
             .inner
             .sealing
             .item(&crate::ChainRef::default_chain(), record)?;
-        let deadline = Instant::now() + SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         let mut out = chain_engine::append_batch(
             vec![record],
             &[slack],
@@ -993,6 +991,21 @@ impl PostgresAudit {
     pub fn with_signer_retry_every(self, every: std::time::Duration) -> Self {
         self.inner.signer.set_retry_every(every);
         self
+    }
+
+    /// Tests: a caller waits at most `wait` for a pass of the checkpoint signer, in place of
+    /// [`SIGNING_BUDGET`](crate::SIGNING_BUDGET): for a test about that wait.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_signer_wait(self, wait: std::time::Duration) -> Self {
+        self.set_signer_wait(wait);
+        self
+    }
+
+    /// Tests: [`Self::with_signer_wait`] on a log that is in use.
+    #[doc(hidden)]
+    pub fn set_signer_wait(&self, wait: std::time::Duration) {
+        self.inner.signer.set_caller_wait(wait);
     }
 
     /// Tests: how many appends of this handle found the prune gate held and waited for it.
@@ -2231,7 +2244,7 @@ impl AuditLog for PostgresAudit {
             }
             super::trust::Stored::Empty => {}
         }
-        let deadline = Instant::now() + SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_pass(deadline, Some(now))?;
         let signed = self.inner.store.fenced_snapshot(|tx| {
             super::trust::SignedScan::new(head.0, u64::MAX, false, super::trust::SCAN_MAX)
@@ -2240,7 +2253,7 @@ impl AuditLog for PostgresAudit {
         signed.ok_or_else(|| {
             super::signer::timeout(
                 self.inner.signer_backend(),
-                "no checkpoint of the head was signed within the signing budget",
+                crate::signer_wait::HEAD_NOT_COVERED,
             )
         })
     }
@@ -2265,7 +2278,7 @@ impl AuditLog for PostgresAudit {
         if self.inner.checkpointing.is_none() {
             return Ok(());
         }
-        self.request_pass(Instant::now() + SIGNING_BUDGET, None)
+        self.request_pass(self.inner.signer.caller_deadline(), None)
     }
 
     /// The ones that verify only (`trust.rs`), from the floor on (the one there stays, the

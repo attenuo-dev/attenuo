@@ -1361,13 +1361,7 @@ async fn an_untrusted_peer_is_refused() {
         assert!(head.contains("connection: close"), "{head}");
         // The connection is closed after the answer.
         let mut rest = Vec::new();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            conn.read_to_end(&mut rest),
-        )
-        .await
-        .expect("the connection was not closed")
-        .unwrap_or(0);
+        let n = conn.read_to_end(&mut rest).await.unwrap_or(0);
         assert_eq!(n, 0);
     }
     // Nothing was issued.

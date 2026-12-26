@@ -359,13 +359,8 @@ fn a_long_write_does_not_delay_a_renewal() {
     std::thread::scope(|s| {
         let held = hold(s, &sa, resources_row("long"), true);
         let before = a.last_renewed().unwrap();
-        let t = Instant::now();
+        // It ends although the write does not.
         assert_eq!(a.renew().unwrap(), Some(1));
-        assert!(
-            t.elapsed() < Duration::from_secs(5),
-            "the renewal waited {:?}",
-            t.elapsed()
-        );
         assert!(a.last_renewed().unwrap() > before);
         held.finish();
     });

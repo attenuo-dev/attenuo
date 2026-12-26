@@ -1,7 +1,7 @@
 //! No run of a test binary hangs forever, a deadlock in the code under test included: a lock
 //! that never comes back cannot be timed out from inside the test.
 //!
-//! What counts is the time since a test last started a node or a schema, and not the time of the
+//! What counts is the time since a test last started a node or a schema or opened a store, and not the time of the
 //! whole run: that one grows with each test and with the load of the machine. A run that is stuck
 //! starts nothing any more once its other tests have ended.
 
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// Longer than any one test takes after its last start, also on a loaded machine.
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 
-/// Called where a test starts a node or a schema: the process aborts when it is still there
+/// Called where a test starts a node or a schema, and for every store that opens: the process aborts when it is still there
 /// 15 minutes after the last call.
 pub fn hang_watchdog() {
     abort_after(LIMIT);
@@ -40,7 +40,7 @@ pub fn abort_after(limit: Duration) {
             // harness keeps to itself, and nobody would see why the run ended.
             let _ = writeln!(
                 std::io::stderr(),
-                "\nhang-watchdog: no test started a node or a schema for {limit:?}, and the run \
+                "\nhang-watchdog: no test started a node or a schema or opened a store for {limit:?}, and the run \
                  did not end: aborting. A test that has no result above hangs."
             );
             std::process::abort();

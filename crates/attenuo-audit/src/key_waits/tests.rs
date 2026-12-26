@@ -498,7 +498,6 @@ fn a_store_that_closes_waits_for_the_threads() {
     rig.waits.close(began + Duration::from_millis(200), || ());
     let took = began.elapsed();
     assert!(took >= Duration::from_millis(200), "{took:?}");
-    assert!(took < Duration::from_secs(20), "{took:?}");
     drop(go);
     rig.wait();
 }

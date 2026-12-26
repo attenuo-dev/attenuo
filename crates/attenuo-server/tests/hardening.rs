@@ -11,6 +11,9 @@
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use attenuo_audit::CheckpointKeys;
 use attenuo_core::{Capability, ToolCall};
 use attenuo_proxy::testing::{spawn_router, test_chain, Spawned};

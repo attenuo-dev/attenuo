@@ -483,7 +483,7 @@ impl PgTenantRetention<'_> {
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
-            let deadline = std::time::Instant::now() + chain_engine::SIGNING_BUDGET;
+            let deadline = inner.signer.caller_deadline();
             let _ = audit.request_chains_pass(std::slice::from_ref(tenant), deadline, None);
             outcome.checkpoint_after =
                 match audit.chain_checkpoint_covering(tenant, prepared.entry.seq) {

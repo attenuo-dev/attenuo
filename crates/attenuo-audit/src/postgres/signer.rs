@@ -43,7 +43,7 @@
 //!
 //! **Stop.** Dropping the handle stops both threads: the signer runs one last pass, within
 //! [`SIGNING_BUDGET`](chain_engine::SIGNING_BUDGET), and the drop waits for it at most
-//! [`STOP_WAIT`]; a thread still waiting on its signer then is abandoned and stores nothing
+//! [`STOP_SLACK`] longer; a thread still waiting on its signer then is abandoned and stores nothing
 //! more.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,12 +59,13 @@ use super::opening::ChainReads;
 use super::tenant_chain::PgTenantTx;
 use crate::chain::ChainRef;
 use crate::chain_book::{ChainBook, Handed, PassAsk};
-use crate::chain_engine::{self, fault, ChainTx as _, PruneTx, Target, SIGNING_BUDGET};
+use crate::chain_engine::{self, fault, ChainTx as _, PruneTx, Target};
 use crate::checkpoint::Checkpoint;
 use crate::error::{AuditError, SealingFault};
 use crate::key_waits::{self, Answer, HeadAsked, KeyWaits, Opened, Opener, TOLD_AFTER};
 use crate::opening::{NotOpened, OpenTx, Reads};
 use crate::record_seal::Opening;
+use crate::signer_wait::{default_signer_wait, Step};
 use crate::sqlite::SignerStats;
 
 mod settled;
@@ -72,8 +73,8 @@ mod settled;
 /// How often a failing signer tries again with no wake.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
 
-/// The longest a drop of the handle waits for a thread's last pass.
-pub(super) const STOP_WAIT: Duration = SIGNING_BUDGET.saturating_add(Duration::from_secs(1));
+/// How much longer than its last pass may take a drop waits for a thread.
+pub(super) const STOP_SLACK: Duration = Duration::from_secs(1);
 
 /// Why a pass signed or stored nothing, kept to answer every caller that waited on it.
 #[derive(Debug, Clone)]
@@ -214,6 +215,10 @@ struct Flags {
     chains: ChainBook<PassError>,
     /// Tests: the wait before a failed pass is tried again, in place of [`RETRY_EVERY`].
     retry_every: Option<Duration>,
+    /// Tests: how long a caller waits for a pass, in place of what [`default_signer_wait`] says.
+    caller_wait: Option<Duration>,
+    /// What the pass that runs does now.
+    step: Step,
 }
 
 /// What a handle handed over to the signer: read in one piece before a snapshot starts.
@@ -486,6 +491,40 @@ impl SignerState {
         self.flags().retry_every = Some(every);
     }
 
+    /// Tests: a caller waits at most `wait` for its pass. How long one signature may take stays.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_caller_wait(&self, wait: Duration) {
+        self.flags().caller_wait = Some(wait);
+    }
+
+    /// How long a caller waits for a pass: [`SIGNING_BUDGET`](chain_engine::SIGNING_BUDGET) in production.
+    pub(super) fn caller_wait(&self) -> Duration {
+        self.flags().caller_wait.unwrap_or_else(default_signer_wait)
+    }
+
+    /// Until when a caller that starts to wait now does so.
+    pub(super) fn caller_deadline(&self) -> Instant {
+        Instant::now() + self.caller_wait()
+    }
+
+    /// The longest a drop waits for a thread's last pass, which has [`Self::caller_wait`].
+    fn stop_wait(&self) -> Duration {
+        self.caller_wait() + STOP_SLACK
+    }
+
+    /// The pass that runs does `step` now.
+    fn at(&self, step: Step) {
+        self.flags().step = step;
+    }
+
+    /// The error of a caller that waited on the chains of `tenants` (the default chain when empty)
+    /// until its time was up: it names what the signer was doing then.
+    fn wait_ended(&self, tenants: &[TenantId], backend: &'static str) -> AuditError {
+        let step = self.flags().step;
+        let waits_for_keys = self.waits.waits(tenants);
+        timeout(backend, step.wait_ended(waits_for_keys))
+    }
+
     /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each chain
     /// (with a checkpoint of its head when `head_request` is set) and wait until one has served
     /// every one of them, or until `deadline`. A pass serves at most a few chains, in turn, and asks
@@ -517,16 +556,16 @@ impl SignerState {
         }
         f.wake = true;
         self.changed.notify_all();
-        let unanswered = loop {
+        let stopping = loop {
             if tenants.iter().all(|t| f.chains.is_answered(t, want)) {
-                break "";
+                break false;
             }
             if f.stop {
-                break "the audit log is stopping";
+                break true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break "no checkpoint was signed within the signing budget";
+                break false;
             }
             f = self
                 .changed
@@ -534,13 +573,15 @@ impl SignerState {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         };
-        let answers = tenants.iter().map(|t| match f.chains.answer(t, want) {
-            Some(answer) => answer.map_err(|e| e.to_audit()),
-            None => Err(timeout(backend, unanswered)),
-        });
-        let answers = answers.collect();
+        let answers: Vec<_> = tenants.iter().map(|t| f.chains.answer(t, want)).collect();
         f.chains.leave(tenants, want);
-        Ok(answers)
+        drop(f);
+        let answers = tenants.iter().zip(answers).map(|(t, answer)| match answer {
+            Some(answer) => answer.map_err(|e| e.to_audit()),
+            None if stopping => Err(timeout(backend, "the audit log is stopping")),
+            None => Err(self.wait_ended(std::slice::from_ref(t), backend)),
+        });
+        Ok(answers.collect())
     }
 
     /// An append's check, under the head's lock: the head it locked is the head this handle
@@ -703,10 +744,8 @@ impl SignerState {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(timeout(
-                    backend,
-                    "no checkpoint was signed within the signing budget",
-                ));
+                drop(f);
+                return Err(self.wait_ended(&[], backend));
             }
             f = self
                 .changed
@@ -866,7 +905,8 @@ impl Worker {
         }
     }
 
-    /// Stop the thread and wait for it, at most [`STOP_WAIT`].
+    /// Stop the thread and wait for it, for as long as its last pass may take and
+    /// [`STOP_SLACK`] more.
     pub(super) fn stop(self) {
         drop(self);
     }
@@ -878,11 +918,12 @@ impl Drop for Worker {
             Job::Sign => self.inner.signer.stop(),
             Job::Drain => self.inner.drain.stop(),
         }
+        let stop_wait = self.inner.signer.stop_wait();
         let done = self
             .done
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .recv_timeout(STOP_WAIT);
+            .recv_timeout(stop_wait);
         match done {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(t) = self.thread.take() {
@@ -894,7 +935,7 @@ impl Drop for Worker {
                 tracing::error!(
                     "attenuo-audit: a thread of the Postgres audit log did not stop within {} s \
                      and is abandoned; the checkpoints owed are signed at the next start",
-                    STOP_WAIT.as_secs()
+                    stop_wait.as_secs()
                 );
                 drop(self.thread.take());
             }
@@ -921,7 +962,7 @@ fn signer_loop(inner: &Inner) {
         }
         let pass = |by| super::FenceScope::Background.run(|| inner.sign_pass(by));
         if stopping {
-            let by = Instant::now() + SIGNING_BUDGET;
+            let by = inner.signer.caller_deadline();
             inner.signer.waits.close(by, || _ = pass(Some(by)));
             break;
         }
@@ -1176,6 +1217,7 @@ impl Inner {
         state.waits.tell_late(TOLD_AFTER);
         let mut f = state.flags();
         f.finished += 1;
+        f.step = Step::Idle;
         if !waits {
             f.answered = pass;
             let fenced = matches!(result, Err(PassError::Fenced { .. }));
@@ -1250,6 +1292,7 @@ impl Inner {
         // the fence, so a node that does not lead signs nothing and says so. The fence's
         // statement starts the snapshot, so what was handed over is read before it: a head
         // committed after the snapshot began would not be in it, and would latch the signer.
+        state.at(Step::Read);
         let handed = self.handed_off();
         let owed = self.store.fenced_snapshot(|tx| {
             let mut ctx = PgChainTx::new(tx, false, &self.trust);
@@ -1283,12 +1326,14 @@ impl Inner {
         if targets.is_empty() {
             return Ok(head);
         }
+        state.at(Step::Open);
         // 2. The sealed entries under each opened, and it signed, with no transaction open.
         let signer = c.signer();
         let unopened = self.open_targets(&chain, &signer, &mut targets, pass, deadline);
         if let Err(e @ PassError::Latched { .. }) = unopened {
             return Err((Some(head), e));
         }
+        state.at(Step::Sign);
         let mut signed: Vec<Checkpoint> = Vec::with_capacity(targets.len());
         let mut failed = None;
         for t in &targets {
@@ -1300,6 +1345,7 @@ impl Inner {
                 }
             }
         }
+        state.at(Step::Store);
         // 3. Stored, checked against the log as it is now.
         let created = if signed.is_empty() {
             Vec::new()
@@ -1307,6 +1353,7 @@ impl Inner {
             self.store_pass(c, &signed)
                 .map_err(|e| (Some(head), PassError::of(e)))?
         };
+        state.at(Step::HandOn);
         // 4. The hook, after the commit.
         if let Some(hook) = &c.on_created {
             for cp in &created {
@@ -1696,6 +1743,7 @@ impl Inner {
         let (ask, _) = ask.without(|t| opening.contains(t));
         let ask = &ask;
         let mut unserved: Vec<(TenantId, Option<u64>, Result<(), PassError>)> = Vec::new();
+        state.at(Step::Read);
         let heads = match super::tenant_chain::list_chain_heads(&self.store) {
             Ok(h) => h,
             Err(e) => {
@@ -1843,7 +1891,9 @@ impl Inner {
             let chain = ChainRef::of(&t);
             // The sealed entries under each target are opened first. A chain whose entries are
             // not opened fails alone, but a latch, which stops every chain after it.
+            state.at(Step::Open);
             let unopened = self.open_targets(&chain, &signer, &mut targets, pass, deadline);
+            state.at(Step::Sign);
             if let Err(e @ PassError::Latched { .. }) = &unopened {
                 latched = Some(e.clone());
                 results.push((t, Some(head), Err(e.clone())));
@@ -1860,6 +1910,7 @@ impl Inner {
                     }
                 }
             }
+            state.at(Step::Store);
             let stored = if signed.is_empty() {
                 Ok(())
             } else {
@@ -1931,6 +1982,7 @@ impl Inner {
         }
         // The hook, after the commit: a tenant's checkpoints are shipped too, each naming its
         // tenant (plan PR 5, part 5c), so the sink files them under the chain's own prefix.
+        self.signer.at(Step::HandOn);
         if let Some(hook) = &c.on_created {
             for cp in &created {
                 self.signer.wait_for_prune_hooks(chain, cp.seq);

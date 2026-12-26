@@ -19,6 +19,9 @@
 //! Not checked: which listener serves a route, and the conditions under which it is mounted
 //! (`POST /admin/root-token` only with `[dev] allow_root_mint`); the page says those in prose.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

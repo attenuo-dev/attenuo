@@ -1390,7 +1390,7 @@ impl AuditChainsIn for SqliteAudit {
                 None => seq,
             }
         };
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_chain_pass(&chain, deadline, Some(now))?;
         // Read back on the writer's connection, as the default chain's checkpoint is: the
         // reader is not used, so a closed store leaves no write-ahead log behind.
@@ -1403,7 +1403,7 @@ impl AuditChainsIn for SqliteAudit {
             AuditError::Signer(attenuo_token::SignerError::new(
                 self.inner.signer_backend(),
                 attenuo_token::SignerErrorKind::Timeout,
-                "no checkpoint of the head was signed within the signing budget",
+                crate::signer_wait::HEAD_NOT_COVERED,
             ))
         })
     }
@@ -1441,11 +1441,7 @@ impl AuditChainsIn for SqliteAudit {
         if self.inner.checkpointing.is_none() {
             return Ok(());
         }
-        self.request_chain_pass(
-            &chain,
-            std::time::Instant::now() + crate::SIGNING_BUDGET,
-            None,
-        )
+        self.request_chain_pass(&chain, self.inner.signer.caller_deadline(), None)
     }
 
     fn chain_checkpoints_before(
@@ -1496,7 +1492,7 @@ impl AuditChainsIn for SqliteAudit {
         if self.inner.checkpointing.is_none() {
             return Err(AuditError::NoCheckpointSigner);
         }
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         self.request_chains_pass(&moved, deadline, Some(now))?;
         Ok(moved.len())
     }
@@ -1507,7 +1503,7 @@ impl AuditChainsIn for SqliteAudit {
         now: OffsetDateTime,
     ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
         tenants.iter().try_for_each(|t| tenant_chain(t).map(drop))?;
-        let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
+        let deadline = self.inner.signer.caller_deadline();
         crate::chains::checkpoint_heads(tenants, self.heads_need()?, |owed| {
             if self.inner.checkpointing.is_none() {
                 return Ok(owed

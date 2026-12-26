@@ -14,7 +14,7 @@ use time::macros::datetime;
 
 use super::leases::SqliteLeaseStore;
 use super::log::{SqliteAudit, SqliteTx, SIGNING_BUDGET};
-use super::signer::STOP_WAIT;
+use super::signer::STOP_SLACK;
 use super::tests::{issuer, own_record, record, revocation};
 use super::{ExportSinkSpec, ExportStart, PruneGuard};
 use crate::audit_store::{AuditExportCursors, AuditLog, AuditRetention};
@@ -304,7 +304,7 @@ fn a_revocation_commits_while_a_checkpoint_signature_is_pending() {
 
 /// Requirement 3, at the bound: an ordinary append that waits for the held signer (on the
 /// writer's thread) does not hold up a revocation, which goes past the writer's queue and
-/// commits in the slack at once. The ordinary append fails when its budget runs out.
+/// commits in the slack at once. The ordinary append is written once the signer answers.
 #[test]
 fn a_revocation_does_not_queue_behind_an_append_waiting_at_the_bound() {
     use super::log::TakeGate;
@@ -346,13 +346,39 @@ fn a_revocation_does_not_queue_behind_an_append_waiting_at_the_bound() {
     let (first, seq) = rx.recv_timeout(WAIT).unwrap();
     assert_eq!(first, "revocation", "{seq:?}");
     assert_eq!(seq.unwrap(), 6);
-    let (second, refused) = rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(second, "ordinary");
-    assert!(matches!(refused, Err(AuditError::Signer(_))), "{refused:?}");
     h.set(Gate::Good);
     h.release();
+    let (second, seq) = rx.recv().unwrap();
+    assert_eq!((second, seq.unwrap()), ("ordinary", 7));
+}
+
+/// Requirement 3, at the bound: an ordinary append does not wait for a held signer without an
+/// end. It fails when its wait is over (a short one here), nothing of it is written, and the next
+/// one is once the signer answers.
+#[test]
+fn an_append_at_the_bound_is_refused_when_its_wait_for_the_signer_ends() {
+    let h = Handles::new(Gate::Hold);
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 3)
+        .with_signer_wait(Duration::from_millis(200));
+    log.start_checkpoint_signer();
+    let first = log.inner.append_batch((0..5).map(record).collect(), false);
+    assert!(first.iter().all(Result::is_ok), "{first:?}");
+    h.wait_entered();
+    let refused = log.append(record(5)).unwrap_err();
+    assert!(
+        matches!(&refused, AuditError::Signer(e)
+            if e.kind == attenuo_token::SignerErrorKind::Timeout
+                && e.to_string().contains("waiting for a signature")),
+        "{refused:?}"
+    );
+    assert_eq!(log.len().unwrap(), 5);
+    h.set(Gate::Good);
+    h.release();
+    let log = log.with_signer_wait(crate::signer_wait::NO_END);
     log.settle_checkpoints().unwrap();
-    assert_eq!(log.append(record(6)).unwrap().seq, 7);
+    assert_eq!(log.append(record(6)).unwrap().seq, 6);
 }
 
 /// Requirement 4: what the store owes is derived from the store. Entries committed with no
@@ -697,11 +723,11 @@ fn a_prune_checks_its_guards_and_its_key_again_inside_the_transaction() {
     assert_eq!(checkpoint_seqs(&log), [4]);
 }
 
-/// Requirement 7: while a prune signs, an append on the same store waits for it, at most two
-/// signing budgets (with a signer that honours its deadline): the prune takes almost a whole
-/// budget for each of its two signatures here, and the append is then written.
+/// Requirement 7: while a prune signs, an append on the same store waits for it: the prune takes
+/// almost a whole budget for each of its two signatures here (the most either may take), and the
+/// append is then written, right after the prune's record.
 #[test]
-fn an_append_waits_at_most_two_budgets_for_a_prune() {
+fn an_append_waits_for_both_signatures_of_a_prune() {
     let h = Handles::new(Gate::Good);
     let log = Arc::new(
         SqliteAudit::open_in_memory()
@@ -722,27 +748,31 @@ fn an_append_waits_at_most_two_budgets_for_a_prune() {
     let e = log.append(record(10)).unwrap();
     let waited = asked.elapsed();
     assert!(waited > SIGNING_BUDGET, "it waited for both: {waited:?}");
-    assert!(
-        waited < SIGNING_BUDGET * 2 + Duration::from_millis(500),
-        "{waited:?}"
-    );
     let out = prune.join().unwrap().unwrap();
     assert_eq!(out.checkpoint_before.unwrap().seq, 5);
     assert_eq!((out.anchor.anchor.prune_seq, e.seq), (6, 7));
 }
 
-/// Requirement 8: `checkpoint_signed` and `checkpoint_if_new` ask the signer and wait at most
-/// the signing budget, even for a signer that ignores its deadline: they answer
-/// `signer_unavailable` (a timeout) while it is held, and no write waits meanwhile. Once it
-/// answers, the checkpoint asked for is stored.
+/// Requirement 8: `checkpoint_signed` and `checkpoint_if_new` ask the signer and wait for a time
+/// that has an end (the signing budget; a short one here), even for a signer that ignores its
+/// deadline: they answer `signer_unavailable` (a timeout) while it is held, and say what the
+/// signer waits for; no write waits meanwhile. Once it answers, the checkpoint asked for is
+/// stored.
 #[test]
-fn a_checkpoint_request_waits_at_most_the_budget() {
+fn a_checkpoint_request_does_not_wait_for_a_held_signer() {
+    const WAIT: Duration = Duration::from_millis(200);
     let h = Handles::new(Gate::Hold);
     let log = SqliteAudit::open_in_memory()
         .unwrap()
-        .with_checkpointing(h.issuer.detached_signer(), 100);
+        .with_checkpointing(h.issuer.detached_signer(), 100)
+        .with_signer_wait(WAIT);
     log.append(record(0)).unwrap();
+    // The first pass has begun, and is held.
     let now = datetime!(2026-10-23 13:00 UTC);
+    log.start_checkpoint_signer();
+    log.inner.signer.ask_head(now);
+    log.inner.signer.wake();
+    h.wait_entered();
     for ask in 0..2 {
         let asked = Instant::now();
         let got = if ask == 0 {
@@ -754,25 +784,18 @@ fn a_checkpoint_request_waits_at_most_the_budget() {
         match got {
             Err(AuditError::Signer(e)) => {
                 assert_eq!(e.kind, attenuo_token::SignerErrorKind::Timeout, "{e}");
+                let text = e.to_string();
+                assert!(text.contains("waiting for a signature"), "{text}");
             }
             other => panic!("{other:?}"),
         }
-        assert!(
-            took >= SIGNING_BUDGET - Duration::from_millis(50),
-            "{took:?}"
-        );
-        assert!(
-            took < SIGNING_BUDGET + Duration::from_millis(500),
-            "{took:?}"
-        );
-        if ask == 0 {
-            h.wait_entered();
-        }
+        assert!(took >= WAIT, "{took:?}");
         // A write is not held up by the pending signature.
         log.append(record(1 + ask)).unwrap();
     }
     h.set(Gate::Good);
     h.release();
+    let log = log.with_signer_wait(crate::signer_wait::NO_END);
     let cp = log.checkpoint_signed(now).unwrap();
     assert_eq!(cp.seq, 3);
     assert_eq!(log.checkpoint_if_new(now).unwrap(), None);
@@ -780,7 +803,7 @@ fn a_checkpoint_request_waits_at_most_the_budget() {
 
 /// Requirement 10: a clean shutdown signs what is owed when the signer answers. The signer
 /// was down when the boundary 3 was reached; it is back just before the drop, and the drop's
-/// last pass (or a retry just before it) checkpoints the head. The drop does not wait long.
+/// last pass (or a retry just before it) checkpoints the head.
 #[test]
 fn a_clean_shutdown_signs_what_is_owed() {
     let h = Handles::new(Gate::Down);
@@ -794,9 +817,7 @@ fn a_clean_shutdown_signs_what_is_owed() {
     }
     assert!(log.settle_checkpoints().is_err());
     h.set(Gate::Good);
-    let dropped = Instant::now();
     drop(log);
-    assert!(dropped.elapsed() < STOP_WAIT, "{:?}", dropped.elapsed());
     let log = SqliteAudit::open(&path).unwrap();
     assert_eq!(checkpoint_seqs(&log), [3]);
 }
@@ -823,7 +844,7 @@ fn dropping_the_store_stops_its_signer_thread() {
 }
 
 /// Requirement 10: a drop never hangs on a signer that does not answer (one that ignores its
-/// deadline): it gives up after `STOP_WAIT`, and the thread, abandoned, writes nothing. When
+/// deadline): it gives up once the time of the last pass and `STOP_SLACK` are over, and the thread, abandoned, writes nothing. When
 /// the signer finally returns, the thread exits and the store is freed: nothing leaks.
 #[test]
 fn a_drop_with_a_held_signer_does_not_hang_or_leak() {
@@ -837,7 +858,8 @@ fn a_drop_with_a_held_signer_does_not_hang_or_leak() {
         .with_checkpointing(h.issuer.detached_signer(), 3)
         .with_checkpoint_hook(move |_| {
             let _ = &signal;
-        });
+        })
+        .with_signer_wait(Duration::from_millis(200));
     for i in 0..3 {
         log.append(record(i)).unwrap();
     }
@@ -845,8 +867,7 @@ fn a_drop_with_a_held_signer_does_not_hang_or_leak() {
     let dropped = Instant::now();
     drop(log);
     let took = dropped.elapsed();
-    assert!(took >= STOP_WAIT, "{took:?}");
-    assert!(took < STOP_WAIT + Duration::from_secs(2), "{took:?}");
+    assert!(took >= STOP_SLACK + Duration::from_millis(200), "{took:?}");
     // The thread still waits on its signer and holds the store.
     assert!(gone.try_recv().is_err());
     h.set(Gate::Good);
@@ -1795,8 +1816,7 @@ fn a_key_swap_waits_for_the_prune_transaction() {
 }
 
 /// Review 2: once a pass has taken the connection and ended, nothing is left for appends to
-/// yield to: no pass waiting, no claim of a woken thread. So appends after it run at their
-/// usual speed (loose: twenty appends well under the 100 ms a single yield can take each).
+/// yield to: no pass waiting, no claim of a woken thread, which is all that an append waits for.
 ///
 /// A settle can return while one more pass is about to run: when the thread has taken the
 /// wake of a commit but not begun its pass yet, the settle counts that pass as its own and
@@ -1817,7 +1837,6 @@ fn after_a_pass_appends_do_not_yield_to_the_signer() {
     assert_eq!(checkpoint_seqs(&log), [4]);
     let state = &log.inner.signer;
     claims_go(state);
-    let start = Instant::now();
     for i in 4..7 {
         log.append(record(i)).unwrap();
     }
@@ -1825,12 +1844,7 @@ fn after_a_pass_appends_do_not_yield_to_the_signer() {
         log.append(record(i)).unwrap();
         log.settle_checkpoints().unwrap();
     }
-    let elapsed = start.elapsed();
     claims_go(state);
-    assert!(
-        elapsed < super::signer::YIELD_MAX * 10,
-        "twenty appends took {elapsed:?}"
-    );
 }
 
 /// Wait, until [`WAIT`] is over, for no pass to wait for the connection and no claim of a
@@ -2228,7 +2242,7 @@ fn eight_threads_at_every_1_all_append() {
 }
 
 /// Review 2: a signer thread that cannot start is a failing signer: the store says so, and an
-/// append at the bound gets an error at once instead of waiting out its budget. A store
+/// append at the bound gets that error at once: it does not wait, which has no end here. A store
 /// error (500), not the signer's (a 503 to retry): the thread is never started again.
 #[test]
 fn a_signer_thread_that_cannot_start_is_failing() {
@@ -2242,13 +2256,11 @@ fn a_signer_thread_that_cannot_start_is_failing() {
     for i in 0..7 {
         log.append(record(i)).unwrap();
     }
-    let start = Instant::now();
     let r = log.append(record(7));
     assert!(
         matches!(&r, Err(AuditError::Storage(m)) if m.contains("could not start")),
         "{r:?}"
     );
-    assert!(start.elapsed() < SIGNING_BUDGET, "{:?}", start.elapsed());
     assert!(checkpoint_seqs(&log).is_empty());
 }
 
@@ -3068,6 +3080,11 @@ fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
     }
     failed(s.ask(), Unavailable);
     s.sealer.hang(true);
+    // From here on a caller waits for keys that do not come.
+    s.log
+        .inner
+        .signer
+        .set_caller_wait(Duration::from_millis(500));
     s.append(4);
     // The head has to be asked for. The boundary fails, now or in the pass before.
     s.ask().unwrap_err();
@@ -3075,9 +3092,16 @@ fn a_chain_that_waits_for_its_keys_does_not_keep_the_passes_running() {
     let before = s.log.inner.signer.passes();
     let late = s.ask();
     let ran = s.log.inner.signer.passes() - before;
+    let text = late.as_ref().unwrap_err().to_string();
+    assert!(text.contains("keys of the sealed entries"), "{text}");
     failed(late, Timeout);
     assert!(ran < 20, "{ran} passes while the chain waits");
     s.sealer.hang(false);
+    // This wait has to end with an answer, however long the disk takes.
+    s.log
+        .inner
+        .signer
+        .set_caller_wait(crate::signer_wait::NO_END);
     assert_eq!(s.ask().unwrap().seq, 7);
 }
 

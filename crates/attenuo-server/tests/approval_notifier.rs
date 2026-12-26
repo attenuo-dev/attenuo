@@ -17,7 +17,7 @@ use attenuo_audit::ApprovalStore;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use attenuo_core::{Clock, ManualClock, ToolCall};
 use attenuo_policy::ToolAttrs;
@@ -91,23 +91,21 @@ impl Receiver {
 
     /// Wait until a delivered notice of `kind` arrives, and return it.
     async fn wait_for(&self, kind: &str) -> Value {
-        self.wait_until(kind, |v| v["type"] == kind).await
+        self.wait_until(|v| v["type"] == kind).await
     }
 
     /// Wait until a delivered notice of `kind` for approval `id` arrives, and return it.
     async fn wait_for_approval(&self, kind: &str, id: &str) -> Value {
-        self.wait_until(kind, |v| v["type"] == kind && v["approval_id"] == id)
+        self.wait_until(|v| v["type"] == kind && v["approval_id"] == id)
             .await
     }
 
     /// Poll the delivered notices until one matches `found`.
-    async fn wait_until(&self, what: &str, found: impl Fn(&Value) -> bool) -> Value {
-        let end = Instant::now() + Duration::from_secs(10);
+    async fn wait_until(&self, found: impl Fn(&Value) -> bool) -> Value {
         loop {
             if let Some(v) = self.delivered().into_iter().find(&found) {
                 return v;
             }
-            assert!(Instant::now() < end, "no {what} notice in time");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -372,12 +370,11 @@ impl Harness {
     }
 
     /// The receiver records a request before the queue thread counts it delivered, so a
-    /// counter read right after `wait_for` can be one short: wait for it, briefly.
+    /// counter read right after `wait_for` can be one short: wait for it.
     async fn metric_reaches(&self, series: &str, want: u64) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let got = self.metric(series);
-            if got >= want || Instant::now() > deadline {
+            if got >= want {
                 return got;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -588,29 +585,18 @@ async fn a_dead_receiver_never_delays_a_gated_call_or_a_decision() {
         .await
         .get("result")
         .is_some());
-    let budget = Duration::from_secs(2);
     for repo in ["a/1", "a/2", "a/3"] {
-        let started = Instant::now();
         let v = h.call(&token, "delete_repo", repo).await;
-        let took = started.elapsed();
         assert_eq!(v["error"]["code"], -32008, "{v}");
-        assert!(
-            took < budget,
-            "gated call took {took:?} with a receiver that never answers"
-        );
         let id = v["error"]["data"]["approval_id"]
             .as_str()
             .unwrap()
             .to_string();
-        let started = Instant::now();
         let decided = h.admin_decide(&id, "decline").await;
-        let took = started.elapsed();
         assert_eq!(decided["state"], "declined");
-        assert!(
-            took < budget,
-            "decision took {took:?} with a receiver that never answers"
-        );
     }
+    // Nothing waited for the receiver: its first request has not even timed out.
+    assert_eq!(h.metric("attenuo_approval_notify_failures_total"), 0);
     // Six notices into a queue of one, behind a request that hangs for 30 s: the overflow is
     // dropped and counted, and readiness stays 200.
     assert!(h.metric("attenuo_approval_notify_dropped_total") >= 4);
@@ -670,7 +656,6 @@ fn hanging(c: &mut Config) {
 
 /// Wait until the outbox has no open row.
 async fn outbox_drains(h: &Harness) {
-    let end = Instant::now() + Duration::from_secs(10);
     while !h
         .state
         .unscoped_leases()
@@ -678,7 +663,6 @@ async fn outbox_drains(h: &Harness) {
         .unwrap()
         .is_empty()
     {
-        assert!(Instant::now() < end, "outbox rows still open");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

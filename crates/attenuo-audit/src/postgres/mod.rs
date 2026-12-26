@@ -1889,6 +1889,7 @@ impl PostgresLeaseStore {
         fence: &Fence,
         budget_keys: Option<SealedKeys>,
     ) -> Result<Self, AuditError> {
+        crate::signer_wait::store_opens();
         let connector = Connector::new(config)?;
         let pool = Pool::new(connector, config.pool_size, config.checkout_timeout);
         let keys = {
@@ -3335,7 +3336,8 @@ mod tests {
     /// connection, rather than being refused at once.
     #[test]
     fn a_call_at_the_bound_waits_for_a_place() {
-        let conns = std::sync::Arc::new(TenantConns::for_pool(2, Duration::from_secs(5)));
+        let conns = std::sync::Arc::new(TenantConns::for_pool(2, crate::signer_wait::NO_END));
+        crate::hang_watchdog::hang_watchdog();
         let a = TenantId::parse("alpha").unwrap();
         let first = conns.take(&a).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3348,7 +3350,7 @@ mod tests {
             // Not answered while the place is held (the waiter is inside its wait).
             assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
             drop(first);
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv()
                 .expect("answered once the place came back")
                 .expect("and given the place");
         });

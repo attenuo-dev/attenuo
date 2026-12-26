@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use attenuo_server::config::AgentConfig;
 
 pub mod console_idp;
-#[path = "../../../attenuo-audit/tests/common/hang_watchdog.rs"]
-pub mod hang_watchdog;
 pub mod sealed;
 pub mod second_issuer;
 pub mod signed_chain;
 pub mod tls;
+#[path = "../../../attenuo-audit/tests/common/without_bounds.rs"]
+pub mod without_bounds;
 
 /// Whether this process made a TLS connection to a peer of the kind `to` with the post-quantum
 /// key exchange: `outgoing_tls_key_exchanges_total` of the metrics. The tests of a binary share
@@ -132,8 +132,6 @@ impl Running {
         let _ = self.stop.send(());
         self.task.await.unwrap().unwrap();
         drop(state);
-        tokio::time::timeout(Duration::from_secs(10), released)
-            .await
-            .expect("the stopped server still holds its state, and the database");
+        released.await;
     }
 }

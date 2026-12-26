@@ -2732,7 +2732,7 @@ fn a_takeover_does_not_wait_for_a_step_that_waits_for_the_authority() {
             let begun = Scope::run(Some(scope), || manager.begin_term());
             done.send(begun.is_ok()).unwrap();
         });
-        let begun = begun.recv_timeout(Duration::from_secs(10));
+        let begun = begun.recv();
         seen.store(begun == Ok(true), Ordering::SeqCst);
     });
     a.node.manager.turn();

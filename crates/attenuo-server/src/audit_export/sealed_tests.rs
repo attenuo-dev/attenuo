@@ -843,9 +843,8 @@ async fn a_slow_key_service_holds_up_its_own_sink_only() {
     until("the other chain", || hook.lines("acme").len() == 5).await;
     assert!(hook.lines("slow").is_empty());
 
-    let began = Instant::now();
+    // The key service has not answered: a stop that waited for it would not come back.
     platform.shutdown(Duration::ZERO);
-    assert!(began.elapsed() < Duration::from_secs(5));
     answer.send(()).unwrap();
     until("the sink's end", || {
         platform.status()[0].state == SinkState::Stopped

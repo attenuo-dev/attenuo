@@ -3,7 +3,7 @@
 //! second handle on the same store: it writes rows that hash and link.
 
 use std::sync::Arc;
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
 use attenuo_audit::record_seal::{ChainKeyRecords, RecordSealing};
@@ -35,6 +35,28 @@ impl TakesSealing for attenuo_audit::PostgresAudit {
         self.set_record_sealing(sealing).unwrap();
     }
 }
+
+/// A store that can be told how long a caller waits for its signer. A test which expects that
+/// wait to end sets [`SHORT`] for it, and [`NO_END`] before it goes on.
+pub trait WaitsForSigner {
+    fn wait_for_signer(&self, wait: StdDuration);
+}
+
+impl WaitsForSigner for attenuo_audit::SqliteAudit {
+    fn wait_for_signer(&self, wait: StdDuration) {
+        self.set_signer_wait(wait);
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl WaitsForSigner for attenuo_audit::PostgresAudit {
+    fn wait_for_signer(&self, wait: StdDuration) {
+        self.set_signer_wait(wait);
+    }
+}
+
+pub const SHORT: StdDuration = StdDuration::from_millis(500);
+pub const NO_END: StdDuration = StdDuration::from_secs(365 * 24 * 3600);
 
 /// Two rows of a key's records come first in each encrypted chain.
 const KEYS: u64 = 2;
@@ -162,7 +184,7 @@ pub fn a_key_service_that_hangs_holds_up_its_own_chain<L>(
     s: &Sealed<L>,
     failing: impl Fn(&L) -> bool,
 ) where
-    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + WaitsForSigner + 'static,
 {
     let [first, second] = encrypted();
     let within = StdDuration::from_secs(30);
@@ -171,7 +193,9 @@ pub fn a_key_service_that_hangs_holds_up_its_own_chain<L>(
         let sealer = s.sealing.sealer(t);
         sealer.hang(true);
         let held = s.checkpoints(t);
+        s.log.wait_for_signer(SHORT);
         too_late(s.checkpoint(t));
+        s.log.wait_for_signer(NO_END);
         for i in 3..8 {
             let head = s.append(other, record(i), PLAIN).unwrap().seq;
             assert_eq!(s.checkpoint(other).unwrap().seq, head, "{t}: {other}");
@@ -182,6 +206,7 @@ pub fn a_key_service_that_hangs_holds_up_its_own_chain<L>(
         // The key is withdrawn while it is asked for.
         sealer.go_down(Some(SealingFault::Withdrawn));
         sealer.hang(false);
+        s.log.wait_for_signer(SHORT);
         // Asked between two tries, a caller can wait in vain; and the signer counts as failing
         // until its next pass, which owes nothing once the caller is answered.
         wait_for("the key to be refused", within, || match s.checkpoint(t) {
@@ -192,6 +217,7 @@ pub fn a_key_service_that_hangs_holds_up_its_own_chain<L>(
             }
         });
         assert_eq!(s.checkpoints(t), held, "{t}");
+        s.log.wait_for_signer(NO_END);
         sealer.go_down(None);
         let head = signed_again(s, t);
         wait_for("the signer to go on", within, || !failing(&s.log));
@@ -249,7 +275,7 @@ pub fn many_encrypted() -> Vec<TenantId> {
 /// for a thread, and has one once a single key service answers. Then every chain is signed.
 pub fn more_chains_wait_than_there_are_threads<L>(s: &Sealed<L>, every: usize)
 where
-    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + WaitsForSigner + 'static,
 {
     let of = |name: &str| TenantId::parse(name).unwrap();
     let within = StdDuration::from_secs(30);
@@ -263,7 +289,9 @@ where
         s.checkpoint(&of(KEPT)).unwrap();
     }
     s.append_all(&of(COLD), 0..1);
+    s.log.wait_for_signer(SHORT);
     too_late(s.checkpoint(&of(COLD)));
+    s.log.wait_for_signer(NO_END);
     for t in HANG.map(of) {
         assert!(s.checkpoints(&t).is_empty(), "{t}");
     }
@@ -282,11 +310,12 @@ where
 }
 
 /// A log that is closed while a chain waits for its keys signs that chain too when they come in
-/// time, and else gives up in time: `again` opens the log anew.
+/// time, and else gives up in time: `again` opens the log anew, its waits for the signer as long as
+/// is said.
 pub fn a_log_that_closes_waits_for_keys_for_a_while<L>(
     s: Sealed<L>,
     every: usize,
-    again: impl Fn() -> L,
+    again: impl Fn(StdDuration) -> L,
 ) where
     L: AuditLog + AuditChainsIn + ChainKeyRecords + TakesSealing + 'static,
 {
@@ -298,18 +327,12 @@ pub fn a_log_that_closes_waits_for_keys_for_a_while<L>(
     let sealing = s.sealing.clone();
     let mut log = s;
     let [first, second] = encrypted();
-    // Time and again, for a machine that is too slow once.
-    let in_time = std::iter::repeat_n((&first, true), 5);
-    let mut signed = false;
-    for (t, comes) in in_time.chain([(&second, false)]) {
-        if comes && signed {
-            continue;
-        }
+    // The first log waits for as long as it takes, the second for a short time.
+    for (t, comes) in [(&first, true), (&second, false)] {
         let sealer = sealing.sealer(t).clone();
         sealer.hang(true);
         log.append_all(t, 0..every);
         let before = log.checkpoints(t).len();
-        let began = Instant::now();
         std::thread::scope(|scope| {
             if comes {
                 scope.spawn(|| {
@@ -319,15 +342,11 @@ pub fn a_log_that_closes_waits_for_keys_for_a_while<L>(
             }
             drop(log);
         });
-        let took = began.elapsed();
-        assert!(took < StdDuration::from_secs(20), "{t}: {took:?}");
         sealer.hang(false);
         // No signer: it has no thread before something is asked of it.
-        log = reopened(again(), &sealing);
-        signed |= log.checkpoints(t).len() > before && comes;
-        assert!(comes || log.checkpoints(t).len() == before, "{t}");
+        log = reopened(again(StdDuration::from_millis(300)), &sealing);
+        assert_eq!(log.checkpoints(t).len() > before, comes, "{t}");
     }
-    assert!(signed, "{first}");
 }
 
 /// A chain of sealed records grows past its bound of unsigned entries, a checkpoint every

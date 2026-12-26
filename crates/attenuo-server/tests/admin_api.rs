@@ -5,6 +5,9 @@
 //! The fixture appends records straight to the server's audit store, so every field is known
 //! and the expected pages are computed from the fixture table, not from the filter code.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use attenuo_audit::{ApprovalStore, LeaseRegistry};
 use std::collections::BTreeSet;
 use std::sync::Arc;

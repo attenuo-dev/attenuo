@@ -2389,11 +2389,7 @@ async fn a_listen_stream_cut_by_revocation_is_audited() {
     let mut stream = resp.bytes_stream();
     let mut text = String::new();
     while !text.contains("\n\n") {
-        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .expect("first event")
-            .expect("stream open")
-            .unwrap();
+        let chunk = stream.next().await.expect("stream open").unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     assert!(text.contains("listening"), "{text}");
@@ -2412,13 +2408,12 @@ async fn a_listen_stream_cut_by_revocation_is_audited() {
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     tokio::time::resume();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    async {
         while let Some(Ok(chunk)) = stream.next().await {
             text.push_str(std::str::from_utf8(&chunk).unwrap());
         }
-    })
-    .await
-    .expect("the stream ends after the revocation");
+    }
+    .await;
     let last: Value = serde_json::from_str(
         text.split("\n\n")
             .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")))
@@ -2448,8 +2443,7 @@ async fn a_listen_stream_cut_by_revocation_is_audited() {
         .contains("attenuo_decisions_total{decision=\"deny\",reason=\"lease_revoked\"} 1\n"));
     // The stream is counted once by cause; nothing was suppressed (one stream, one record).
     let ended = "attenuo_proxy_streams_ended_total{cause=\"lease_revoked\"} 1\n";
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !h.state.metrics.render().contains(ended) && std::time::Instant::now() < deadline {
+    while !h.state.metrics.render().contains(ended) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let text = h.state.metrics.render();

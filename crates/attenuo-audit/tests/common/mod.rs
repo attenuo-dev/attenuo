@@ -3,13 +3,17 @@
 pub mod archives;
 pub mod delegated;
 pub mod enabling;
-pub mod hang_watchdog;
 pub mod imported;
 pub mod opening;
 pub mod pruning;
 pub mod rows;
 pub mod sealed;
 pub mod searching;
+pub mod without_bounds;
+
+/// For a test that opens no audit log and can hang all the same.
+#[allow(unused_imports)]
+pub use without_bounds::hang_watchdog;
 
 use std::collections::BTreeMap;
 

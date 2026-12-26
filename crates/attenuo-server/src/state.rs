@@ -5334,9 +5334,7 @@ mod tests {
                 drop(held);
             }
             drop(last);
-            tokio::time::timeout(std::time::Duration::from_secs(10), &mut released)
-                .await
-                .expect("released once the stores are closed");
+            (&mut released).await;
             // Closed: the last checkpoint emptied the WAL, and no file of the store is open.
             assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
             assert!(

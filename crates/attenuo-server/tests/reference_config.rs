@@ -24,6 +24,9 @@
 //! Not covered: the members of a capability in `[[root_grants]] capabilities` (the token's
 //! capability format, documented with the token) and the values a key takes.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 

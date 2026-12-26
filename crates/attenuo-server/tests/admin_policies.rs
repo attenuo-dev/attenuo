@@ -3,6 +3,9 @@
 //! (what the loaded policies say about a call, without leases or audit), driven over HTTP
 //! against a real server with real tokens.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use attenuo_audit::LeaseRegistry;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
