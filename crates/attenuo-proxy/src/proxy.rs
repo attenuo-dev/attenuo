@@ -3426,7 +3426,8 @@ fn micros(d: Duration) -> u64 {
 /// - `tools/call`, `resources/read`, `resources/subscribe`, `prompts/get`,
 ///   `completion/complete` and every unrecognised non-notification method get an
 ///   authorization decision; only an allow is forwarded.
-/// - Allowlisted methods and `notifications/*` are forwarded, after a lease check.
+/// - Allowlisted methods and `notifications/*` are forwarded, after a lease check. (A
+///   `notifications/*` message with an `id` was refused before, as malformed.)
 async fn screen_message(
     state: &AppState,
     who: &Authenticated,

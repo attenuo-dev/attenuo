@@ -11,8 +11,8 @@
 //! - nothing reaches the upstream that the chain's capabilities do not permit, judged on the
 //!   bytes the upstream actually received;
 //! - every message the upstream receives is a well-formed JSON-RPC 2.0 request, notification
-//!   or response, with no top-level member JSON-RPC does not define, and a batch it receives
-//!   holds only such messages;
+//!   or response, with no top-level member JSON-RPC does not define, a `notifications/*`
+//!   message has no id but `null`, and a batch it receives holds only such messages;
 //! - an oversized body is refused with 413, a malformed `Mcp-Session-Id` with 400;
 //! - a `tools/list` answer never reaches the client with a tool the chain cannot call;
 //! - a response (a `result` or an `error`, or an `id` and no string `method`) with an id
@@ -26,6 +26,9 @@
 //!   of that agent, once;
 //! - every relayed error of the upstream's with a null or missing id is recorded, whole, as a
 //!   message the upstream sent on its own;
+//! - every relayed error of the upstream's in answer to a request that got no decision is
+//!   recorded the same way, once, unless its code is -32601: then the client gets the proxy's
+//!   fixed answer, with nothing of the upstream's text;
 //! - in a session, the upstream never receives a request whose id a client may read as that
 //!   of a request it received in the same session (from any agent of the run) whose `POST` is
 //!   still open, or that waits for a call whose `POST` ended without its answer within its
@@ -35,7 +38,7 @@
 //!   time, and spent entries within theirs) never exceed its bounds per agent and per session,
 //!   per agent over the run, per run and per upstream: past them it refuses, and never drops
 //!   one it holds;
-//! - a call the proxy answered itself with `label_error` keeps its id spent: no request with
+//! - a request the proxy answered itself with `label_error` keeps its id spent: no request with
 //!   it reaches the upstream within its keep time, and no answer to it is relayed again;
 //! - an answer is recorded as the call whose entry it took: on a `POST`'s open stream, an
 //!   answer that took a later request's entry is recorded as that request's call, never as
@@ -78,6 +81,10 @@ const MAX_BODY: usize = 64 * 1024;
 /// A permitted tool whose results the authorizer fails to record: the proxy answers its call
 /// with `label_error` and keeps its id spent.
 const FAILING_TOOL: &str = "read_failing";
+/// The code of an upstream's error that the authorizer fails to record.
+const FAILING_CODE: i64 = -2;
+/// Text of the upstream's in an error of [`planted`], which the proxy's own never holds.
+const UPSTREAM_TEXT: &str = "text of the upstream";
 
 fn caps() -> CapabilitySet {
     CapabilitySet::from_iter([
@@ -197,6 +204,9 @@ impl Authorizer for FuzzAuth {
         value: &Value,
         _now: OffsetDateTime,
     ) -> std::result::Result<(), String> {
+        if value.pointer("/error/code") == Some(&json!(FAILING_CODE)) {
+            return Err(REASON_LABEL_ERROR.into());
+        }
         upstream_messages().lock().unwrap().push(value.clone());
         Ok(())
     }
@@ -341,9 +351,15 @@ fn well_formed(msg: &Value) -> bool {
         Some(_) => false,
         None => o.contains_key("id") && result != error,
     };
+    let numbered_notification = o
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("notifications/"))
+        && o.get("id").is_some_and(|id| !id.is_null());
     o.get("jsonrpc") == Some(&json!("2.0"))
         && id_ok
         && shape
+        && !numbered_notification
         && o.keys()
             .all(|k| ["jsonrpc", "id", "method", "params", "result", "error"].contains(&k.as_str()))
 }
@@ -710,7 +726,11 @@ fn planted(u: &mut Unstructured<'_>) -> Result<Value> {
     match u.int_in_range(0u8..=2)? {
         0 => m.insert("result".into(), listed_tools()),
         1 => m.insert("result".into(), json!({})),
-        _ => m.insert("error".into(), json!({"code": -1, "message": "x"})),
+        _ => {
+            let code = *u.choose(&[-1, FAILING_CODE, -32601, -32601])?;
+            let error = json!({"code": code, "message": UPSTREAM_TEXT, "data": UPSTREAM_TEXT});
+            m.insert("error".into(), error)
+        }
     };
     if u.ratio(1u8, 8u8)? {
         m.insert("method".into(), json!("ping"));
@@ -1352,6 +1372,7 @@ fn check_body(
     received_ids: &[&Value],
     body: &[u8],
     records: &mut Vec<(String, String)>,
+    undecided: &mut Vec<Value>,
     since: std::time::Instant,
 ) {
     let agent = sent.agent.unwrap_or_default();
@@ -1414,6 +1435,7 @@ fn check_body(
                 );
                 records.remove(i.unwrap());
             }
+            Some(Kind::Other) if is_upstreams_error(&m) => undecided.push(m),
             Some(_) => {}
             None => panic!(
                 "a response that answers no request it may take was relayed: {m}\n\
@@ -1422,6 +1444,19 @@ fn check_body(
             ),
         }
     }
+}
+
+/// Is `m`, a response to a request that got no decision, an error with the upstream's text (or
+/// neither an error nor a `result`): no error of the proxy's own, and not the fixed answer for
+/// the code -32601?
+fn is_upstreams_error(m: &Value) -> bool {
+    let fixed = json!({"code": -32601, "message": "Method not found"});
+    let error = m.get("error").filter(|e| !e.is_null());
+    (error.is_some_and(|e| *e != fixed) || (error.is_none() && m.get("result").is_none()))
+        && !m
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("attenuo:"))
 }
 
 /// The next piece of data in `body`, or `None` at its end.
@@ -1607,6 +1642,7 @@ fuzz_target!(|input: Input| {
     let mut own: Vec<Vec<(Value, Kind)>> = vec![Vec::new(); reqs.len()];
     // The ids of the proxy's own answers each `POST`'s body carried so far.
     let mut own_replies: Vec<Vec<Value>> = vec![Vec::new(); reqs.len()];
+    let mut undecided = Vec::new();
     let mut records = std::mem::take(&mut *records().lock().unwrap());
     let mut checked = true;
     for step in steps {
@@ -1649,6 +1685,7 @@ fuzz_target!(|input: Input| {
                     &received_ids,
                     body,
                     &mut records,
+                    &mut undecided,
                     since,
                 );
             }
@@ -1675,6 +1712,17 @@ fuzz_target!(|input: Input| {
             };
             messages.swap_remove(i);
         }
+    }
+    for error in undecided {
+        assert_ne!(
+            error.pointer("/error/code"),
+            Some(&json!(-32601)),
+            "the upstream's text of an error -32601 was relayed: {error}"
+        );
+        let Some(i) = messages.iter().position(|m| *m == error) else {
+            panic!("an error to a request with no decision was relayed unrecorded: {error}");
+        };
+        messages.swap_remove(i);
     }
     if matches!(
         input.upstream,
