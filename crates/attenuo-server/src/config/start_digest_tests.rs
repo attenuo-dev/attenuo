@@ -632,6 +632,7 @@ fn what_is_left_out_makes_no_difference() {
         "[admin]\nlisten = \"127.0.0.1:9002\"\n",
         "[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:9003\"\n",
         "[tenancy]\nenabled = true\nown_addresses = [\"10.9.9.8\"]\nguard_allow_empty = true\n",
+        "[tenancy]\nallow_unprotected_hardlinks = true\n",
     ] {
         not_shown(own, "");
     }

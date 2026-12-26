@@ -269,8 +269,10 @@ fn not_in_force(
 ///
 /// `503 not_leader` when the node may not change anything now, or not any more once the reload
 /// has its lock ([`crate::tenancy::key_reload::may_still_change`]),
-/// `500 tenants_directory_unreadable` when the directory cannot be read at all, or not in time
-/// ([`crate::tenancy::reads`]; a tenant whose own files are late is refused, and named),
+/// `500 hardlinks_unprotected` when the host's setting is off or cannot be read, and that is not
+/// allowed ([`crate::tenancy::hardlinks`]), `500 tenants_directory_unreadable` when the directory
+/// cannot be read at all, or not in time ([`crate::tenancy::reads`]; a tenant whose own files are
+/// late is refused, and named),
 /// `admin_action_not_audited` when the record cannot be written, and
 /// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing of the reload
 /// comes into force. A tenant held on the way, because its import no longer agrees or cannot be
@@ -284,6 +286,19 @@ pub(crate) async fn reload_tenants(
     let reloading = tenancy.reload.whole().await;
     // Before anything is read: a takeover may wait behind this reload.
     crate::tenancy::key_reload::may_still_change(&state)?;
+    let ground = tenancy.check_hardlinks().map_err(|why| {
+        tracing::error!(why = %why, "tenants reload refused; nothing changed");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the host is not known to keep a file from getting a second name in a tenant's \
+             directory; nothing changed (the cause and what to do are in the server log)",
+        )
+        .with_code("hardlinks_unprotected")
+    })?;
+    if let Some(ground) = ground {
+        ground.log();
+    }
     let now = state.now();
     // Each tenant's policies are checked with the guard in force: a tenant the guard does not
     // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The

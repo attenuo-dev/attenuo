@@ -73,6 +73,13 @@ pub struct TenancySection {
     /// waived by `{"allow_empty": true}` in its body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guard_allow_empty: bool,
+    /// Start on a system that lets an account give another account's file a second name (Linux
+    /// with `fs.protected_hardlinks` not at 1, or not readable). Default `false`: that refuses
+    /// the start and a tenants reload (`crate::tenancy::hardlinks`). `true` says that the
+    /// host has it at 1, checked as root, or that nobody but the platform can write in the
+    /// tenants' directories.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unprotected_hardlinks: bool,
     /// The directory that holds one subdirectory of signing keys per tenant, outside
     /// `directory` (ADR-0039 section 2, "Keys are not in the tenant's directory"):
     /// `<keys_directory>/<tenant>/signing.pem`, made at the tenant's first load when missing,
@@ -249,6 +256,7 @@ impl Default for TenancySection {
             directory: None,
             guard_policies: None,
             guard_allow_empty: false,
+            allow_unprotected_hardlinks: false,
             keys_directory: None,
             vault: None,
             egress_allow: Vec::new(),
@@ -905,8 +913,9 @@ impl TenancySection {
     }
 
     /// The checks of a section with tenancy on, made by a start before it opens the store:
-    /// `directory` an existing directory; `[issuer] issuer` not under the tenants' issuer URLs
-    /// (`check_platform_issuer`); `egress_allow` set and valid; exactly one of
+    /// `directory` an existing directory; on Linux the kernel's setting on hard links on, or
+    /// allowed not to be (`crate::tenancy::hardlinks`); `[issuer] issuer` not under the tenants'
+    /// issuer URLs (`check_platform_issuer`); `egress_allow` set and valid; exactly one of
     /// `keys_directory` and `[tenancy.vault]`; `keys_directory` and `guard_policies` outside
     /// `directory`; the caps within the platform's limits. Returns the canonical `directory`.
     ///
@@ -926,6 +935,8 @@ impl TenancySection {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("[tenancy] directory is required when tenancy is on"))?;
         let dir = canonical_dir("directory", dir)?;
+        crate::tenancy::hardlinks::check(self.allow_unprotected_hardlinks)
+            .map_err(|why| anyhow::anyhow!("[tenancy] enabled = true: {why}"))?;
         if platform.server.public_url.is_none() {
             anyhow::bail!(
                 "[tenancy] needs [server] public_url: each tenant's issuer URL is the public URL \
@@ -1204,6 +1215,7 @@ fn check_key_prefix(prefix: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::tenancy::hardlinks;
 
     fn section(dir: &Path) -> TenancySection {
         TenancySection {
@@ -1342,6 +1354,16 @@ mod tests {
             s.check_enabled(&platform).unwrap(),
             std::fs::canonicalize(tmp.path()).unwrap()
         );
+        // The kernel's setting on hard links must be on, or allowed not to be.
+        for said in [hardlinks::fake::off(), hardlinks::fake::unread()] {
+            let _said = hardlinks::fake::system_says(said);
+            let e = s.check_enabled(&platform).unwrap_err().to_string();
+            assert!(e.contains("fs.protected_hardlinks"), "{e}");
+            assert!(e.contains("[tenancy] allow_unprotected_hardlinks"), "{e}");
+            s.allow_unprotected_hardlinks = true;
+            s.check_enabled(&platform).unwrap();
+            s.allow_unprotected_hardlinks = false;
+        }
         // The tenants' issuer URLs need the public URL.
         let e = s.check_enabled(&Config::default()).unwrap_err().to_string();
         assert!(e.contains("needs [server] public_url"), "{e}");

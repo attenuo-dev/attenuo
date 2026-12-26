@@ -39,6 +39,29 @@ pub(crate) enum Kind {
     Link,
 }
 
+/// What a name in a directory is to a file that was opened by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The name is of that file, which has no other.
+    OnlyName,
+    /// The name is of that file, which has more names.
+    MoreNames,
+    /// The name is of that file, which is no regular file.
+    NoFile,
+    /// The name is gone or of something else.
+    Elsewhere,
+}
+
+/// What became of a file that was put in its place.
+#[derive(Debug)]
+#[must_use]
+pub(crate) enum Placed {
+    /// It is there, and on disk under its name.
+    Flushed,
+    /// It is there, but its directory could not be flushed.
+    NotFlushed(std::io::Error),
+}
+
 /// The directory of one tenant: none can be opened.
 #[derive(Debug)]
 pub(crate) struct Root(Infallible);
@@ -86,7 +109,11 @@ impl Dir {
         match self.0 {}
     }
 
-    pub(crate) fn replace(&self, _name: &OsStr, _tmp: &OsStr, _: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn look(&self, _name: &OsStr, _file: &File) -> std::io::Result<Look> {
+        match self.0 {}
+    }
+
+    pub(crate) fn replace(&self, _name: &OsStr, _tmp: &OsStr, _: &[u8]) -> std::io::Result<Placed> {
         match self.0 {}
     }
 

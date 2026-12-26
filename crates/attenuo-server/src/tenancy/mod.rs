@@ -40,6 +40,7 @@ pub(crate) mod digests;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
+pub(crate) mod hardlinks;
 mod held;
 pub(crate) mod imports;
 pub mod key_reload;
@@ -254,6 +255,15 @@ impl std::fmt::Debug for Tenancy {
     }
 }
 
+/// Whether another account than root and `account` can change a directory of this owner and mode.
+/// In a sticky one only its owner and the owner of an entry may rename or remove that entry, which
+/// is enough for a directory `above` the one asked about.
+#[cfg(unix)]
+fn others_can_change(owner: u32, mode: u32, account: u32, above: bool) -> bool {
+    let sticky = above && mode & 0o1000 != 0;
+    ![0, account].contains(&owner) || (mode & 0o022 != 0 && !sticky)
+}
+
 impl Tenancy {
     /// The settings of `config`'s `[tenancy]` with tenancy on, checked
     /// ([`crate::config::TenancySection::check_enabled`]). `None` without the section or with
@@ -346,6 +356,56 @@ impl Tenancy {
     /// The canonical tenants directory.
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    /// Whether a tenant's directory is safe from a second name of another account's file, as a
+    /// start and each tenants reload need it ([`hardlinks::check`]).
+    ///
+    /// # Errors
+    ///
+    /// Why it is not.
+    pub(crate) fn check_hardlinks(&self) -> Result<Option<hardlinks::Ground>, String> {
+        let section = self.platform.tenancy.as_ref();
+        hardlinks::check(section.is_some_and(|t| t.allow_unprotected_hardlinks))
+    }
+
+    /// What a start warns of: a tenants directory, or a directory above it, that another account
+    /// than the platform's may change. The directories above it are those of its path as the
+    /// config writes it and of the path with its links resolved.
+    pub(crate) fn start_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        #[cfg(unix)]
+        let written = self.platform.tenancy.as_ref();
+        #[cfg(unix)]
+        for dir in self
+            .directory
+            .ancestors()
+            .chain(
+                written
+                    .and_then(|t| t.directory.as_deref())
+                    .into_iter()
+                    .flat_map(|w| w.ancestors().skip(1)),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let Ok(meta) = std::fs::metadata(dir) else {
+                continue;
+            };
+            let account = rustix::process::geteuid().as_raw();
+            let above = dir != self.directory;
+            if others_can_change(meta.uid(), meta.mode(), account, above) {
+                warnings.push(format!(
+                    "another account can change {}, which holds the tenants' directories \
+                     ([tenancy] directory): its owner is {} and its mode {:04o}. Whoever can \
+                     change it chooses what a tenant is, so it must be the platform's alone",
+                    dir.display(),
+                    meta.uid(),
+                    meta.mode() & 0o7777
+                ));
+            }
+        }
+        warnings
     }
 
     /// The egress rule of the tenants.

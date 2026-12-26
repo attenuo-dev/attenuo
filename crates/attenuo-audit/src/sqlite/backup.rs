@@ -223,6 +223,7 @@ pub fn backup_with_timeout(
             ))
         }
     };
+    super::fence::check_beside(&source)?;
     let src = Connection::open_with_flags(
         &source,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

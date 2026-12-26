@@ -265,6 +265,271 @@ fn a_policy_file_with_a_hard_link_is_not_sized() {
     assert!(matches!(size(), Sized::Within));
 }
 
+/// How the names of a file change between two steps of a read of it.
+#[derive(Debug, Clone, Copy)]
+enum Names {
+    /// The name in the tenant's directory goes away: what is open has one name, elsewhere.
+    Gone,
+    /// The name is of another file.
+    Other,
+    /// The name is a link to the file, which is elsewhere.
+    Link,
+    /// It gets a second name.
+    Second,
+}
+
+/// Do `f` with the names of `at` changed just before look number `look` at them (0: before the
+/// first). But for [`Names::Second`], the file open before the first look is a file of `outside`
+/// whose second name is `at`. Gives what `f` gave and how many looks it took.
+fn names_change<R>(
+    at: &Path,
+    outside: &Path,
+    change: Names,
+    look: usize,
+    f: impl FnOnce() -> R,
+) -> (R, usize) {
+    let (kept, second) = (at.with_extension("own"), outside.join("second"));
+    std::fs::rename(at, &kept).unwrap();
+    if look == 0 && !matches!(change, Names::Second) {
+        write_secret(&second, OUTSIDE);
+        std::fs::hard_link(&second, at).unwrap();
+    } else {
+        std::fs::copy(&kept, at).unwrap();
+    }
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (counted, path, own) = (Arc::clone(&looks), at.to_path_buf(), kept.clone());
+    let linked = second.clone();
+    let got = meanwhile::during(
+        move |step| {
+            if step == meanwhile::At::Look && counted.fetch_add(1, Ordering::SeqCst) == look {
+                match change {
+                    Names::Gone => std::fs::remove_file(&path).unwrap(),
+                    Names::Other => {
+                        std::fs::copy(&own, path.with_extension("new")).unwrap();
+                        std::fs::rename(path.with_extension("new"), &path).unwrap();
+                    }
+                    Names::Link => {
+                        let _ = std::fs::remove_file(&linked);
+                        std::fs::rename(&path, &linked).unwrap();
+                        symlink(&linked, &path).unwrap();
+                    }
+                    Names::Second => std::fs::hard_link(&path, &linked).unwrap(),
+                }
+            }
+        },
+        f,
+    );
+    let _ = std::fs::remove_file(&second);
+    std::fs::rename(&kept, at).unwrap();
+    (got, looks.load(Ordering::SeqCst))
+}
+
+const EVERY_CHANGE: [(Names, usize, &str); 8] = [
+    (Names::Gone, 0, "changed while it was read"),
+    (Names::Other, 0, "changed while it was read"),
+    (Names::Link, 0, "changed while it was read"),
+    (Names::Second, 0, "more than one name"),
+    (Names::Gone, 1, "changed while it was read"),
+    (Names::Other, 1, "changed while it was read"),
+    (Names::Link, 1, "changed while it was read"),
+    (Names::Second, 1, "more than one name"),
+];
+
+/// A file whose names change after it is opened, or while it is read, is not used: at both looks
+/// the name must be of the file that is open, and its only one.
+#[test]
+fn a_file_whose_names_change_while_it_is_read_is_refused() {
+    let (f, moved) = with_files_in_d();
+    let directory = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    let dir = crate::tenancy::paths::TenantDir::open(&directory, alpha()).unwrap();
+    let at = std::fs::canonicalize(moved.dir.join("upstream.secret")).unwrap();
+    both_ways(|| {
+        for (change, look, said) in EVERY_CHANGE {
+            let (read, looks) =
+                names_change(&at, &moved.outside, change, look, || dir.read_file(&at));
+            let why = read.err().unwrap();
+            assert!(why.contains(said), "{change:?} {look}: {why}");
+            assert_eq!(looks, look + 1, "{change:?}");
+        }
+        // Unchanged it is read, with two looks.
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        let hook = move |step: meanwhile::At<'_>| {
+            counted.fetch_add(usize::from(step == meanwhile::At::Look), Ordering::SeqCst);
+        };
+        assert!(meanwhile::during(hook, || dir.read_file(&at)).is_ok());
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// The same when a policy file is measured: a change is told, and one with a second name is left
+/// to the load, which refuses it.
+#[test]
+fn a_policy_file_whose_names_change_while_it_is_sized_is_told() {
+    use crate::tenancy::policy_reload::{size_of, Sized};
+    let (f, moved) = with_files_in_d();
+    let directory = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    let at = moved.dir.join("policies.cedar");
+    std::fs::write(&at, "x".repeat(100_000)).unwrap();
+    for (change, look, _) in EVERY_CHANGE {
+        let (size, looks) = names_change(&at, &moved.outside, change, look, || {
+            size_of(&directory, &alpha(), "d/policies.cedar", 50_000)
+        });
+        let told = match change {
+            Names::Second => matches!(size, Sized::Within),
+            Names::Gone | Names::Other | Names::Link => matches!(size, Sized::Changed),
+        };
+        assert!(told, "{change:?} {look}");
+        assert_eq!(looks, look + 1, "{change:?}");
+    }
+}
+
+/// The same when a source reads its state file.
+#[tokio::test]
+async fn a_state_file_whose_names_change_while_it_is_read_is_refused() {
+    let (f, moved) = with_a_state_file_in_kept(true);
+    let (_, state) = f.server();
+    let source = source_at(&state, 7).await;
+    let place = source.inner.endpoint.as_ref().unwrap().state_place.clone();
+    let at = moved.dir.join("state.json");
+    write_secret(&at, "{}");
+    for (change, look, said) in EVERY_CHANGE {
+        let (read, looks) = names_change(&at, &moved.outside, change, look, || place.read());
+        // The server writes the file too, so one that was replaced is read again as it is then.
+        let again = match change {
+            Names::Gone => {
+                assert!(read.unwrap().is_none(), "{look}");
+                0
+            }
+            Names::Other => {
+                assert_eq!(*read.unwrap().unwrap().bytes, b"{}", "{look}");
+                2
+            }
+            Names::Link => {
+                assert!(read.err().unwrap().contains("not a regular file"), "{look}");
+                0
+            }
+            Names::Second => {
+                assert!(read.err().unwrap().contains(said), "{look}");
+                0
+            }
+        };
+        assert_eq!(looks, look + 1 + again, "{change:?}");
+    }
+    assert!(place.read().unwrap().is_some());
+    // One that is replaced at every look is given up at the third read.
+    let (looks, path) = (Arc::new(AtomicUsize::new(0)), at.clone());
+    let counted = Arc::clone(&looks);
+    let hook = move |step: meanwhile::At<'_>| {
+        if step == meanwhile::At::Look {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::fs::copy(&path, path.with_extension("new")).unwrap();
+            std::fs::rename(path.with_extension("new"), &path).unwrap();
+        }
+    };
+    let why = meanwhile::during(hook, || place.read()).err().unwrap();
+    assert!(why.contains("changed while it was read"), "{why}");
+    assert_eq!(looks.load(Ordering::SeqCst), 3);
+}
+
+/// A state file that is in its place, but whose directory cannot be flushed, is told so: by a
+/// warning of its own, and not as one that was not written. A tenant's and the platform's.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_state_file_whose_directory_cannot_be_flushed_is_told() {
+    use crate::client_spiffe_endpoint::StatePlace;
+    use crate::tenancy::beneath::Placed;
+    if rustix::process::geteuid().is_root() {
+        return; // Root reads any directory.
+    }
+    let (f, moved) = with_a_state_file_in_kept(false);
+    let logged = proxy_tests::Logged::default();
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let (_, state) = f.server();
+    let source = source_at(&state, 7).await;
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&moved.dir, mode).unwrap();
+    };
+    mode(0o300);
+    let sequence = fetched(&state, &source).await;
+    let platform = StatePlace::Path(moved.dir.join("platform.json")).write(b"{}");
+    mode(0o700);
+    assert_eq!(sequence, Some(7));
+    assert!(moved.dir.join("state.json").exists());
+    assert_eq!(logged.lines("could not be flushed to disk").len(), 1);
+    assert!(logged.lines(NOT_WRITTEN).is_empty());
+    assert!(matches!(platform, Ok(Placed::NotFlushed(_))));
+    assert!(moved.dir.join("platform.json").exists());
+}
+
+/// With `[tenancy] allow_unprotected_hardlinks` a start and each tenants reload log what they run
+/// on: a warning for a setting that is off, a note for one that cannot be read, nothing for 1.
+#[tokio::test]
+async fn a_start_and_a_reload_log_the_ground_they_run_on() {
+    use crate::tenancy::hardlinks::fake::{off, system_says, unread};
+    let mut f = Fixture::new();
+    f.config
+        .tenancy
+        .as_mut()
+        .unwrap()
+        .allow_unprotected_hardlinks = true;
+    for (said, level) in [
+        (off(), Some("WARN")),
+        (unread(), Some("INFO")),
+        (Some(Ok("1\n".to_owned())), None),
+    ] {
+        let _said = system_says(said);
+        let logged = proxy_tests::Logged::default();
+        let _guard = tracing::subscriber::set_default(logged.subscriber());
+        let lines = || logged.lines("[tenancy] allow_unprotected_hardlinks is true");
+        let (_, state) = f.server();
+        let at_start = lines();
+        assert_eq!(at_start.len(), usize::from(level.is_some()), "{at_start:?}");
+        reload(&state).await;
+        let lines = lines();
+        assert_eq!(lines.len(), 2 * at_start.len(), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.contains(level.unwrap())),
+            "{lines:?}"
+        );
+    }
+}
+
+/// A start logs what it warns of.
+#[test]
+fn a_start_logs_its_warnings() {
+    let f = Fixture::new();
+    let directory = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let logged = proxy_tests::Logged::default();
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let _server = f.server();
+    let named = format!("can change {},", directory.display());
+    assert_eq!(logged.lines(&named).len(), 1);
+}
+
 /// `alpha` with a bundle source whose state file is `kept/state.json`, a stale one when
 /// `stale`, and none otherwise.
 fn with_a_state_file_in_kept(stale: bool) -> (Fixture, Moved) {
@@ -438,7 +703,8 @@ async fn a_state_file_set_aside_stays_in_the_directory_it_was_read_in() {
             done
         });
         let Steps { all, walks } = steps;
-        assert!(all - walks == 4 && unmoved, "{all} {walks}");
+        // The two looks at the name are of the read.
+        assert!(all - walks == 6 && unmoved, "{all} {walks}");
     });
 }
 
@@ -493,7 +759,7 @@ fn a_tenants_state_file_is_never_taken_for_the_platforms() {
     assert!(of_tenant.is_err());
     let not_read = with_checked(Arc::default(), || StatePlace::of(&at));
     assert!(not_read.is_err());
-    StatePlace::of(&at).unwrap().write(b"{}").unwrap();
+    let _placed = StatePlace::of(&at).unwrap().write(b"{}").unwrap();
     assert_eq!(
         std::fs::read(tmp.path().join("real/state.json")).unwrap(),
         b"{}"

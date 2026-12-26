@@ -437,6 +437,7 @@ pub(super) fn check_file(path: &Path) -> Result<(), AuditError> {
 /// Is the file at `path` an attenuo database (it has the `audit` and `audit_meta` tables)?
 /// Read through a read-only connection, before the fence's lock file is made.
 fn check_attenuo(path: &Path) -> Result<(), AuditError> {
+    super::fence::check_beside(path)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

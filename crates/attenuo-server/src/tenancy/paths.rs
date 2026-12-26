@@ -38,7 +38,7 @@ use std::path::{Component, Path, PathBuf};
 
 use attenuo_core::TenantId;
 
-use crate::tenancy::beneath::{Dir, FileId, Kind, NotBeneath, Root};
+use crate::tenancy::beneath::{Dir, FileId, Kind, Look, NotBeneath, Root};
 
 /// Largest file this module reads: 16 MiB.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -193,6 +193,23 @@ impl TenantDir {
         Ok(file)
     }
 
+    /// [`open_file`](Self::open_file), with the file's directory held open and its name there, to
+    /// ask whether the file is [`its_own`].
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read.
+    pub(crate) fn open_named<'a>(
+        &self,
+        canonical: &'a Path,
+    ) -> Result<(std::fs::File, Dir, &'a OsStr), String> {
+        let place = self.place(canonical)?;
+        let name = place.file_name().ok_or("does not name a file")?;
+        let file = self.open_file(canonical)?;
+        let dir = self.root.open_dir(place.parent().unwrap_or(Path::new("")));
+        Ok((file, dir.map_err(|e| format!("cannot be read: {e}"))?, name))
+    }
+
     /// The device and inode of the file at `canonical`: none when there is no file yet, or it
     /// cannot be reached.
     pub(crate) fn file_id(&self, canonical: &Path) -> Option<FileId> {
@@ -235,8 +252,7 @@ impl TenantDir {
     /// Read the file at `canonical` (a path [`file`](Self::file) returned, or the
     /// `tenant.toml`) by its place, with no symbolic link followed at any component, at most
     /// [`MAX_FILE_BYTES`]: its bytes, and the owner and mode of the open handle they came from.
-    /// A file with more than one name (a hard link, which may be a file outside the tenant's
-    /// directory) is refused, as the open handle shows it.
+    /// A file that is not the tenant's own (`its_own`) before and after the read is refused.
     ///
     /// The bytes are read into room for the whole file, sized from the open handle, so the
     /// buffer is never grown and no copy of its first bytes is left behind in freed memory; it
@@ -248,11 +264,12 @@ impl TenantDir {
     /// Why it cannot be read.
     pub fn read_file(&self, canonical: &Path) -> Result<ReadFile, String> {
         use std::io::Read as _;
-        let file = self.open_file(canonical)?;
+        let (mut file, dir, name) = self.open_named(canonical)?;
+        let own = |file: &std::fs::File| its_own(&dir, name, file).map_err(|e| e.to_string());
+        own(&file)?;
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot be read: {e}"))?;
-        one_name(&meta)?;
         if meta.len() > MAX_FILE_BYTES {
             return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
         }
@@ -261,12 +278,14 @@ impl TenantDir {
         let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
             usize::try_from(room).map_err(|_| "is too large for this platform".to_owned())?,
         ));
-        file.take(room)
+        (&mut file)
+            .take(room)
             .read_to_end(&mut out)
             .map_err(|e| format!("cannot be read: {e}"))?;
         if out.len() as u64 > meta.len() {
             return Err("grew while it was read".into());
         }
+        own(&file)?;
         #[cfg(unix)]
         let (uid, mode) = {
             use std::os::unix::fs::MetadataExt as _;
@@ -348,28 +367,54 @@ impl WrittenPlace {
     }
 }
 
-/// A hard link names a file that may be outside the tenant's directory (a secret of the
-/// platform's, or another tenant's), which no path check can see: refused, on what the open
-/// handle shows (`meta`).
+/// Why a file that was opened by a name in a tenant's directory is not taken for the tenant's
+/// own ([`its_own`]).
+#[derive(Debug)]
+pub(crate) enum NotOwn {
+    /// It has another name (a hard link), which may be outside the tenant's directory.
+    MoreNames,
+    /// The name is gone or of another file since.
+    Replaced,
+    /// It is no regular file.
+    NoFile,
+    /// The system's answer.
+    Unreadable(std::io::Error),
+}
+
+impl std::fmt::Display for NotOwn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MoreNames => f.write_str(
+                "has more than one name (a hard link), which is refused: a tenant's file must be \
+                 its own",
+            ),
+            Self::Replaced => f.write_str("changed while it was read"),
+            Self::NoFile => f.write_str("is not a regular file"),
+            Self::Unreadable(e) => write!(f, "cannot be read: {e}"),
+        }
+    }
+}
+
+/// Whether `file`, opened by `name` in the open directory `dir`, is the tenant's own: the name is
+/// still of that file, and is its only one. A file with a second name (a hard link) may be one
+/// outside the tenant's directory (a secret of the platform's, or another tenant's), which no
+/// path check can see.
+///
+/// It is asked after the file is opened and again after it is read, and the bytes are used only
+/// when it holds both times. The names can still change between two looks. What keeps a file of
+/// the platform's from getting a second name in a tenant's directory at all is the system
+/// ([`crate::tenancy::hardlinks`]).
 ///
 /// # Errors
 ///
-/// When the file has more than one name.
-pub(crate) fn one_name(meta: &std::fs::Metadata) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() > 1 {
-            return Err(
-                "has more than one name (a hard link), which is refused: a tenant's file \
-                 must be its own"
-                    .into(),
-            );
-        }
+/// [`NotOwn`].
+pub(crate) fn its_own(dir: &Dir, name: &OsStr, file: &std::fs::File) -> Result<(), NotOwn> {
+    match dir.look(name, file).map_err(NotOwn::Unreadable)? {
+        Look::OnlyName => Ok(()),
+        Look::MoreNames => Err(NotOwn::MoreNames),
+        Look::Elsewhere => Err(NotOwn::Replaced),
+        Look::NoFile => Err(NotOwn::NoFile),
     }
-    #[cfg(not(unix))]
-    let _ = meta;
-    Ok(())
 }
 
 /// The name of the file a tenant's file writes as `written`: how digests, compares and answers

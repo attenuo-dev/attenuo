@@ -66,7 +66,7 @@ Each fact below is what the design relies on. Line numbers are at 7493efb.
 
 - Every `/admin/*` route is behind `require_admin` (`admin.rs:45`), the one static admin token.
 - An admin record stores a digest of its arguments, not the arguments (`audit_admin`, `routes/mod.rs:143-180`; the digest is `sha256_json` of the arguments, `crates/attenuo-core/src/call.rs:72-74`).
-- One server process owns the file: `open_storage` takes the `WriterFence` before opening the database (`crates/attenuo-server/src/state.rs:669`). The CLI never opens the database; `audit verify` and `audit export` go through the admin API or read an export file.
+- One server process owns the file: `open_storage` takes the `WriterFence` before opening the database (`crates/attenuo-server/src/state.rs:669`). `audit verify` and `audit export` do not open the database: they go through the admin API or read an export file.
 - The checkpoint sink queues in memory, drops the oldest queued checkpoint when full (`crates/attenuo-server/src/sink.rs:363-389`), and reports `queued`, `lag`, `failing_for` and `degraded` (`sink.rs:330-343`) and a count of deliveries (`sink.rs:418-420`). It does not record the highest `seq` it has delivered.
 
 **Schema**

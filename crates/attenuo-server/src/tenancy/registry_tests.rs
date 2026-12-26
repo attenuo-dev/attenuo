@@ -1528,6 +1528,18 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
         .iter()
         .all(|t| t["name"] != "gamma"));
 
+    // A host that lets a file get a second name in a tenant's directory: no tenant is read and
+    // nothing changes.
+    for said in [hardlinks::fake::off(), hardlinks::fake::unread()] {
+        f.write("late", "");
+        let _said = hardlinks::fake::system_says(said);
+        let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "hardlinks_unprotected");
+        assert!(!state.tenants().others().entries.contains_key("late"));
+    }
+    std::fs::remove_dir_all(f.root("late")).unwrap();
+
     // The directory gone: nothing changes, and the answer says why.
     let before = state.tenants().others();
     std::fs::remove_dir_all(&f.dir).unwrap();
@@ -2477,5 +2489,61 @@ fn another_spelling_of_the_policy_file_is_the_policy_file() {
         );
         let e = f.refused("acme");
         assert!(e.contains(OWN_FILE), "{policy}, {catalog}: {e}");
+    }
+}
+
+/// A start warns of a tenants directory, or one above it, that another account can change. A
+/// sticky directory above it is no concern: only the owner of an entry may rename it there.
+#[cfg(unix)]
+#[test]
+fn a_start_warns_of_who_can_change_the_tenants_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let above = f.dir.parent().unwrap().to_path_buf();
+    // Those above the fixture are not the test's.
+    let all = |config: &Config| {
+        let tenancy = crate::tenancy::Tenancy::from_config(config).unwrap();
+        tenancy.unwrap().start_warnings()
+    };
+    let warnings = |config: &Config| {
+        let mut all = all(config);
+        all.retain(|w| w.contains(above.to_str().unwrap()) || !w.contains("can change"));
+        all
+    };
+    let mode = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&above, 0o700);
+    mode(&f.dir, 0o755);
+    assert_eq!(warnings(&f.config), Vec::<String>::new());
+    for (dir, bits, warned) in [
+        (&f.dir, 0o775, true),
+        (&f.dir, 0o757, true),
+        (&f.dir, 0o1777, true),
+        (&above, 0o777, true),
+        (&above, 0o1777, false),
+    ] {
+        mode(dir, bits);
+        let told = warnings(&f.config);
+        assert_eq!(told.len(), usize::from(warned), "{bits:o} {told:?}");
+        let named = format!("can change {},", dir.display());
+        assert!(!warned || told[0].contains(&named), "{told:?}");
+        mode(dir, 0o755);
+    }
+    // The directories that hold a link of the path as the config writes it.
+    let linked = above.join("linked");
+    std::fs::create_dir(&linked).unwrap();
+    std::os::unix::fs::symlink(&f.dir, linked.join("tenants")).unwrap();
+    mode(&linked, 0o777);
+    let mut through = f.config.clone();
+    through.tenancy.as_mut().unwrap().directory = Some(linked.join("tenants"));
+    let told = warnings(&through);
+    let named = format!("can change {},", linked.display());
+    assert!(told.len() == 1 && told[0].contains(&named), "{told:?}");
+    // The owner: the server's account and root are the platform's, any other is not.
+    for (owner, others) in [(0, false), (7, false), (8, true)] {
+        for above in [false, true] {
+            assert_eq!(super::others_can_change(owner, 0o1755, 7, above), others);
+        }
     }
 }

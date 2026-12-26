@@ -425,6 +425,7 @@ enabled = false
 directory = "/etc/attenuo/tenants"
 guard_policies = "/etc/attenuo/guard.cedar"
 guard_allow_empty = true
+allow_unprotected_hardlinks = true
 keys_directory = "/etc/attenuo/tenant-keys"
 egress_allow = ["*.example.com", "10.20.0.0/16"]
 own_addresses = ["203.0.113.10", "10.30.0.0/16"]

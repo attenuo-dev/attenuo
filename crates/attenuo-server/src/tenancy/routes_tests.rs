@@ -2622,7 +2622,7 @@ fn with_a_stale_state_file() -> (Fixture, std::path::PathBuf) {
         &[rustls::pki_types::CertificateDer::from(root.der.clone())],
         Some(5),
     );
-    crate::client_spiffe_endpoint::write_state(&dir.join("state.json"), &stale).unwrap();
+    let _ = crate::client_spiffe_endpoint::write_state(&dir.join("state.json"), &stale).unwrap();
     f.edit_tenant("alpha", |t| {
         format!(
             "{t}[[agents]]\nid = \"spiffe\"\n\

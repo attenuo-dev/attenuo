@@ -8310,7 +8310,7 @@ mod tests {
             &[rustls::pki_types::CertificateDer::from(r2.der.clone())],
             Some(5),
         );
-        crate::client_spiffe_endpoint::write_state(&state, &doc).unwrap();
+        let _ = crate::client_spiffe_endpoint::write_state(&state, &doc).unwrap();
         // Checked only (a reload that is then refused): the file stays.
         let (new, _) = rules
             .check(std::slice::from_ref(&entry), &[], now())
