@@ -436,12 +436,25 @@ async fn a_real_servers_store_is_imported() {
     fill_accounts(&db);
     let was = bytes(&db);
 
+    // A backup is for a rehearsal: a dry run takes it and says so, a real import refuses it.
+    let copy = dir.path().join("rehearsal.sqlite");
+    attenuo_audit::backup(&db, &copy).unwrap();
+    let mut rehearsal = args;
+    rehearsal[1] = copy.to_str().unwrap();
+    let dry = [&rehearsal[..], &["--dry-run"]].concat();
+    let warning = "warning: a real import refuses this file (`restored`)";
+    let t = assert_exit(&store(&pg, false, "import", &dry).await, 0);
+    assert!(t.contains(warning), "{t}");
+    let t = assert_exit(&store(&pg, false, "import", &rehearsal).await, 2);
+    assert!(t.contains("import refused: restored: "), "{t}");
+
     // A dry run, then the import.
     let t = assert_exit(
         &store(&pg, false, "import", &[&args[..], &["--dry-run"]].concat()).await,
         0,
     );
     assert!(t.contains("dry run: every step and check passed"), "{t}");
+    assert!(!t.contains(warning), "{t}");
     let out = store(&pg, true, "import", &args).await;
     assert_exit(&out, 0);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
