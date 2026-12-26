@@ -157,6 +157,57 @@ async fn a_new_leader_ships_what_each_idle_chain_is_owed() {
     assert!(err.contains("tenant `acme`"), "{err}");
 }
 
+/// Prune acme's chain through 3 on the leader `a`: its record is at 4, and is signed.
+async fn prune_acme(a: &Node) {
+    let (term, epoch) = a.state().leadership.serving().expect("the node serves");
+    let done = a.state().blocking(|s| {
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        let log = s.unscoped_audit();
+        let limits = attenuo_audit::PruneLimits {
+            min_age: time::Duration::ZERO,
+            sink: None,
+            now: s.now(),
+        };
+        let record = |arguments: &Value| {
+            crate::routes::admin_record(
+                &crate::operators::AdminIdentity::legacy(),
+                attenuo_audit::PRUNE_TOOL,
+                attenuo_core::Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Vec::new(),
+                arguments.clone(),
+                s.now(),
+            )
+        };
+        let chain = log.chain_retention(&acme).unwrap();
+        chain
+            .prune_through_expecting(3, None, &Default::default(), &limits, &record)
+            .unwrap();
+        while !chain.prune_step(100).unwrap().done {}
+        log.chain_checkpoint_signed(&acme, s.now()).unwrap().seq
+    });
+    let scope = crate::cluster::Scope::Term { term, epoch };
+    assert_eq!(crate::cluster::scoped(Some(scope), done).await, 4);
+}
+
+/// The anchors and checkpoints of acme's chain the sink took, in order.
+fn sent_of_acme(reference: &Reference) -> Vec<(&'static str, Value)> {
+    let got = reference.got.lock().unwrap();
+    got.iter()
+        .map(|b| serde_json::from_slice::<Value>(b).unwrap())
+        .filter_map(|v| {
+            ["anchor", "checkpoint"].into_iter().find_map(|kind| {
+                let seq = if kind == "anchor" {
+                    "through_seq"
+                } else {
+                    "seq"
+                };
+                (v[kind]["tenant"] == "acme").then(|| (kind, v[kind][seq].clone()))
+            })
+        })
+        .collect()
+}
+
 /// A new leader ships the anchor of a prune of a tenant's chain that no node delivered, once,
 /// before the checkpoint after it, and marks it as shipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -165,38 +216,7 @@ async fn a_new_leader_ships_the_anchor_of_a_tenants_prune() {
         return;
     };
     let (reference, _sink, url) = Reference::start().await;
-    let prune = async |a: &Node| {
-        let (term, epoch) = a.state().leadership.serving().expect("the node serves");
-        let done = a.state().blocking(|s| {
-            let acme = attenuo_core::TenantId::parse("acme").unwrap();
-            let log = s.unscoped_audit();
-            let limits = attenuo_audit::PruneLimits {
-                min_age: time::Duration::ZERO,
-                sink: None,
-                now: s.now(),
-            };
-            let record = |arguments: &Value| {
-                crate::routes::admin_record(
-                    &crate::operators::AdminIdentity::legacy(),
-                    attenuo_audit::PRUNE_TOOL,
-                    attenuo_core::Decision::Allow,
-                    crate::routes::REASON_ADMIN_ACTION,
-                    Vec::new(),
-                    arguments.clone(),
-                    s.now(),
-                )
-            };
-            let chain = log.chain_retention(&acme).unwrap();
-            chain
-                .prune_through_expecting(3, None, &Default::default(), &limits, &record)
-                .unwrap();
-            while !chain.prune_step(100).unwrap().done {}
-            log.chain_checkpoint_signed(&acme, s.now()).unwrap().seq
-        });
-        let scope = crate::cluster::Scope::Term { term, epoch };
-        assert_eq!(crate::cluster::scoped(Some(scope), done).await, 4);
-    };
-    let b = handed_over(&db, &reference, &url, &["acme"], prune).await;
+    let b = handed_over(&db, &reference, &url, &["acme"], prune_acme).await;
     let shipped = "SELECT count(*) FROM tenant_audit_anchors \
                    WHERE tenant = 'acme' AND through_seq = 3 AND shipped_at IS NOT NULL";
     assert_eq!(db.count(shipped), 0);
@@ -204,24 +224,32 @@ async fn a_new_leader_ships_the_anchor_of_a_tenants_prune() {
     delivered_on(&b, "acme", 4).await;
     more_runs(&b, 3).await;
     assert_eq!(db.count(shipped), 1);
-    let of_acme: Vec<(&str, Value)> = {
-        let got = reference.got.lock().unwrap();
-        got.iter()
-            .map(|b| serde_json::from_slice::<Value>(b).unwrap())
-            .filter_map(|v| {
-                ["anchor", "checkpoint"].into_iter().find_map(|kind| {
-                    let seq = if kind == "anchor" {
-                        "through_seq"
-                    } else {
-                        "seq"
-                    };
-                    (v[kind]["tenant"] == "acme").then(|| (kind, v[kind][seq].clone()))
-                })
-            })
-            .collect()
-    };
+    let of_acme = sent_of_acme(&reference);
     assert_eq!(of_acme, [("anchor", json!(3)), ("checkpoint", json!(4))]);
     job.end().await;
+}
+
+/// The signer of a new leader can hand over a checkpoint of a tenant's chain before the job
+/// that ships what is owed has looked at the chain: here that job does not run at all. The
+/// anchor that the last leader left goes before it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leaders_first_checkpoint_goes_after_the_anchor_the_last_one_left() {
+    let Some(db) =
+        Db::new("a_new_leaders_first_checkpoint_goes_after_the_anchor_the_last_one_left").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let b = handed_over(&db, &reference, &url, &["acme"], prune_acme).await;
+    for signed in three_records_in(&b, &["acme"]).await {
+        signed.unwrap();
+    }
+    timer_run(&b).await;
+    delivered_on(&b, "acme", 7).await;
+    let of_acme = sent_of_acme(&reference);
+    assert_eq!(of_acme[0], ("anchor", json!(3)), "{of_acme:?}");
+    let anchors = of_acme.iter().filter(|(kind, _)| *kind == "anchor").count();
+    assert_eq!(anchors, 1, "{of_acme:?}");
 }
 
 /// Nothing of a tenant that is not served is shipped. Once it is served again, in the same

@@ -563,6 +563,136 @@ mod tests {
         assert_eq!(shipped(&lines), twice);
     }
 
+    /// The anchors ("anchor", by their prune's record) and checkpoints in the file `lines`, in
+    /// the order they were written.
+    fn in_order(lines: &std::path::Path) -> Vec<(&'static str, u64)> {
+        let text = std::fs::read_to_string(lines).unwrap_or_default();
+        text.lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                match v["anchor"]["prune_seq"].as_u64() {
+                    Some(seq) => ("anchor", seq),
+                    None => ("checkpoint", v["checkpoint"]["seq"].as_u64().unwrap()),
+                }
+            })
+            .collect()
+    }
+
+    /// The process stopped after a prune's commit and before its hooks: the start ships the
+    /// anchor before the checkpoint of the prune's record, which the signer's first pass stores
+    /// and hands over, on the default chain and on a tenant's. The start goes on only when the
+    /// sink has that checkpoint of both, and the job that ships what is owed does not run here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_ships_the_anchor_a_stop_left_before_the_signers_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let mut config = config(&root);
+        let alpha = TenantId::parse("alpha").unwrap();
+        let state = start(&config, &root.join("first.jsonl"));
+        write_two(&state);
+        let limits = attenuo_audit::PruneLimits {
+            min_age: time::Duration::ZERO,
+            sink: None,
+            now: state.now(),
+        };
+        let record = |arguments: &serde_json::Value| {
+            crate::routes::admin_record(
+                &crate::operators::AdminIdentity::legacy(),
+                attenuo_audit::PRUNE_TOOL,
+                attenuo_core::Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION,
+                Vec::new(),
+                arguments.clone(),
+                state.now(),
+            )
+        };
+        let log = state.unscoped_audit();
+        let through = log.checkpoints_before(u64::MAX, 2).unwrap()[1].seq;
+        let expect = attenuo_audit::PruneExpect::default();
+        let of_default = log
+            .prune_through_expecting(through, None, &expect, &limits, &record)
+            .unwrap();
+        let of_alpha = log
+            .chain_retention(&alpha)
+            .unwrap()
+            .prune_through_expecting(1, None, &expect, &limits, &record)
+            .unwrap();
+        let prunes = [of_default, of_alpha].map(|p| p.anchor.anchor.prune_seq);
+        close(state).await;
+        // As the stop leaves the file: no checkpoint of the prunes' records, and no anchor sent.
+        // The triggers that refuse such a change are put back after it.
+        let file = rusqlite::Connection::open(&config.audit.sqlite_path).unwrap();
+        let triggers: Vec<(String, String)> = file
+            .prepare(
+                "SELECT name, sql FROM sqlite_master \
+                 WHERE type = 'trigger' AND tbl_name IN \
+                 ('tenant_checkpoints', 'audit_anchors', 'tenant_audit_anchors')",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (name, _) in &triggers {
+            file.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+        }
+        file.execute_batch(&format!(
+            "DELETE FROM checkpoints WHERE seq >= {}; \
+             DELETE FROM tenant_checkpoints WHERE tenant = 'alpha' AND seq >= {}; \
+             UPDATE audit_anchors SET shipped_at = NULL; \
+             UPDATE tenant_audit_anchors SET shipped_at = NULL;",
+            prunes[0], prunes[1]
+        ))
+        .unwrap();
+        for (_, sql) in &triggers {
+            file.execute_batch(sql).unwrap();
+        }
+        drop(file);
+
+        let files = [
+            root.join("second.jsonl"),
+            root.join("alpha").join("second.jsonl"),
+        ];
+        let sent = files.clone();
+        crate::state::AUDIT_FOR_TESTS.set(Some(Box::new(move |_| {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            let has = |(file, prune): (&std::path::PathBuf, &u64)| {
+                in_order(file).contains(&("checkpoint", *prune))
+            };
+            while !sent.iter().zip(&prunes).all(has) {
+                let got = sent.each_ref().map(|f| in_order(f));
+                assert!(std::time::Instant::now() < end, "{prunes:?}: {got:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+        // So that the first pass takes the tenant's chain too: it does when the chain has a
+        // checkpoint to come by its number of records.
+        config.audit.checkpoint_every = 1;
+        let state = start(&config, &files[0]);
+        for (file, prune) in files.iter().zip(prunes) {
+            let got = in_order(file);
+            let at = |kind| got.iter().position(|s| *s == (kind, prune));
+            assert!(at("anchor").is_some(), "{got:?}");
+            assert!(at("anchor") < at("checkpoint"), "{got:?}");
+        }
+        // Recorded as shipped, also what was delivered before the start was over.
+        let owed = [TenantId::default_tenant(), alpha];
+        let keys = state.tenants().default_tenant().keys();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let recorded = || {
+            let read = state
+                .unscoped_audit()
+                .chains_owed(&owed, &keys.checkpoint_keys);
+            let mut read = read.unwrap().into_iter();
+            read.all(|o| o.unwrap().anchors.is_empty())
+        };
+        while !recorded() {
+            assert!(std::time::Instant::now() < end, "not recorded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        close(state).await;
+    }
+
     /// Wait for the run after the next `n`.
     async fn runs(state: &AppState, n: u64) {
         let runs = || state.leadership.counters().job_runs(Job::SinkOwed);
