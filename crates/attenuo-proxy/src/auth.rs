@@ -33,9 +33,9 @@ pub struct AuthDecision {
     /// For a `budget_exhausted` decision: the run limit that was hit, `{hop, kind, arg, max,
     /// used}` (ADR-0010), which the `-32003` error data carries as `limit`. `None` otherwise.
     pub limit: Option<serde_json::Value>,
-    /// The arguments that matched an untrusted result of the run, `[{arg, seq, kind}]`
-    /// (ADR-0009 phase 2), which the `-32008` and `-32003` error data carry as
-    /// `untrusted_args`. `None` when none matched.
+    /// The arguments that matched an untrusted result of the run, or were not looked up,
+    /// `[{arg, seq, kind}]` (ADR-0009 phase 2), which the `-32008` and `-32003` error data carry
+    /// as `untrusted_args`. `None` when there are none.
     pub untrusted_args: Option<serde_json::Value>,
     /// For a call to a destructive tool: the run's usage of it before the call,
     /// `{calls, amount, destination_seen}` (run-limits design section 3.5), which the `-32008`

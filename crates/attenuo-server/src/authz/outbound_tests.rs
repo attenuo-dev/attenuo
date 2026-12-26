@@ -327,27 +327,38 @@ fn an_unreadable_index_sets_untrusted_outbound() {
     assert!(p.decide(&c, &short, now).is_allow());
 }
 
-/// Fail closed past `MAX_ARG_PROBES` too, without a lookup.
+/// Fail closed past `MAX_ARG_PROBES` too: an outbound argument that is not looked up sets
+/// `untrusted_outbound`, and one that is looked up beside a large argument keeps its own answer.
 #[test]
-fn too_many_fingerprints_set_untrusted_outbound() {
+fn an_outbound_argument_past_the_bound_sets_untrusted_outbound() {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(MemoryLeaseStore::new());
     let (p, _) = pipeline(leases.clone(), UNTRUSTED_OUTBOUND);
     let c = chain(leases.as_ref(), now);
     read_page(&p, &c, now);
-    let mut args: serde_json::Map<String, Value> = (0..MAX_ARG_PROBES + 1)
-        .map(|i| (format!("k{i:05}"), json!(format!("value-{i:08}"))))
-        .collect();
-    args.insert("url".into(), json!("https://news.example/today"));
-    let call = ToolCall::new("web", "fetch", Value::Object(args));
+    let query = |n: usize| -> String { (0..n).map(|i| format!("a{i:07}/b/c ")).collect() };
+    let long_url = format!("https://news.example/today?q={}", query(MAX_ARG_PROBES));
+    let call = ToolCall::new("web", "fetch", json!({ "url": long_url }));
     assert!(untrusted_outbound(&p, &c, &call));
     let d = p.decide(&c, &call, now);
     assert_eq!(d.reason, attenuo_policy::REASON_APPROVAL_REQUIRED, "{d:?}");
     assert!(
         d.diagnostics
             .iter()
-            .any(|m| m.contains("unpinned arguments treated as untrusted")),
+            .any(|m| m.contains("too large to match with untrusted results")),
         "{:?}",
         d.diagnostics
     );
+    // Many small arguments that use up the bound, all before `url` in the order.
+    let mut args: serde_json::Map<String, Value> = (0..MAX_ARG_PROBES)
+        .map(|i| (format!("k{i:05}"), json!(format!("value-{i:08}"))))
+        .collect();
+    args.insert("url".into(), json!("https://news.example/today"));
+    let call = ToolCall::new("web", "fetch", Value::Object(args));
+    assert!(untrusted_outbound(&p, &c, &call));
+
+    // The large argument is not outbound, and the outbound one is looked up: no match.
+    let args = json!({"url": "https://news.example/today", "note": query(MAX_ARG_PROBES)});
+    let call = ToolCall::new("web", "fetch", args);
+    assert!(!untrusted_outbound(&p, &c, &call));
 }
