@@ -181,13 +181,11 @@ impl WagEntry {
 }
 
 fn label(cfg: &WagIssuerConfig) -> String {
+    let issuer = super::jwks::url_for_log(&cfg.issuer);
+    let issuer = issuer.escape_debug();
     match &cfg.tenant_value {
-        Some(t) => format!(
-            "[[wag_issuers]] `{}` (tenant {})",
-            cfg.issuer.escape_debug(),
-            t.escape_debug()
-        ),
-        None => format!("[[wag_issuers]] `{}`", cfg.issuer.escape_debug()),
+        Some(t) => format!("[[wag_issuers]] `{issuer}` (tenant {})", t.escape_debug()),
+        None => format!("[[wag_issuers]] `{issuer}`"),
     }
 }
 
@@ -270,8 +268,9 @@ impl WagRegistry {
                         .map_err(|e| anyhow::anyhow!("{name}: jwks: {e}"))?,
                 ),
                 (None, Some(url)) => {
-                    jwks::check_fetch_url(url)
-                        .map_err(|e| anyhow::anyhow!("{name}: jwks_url {url:?}: {e}"))?;
+                    jwks::check_fetch_url(url).map_err(|e| {
+                        anyhow::anyhow!("{name}: jwks_url {:?}: {e}", jwks::url_for_log(url))
+                    })?;
                     let client =
                         jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
                             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;

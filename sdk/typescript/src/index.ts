@@ -56,6 +56,7 @@ export type {
   BadAnchor,
   BadCheckpoint,
   CheckpointFields,
+  CrossCheckOptions,
   CrossCheckReport,
   ExportChain,
   ExportReport,

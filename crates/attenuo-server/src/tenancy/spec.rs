@@ -1046,7 +1046,10 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
     for idp in &mut file.idps {
         if let Some(v) = idp.ca_pem_path.as_mut() {
             out.push((
-                format!("[[idps]] `{}` ca_pem_path", idp.issuer),
+                format!(
+                    "[[idps]] `{}` ca_pem_path",
+                    crate::idp::jwks::url_for_log(&idp.issuer)
+                ),
                 v,
                 Use::NotSecret,
             ));
@@ -1099,11 +1102,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         }
     }
     for t in &mut file.actor_trust {
-        let label = t
-            .issuer
-            .clone()
-            .or_else(|| t.spiffe_trust_domain.clone())
-            .unwrap_or_default();
+        let label = actor_label(t);
         if let Some(v) = t.ca_pem_path.as_mut() {
             out.push((
                 format!("[[actor_trust]] `{label}` ca_pem_path"),
@@ -1288,18 +1287,28 @@ fn policy_file_is_its_own(named: &[Named], tenant_toml: Option<FileId>) -> Resul
     })
 }
 
+/// How a refusal names an `[[actor_trust]]` entry: its issuer, without the user info of a URL,
+/// or its trust domain.
+fn actor_label(t: &ActorTrustConfig) -> String {
+    let name = t.issuer.as_ref().or(t.spiffe_trust_domain.as_ref());
+    name.map(|n| crate::idp::jwks::url_for_log(n))
+        .unwrap_or_default()
+}
+
 /// Every URL a tenant file names that the server fetches or calls, with its field. Not
 /// `[[ext_authz]] dpop_url` (compared with a proof's `htu`, never fetched), nor identifiers
 /// that are not fetched (`[idps.id_jag_ceiling] resources`, `tls_client_auth_san_uri`).
 pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for idp in &file.idps {
+        // The field is part of a refusal, and an issuer can be a URL with user info.
+        let shown = crate::idp::jwks::url_for_log(&idp.issuer);
         match &idp.jwks_url {
-            Some(u) => out.push((format!("[[idps]] `{}` jwks_url", idp.issuer), u.clone())),
+            Some(u) => out.push((format!("[[idps]] `{shown}` jwks_url"), u.clone())),
             // Without `jwks_url` the keys are found through the issuer's discovery document,
             // fetched from the issuer's own URL.
             None => out.push((
-                format!("[[idps]] `{}` issuer (its discovery document)", idp.issuer),
+                format!("[[idps]] `{shown}` issuer (its discovery document)"),
                 idp.issuer.clone(),
             )),
         }
@@ -1324,11 +1333,7 @@ pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
         }
     }
     for t in &file.actor_trust {
-        let label = t
-            .issuer
-            .clone()
-            .or_else(|| t.spiffe_trust_domain.clone())
-            .unwrap_or_default();
+        let label = actor_label(t);
         if let Some(u) = &t.jwks_url {
             out.push((format!("[[actor_trust]] `{label}` jwks_url"), u.clone()));
         }

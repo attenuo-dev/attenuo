@@ -531,6 +531,10 @@ pub(super) struct Inner {
     /// Tests: runs once, in the next prune, after its signatures and before its transaction.
     #[cfg(any(test, feature = "testing"))]
     prune_signed_hook: Mutex<Option<VerifyWalkHook>>,
+    /// Tests: runs once, in the next prune, after it let the connection go and before it calls
+    /// its hooks.
+    #[cfg(test)]
+    prune_committed_hook: Mutex<Option<VerifyWalkHook>>,
     /// Tests: how the next append's `COMMIT` fails ([`SqliteAudit::fail_next_commit`]).
     #[cfg(any(test, feature = "testing"))]
     commit_fault: Mutex<Option<CommitFault>>,
@@ -2156,6 +2160,8 @@ impl SqliteAudit {
                 prune_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 prune_signed_hook: Mutex::new(None),
+                #[cfg(test)]
+                prune_committed_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 commit_fault: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
@@ -3015,6 +3021,10 @@ impl SqliteAudit {
     /// `synchronous=FULL`: the checkpoint and every entry it covers are on disk (SR-50). For
     /// metrics, or to ship checkpoints off the host. No effect before
     /// [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs on the signer's thread, or in a prune for the checkpoint that the prune
+    /// signs itself, and should only queue: while it runs, nothing else of the log is signed.
+    /// It must not prune this log, and must not wait for a checkpoint of it.
     pub fn with_checkpoint_hook(
         mut self,
         hook: impl Fn(&Checkpoint) + Send + Sync + 'static,
@@ -3029,6 +3039,11 @@ impl SqliteAudit {
     /// ([`prune_through`](Self::prune_through)), after the commit that wrote it, which ran with
     /// `synchronous=FULL`. The server ships it off the host with the checkpoints. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs in the prune, before any checkpoint of the chain at or past the prune's
+    /// record is handed to the checkpoint hook, and should only queue. It must not prune this
+    /// log, and must not wait for a checkpoint of it: the signer hands none of this chain over
+    /// until the hook has returned.
     pub fn with_anchor_hook(
         mut self,
         hook: impl Fn(&crate::checkpoint::Anchor) + Send + Sync + 'static,
@@ -3597,6 +3612,19 @@ impl SqliteAudit {
     pub(super) fn with_probe(mut self, log: Arc<Mutex<Vec<String>>>) -> Self {
         self.inner_mut().probe = Some(log);
         self
+    }
+
+    /// Run `f` once, in the next prune of any chain, after its commit, once it let the
+    /// connection go and before it calls its hooks (to have a pass run between the two).
+    pub(super) fn on_next_prune_committed(&self, f: impl FnOnce() + Send + 'static) {
+        *self.inner.prune_committed_hook.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub(super) fn run_prune_committed_hook(&self) {
+        let hook = self.inner.prune_committed_hook.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
     }
 
     /// Run the signer's passes on the caller's thread (see [`Inner::inline_signer`]).

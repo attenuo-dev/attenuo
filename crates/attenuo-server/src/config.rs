@@ -4460,7 +4460,8 @@ impl RootGrant {
         };
         format!(
             "issuer {:?}, agent {:?}, {subject}",
-            self.issuer, self.agent
+            crate::idp::jwks::url_for_log(&self.issuer),
+            self.agent
         )
     }
 
