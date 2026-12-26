@@ -432,6 +432,36 @@ fn after_an_outage_the_head_is_checkpointed_with_no_append() {
     assert!(created.try_recv().is_err(), "one checkpoint, once");
 }
 
+/// A chain that was empty when it was signed gets its first record before the checkpoint is stored:
+/// it is not stored, and that is no row that changed, so a later pass gets past it.
+#[test]
+fn a_checkpoint_of_an_empty_chain_is_not_stored_once_it_has_a_record() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 100)
+        .with_inline_signer();
+    let genesis = crate::chain::ChainRef::default_chain().genesis_hash();
+    let at = datetime!(2026-10-24 00:00 UTC);
+    let empty = Checkpoint::sign(&issuer.detached_signer(), 0, &genesis, at).unwrap();
+    log.append(record(0)).unwrap();
+    log.with_connection(|c| {
+        let tx = c.transaction()?;
+        let mut t = SqliteTx {
+            conn: &tx,
+            log: None,
+        };
+        let refused = store_signed(&mut t, &empty, &issuer.key_id());
+        assert!(
+            matches!(&refused, Err(AuditError::Storage(why)) if why.contains("first record")),
+            "{refused:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(checkpoint_seqs(&log).is_empty());
+}
+
 /// Requirement 6: the store inserts with `INSERT OR IGNORE` and reads the row back. A second
 /// insert at the same seq and head hash (signed at another time) returns the stored row and
 /// inserts nothing; another head hash at that seq is corruption, and neither is used. A

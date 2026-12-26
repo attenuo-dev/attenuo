@@ -2007,7 +2007,7 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
             }
             crate::tenancy::keys::settle(&mut next, fresh, &platform_kids(s), &s.metrics);
             let tenants = next.len();
-            crate::tenancy::put_keyring_in_force(s, &before, next, |_| {})?;
+            crate::tenancy::put_keyring_in_force(s, &before, next, |_| {}, || {})?;
             // Each tenant's workers follow who has keys now.
             crate::tenancy::forget_unserved(s);
             tracing::info!(tenants, "takeover: every tenant's keys were read again");
@@ -2076,5 +2076,5 @@ pub(crate) fn platform_keys_win(state: &AppState, kids: &BTreeSet<String>) -> Re
     if lost.is_empty() {
         return Ok(());
     }
-    crate::tenancy::put_keyring_in_force(state, &before, next, |_| {})
+    crate::tenancy::put_keyring_in_force(state, &before, next, |_| {}, || {})
 }

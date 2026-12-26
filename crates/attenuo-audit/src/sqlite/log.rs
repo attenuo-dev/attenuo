@@ -1075,12 +1075,11 @@ impl Inner {
             None => self
                 .signer
                 .request_and_wait(deadline, head_request, self.signer_backend()),
-            Some(t) => self.signer.request_and_wait_chains(
-                std::slice::from_ref(t),
-                deadline,
-                head_request,
-                self.signer_backend(),
-            ),
+            Some(t) => {
+                let (t, backend) = (std::slice::from_ref(t), self.signer_backend());
+                let answers = (self.signer).request_chains(t, deadline, head_request, backend)?;
+                answers.into_iter().collect()
+            }
         }
     }
 
