@@ -282,12 +282,12 @@ pub(crate) enum TenantCmd {
     ///
     /// The target is a store with tenancy on, a SQLite file or a Postgres schema (`--url` needs a
     /// build with the `postgres` feature). The command treats the source file as hostile, checks
-    /// every value in it before anything is written, copies the source's audit log and history
-    /// into the target under the tenant's name in one transaction, verifies the copy under the
-    /// keys of `--jwks` before it commits, and keeps the source's public keys with the import,
-    /// for the imported records only. It ends with the config lines that pin the import: without
-    /// them no server serves the tenant. The tenant is held until a server starts with a signing
-    /// key of the tenant's own and writes its `tenant.import` records.
+    /// it before anything is written, copies the source's audit log and history into the target
+    /// under the tenant's name in one transaction, verifies the copy under the keys of `--jwks`
+    /// before it commits, and keeps the source's public keys with the import, for the imported
+    /// records only. It ends with the config lines that pin the import: without them no server
+    /// serves the tenant. The tenant is held until a server starts with a signing key of the
+    /// tenant's own and writes its `tenant.import` records.
     Import(TenantImportArgs),
 }
 
