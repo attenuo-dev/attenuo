@@ -13,6 +13,7 @@
 //! | a body over the limit (axum's default, 2 MiB) | 413 | `request_too_large` |
 //! | a body that cannot be read | 400 | `invalid_request` |
 //! | a body not read within `[limits] request_body_timeout_seconds` | 408 | `request_timeout` |
+//! | a tenant route whose tenant was reloaded while its body was read | 503 | `temporarily_unavailable` |
 //!
 //! `detail` names the parameter (a name from the route or the query struct, never a value from
 //! the request) and the expected type; it never quotes what was sent. A route-definition error
@@ -20,6 +21,8 @@
 //!
 //! Every REST and AuthZEN route uses these instead of axum's. A JSON body is read as [`Body`]
 //! and parsed with `routes::parse_json`, which already answers in this shape.
+
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
@@ -29,6 +32,8 @@ use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 
 use crate::error::ApiError;
+use crate::state::AppState;
+use crate::tenant::RoutedTenant;
 
 /// `error` of a body over the size limit.
 pub const REQUEST_TOO_LARGE: &str = "request_too_large";
@@ -175,8 +180,20 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Path<T>
 
 /// The request body, read whole. Over the size limit it is 413 `request_too_large`; a body that
 /// cannot be read is 400 `invalid_request`. Parse it with `routes::parse_json`.
+///
+/// On a tenant route (`/t/{tenant}/...`) the tenant and, on an admin route, the caller were
+/// looked up before the body was read. So once it is read, the tenant's state must still be the
+/// one in force (`crate::tenancy::require_in_force`): 503 `temporarily_unavailable`
+/// (`tenant_changed`) when a reload replaced it meanwhile, 404 `tenant_unknown` when the tenant is
+/// served no more.
 #[derive(Debug, Clone, Default)]
 pub struct Body(pub Bytes);
+
+/// [`Body`] without the check of the tenant's state, for a route that makes that check itself and
+/// answers it in its own way: the AuthZEN evaluations, whose answer is `decision: false` with a
+/// deny record.
+#[derive(Debug, Clone, Default)]
+pub struct UncheckedBody(pub Bytes);
 
 impl std::ops::Deref for Body {
     type Target = Bytes;
@@ -215,13 +232,26 @@ pub(crate) fn body_refused(timed_out: bool, too_large: bool) -> ApiError {
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for Body {
+impl FromRequest<Arc<AppState>> for Body {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, ApiError> {
+        let tenant = req.extensions().get::<RoutedTenant>().cloned();
+        let UncheckedBody(body) = UncheckedBody::from_request(req, state).await?;
+        if let Some(RoutedTenant(tenant)) = tenant {
+            crate::tenancy::require_in_force(state, &tenant)?;
+        }
+        Ok(Self(body))
+    }
+}
+
+impl<S: Send + Sync> FromRequest<S> for UncheckedBody {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
         Bytes::from_request(req, state)
             .await
-            .map(Body)
+            .map(UncheckedBody)
             .map_err(body_rejection)
     }
 }

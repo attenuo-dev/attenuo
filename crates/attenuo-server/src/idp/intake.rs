@@ -439,13 +439,13 @@ pub(crate) async fn handle(
     }
     let ttl = Some(ttl);
 
-    let replay_key = verified.replay_key(credential);
-    let replay_until = verified
-        .expires_at
-        .saturating_add(i64::try_from(verified.clock_skew_seconds).unwrap_or(i64::MAX));
-    let actor_replay = actor
-        .as_ref()
-        .map(|(v, token)| (v.replay_key(token), v.replay_until()));
+    let used_at = state.used_at(tenant.id());
+    let mut markers = verified.markers(credential, used_at);
+    // The actor token authenticates one request, hop 0 or exchange alike; the markers of both
+    // are recorded or none is.
+    if let Some((v, token)) = &actor {
+        markers.extend(v.markers(token, used_at));
+    }
     let actor_info = actor
         .as_ref()
         .map(|(v, _)| (v.subject.clone(), v.trust.clone()));
@@ -473,12 +473,7 @@ pub(crate) async fn handle(
                 .map_err(crate::error::mint_refusal)?;
             // Used once, recorded only after issuance succeeded; a refused token is never
             // registered.
-            // The actor token authenticates one request, hop 0 or exchange alike; both are
-            // recorded or neither is.
-            let mut keys = vec![(replay_key.as_str(), replay_until)];
-            if let Some((key, until)) = &actor_replay {
-                keys.push((key.as_str(), *until));
-            }
+            let keys = crate::replay::as_keys(&markers);
             // A tenant at its quota of live leases is refused (`429`) before the credential
             // is spent; the count in the lease's transaction below still decides. A replay is
             // answered as a replay whatever the quota holds: the keys are read (not
@@ -493,6 +488,10 @@ pub(crate) async fn handle(
                 }
                 return Err(e.into());
             }
+            // The agent and the credential were checked against the tenant's state the request
+            // found: no token is issued, and neither credential used up, unless it is still the one
+            // in force.
+            crate::tenancy::require_in_force_to_commit(state, tenant, "intake")?;
             state.replay.use_all_once(tenant.id(), &keys, now)?;
             // The lease and its record commit together (one transaction on Postgres).
             let unit = tenant.stores.recorded.begin_change();
@@ -811,7 +810,8 @@ async fn handle_wag(
     // marking the request authenticated: a caller holding a used WAG cannot spend the
     // workload's minute, and in "none" mode it counts against its peer address.
     {
-        let (key, until) = (verified.replay_key.clone(), verified.replay_until);
+        let key = super::wag::replay_key(&entry.config, &verified.jti, tenant.id());
+        let until = verified.replay_until;
         let tenant_id = tenant.id().clone();
         state
             .blocking(move |s| {
@@ -896,7 +896,7 @@ async fn handle_wag(
     let ttl = Some(requested_ttl.min(default_ttl).min(cap).min(remaining));
 
     let wag_member = super::wag::audit_member(entry, &verified, scope_names.as_deref());
-    let replay_key = verified.replay_key.clone();
+    let replay_key = super::wag::replay_key(&entry.config, &verified.jti, tenant.id());
     let replay_until = verified.replay_until;
     let (agent_id, idp) = (agent.clone(), verified.issuer.clone());
     let markers = std::sync::Arc::clone(&entry.markers);
@@ -931,6 +931,8 @@ async fn handle_wag(
                 }
                 return Err(e.into());
             }
+            // As for an ID token: the state the WAG was checked against is still in force.
+            crate::tenancy::require_in_force_to_commit(state, tenant, "wag")?;
             // The entry's share of the replay store: one entry's grants cannot fill it for
             // the client assertions, actor tokens, other credentials and other entries.
             let Some(place) = markers.take(replay_until, now.unix_timestamp()) else {
@@ -1985,6 +1987,7 @@ mod tests {
             expires_at: 2_000_000_000,
             clock_skew_seconds: 0,
             jti: Some("j".into()),
+            key: crate::replay::KeyDigest::of(&jsonwebtoken::DecodingKey::from_ed_der(&[1; 32])),
         }
     }
 

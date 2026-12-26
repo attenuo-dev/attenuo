@@ -803,6 +803,28 @@ fn two_upstreams_of_one_name_are_refused_at_load() {
     assert!(e.contains("the name `g` is listed twice"), "{e}");
 }
 
+/// The skew an `[[idps]]` entry of a tenant may have is bounded, as the platform's are.
+#[test]
+fn a_long_clock_skew_of_an_idp_is_refused_at_load() {
+    let f = Fixture::new();
+    let with = |skew: u64| {
+        f.file("acme", "policy.cedar", POLICY);
+        f.write(
+            "acme",
+            &format!(
+                "[policy]\npolicies_path = \"policy.cedar\"\n[[idps]]\n\
+                 issuer = \"https://idp.example.com\"\nclock_skew_seconds = {skew}\n"
+            ),
+        );
+    };
+    with(600);
+    assert!(f.load("acme").is_ok());
+    with(601);
+    let e = f.refused("acme");
+    let says = "[[idps]] `https://idp.example.com`: clock_skew_seconds must be at most 600";
+    assert!(e.contains(says), "{e}");
+}
+
 /// Every URL a tenant file names is checked against `egress_allow` at load.
 #[test]
 fn a_url_outside_egress_allow_is_refused_at_load() {

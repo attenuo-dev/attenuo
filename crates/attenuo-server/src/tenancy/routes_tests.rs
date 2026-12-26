@@ -2691,6 +2691,12 @@ async fn a_stale_state_file_that_hangs_holds_no_build() {
 #[path = "proxy_tests.rs"]
 pub(crate) mod proxy_tests;
 
+#[path = "in_force_tests.rs"]
+pub(crate) mod in_force_tests;
+
+#[path = "single_use_tests.rs"]
+mod single_use_tests;
+
 #[path = "workers_tests.rs"]
 mod workers_tests;
 
