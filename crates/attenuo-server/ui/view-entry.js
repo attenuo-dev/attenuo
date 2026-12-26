@@ -171,7 +171,7 @@ export function untrustedArgs(args) {
     mono(a.arg), ' ', h('span', { class: 'tag' }, a.kind), ' ',
     a.seq !== undefined && a.seq !== null
       ? link(['entry', a.seq], `tool_result at seq ${a.seq}`)
-      : h('span', { class: 'muted' }, 'span index unreadable'))));
+      : h('strong', null, 'not checked: too large, or the index could not be read. Treat it as untrusted.'))));
 }
 
 function chainPanel(entry, leaseStates, held) {

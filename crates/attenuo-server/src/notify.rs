@@ -67,7 +67,7 @@ use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, AuditError, NewNotice, NoticeOutbox, OutboxNotice,
     SealingFault, TenantServerStore,
 };
-use attenuo_core::{Clock, LeaseId, TenantId};
+use attenuo_core::{Clock, LeaseId, TenantId, UntrustedKind};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -1018,7 +1018,7 @@ pub fn notice_json(kind: NoticeKind, event_id: &str, a: &Approval) -> Value {
 }
 
 /// One line on why the call waits: the sources of the run's untrusted results, at most three
-/// by name, and how many arguments matched one.
+/// by name, how many arguments matched one, and how many could not be checked.
 pub fn reason_summary(a: &Approval) -> String {
     let mut sources: Vec<&str> = Vec::new();
     for l in &a.labels {
@@ -1040,10 +1040,27 @@ pub fn reason_summary(a: &Approval) -> String {
             s.push_str(&format!(" and {} more", sources.len() - 3));
         }
     }
-    match a.untrusted_args.len() {
+    // By name: an argument has an entry for each result and kind it matches.
+    let names = |unchecked: bool| {
+        a.untrusted_args
+            .iter()
+            .filter(|u| (u.kind == UntrustedKind::Unreadable) == unchecked)
+            .map(|u| u.arg.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    match names(false) {
         0 => {}
         1 => s.push_str("; 1 argument matches an untrusted result"),
         n => s.push_str(&format!("; {n} arguments match untrusted results")),
+    }
+    // Not "nothing found": it was not looked for.
+    match names(true) {
+        0 => {}
+        1 => s.push_str("; 1 argument could not be checked and counts as untrusted"),
+        n => s.push_str(&format!(
+            "; {n} arguments could not be checked and count as untrusted"
+        )),
     }
     s
 }
@@ -2572,7 +2589,9 @@ mod tests {
     use attenuo_audit::{
         ApprovalLabel, ApprovalMethod, Approver, LeaseTree, NoticeOutbox, SqliteLeaseStore,
     };
-    use attenuo_core::{AgentId, Capability, DelegationChain, Hop, LeaseId, OriginatingUser};
+    use attenuo_core::{
+        AgentId, Capability, DelegationChain, Hop, LeaseId, OriginatingUser, UntrustedArg,
+    };
 
     fn approval(state: ApprovalState) -> Approval {
         let t = OffsetDateTime::from_unix_timestamp(1_780_000_000).unwrap();
@@ -2690,6 +2709,34 @@ mod tests {
         let e = notice_json(NoticeKind::Expired, "e4", &a);
         assert_eq!(e["type"], "approval.expired");
         assert!(e.get("decision").is_none() && e.get("decided_by").is_none());
+    }
+
+    #[test]
+    fn reason_says_which_arguments_could_not_be_checked() {
+        let arg = |arg: &str, seq, kind| UntrustedArg {
+            arg: arg.into(),
+            seq,
+            kind,
+        };
+        let mut a = approval(ApprovalState::Pending);
+        a.labels.clear();
+        a.untrusted_args = vec![arg("body", None, UntrustedKind::Unreadable)];
+        assert_eq!(
+            reason_summary(&a),
+            "a policy asks for approval of this call; 1 argument could not be checked and counts \
+             as untrusted"
+        );
+        a.untrusted_args
+            .push(arg("to", Some(3), UntrustedKind::Entity));
+        a.untrusted_args
+            .push(arg("to", Some(5), UntrustedKind::Leaf));
+        a.untrusted_args
+            .push(arg("z", None, UntrustedKind::Unreadable));
+        assert_eq!(
+            reason_summary(&a),
+            "a policy asks for approval of this call; 1 argument matches an untrusted result; \
+             2 arguments could not be checked and count as untrusted"
+        );
     }
 
     #[test]

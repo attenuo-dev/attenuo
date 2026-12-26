@@ -696,8 +696,9 @@ pub struct RecordLabels {
     /// result from each source (`<server>/<tool>`), in ascending order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tainted_by: Vec<u64>,
-    /// Arguments of the call that matched an untrusted result of the run (ADR-0009 phase 2):
-    /// one entry per argument, result and kind, ordered by argument, then `seq`, then kind.
+    /// Arguments of the call that count as untrusted (ADR-0009 phase 2): they matched an
+    /// untrusted result of the run, or were not looked up ([`UntrustedKind::Unreadable`]). One
+    /// entry per argument, result and kind, ordered by argument, then `seq`, then kind.
     /// Omitted when empty, so the hashes of records without matches do not change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untrusted_args: Vec<UntrustedArg>,
@@ -710,7 +711,7 @@ impl RecordLabels {
     }
 }
 
-/// One argument that matched the run's span index: an entry of `labels.untrusted_args`.
+/// One argument that counts as untrusted: an entry of `labels.untrusted_args`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct UntrustedArg {
     /// The top-level argument name.
@@ -733,8 +734,9 @@ pub enum UntrustedKind {
     Entity,
     /// It shares a winnowed k-gram with a long string of the result.
     Kgram,
-    /// The span index could not be read, so every unpinned argument with a fingerprint counts
-    /// as untrusted (fail closed). No `seq`.
+    /// It could not be checked: it is too large to look up, or the span index could not be read
+    /// (every unpinned argument with a fingerprint then). It counts as untrusted (fail closed).
+    /// No `seq`.
     Unreadable,
 }
 
