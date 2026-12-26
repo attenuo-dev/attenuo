@@ -723,10 +723,10 @@ impl AppState {
 
         let (engine, policies_sha256, config_digest) =
             build_engine(config, &PolicyBounds::default())?;
-        if config
-            .approvals
-            .audience_check(engine.asks_for_approval(), config.server.listen)?
-        {
+        if config.approvals.audience_check(
+            engine.asks_for_approval(),
+            config.clients_exposed().as_ref(),
+        )? {
             tracing::warn!("{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
         }
         let loaded_policies = crate::in_force::InForce::new(Arc::new(LoadedPolicies {
@@ -4782,7 +4782,9 @@ mod tests {
         let config = |listen: &str, policies: &Path, client_id: Option<&str>, allow: bool| {
             let mut cfg = Config::default();
             cfg.server.listen = listen.parse().unwrap();
-            cfg.server.public_url = Some("https://attenuo.example".into());
+            if !cfg.server.listen.ip().is_loopback() {
+                cfg.server.public_url = Some("https://attenuo.example".into());
+            }
             cfg.admin.token = Some("0123456789abcdef0123456789abcdef".into());
             cfg.policy.policies_path = Some(policies.to_path_buf());
             cfg.approvals.client_id = client_id.map(str::to_string);
@@ -4803,7 +4805,7 @@ mod tests {
         let cfg = config("127.0.0.1:8080", &asks, None, false);
         assert!(cfg
             .approvals
-            .audience_check(true, cfg.server.listen)
+            .audience_check(true, cfg.clients_exposed().as_ref())
             .unwrap());
         // Off loopback: refuses, naming the key.
         let err = AppState::from_config(&config("0.0.0.0:8080", &asks, None, false))
@@ -4818,14 +4820,60 @@ mod tests {
         AppState::from_config(&cfg).unwrap();
         assert!(cfg
             .approvals
-            .audience_check(true, cfg.server.listen)
+            .audience_check(true, cfg.clients_exposed().as_ref())
             .unwrap());
+        // The forwarding listener serves the approval route too; the admin listeners do not.
+        let forwarded = |listen: &str, client_id: Option<&str>, allow: bool| {
+            let mut cfg = config("127.0.0.1:8080", &asks, client_id, allow);
+            // The section needs an https:// URL; this one is loopback.
+            cfg.server.public_url = Some("https://localhost:8443".into());
+            cfg.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+                listen: listen.parse().unwrap(),
+                trusted_peers: vec!["10.0.3.0/24".into()],
+            });
+            AppState::from_config(&cfg).map(|_| ())
+        };
+        let err = forwarded("10.0.0.5:8444", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[server.forwarded_client_cert] listen = 10.0.0.5:8444"),
+            "{err}"
+        );
+        assert!(err.contains("SR-64"), "{err}");
+        forwarded("127.0.0.1:8444", None, false).unwrap();
+        forwarded("10.0.0.5:8444", None, true).unwrap();
+        forwarded("10.0.0.5:8444", Some("attenuo-approvals"), false).unwrap();
+        let mut cfg = config("127.0.0.1:8080", &asks, None, false);
+        cfg.admin.listen = Some("10.0.0.5:9102".parse().unwrap());
+        AppState::from_config(&cfg).unwrap();
+        cfg.admin.listen = None;
+        cfg.admin_ui.enabled = true;
+        cfg.admin_ui.allow_public = true;
+        cfg.admin_ui.listen = "10.0.0.5:9103".parse().unwrap();
+        AppState::from_config(&cfg).unwrap();
+        // So does a public URL off loopback, which names the proxy in front of a loopback listener.
+        let proxied = |url: &str, client_id: Option<&str>, allow: bool| {
+            let mut cfg = config("127.0.0.1:8080", &asks, client_id, allow);
+            cfg.server.public_url = Some(url.into());
+            AppState::from_config(&cfg).map(|_| ())
+        };
+        let far = "https://attenuo.example.com";
+        let err = proxied(far, None, false).unwrap_err().to_string();
+        assert!(
+            err.contains("[server] public_url = \"https://attenuo.example.com\" is not loopback")
+                && err.contains("SR-64"),
+            "{err}"
+        );
+        proxied("https://localhost:8443", None, false).unwrap();
+        proxied(far, None, true).unwrap();
+        proxied(far, Some("attenuo-approvals"), false).unwrap();
         // A client id, or no approval policy, needs neither.
         let cfg = config("0.0.0.0:8080", &asks, Some("attenuo-approvals"), false);
         AppState::from_config(&cfg).unwrap();
         assert!(!cfg
             .approvals
-            .audience_check(true, cfg.server.listen)
+            .audience_check(true, cfg.clients_exposed().as_ref())
             .unwrap());
         let cfg = config("0.0.0.0:8080", &plain, None, false);
         let state = AppState::from_config(&cfg).unwrap();
@@ -4838,7 +4886,7 @@ mod tests {
             .asks_for_approval());
         assert!(!cfg
             .approvals
-            .audience_check(false, cfg.server.listen)
+            .audience_check(false, cfg.clients_exposed().as_ref())
             .unwrap());
     }
 

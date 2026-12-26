@@ -43,6 +43,8 @@ impl Fixture {
              [audit]\ncheckpoint_every = 4\n"
         ))
         .unwrap();
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),

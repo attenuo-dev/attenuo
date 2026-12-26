@@ -273,9 +273,9 @@ fn only_a_build_that_passed_is_known() {
         let r = pass.check(f.inputs("", tenant, &b));
         (r.map_err(|e| format!("{e:#}")), pass.counts())
     };
-    assert_eq!(check("acme"), (Ok(()), (1, 0)));
-    assert_eq!(check("acme"), (Ok(()), (0, 1)));
-    assert_eq!(check("globex"), (Ok(()), (1, 0)));
+    assert_eq!(check("acme"), (Ok(false), (1, 0)));
+    assert_eq!(check("acme"), (Ok(false), (0, 1)));
+    assert_eq!(check("globex"), (Ok(false), (1, 0)));
 
     f.write("p.cedar", "this is not a policy");
     let (first, counts) = check("acme");
@@ -288,10 +288,14 @@ fn only_a_build_that_passed_is_known() {
     );
 
     f.write("p.cedar", &format!("{POLICY}\n{POLICY}"));
-    assert_eq!(check("acme"), (Ok(()), (1, 0)));
+    assert_eq!(check("acme"), (Ok(false), (1, 0)));
     f.write("p.cedar", POLICY);
-    assert_eq!(check("acme"), (Ok(()), (1, 0)), "one build for each tenant");
-    assert_eq!(check("globex"), (Ok(()), (0, 1)));
+    assert_eq!(
+        check("acme"),
+        (Ok(false), (1, 0)),
+        "one build for each tenant"
+    );
+    assert_eq!(check("globex"), (Ok(false), (0, 1)));
 
     checks.keep_only(|name| name == "acme");
     assert_eq!(checks.names(), ["acme"]);

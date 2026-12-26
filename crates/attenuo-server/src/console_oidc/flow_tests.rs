@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{Config, ConsoleOidcSection};
 use crate::state::AppState;
 
-const ADMIN: &str = "admin";
+const ADMIN: &str = "console-flow-admin-0123456789abcdef";
 const CLIENT_ID: &str = "attenuo-console";
 const ADMINS: &str = "attenuo-admins";
 const VIEWERS: &str = "attenuo-viewers";

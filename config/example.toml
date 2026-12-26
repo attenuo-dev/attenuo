@@ -324,9 +324,10 @@ url = "http://127.0.0.1:3001/mcp"
 # Static bearer for /admin/*, the operator `admin` with role admin (recorded as
 # urn:attenuo:admin). Do not expose /admin publicly. No token ships here: generate one with
 # `openssl rand -hex 32` and put it here, or set ATTENUO_ADMIN_TOKEN (which overrides this
-# value). Without a token or [[admin.operators]] the admin routes answer 403. Off a loopback
-# `listen` address the server refuses to start with no admin credential at all, or with a token
-# shorter than 32 bytes or a published placeholder.
+# value). Without a token or [[admin.operators]] the admin routes answer 403. When the
+# server is reachable from another host (docs/reference/config.md, "What counts as reachable from
+# another host": `public_url` counts too), it refuses to start with no admin credential at all, or
+# with a token shorter than 32 bytes or a published placeholder.
 # token = "<output of openssl rand -hex 32>"
 # Serve /admin/* on a listener of its own, and not on [server] listen (which then answers
 # those paths as unknown ones, 404). /healthz and /readyz stay on the main listener. Point the
@@ -380,8 +381,8 @@ attribute_claims = ["email", "groups", "amr"]
 # (an agent with an actor_token from [[actor_trust]] needs no entry). Read at startup, and
 # again with [[peps]] by `attenuo admin agent reload` (POST /admin/agents/reload), which puts
 # changed lists in force without a restart; tokens already issued are not revoked by it.
-# The two secrets below are published: off loopback the server refuses them, at start and
-# on an agents reload.
+# The two secrets below are published: a server reachable from another host (see [admin]
+# token) refuses them, at start and on an agents reload.
 [[agents]]
 id = "planner"
 secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7a"   # "planner-secret-change-me"
@@ -499,7 +500,8 @@ ttl_seconds = 120
 # the run's root agent. Prefer a client the agent does not control, such as your approval page.
 # client_id = "attenuo-approvals"
 # With an approval policy loaded and client_id unset, the server warns, and refuses to start
-# when [server] listen is not loopback (SR-64). Set this only where the agent cannot obtain
+# when [server] listen, [server.forwarded_client_cert] listen or the host of [server]
+# public_url is not loopback (SR-64). Set this only where the agent cannot obtain
 # ID tokens for the user by itself.
 # allow_unset_client_id = false
 

@@ -557,6 +557,12 @@ fn log_put_in_force(
     sha256: Option<&str>,
 ) {
     crate::state::log_policies(tenant, &config.policy, engine, sha256);
+    if config
+        .approvals
+        .client_id_missing(engine.asks_for_approval())
+    {
+        tracing::warn!(tenant = %tenant, "{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
+    }
     crate::idp::log_warnings(tenant, &config.idps);
     config.log_upstream_warnings(tenant);
     config.log_unused_brokers(Some(tenant));

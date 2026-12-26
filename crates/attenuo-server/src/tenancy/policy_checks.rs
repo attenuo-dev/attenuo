@@ -10,8 +10,9 @@
 //! the same engine, so a tenant with the same key passes without a build. The files are read
 //! and hashed at every pass, and everything else about a tenant is checked as before.
 //!
-//! - Only the key is kept, never the engine: the check drops what it builds, and the state of
-//!   a tenant builds its own engine from its files ([`crate::tenancy::runtime`]).
+//! - Only the key is kept, and whether a policy asks for approvals, never the engine: the check
+//!   drops what it builds, and the state of a tenant builds its own engine from its files
+//!   ([`crate::tenancy::runtime`]).
 //! - A refusal is not kept, and it removes what was known. A tenant whose policies do not build
 //!   is built, and refused with the reason, at every pass; one refused for another cause is
 //!   built again when that is mended. Only two leave what is known, since neither has looked at
@@ -44,6 +45,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use attenuo_policy::PolicyEngine;
+
 use crate::state::PolicyInputs;
 
 /// The most tenants checked at a time, whatever the number of cores.
@@ -70,11 +73,20 @@ pub(crate) struct PolicyChecks {
 
 #[derive(Debug, Default)]
 struct Known {
-    /// The key of each tenant's last build that passed: one at most for each tenant directory,
+    /// What is kept of each tenant's last build that passed: one at most for each tenant directory,
     /// since [`PolicyChecks::keep_only`] drops those of the names that are gone.
-    passed: BTreeMap<String, [u8; 32]>,
+    passed: BTreeMap<String, Passed>,
     /// The tenants whose policies are being built now, by any pass.
     building: BTreeSet<String>,
+}
+
+/// What is kept of a build that passed.
+#[derive(Debug, Clone, Copy)]
+struct Passed {
+    /// The key of its inputs.
+    key: [u8; 32],
+    /// Whether a policy of it asks for approvals ([`PolicyEngine::asks_for_approval`]).
+    asks: bool,
 }
 
 /// A build in hand: it ends when this is dropped, also by a panic.
@@ -155,12 +167,13 @@ pub(crate) struct PolicyPass<'a> {
 impl PolicyPass<'_> {
     /// Check that `inputs` build a policy engine: by building it, or because the last build
     /// for the same tenant that passed had the same inputs. A build is logged
-    /// ([`PolicyInputs::build_and_log`]). Blocking.
+    /// ([`PolicyInputs::build_and_log`]). Returns whether a policy of it asks for approvals.
+    /// Blocking.
     ///
     /// # Errors
     ///
     /// Why they do not build ([`PolicyInputs::build`]).
-    pub(crate) fn check(&self, inputs: PolicyInputs) -> anyhow::Result<()> {
+    pub(crate) fn check(&self, inputs: PolicyInputs) -> anyhow::Result<bool> {
         self.check_by(inputs, PolicyInputs::build_and_log)
     }
 
@@ -169,23 +182,24 @@ impl PolicyPass<'_> {
     /// # Errors
     ///
     /// As [`check`](Self::check).
-    pub(crate) fn check_quietly(&self, inputs: PolicyInputs) -> anyhow::Result<()> {
+    pub(crate) fn check_quietly(&self, inputs: PolicyInputs) -> anyhow::Result<bool> {
         self.check_by(inputs, PolicyInputs::build)
     }
 
-    fn check_by<T>(
+    fn check_by(
         &self,
         inputs: PolicyInputs,
-        build: impl FnOnce(PolicyInputs) -> anyhow::Result<T>,
-    ) -> anyhow::Result<()> {
+        build: impl FnOnce(PolicyInputs) -> anyhow::Result<(PolicyEngine, Option<String>)>,
+    ) -> anyhow::Result<bool> {
         let tenant = inputs.tenant().to_owned();
         let key = inputs.key();
         let at_once = at_once();
         let mut known = self.checks.known();
         loop {
-            if key.is_some() && known.passed.get(&tenant) == key.as_ref() {
+            let same = known.passed.get(&tenant).filter(|p| Some(p.key) == key);
+            if let Some(passed) = same {
                 self.counts.unchanged.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+                return Ok(passed.asks);
             }
             if !known.building.contains(&tenant) && known.building.len() < at_once {
                 break;
@@ -206,11 +220,13 @@ impl PolicyPass<'_> {
         self.checks.builds.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.checks.on_build.call(&tenant);
-        build(inputs)?;
+        let (engine, _) = build(inputs)?;
+        let asks = engine.asks_for_approval();
         if let Some(key) = key {
-            self.checks.known().passed.insert(tenant.clone(), key);
+            let passed = Passed { key, asks };
+            self.checks.known().passed.insert(tenant.clone(), passed);
         }
-        Ok(())
+        Ok(asks)
     }
 
     /// [`PolicyChecks::forget`].
