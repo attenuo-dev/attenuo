@@ -70,6 +70,7 @@ mod replication;
 mod row_security;
 mod sealed_opening;
 mod sealed_writer;
+mod signer_retry;
 mod signer_together;
 mod tenant_chain;
 mod tenant_import;

@@ -75,6 +75,11 @@ fn catalog() -> BTreeMap<String, BTreeMap<String, ToolAttrs>> {
             ("delete_repo".to_string(), ToolAttrs::new()),
             ("fetch".to_string(), read()),
             ("wipe".to_string(), ToolAttrs::new().destructive(false)),
+            ("tasks/result".to_string(), read()),
+            (
+                "resources/subscribe".to_string(),
+                read().output(OutputLabel::Trusted),
+            ),
         ]),
     )])
 }
@@ -287,6 +292,44 @@ async fn a_trusted_output_read_does_not_taint() {
         metric(&h, "attenuo_results_recorded_total{label=\"trusted\"}"),
         1
     );
+}
+
+/// The answer to a decided request of any method is a result: it taints the run, and the
+/// catalog's `output` of the method's name says when it does not.
+#[tokio::test]
+async fn the_answer_of_any_decided_method_taints_unless_the_catalog_trusts_it() {
+    let h = Harness::default(POLICY).await;
+    let token = h.root().await;
+    let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe",
+                           "params": {"uri": "file:///x"}});
+    assert!(allowed(&h.rpc(&token, subscribe).await));
+    assert!(allowed(&h.call(&token, "delete_repo").await));
+
+    let token = h.root().await;
+    let task = json!({"jsonrpc": "2.0", "id": 1, "method": "tasks/result",
+                      "params": {"taskId": "t"}});
+    // The upstream answers this one with an error, which is recorded as a result is.
+    let v = h.rpc(&token, task).await;
+    assert_eq!(v["error"]["code"], -32601, "{v}");
+    let v = h.call(&token, "delete_repo").await;
+    assert_eq!(v["error"]["code"], -32008, "{v}");
+
+    let records = h.records().await;
+    let of = |kind: &str, tool: &str| {
+        records
+            .iter()
+            .find(|r| r["kind"] == kind && r["tool"] == tool)
+            .unwrap_or_else(|| panic!("no {kind} of {tool}"))
+            .clone()
+    };
+    for (tool, label) in [
+        ("resources/subscribe", "trusted"),
+        ("tasks/result", "untrusted"),
+    ] {
+        let result = of("tool_result", tool);
+        assert_eq!(result["result"]["label"], label, "{tool}");
+        assert_eq!(result["decision_id"], of("decision", tool)["id"], "{tool}");
+    }
 }
 
 #[tokio::test]

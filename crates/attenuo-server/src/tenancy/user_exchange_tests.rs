@@ -1624,7 +1624,7 @@ fn give_new_entries(
         }
         between(s);
     }));
-    crate::tenancy::put_keyring_in_force(s, &before, next, |_| {})
+    crate::tenancy::put_keyring_in_force(s, &before, next, |_| {}, || {})
 }
 
 /// A takeover makes the keys entry of every tenant anew, and for a moment none has keys. The

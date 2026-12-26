@@ -653,12 +653,13 @@ pub trait Authorizer: Send + Sync {
         let _ = (chain, server, session_digest, now);
     }
 
-    /// Record the upstream's answer to an allowed mediated call (`tools/call`,
-    /// `resources/read`, `prompts/get`, `completion/complete`) before the proxy relays it
-    /// (output labelling, ADR-0009). `result` is the JSON-RPC `result` member, or the `error`
-    /// member when `is_error`; `decision_id` is the id the call's decision returned. `call`
-    /// names the call and its chain as the call's decision record does, with the digest of
-    /// its arguments and not the arguments: what the proxy keeps of a call while it waits.
+    /// Record the upstream's answer to an allowed request of any method that gets a decision
+    /// (`tools/call`, `resources/read`, `tasks/result`, ...;
+    /// [`crate::label::is_labelled_method`]) before the proxy relays it (output labelling,
+    /// ADR-0009). `result` is the JSON-RPC `result` member, or the `error` member when
+    /// `is_error`, or the whole message when it holds more than one of these; `decision_id` is the id the call's decision returned. `call` names the call
+    /// and its chain as the call's decision record does, with the digest of its arguments and
+    /// not the arguments: what the proxy keeps of a call while it waits.
     ///
     /// Implementations that keep an audit log must append a `tool_result` record and, for an
     /// untrusted result, add a label to the delegation run's taint state. `Err` carries a
@@ -679,12 +680,13 @@ pub trait Authorizer: Send + Sync {
 
     /// Record a message upstream `message.server` sent to the client on its own (a JSON-RPC
     /// request or notification: `sampling/createMessage`, `elicitation/create`,
-    /// `notifications/message`, any method) before the proxy relays it, on a `POST` answer or
-    /// the `GET` listen stream (output labelling, ADR-0009). `message` names the chain of the
-    /// request whose body carries it and, as its tool, the method
-    /// ([`ResultCall::upstream_message`]). `value` is the message's `params` (`null` when it
-    /// has none), or the whole message when it has members other than `jsonrpc`, `id`,
-    /// `method` and `params`.
+    /// `notifications/message`, any method), or an error it sent with a null or missing id,
+    /// before the proxy relays it, on a `POST` answer or the `GET` listen stream (output
+    /// labelling, ADR-0009). `message` names the chain of the request whose body carries it
+    /// and, as its tool, the method ([`ResultCall::upstream_message`]), or
+    /// [`attenuo_core::OTHER_METHOD`] for such an error, whose `value` is the whole of it.
+    /// Else `value` is the message's `params` (`null` when it has none), or the whole message
+    /// when it has members other than `jsonrpc`, `id`, `method` and `params`.
     ///
     /// Implementations that keep an audit log must, unless the deployment trusts the method's
     /// output on that upstream, append a `tool_result` record and add a label to the delegation

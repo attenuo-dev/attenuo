@@ -150,7 +150,8 @@ fn the_shipped_reader_version_is_the_one_tenancy_needs() {
 /// (`attenuo-cli/src/main.rs`), and the sealer of the platform's own rows, which refuses the
 /// cells of any other tenant (`encryption/service.rs`). The test of what is shown of a tenant's
 /// files reads the record of a tenants reload in the platform chain
-/// (`tenancy/digests_tests.rs`). `platform` is also an ordinary word in code (a field, a variable, a
+/// (`tenancy/digests_tests.rs`), and the test of the retire of a chain that nothing signed reads
+/// the retire's twin there (`tenancy/names_tests/last_checkpoint_tests.rs`). `platform` is also an ordinary word in code (a field, a variable, a
 /// module), so what counts is the constructor named as a path segment
 /// (`TenantId::platform()`, `Self::platform`, or the path passed as a function,
 /// `.map(TenantId::platform)`), or the test `is_platform`, called or passed.
@@ -184,6 +185,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/tenancy/key_reload.rs",
         "attenuo-server/src/tenancy/keys.rs",
         "attenuo-server/src/tenancy/names.rs",
+        "attenuo-server/src/tenancy/names_tests/last_checkpoint_tests.rs",
         "attenuo-server/src/tenancy/platform.rs",
         "attenuo-server/src/tenancy/platform_keys.rs",
         "attenuo-server/src/tenancy/platform_tests.rs",

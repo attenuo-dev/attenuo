@@ -563,8 +563,7 @@ fn entries_digest(entries: &BTreeMap<String, String>) -> String {
 
 /// `names` as a log line or a refusal shows them: the first [`SHOWN_NAMES`], and how many more
 /// there are.
-#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-fn shown(names: &[String]) -> String {
+pub(crate) fn shown(names: &[String]) -> String {
     let more = names.len().saturating_sub(SHOWN_NAMES);
     let first = names[..names.len() - more].join(", ");
     if more == 0 {
@@ -2082,6 +2081,12 @@ pub(crate) fn hold(
             None
         }
     }
+}
+
+/// Whether this task is a step of a takeover, of the attempt that runs or of one cut off.
+pub(crate) fn in_takeover() -> bool {
+    let scope = crate::cluster::Scope::current();
+    matches!(scope, Some(crate::cluster::Scope::Takeover { .. }))
 }
 
 /// Whether a record made now is held back for a takeover's promotion record ([`hold`]): a

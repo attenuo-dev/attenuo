@@ -423,9 +423,10 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.macos-runner || 'macos-latest' }}
     # Counts from the moment a runner picks the job up; queue time is not billed. With no
-    # cache (only a run on main saves one) the arm64 runner took 41 minutes on 2026-12-24,
-    # and the Intel runner compiled for 25 minutes and was still in the tests at 45.
-    timeout-minutes: 90
+    # cache (only a run on main saves one) the arm64 runner took 41 minutes on 2026-12-24.
+    # The Intel runner is about three times slower: on 2026-12-25 it compiled for 33 minutes
+    # and its tests ended at 89, so a limit of 90 cut the job in the steps after them.
+    timeout-minutes: 150
     env:
       RUSTFLAGS: ""
       PROPTEST_RNG_SEED: "20261024"

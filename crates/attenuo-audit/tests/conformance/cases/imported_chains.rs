@@ -206,6 +206,13 @@ pub fn an_imported_chain_goes_on_as_the_tenants(f: &dyn Factory) {
         None,
         "{name}"
     );
+    let heads = log.chains_checkpoint_heads(std::slice::from_ref(&a), now());
+    assert!(matches!(heads.unwrap().as_slice(), [Ok(())]), "{name}");
+    let own_signature = || {
+        let signed = log.tenant_chain_signed(&a).unwrap();
+        (signed.head_seq, signed.signed_through)
+    };
+    assert_eq!(own_signature(), (11, None), "{name}: only the source's");
     let r = log.chain_checkpoint_signed(&a, now());
     assert!(
         matches!(&r, Err(AuditError::ChainNotServed(m))
@@ -239,6 +246,9 @@ pub fn an_imported_chain_goes_on_as_the_tenants(f: &dyn Factory) {
     }
     log.chain_settle_checkpoints(&a).unwrap();
     assert_eq!(log.chain_head(&a).unwrap().unwrap().seq, 16, "{name}");
+    let (head_seq, signed_through) = own_signature();
+    assert_eq!(head_seq, 16, "{name}");
+    assert!(signed_through >= Some(12), "{name}: {signed_through:?}");
     let report = log.chain_verify_signed(&a, &both).unwrap();
     assert!(report.ok, "{name}: {report:?}");
     // Under the target's keys alone the imported section does not verify.

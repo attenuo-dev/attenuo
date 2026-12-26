@@ -1358,7 +1358,7 @@ async fn a_keys_reload_with_the_same_key_gives_the_chain_the_new_signer() {
     next.insert("alpha".to_owned(), entry);
     {
         let _keyring = state.tenants().lock_keyring();
-        crate::tenancy::put_keyring_in_force(&state, &before, next, |_| {}).unwrap();
+        crate::tenancy::put_keyring_in_force(&state, &before, next, |_| {}, || {}).unwrap();
     }
     let lifetime = |ttl: i64| {
         std::fs::write(
