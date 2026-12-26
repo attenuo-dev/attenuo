@@ -415,7 +415,7 @@ With `backend = "sqlite"` every other key of this section refuses to start when 
 | `tls_ca_file` | none | The CA certificates (PEM) the database's certificate must chain to. Required with `"verify-full"`, refused with `"disable"`. |
 | `tls_client_cert_file` | none | A client certificate chain (PEM) to present. Needs `tls_client_key_file` and `"verify-full"`. |
 | `tls_client_key_file` | none | The key of `tls_client_cert_file`, readable by its owner only. |
-| `pool_size` | 16 | Connections at most, 1 to 1024. The audit log and the lease store each have a pool of this size. With tenancy on at least 2: one connection of the audit log's pool is kept for the platform's own work on the tenants' chains. |
+| `pool_size` | 16 | Connections at most, 1 to 1024. The audit log and the lease store each have a pool of this size. With tenancy on at least 2: one connection of the audit log's pool is kept for the platform's own work on the tenants' chains. With [console sign-in](#adminuioidc) a quarter of it, at least 1 and at most 16, is how many [session look-ups](http-api.md#console-sign-in) run at once. |
 | `checkout_timeout_ms` | 5000 | How long a call waits for a free connection before it fails. 1 to 600000 for this key and the five below. |
 | `io_timeout_ms` | 10000 | The client's deadline for one store call, a new connection included. A call past it is dropped with its connection. |
 | `lock_timeout_ms` | 5000 | Postgres `lock_timeout` of every session and transaction. |

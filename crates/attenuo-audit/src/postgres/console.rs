@@ -8,8 +8,9 @@
 //! account never both see room. A take is one statement that locks the row (`FOR UPDATE`) and
 //! moves it to its taken key, marked taken: two callbacks with one `state` meet on the row,
 //! the second waits for the first to commit and then finds nothing.
-//! A touch locks its row (`FOR UPDATE`), so a delete that races it either goes first (the
-//! touch finds nothing) or after (the session is gone once both returned).
+//! A touch is a fenced read, and a write only when the last use is to be written or the session
+//! has ended. That write locks its row (`FOR UPDATE`), so a delete that races it either goes
+//! first (the touch finds nothing) or after (the session is gone once both returned).
 //!
 //! A take moves the row to its taken key (`UPDATE ... RETURNING`). A callback's create and a
 //! step-up delete the taken row first, and a revocation deletes every sign-in first (under the
