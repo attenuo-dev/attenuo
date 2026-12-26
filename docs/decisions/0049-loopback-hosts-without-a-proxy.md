@@ -1,6 +1,6 @@
 ---
-status: proposed
-date: 2026-12-25
+status: accepted
+date: 2026-12-26
 decision-makers: [7Mudit]
 consulted: []
 informed: []

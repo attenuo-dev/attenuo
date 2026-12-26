@@ -2,16 +2,16 @@
 
 Some ADRs are built, in full or in part, while their status still says `proposed`. This page says, for each ADR that is `proposed`, how much of it the code does. It changes no status: the maintainer accepts an ADR by editing its front matter ([process](README.md#process)).
 
-State of `main` on 2026-12-22, just after 0.6.0; the rows of ADR-0039 and ADR-0049 are of 2026-12-25. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
+State of `main` on 2026-12-22, just after 0.6.0; the row of ADR-0039 is of 2026-12-25. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
 
 | Group | ADRs | Count |
 | --- | --- | --- |
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042, 0045 | 2 |
-| [Partly built](#partly-built) | 0037, 0039, 0040, 0046, 0049 | 5 |
-| [Not built](#not-built) | 0041, 0043, 0044, 0050 | 4 |
+| [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
+| [Not built](#not-built) | 0041, 0043, 0044 | 3 |
 
-The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum.
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed. [ADR-0047](0047-tokens-signed-with-es256.md) was accepted on 2026-12-24 with only its first step built: the Rust verifier, the CLI and both SDKs accept ES256 tokens by a P-256 key they trust, and no server signs with one. The [KMS plan](../design/kms-signer-plan.md) says what follows (PR 13). [ADR-0048](0048-post-quantum-cryptography.md) was accepted on the same day with only its first step built, and in no release yet: TLS connections prefer a post-quantum key exchange. No signature attenuo makes or accepts is post-quantum. [ADR-0049](0049-loopback-hosts-without-a-proxy.md) was accepted on 2026-12-26 with part of it built, and in no release yet: the CLI, the Python SDK, the server's key fetches and the sign-in to the console reach a loopback host without a proxy, as upstreams with a credential, Vault and token brokers did before. Audit sinks, webhooks, traces, a cloud key service at `https://localhost` and upstreams without a credential do not yet. [ADR-0050](0050-console-sign-in-without-a-stored-start.md) was accepted on the same day and is not built: the server still keeps a row for each sign-in in progress, with the bounds the [guide](../guides/admin-console.md#sessions) lists.
 
 ## Built, with a condition the ADR sets for itself
 
@@ -38,7 +38,6 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. Multi-tenancy, experimental, on main and not in a release yet: `attenuo store enable-tenancy`, a server with `[tenancy] enabled = true`, and `attenuo tenant import` ([guide](../guides/turning-tenancy-on.md)). | The places where the build differs from the ADR are in its [amendment of 2026-12-25](0039-multi-tenancy-and-console-sso.md#amendment-2026-12-25-as-built-at-the-step-that-turns-tenancy-on). The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say what is not built. For console sign-in, `client_key_path` is refused as not supported yet. |
 | [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. The [guide](../guides/encrypting-stored-data.md) is written ahead of it. |
 | [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. A tenant's file can have it too, with tenancy on. | The second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
-| [0049](0049-loopback-hosts-without-a-proxy.md) | A loopback host is reached without a proxy | The CLI, the Python SDK, the server's key fetches and the sign-in to the console. Upstreams with a credential, Vault and token brokers did it before. | Audit sinks, webhooks, traces and a cloud key service at `https://localhost`; then upstreams without a credential, once the ADR is accepted. |
 
 ## Not built
 
@@ -47,7 +46,6 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | Two sections on main, in no release yet, both with direct signing only and not with tenancy. `[issuer.gcp_kms]` signs with a key in Google Cloud KMS; it never ran against Google. `[issuer.pkcs11]`, a key in an HSM, is built behind the feature `pkcs11`; it has been run with SoftHSM only. Delegated token keys are built for the `default` tenant, and no setting turns them on. There is no `[issuer.aws_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waited for tenancy to be on, which main has now as experimental. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
-| [0050](0050-console-sign-in-without-a-stored-start.md) | Console sign-in without a stored start | Design only, proposed on 2026-12-26. Until it is built, the server keeps a row for each sign-in in progress, with the bounds the [guide](../guides/admin-console.md#sessions) lists. |
 
 ## Keeping this page
 

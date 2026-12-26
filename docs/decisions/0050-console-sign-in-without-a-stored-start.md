@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-26
 decision-makers: [7Mudit]
 consulted: []
