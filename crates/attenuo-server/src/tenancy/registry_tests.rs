@@ -860,6 +860,130 @@ fn a_url_outside_egress_allow_is_refused_at_load() {
     f.load("acme").unwrap();
 }
 
+/// A key URL of a tenant holds no user info, as one of the platform's: the tenant does not
+/// load, and the message does not show what stood there.
+#[test]
+fn a_key_url_with_user_info_is_refused_at_load() {
+    let f = Fixture::new();
+    let url = "https://u:s3cret@idp.example.com/k";
+    let spiffe = "tls_client_auth_san_uri = \"spiffe://example.org/a\"";
+    for toml in [
+        format!("[[idps]]\nissuer = \"https://idp.example.com\"\njwks_url = \"{url}\"\n"),
+        "[[idps]]\nissuer = \"https://u:s3cret@idp.example.com\"\n".to_owned(),
+        format!("[[agents]]\nid = \"c\"\njwks_url = \"{url}\"\n"),
+        format!("[[peps]]\nid = \"p\"\njwks_url = \"{url}\"\n"),
+        format!("[[agents]]\nid = \"c\"\ntls_client_spiffe_bundle_url = \"{url}\"\n{spiffe}\n"),
+        format!(
+            "[[actor_trust]]\nissuer = \"https://idp.example.com\"\njwks_url = \"{url}\"\n\
+             audience = \"x\"\n"
+        ),
+        format!(
+            "[[actor_trust]]\nspiffe_trust_domain = \"example.org\"\n\
+             spiffe_bundle_url = \"{url}\"\naudience = \"x\"\n"
+        ),
+    ] {
+        f.write("acme", &toml);
+        let e = f.refused("acme");
+        assert!(e.contains("carries user info"), "{toml}: {e}");
+        assert!(!e.contains("s3cret"), "{toml}: {e}");
+    }
+}
+
+/// Whatever an `[[idps]]` entry of a tenant is refused for, the message does not show the user
+/// info of its issuer.
+#[test]
+fn a_refused_idps_entry_of_a_tenant_shows_no_user_info() {
+    let f = Fixture::new();
+    for (host, more, want) in [
+        (
+            "login.other.example",
+            "",
+            "issuer (its discovery document): the URL is refused",
+        ),
+        (
+            "idp.example.com",
+            "jwks_url = \"https://login.other.example/k\"",
+            "jwks_url: the URL is refused",
+        ),
+        (
+            "idp.example.com",
+            "ca_pem_path = \"/nowhere.pem\"",
+            "ca_pem_path",
+        ),
+        (
+            "idp.example.com",
+            "user_key_claim = \"oid\"",
+            "needs \"oid\"",
+        ),
+        (
+            "idp.example.com",
+            "allowed_algs = []",
+            "allowed_algs is empty",
+        ),
+    ] {
+        let toml = format!("[[idps]]\nissuer = \"https://u:s3cret@{host}\"\n{more}\n");
+        f.write("acme", &toml);
+        let e = f.refused("acme");
+        assert!(e.contains(want), "{toml}: {e}");
+        assert!(
+            e.contains("https://***@") && !e.contains("s3cret"),
+            "{toml}: {e}"
+        );
+    }
+    // Nor does a refusal of another entry that names the issuer.
+    let issuer = "issuer = \"https://u:s3cret@idp.example.com\"";
+    for (more, want) in [
+        (
+            format!("[[root_grants]]\n{issuer}\nagent = \"a\"\ncapabilities = [\"github\"]\n"),
+            "[[root_grants]] entry 0 (issuer \"https://***@idp.example.com/\"",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\njwks_url = \"https://login.other.example/k\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/` jwks_url: the URL is refused",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\nca_pem_path = \"/nowhere.pem\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/` ca_pem_path",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/`: set exactly one of",
+        ),
+    ] {
+        f.write("acme", &more);
+        let e = f.refused("acme");
+        assert!(e.contains(want) && !e.contains("s3cret"), "{more}: {e}");
+    }
+}
+
+/// A tenants reload refuses a key URL with user info: the tenant stays served as its earlier
+/// files say.
+#[tokio::test]
+async fn a_reload_refuses_a_key_url_with_user_info_and_keeps_the_earlier_files() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let (app, state) = server(&f);
+    let digests = || {
+        let tenants = state.tenants().others();
+        tenants.entries["acme"].spec.clone().unwrap().files.clone()
+    };
+    let before = digests();
+    f.write(
+        "acme",
+        "[[idps]]\nissuer = \"https://idp.example.com\"\n\
+         jwks_url = \"https://u:s3cret@idp.example.com/k\"\n",
+    );
+    let (status, body) = send(&app, "POST", "/admin/tenants/reload", &admin_token()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refused = &body["changes"]["refused"][0];
+    assert_eq!(refused["name"], "acme", "{body}");
+    assert_eq!(refused["kept_previous"], true, "{body}");
+    let why = refused["reason"].as_str().unwrap();
+    assert!(why.contains("carries user info"), "{why}");
+    assert!(!why.contains("s3cret"), "{why}");
+    assert_eq!(digests(), before);
+}
+
 /// A tenant's `[[actor_trust]]` entry sets `token_types` by the rules of the server's own
 /// config: the same lists are refused, and that tenant does not load.
 #[test]

@@ -25,6 +25,7 @@ mod approvals;
 mod backup;
 mod budgets;
 mod compact;
+mod conn_lock;
 mod connection;
 mod console;
 mod console_accounts;
@@ -146,6 +147,26 @@ pub use wal::{WalRound, WalTimings};
 impl From<rusqlite::Error> for AuditError {
     fn from(e: rusqlite::Error) -> Self {
         AuditError::Database(crate::error::DatabaseError::new("sqlite", e))
+    }
+}
+
+/// Whether `e` says that the file holds what the store cannot have written
+/// ([`AuditError::is_damage`]). A column takes a value of any type, so one of another type is found
+/// only when it is read.
+pub(crate) fn says_damage(e: &crate::error::DatabaseError) -> bool {
+    use rusqlite::{Error as E, ErrorCode};
+    match e.downcast_ref::<E>() {
+        Some(
+            E::InvalidColumnType(..)
+            | E::FromSqlConversionFailure(..)
+            | E::IntegralValueOutOfRange(..)
+            | E::Utf8Error(..),
+        ) => true,
+        Some(e) => matches!(
+            e.sqlite_error_code(),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        ),
+        None => false,
     }
 }
 

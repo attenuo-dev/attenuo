@@ -1427,6 +1427,7 @@ fn a_file_forged_with_the_source_key_fails_at_the_boundary() {
     let export = export_text(&header, &entries, &imported);
     let lenient = crate::VerifyOptions {
         allow_unsigned_tail: true,
+        ..Default::default()
     };
     let report = crate::verify_export_in(&m.chain, &export, &keys, lenient).unwrap();
     assert!(!report.report.ok, "{report:?}");

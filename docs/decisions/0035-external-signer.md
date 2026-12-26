@@ -267,6 +267,7 @@ Where this differs from ADR-0037, section 6, and why:
 - ADR-0037 says a prune runs on the writer thread. Here it runs on its caller's thread holding the store's connection, which keeps every append of the store out for the same time, with less code. The bound on appends is the same.
 - ADR-0037 inserts the "before" checkpoint before the prune's transaction. Here it is inserted inside it, so a prune refused by the second check writes nothing at all. This is the stricter reading.
 - ADR-0037 has the thread look "every second while something is owed". Here it looks on every wake, and every second only while its last pass failed: a pass that succeeds leaves nothing owed but what was committed since, and that commit woke it.
+- 25 December 2026: with a chain per tenant ([ADR-0039](0039-multi-tenancy-and-console-sso.md)) a pass can succeed and leave out a chain that failed before. So the thread also looks every second while the last try of a tenant's chain is a failure it can get past.
 
 ### Amendment: two classes of signature, and a limit
 

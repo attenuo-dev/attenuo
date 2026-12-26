@@ -17,6 +17,7 @@ use super::approvals::{
     slice_floor, Listed, APPROVAL_COLUMNS,
 };
 use super::budgets::{counter_in, prune_windows_in, refund_in, window_in};
+use super::conn_lock::ConnLock;
 use super::connection::{
     file_of, open_connection, open_memory_connection, with_full_sync, Durability, WriteGate,
 };
@@ -64,11 +65,6 @@ const LISTING_SLICE_ROWS: i64 = 1_000;
 /// until the run-state prune. With more, the listing walks the table in slices.
 const LISTING_INDEX_ROWS: i64 = 2_000;
 
-/// How long that walk waits, with the lock released, before its next slice. The lock is not
-/// fair: a thread that takes it again at once gets it before a waiting one has woken up, slice
-/// after slice, and yielding does not change that.
-const LISTING_SLICE_PAUSE: std::time::Duration = std::time::Duration::from_micros(20);
-
 /// Lease registry in SQLite.
 ///
 /// A file-backed store runs at the [`Durability`] it was opened with, except that
@@ -81,7 +77,7 @@ const LISTING_SLICE_PAUSE: std::time::Duration = std::time::Duration::from_micro
 /// [`append_synced`](crate::AuditSink::append_synced) on a [`SqliteAudit`](super::SqliteAudit) in the same file.
 #[derive(Debug)]
 pub struct SqliteLeaseStore {
-    pub(super) conn: Mutex<Connection>,
+    pub(super) conn: ConnLock,
     /// `None` for a connection this crate did not open (or an in-memory one): its pragmas are
     /// left alone.
     pub(super) durability: Option<Durability>,
@@ -119,8 +115,12 @@ pub struct SqliteLeaseStore {
     after_approval_read: AfterRead,
     /// Tests: run once by `approvals` after a slice of its walk, with no lock of the store
     /// held.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     between_listing_slices: AfterRead,
+    /// Tests: run once by `approvals` at the start of a slice of its walk, with the
+    /// connection's lock held.
+    #[cfg(test)]
+    in_listing_slice: AfterRead,
     /// The file a span-count comparison reads on a read-only connection of its own (a store
     /// on a file in WAL mode); `None` for an in-memory database or another journal mode, where
     /// the comparison runs on `conn`.
@@ -363,7 +363,7 @@ impl SqliteLeaseStore {
         }
         let count_check_file = reader_file(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: ConnLock::new(conn),
             durability: None,
             file: None,
             gate,
@@ -378,8 +378,10 @@ impl SqliteLeaseStore {
             probe: None,
             #[cfg(any(test, feature = "testing"))]
             after_approval_read: AfterRead::default(),
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(test)]
             between_listing_slices: AfterRead::default(),
+            #[cfg(test)]
+            in_listing_slice: AfterRead::default(),
             count_check_file,
             #[cfg(any(test, feature = "testing"))]
             during_count_check: AfterRead::default(),
@@ -2371,10 +2373,12 @@ impl SqliteLeaseStore {
     /// The listing of a tenant's approvals, of the run `chain_id` and in `state` when given, with
     /// no index: the table's b-tree from `before` down, `slice` rows at a time, whoever's they
     /// are, until `limit` are found or the table ends. Each slice takes the connection's lock on
-    /// its own, so other work on the store runs between slices, however many rows of other
-    /// tenants the walk passes. An approval created meanwhile is positioned above everything
-    /// still to be read, so it is not listed; one removed meanwhile moves no other. Each row is
-    /// in the state it had when its slice was read.
+    /// its own, and when callers wait for the lock as a slice ends, others have it as often as
+    /// there are of them before the next slice begins ([`ConnLock::let_waiters_in`]): the lock
+    /// is not fair, so releasing it would not do. So other work on the store runs between
+    /// slices, however many rows of other tenants the walk passes. An approval created meanwhile
+    /// is positioned above everything still to be read, so it is not listed; one removed
+    /// meanwhile moves no other. Each row is in the state it had when its slice was read.
     pub(super) fn list_in_slices(
         &self,
         tenant: &TenantId,
@@ -2387,8 +2391,10 @@ impl SqliteLeaseStore {
         let t = tenant.as_str();
         let mut out = Vec::new();
         while out.len() < limit {
-            {
+            let held = {
                 let conn = self.conn.lock()?;
+                #[cfg(test)]
+                self.run_in_listing_slice()?;
                 let Some(floor) = slice_floor(&conn, before, slice)? else {
                     break;
                 };
@@ -2397,11 +2403,12 @@ impl SqliteLeaseStore {
                     &conn, t, chain_id, state, before, floor, left,
                 )?);
                 before = floor;
-            }
-            #[cfg(any(test, feature = "testing"))]
+                self.conn.taken()
+            };
+            #[cfg(test)]
             self.run_between_listing_slices()?;
             if out.len() < limit {
-                std::thread::sleep(LISTING_SLICE_PAUSE);
+                self.conn.let_waiters_in(held);
             }
         }
         Ok(out)
@@ -3200,9 +3207,9 @@ impl SqliteLeaseStore {
 
     /// Run `f` once, in the next [`approvals`](ApprovalStore::approvals) that walks the table,
     /// after its first slice, with no lock of this store held (`f` may set the hook again, for
-    /// the slice after it). For tests.
-    #[doc(hidden)]
-    pub fn after_next_listing_slice(&self, f: impl FnOnce() + Send + 'static) {
+    /// the slice after it).
+    #[cfg(test)]
+    pub(super) fn after_next_listing_slice(&self, f: impl FnOnce() + Send + 'static) {
         *self
             .between_listing_slices
             .0
@@ -3305,6 +3312,28 @@ impl SqliteLeaseStore {
         Ok(())
     }
 
+    /// Tests: run `f` once, at the start of the next slice of a walk of
+    /// [`approvals`](ApprovalStore::approvals), with the connection's lock held (`f` may set
+    /// the hook again, for the slice after it).
+    #[cfg(test)]
+    pub(super) fn in_next_listing_slice(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .in_listing_slice
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    #[cfg(test)]
+    fn run_in_listing_slice(&self) -> Result<(), AuditError> {
+        let hook = self.in_listing_slice.0.lock()?.take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn run_between_listing_slices(&self) -> Result<(), AuditError> {
         let hook = self.between_listing_slices.0.lock()?.take();
         if let Some(f) = hook {

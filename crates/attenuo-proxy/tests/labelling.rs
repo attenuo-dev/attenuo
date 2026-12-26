@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use attenuo_core::{Capability, ToolCall};
-use attenuo_proxy::jsonrpc::{CODE_APPROVAL_REQUIRED, CODE_DENIED};
+use attenuo_proxy::jsonrpc::{CODE_APPROVAL_REQUIRED, CODE_DENIED, PASSTHROUGH_METHODS};
 use attenuo_proxy::testing::{spawn_router, test_chain, FakeMcpServer, Spawned, StaticAuthorizer};
 use attenuo_proxy::{router, ProxyConfig, UpstreamConfig};
 use serde_json::{json, Value};
@@ -31,6 +31,11 @@ impl Harness {
                 Capability::new("s", "fail"),
                 Capability::new("s", "resources/read"),
                 Capability::new("s", "prompts/get"),
+                Capability::new("s", "completion/complete"),
+                Capability::new("s", "resources/subscribe"),
+                Capability::new("s", "tasks/get"),
+                Capability::new("s", "tasks/result"),
+                Capability::new("s", "acme/report"),
             ],
         );
         let authorizer = Arc::new(authorizer.with_chain(BEARER, chain));
@@ -129,6 +134,75 @@ async fn results_errors_and_resource_reads_are_recorded_before_relay() {
             out.iter().find(|m| m["id"] == 2).unwrap()["error"]["code"],
             -32000
         );
+    }
+}
+
+/// The answer to every request that got a decision is recorded, whatever its method: a method
+/// of the specification that is not a tool call, one of a newer revision, or one the upstream
+/// made up. The methods forwarded without a decision record none.
+#[tokio::test]
+async fn the_answer_of_every_decided_method_is_recorded_and_no_other() {
+    let decided = [
+        ("resources/subscribe", json!({"uri": "file:///x"})),
+        (
+            "completion/complete",
+            json!({"ref": {"type": "ref/prompt"}}),
+        ),
+        ("tasks/get", json!({"taskId": "t"})),
+        ("tasks/result", json!({"taskId": "t"})),
+        ("acme/report", json!({})),
+    ];
+    for sse in [false, true] {
+        let h = Harness::start(
+            FakeMcpServer::new(&["read_file"]).with_sse(sse),
+            StaticAuthorizer::new(),
+        )
+        .await;
+        for (id, (method, params)) in decided.iter().enumerate() {
+            let out = h
+                .post(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            assert_eq!(out.len(), 1, "sse={sse} {method}: {out:?}");
+            assert_eq!(out[0]["id"], id, "sse={sse} {method}: {out:?}");
+            let recorded = h.authorizer.recorded_results();
+            assert_eq!(recorded.len(), id + 1, "sse={sse} {method}");
+            let last = &recorded[id];
+            assert_eq!(last.call.tool, *method, "sse={sse}");
+            assert_eq!(last.decision_id, h.authorizer.decisions()[id].id);
+            // What was recorded is what was relayed: the result, or the error whole.
+            let part = if last.is_error { "error" } else { "result" };
+            assert_eq!(out[0][part], last.result, "sse={sse} {method}");
+        }
+        for method in PASSTHROUGH_METHODS {
+            h.post(json!({"jsonrpc": "2.0", "id": method, "method": method, "params": {}}))
+                .await;
+        }
+        assert_eq!(
+            h.authorizer.recorded_results().len(),
+            decided.len(),
+            "sse={sse}"
+        );
+    }
+}
+
+/// An answer to a decided request that cannot be recorded is withheld, whatever the method.
+#[tokio::test]
+async fn an_answer_of_any_decided_method_that_cannot_be_recorded_is_withheld() {
+    for sse in [false, true] {
+        for method in ["resources/subscribe", "tasks/result", "acme/report"] {
+            let auth = StaticAuthorizer::new();
+            auth.fail_results(true);
+            let h = Harness::start(FakeMcpServer::new(&["read_file"]).with_sse(sse), auth).await;
+            let out = h
+                .post(json!({"jsonrpc": "2.0", "id": 1, "method": method,
+                             "params": {"uri": "file:///x"}}))
+                .await;
+            assert_eq!(out.len(), 1, "sse={sse} {method}: {out:?}");
+            assert_eq!(out[0]["id"], 1);
+            assert_eq!(out[0]["error"]["code"], CODE_DENIED, "sse={sse} {method}");
+            assert_eq!(out[0]["error"]["data"]["reason"], "label_error");
+            assert_eq!(h.upstream.recorded_methods(), vec![method]);
+        }
     }
 }
 
