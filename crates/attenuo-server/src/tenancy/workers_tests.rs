@@ -749,21 +749,19 @@ async fn a_shutdown_returns_within_its_grace_though_a_tenant_receiver_never_answ
     .await;
     let workers = state.tenants().all_workers();
     assert_eq!(workers.len(), 1);
-    let running = crate::tenancy::workers::of(&state, &TenantId::parse("alpha").unwrap())
-        .unwrap()
-        .approval_notifier()
-        .unwrap();
-    tokio::task::spawn_blocking(move || {
-        for w in workers {
-            w.shutdown(Duration::from_millis(300));
-        }
+    // A thread left to its request is told: one waited for to the end of the request is not.
+    let left = tokio::task::spawn_blocking(move || {
+        let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+        tracing::subscriber::with_default(logged.subscriber(), || {
+            for w in workers {
+                w.shutdown(Duration::from_millis(300));
+            }
+        });
+        logged.lines("a delivery is still in flight")
     })
     .await
     .unwrap();
-    assert!(
-        !running.delivery_ended(),
-        "the shutdown waited for the request"
-    );
+    assert_eq!(left.len(), 1, "{left:?}");
 }
 
 /// A tenant's notifier stopped by a reload while its request hangs ends its delivery thread by
