@@ -446,7 +446,12 @@ async fn a_step_up_cannot_attach_to_another_session() {
     let digest = |session: &str| -> [u8; 32] {
         Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap()).into()
     };
-    let named = |cookie: &str| h.oidc.sign_ins.open(cookie).map(|(start, _)| start.step_up);
+    let named = |cookie: &str| {
+        h.oidc
+            .sign_ins
+            .open(cookie)
+            .map(|(start, _)| start.step_up.map(|of| of.session))
+    };
     assert_eq!(named(&s.login_cookie), Some(Some(digest(&alice))));
     let other = h.start_step_up(&alice_two).await;
     assert_eq!(named(&other.login_cookie), Some(Some(digest(&alice_two))));

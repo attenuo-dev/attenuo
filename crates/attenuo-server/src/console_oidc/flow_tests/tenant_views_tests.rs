@@ -1415,3 +1415,42 @@ async fn the_providers_token_is_no_tenant_operators_token() {
         assert!(tries < 100, "the address is never held back");
     }
 }
+
+/// The browser cookie and the login cookie of a step-up say that an account has all its roles
+/// from tenants, which bounds their kept places; one with a role on the platform is not among
+/// them.
+#[tokio::test]
+async fn the_cookies_say_whose_roles_are_all_from_tenants() {
+    let h = start(&"c".repeat(64)).await;
+    let told = |claim: &'static str, value: &'static str| {
+        h.idp.claims(move |c| {
+            c.remove("groups");
+            c.remove("team");
+            c.insert(claim.into(), json!([value]));
+        });
+        let h = &h;
+        async move {
+            let s = h.start_login().await;
+            let code = h.idp.authorize(&s.location);
+            let r = h
+                .callback(
+                    &[("code", &code), ("state", &s.state)],
+                    Some(&s.login_cookie),
+                )
+                .await;
+            let set = set_cookies(r.headers());
+            let browser = cookie_value(&set, super::super::BROWSER_COOKIE).unwrap();
+            let (account, _) = h.oidc.sign_ins.known(&browser).unwrap();
+            let session = cookie_value(&set, super::super::SESSION_COOKIE).unwrap();
+            let up = h.start_step_up(&session).await;
+            let (start, _) = h.oidc.sign_ins.open(&up.login_cookie).unwrap();
+            let of_step_up = start.step_up.unwrap().account;
+            assert_eq!(of_step_up.tag, account.tag);
+            (account.tenants_only, of_step_up.tenants_only)
+        }
+    };
+    assert_eq!(told("team", "alpha-ops").await, (true, true));
+    // Its role is in the default tenant, from the platform's file.
+    assert_eq!(told("groups", "staff").await, (false, false));
+    assert_eq!(told("groups", "platform-viewers").await, (false, false));
+}

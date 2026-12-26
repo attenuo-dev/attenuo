@@ -3955,9 +3955,9 @@ mod tests {
             (
                 "console_oidc/places.rs",
                 2,
-                "the places and turns of the callbacks that ask the identity provider, and the \
-                 sign-ins that a callback is completing: which callback goes first, never who \
-                 may sign in",
+                "the places and turns of the callbacks that ask the identity provider, the \
+                 sign-ins that a callback is completing, and which accounts have no kept place \
+                 after refused codes: which callback goes first, never who may sign in",
             ),
             ("scim/accounts.rs", 2, "one call's place in the store, and the records it writes after it left the store: gone with the call, enforced nowhere"),
             ("scim/arrivals.rs", 1, "which calls of the identity provider are there, in which order they came, and which accounts lost access meanwhile: a call finds here that it was overtaken and gives no access, and what it reads after a takeover is empty with the calls gone; it only refuses, never grants"),

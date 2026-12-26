@@ -136,7 +136,8 @@ pub struct ConsoleOidcSection {
     /// of [`crate::console_oidc::CALLBACK_BURST`] is used up: 1 to
     /// [`MAX_SIGN_IN_CALLS_PER_SECOND`], default [`DEFAULT_SIGN_IN_CALLS_PER_SECOND`]. Each
     /// is one call to the token endpoint. Set it below what the provider allows the console's
-    /// client, or higher for a provider of your own when many people sign in at once.
+    /// client, or higher for a provider of your own when many people sign in at once. Step-ups
+    /// and known browsers start 1 more a second at places of their own.
     #[serde(default = "default_sign_in_calls")]
     pub sign_in_calls_per_second: u32,
 }

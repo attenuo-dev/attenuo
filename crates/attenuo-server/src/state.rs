@@ -719,7 +719,8 @@ impl AppState {
         let sign_in_key = crate::console_oidc::SignInKey::of(&issuer, &key_secret);
         let mut startup_key_uses = Vec::new();
         if config.admin_ui.oidc.is_some() {
-            startup_key_uses.push("console sign-ins in progress ([admin_ui.oidc])");
+            startup_key_uses
+                .push("console sign-ins in progress and known browsers ([admin_ui.oidc])");
         }
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
             startup_key_uses.push("[token] dpop_nonce");

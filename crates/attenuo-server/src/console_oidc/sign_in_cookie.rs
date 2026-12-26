@@ -1,21 +1,24 @@
-//! The login cookie: a sign-in in progress, sealed, in the browser that started it (ADR-0050).
-//! The server keeps nothing for it.
+//! What console sign-in keeps with the browser, sealed (ADR-0050): the login cookie, which is a
+//! sign-in in progress, and the browser cookie of one that signed in here before. The server
+//! keeps nothing for either.
 //!
-//! The value is `v1.` and base64url of 32 random bytes and a sealed part of a fixed length: when
-//! the sign-in started, the store's counters then ([`SignInCounters`]) and, for a step-up, the
-//! SHA-256 of the session's id. `state`, `nonce` and the PKCE verifier are not in it. The server
-//! makes each of them from its key and the random bytes, under a label of its own, so neither the
-//! cookie nor what the provider sees gives the verifier.
+//! A value is `v1.` and base64url of 32 random bytes and a sealed part, of one length for each
+//! of the two. The login cookie seals when the sign-in started, the store's counters then
+//! ([`SignInCounters`]) and, for a step-up, the SHA-256 of the session's id and whose session it
+//! is. `state`, `nonce` and the PKCE verifier are not in it. The server makes each of them from
+//! its key and the random bytes, under a label of its own, so neither the cookie nor what the
+//! provider sees gives the verifier. The browser cookie seals whose sign-in it was and on what
+//! day. An account is a keyed tag in both ([`Account`]).
 //!
 //! **One rule keeps the seal sound.** The AES-256-GCM key and its nonce are made from the
 //! server's key and the random bytes, so they are used once as long as the bytes are.
-//! [`SignInCookies::start`] is the only code that seals, under bytes it has just made itself.
-//! Bytes that came in a request are only opened ([`SignInCookies::open`]), and no cookie is
+//! [`SignInCookies::seal`] is the only code that seals, under bytes it has just made itself.
+//! Bytes that came in a request are only opened ([`SignInCookies::unseal`]), and no cookie is
 //! sealed again to change or renew it.
 //!
 //! The version, the issuer, the client id and the `redirect_uri` are bound in as associated data:
 //! a cookie of another provider or client does not open, and a change of these settings ends the
-//! sign-ins in progress.
+//! sign-ins in progress. The two kinds have labels of their own, so neither opens as the other.
 
 use attenuo_audit::SignInCounters;
 use attenuo_token::Issuer;
@@ -30,12 +33,15 @@ use crate::oidc_client::{b64, random32};
 const VERSION: &str = "v1.";
 /// The random bytes of a cookie.
 const RANDOM: usize = 32;
-/// What is sealed: three numbers of 8 bytes, big-endian, and the 32 bytes of the session.
-const PLAIN: usize = 3 * 8 + 32;
+/// The bytes of an [`Account`]: its tag, and one for `tenants_only`.
+const ACCOUNT: usize = 16 + 1;
+/// What a login cookie seals: three numbers of 8 bytes, big-endian, the 32 bytes of the session
+/// and its account.
+const LOGIN: usize = 3 * 8 + 32 + ACCOUNT;
+/// What a browser cookie seals: a day, 8 bytes, big-endian, and an account.
+const BROWSER: usize = 8 + ACCOUNT;
 /// The tag of AES-256-GCM.
 const TAG: usize = 16;
-/// The bytes after [`VERSION`], before base64url.
-const SEALED: usize = RANDOM + PLAIN + TAG;
 
 /// The secret that console sign-in keeps with the browser under: only a server with the same
 /// issuer key has it.
@@ -67,24 +73,77 @@ impl SignInKey {
         Self(hmac::Key::new(hmac::HMAC_SHA256, &secret[..]))
     }
 
-    /// The value for `label` of the sign-in with these random bytes.
-    fn value(&self, label: &'static [u8], random: &[u8; RANDOM]) -> Zeroizing<[u8; 32]> {
+    /// The value for `label` of `parts`: for a cookie, its random bytes.
+    fn value(&self, label: &'static [u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
         let mut mac = hmac::Context::with_key(&self.0);
         mac.update(label);
-        mac.update(random);
+        for part in parts {
+            mac.update(part);
+        }
         let mut out = Zeroizing::new([0u8; 32]);
         out.copy_from_slice(mac.sign().as_ref());
         out
     }
 }
 
-// Each ends in a NUL and none begins another, and the random bytes have one length: no two of
-// these values are ever made from the same input.
-const SEAL_KEY: &[u8] = b"login cookie key\0";
-const SEAL_NONCE: &[u8] = b"login cookie nonce\0";
+/// The labels of the seal of one kind of cookie.
+struct Seal {
+    key: &'static [u8],
+    nonce: &'static [u8],
+}
+
+// Each ends in a NUL and none begins another, so no two values under two labels are ever made
+// from the same input. The random bytes after a label have one length.
+const LOGIN_SEAL: Seal = Seal {
+    key: b"login cookie key\0",
+    nonce: b"login cookie nonce\0",
+};
+const BROWSER_SEAL: Seal = Seal {
+    key: b"browser cookie key\0",
+    nonce: b"browser cookie nonce\0",
+};
 const STATE: &[u8] = b"state\0";
 const OIDC_NONCE: &[u8] = b"nonce\0";
 const VERIFIER: &[u8] = b"code_verifier\0";
+const ACCOUNT_TAG: &[u8] = b"account\0";
+
+/// An account of the provider, as the places for known browsers count it: a tag that only this
+/// server's key gives, and what it may take of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Account {
+    /// The start of an HMAC of the issuer and the subject.
+    pub(crate) tag: [u8; 16],
+    /// All of its roles came from tenants.
+    pub(crate) tenants_only: bool,
+}
+
+impl Account {
+    fn to_bytes(self) -> [u8; ACCOUNT] {
+        let mut out = [0; ACCOUNT];
+        out[..16].copy_from_slice(&self.tag);
+        out[16] = u8::from(self.tenants_only);
+        out
+    }
+
+    fn from_bytes(bytes: &[u8; ACCOUNT]) -> Option<Self> {
+        let (tag, [flag]) = bytes.split_first_chunk::<16>()? else {
+            return None;
+        };
+        Some(Self {
+            tag: *tag,
+            tenants_only: *flag != 0,
+        })
+    }
+}
+
+/// What a step-up is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepUpOf {
+    /// The session: the SHA-256 of its id.
+    pub(crate) session: [u8; 32],
+    /// Whose session it is.
+    pub(crate) account: Account,
+}
 
 /// What a sign-in's cookie says about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +152,8 @@ pub(crate) struct SignInStart {
     pub(crate) started_at: i64,
     /// The store's counters when it started.
     pub(crate) counters: SignInCounters,
-    /// The session (the SHA-256 of its id) a step-up is for; `None` for a sign-in.
-    pub(crate) step_up: Option<[u8; 32]>,
+    /// `None` for a sign-in.
+    pub(crate) step_up: Option<StepUpOf>,
 }
 
 /// The values of a sign-in that go to the provider: `state` and `nonce` as they are, the PKCE
@@ -105,7 +164,7 @@ pub(crate) struct SignInValues {
     pub(crate) verifier: Zeroizing<String>,
 }
 
-/// Makes and opens the login cookies of one provider and client.
+/// Makes and opens the cookies of one provider and client.
 pub(crate) struct SignInCookies {
     key: SignInKey,
     /// The associated data of every seal.
@@ -127,53 +186,109 @@ impl SignInCookies {
 
     /// Start a sign-in: the value of its login cookie, and what goes to the provider.
     pub(crate) fn start(&self, start: &SignInStart) -> (String, SignInValues) {
-        let random = random32();
-        let mut plain = Zeroizing::new(Vec::with_capacity(PLAIN + TAG));
-        plain.extend_from_slice(&start.started_at.to_be_bytes());
-        plain.extend_from_slice(&start.counters.cancelled.to_be_bytes());
-        plain.extend_from_slice(&start.counters.changes.to_be_bytes());
         // No session has an id with a SHA-256 of zeros.
-        plain.extend_from_slice(&start.step_up.unwrap_or_default());
-        let (key, nonce) = self.seal_key(&random);
-        key.seal_in_place_append_tag(nonce, aead::Aad::from(&self.bound), &mut *plain)
-            .expect("a sign-in is shorter than the limit of AES-GCM");
-        let mut value = Vec::with_capacity(SEALED);
-        value.extend_from_slice(&random);
-        value.extend_from_slice(&plain);
-        (format!("{VERSION}{}", b64(&value)), self.values(&random))
+        let (session, account) = start.step_up.map_or(([0; 32], [0; ACCOUNT]), |s| {
+            (s.session, s.account.to_bytes())
+        });
+        let plain: [&[u8]; 5] = [
+            &start.started_at.to_be_bytes(),
+            &start.counters.cancelled.to_be_bytes(),
+            &start.counters.changes.to_be_bytes(),
+            &session,
+            &account,
+        ];
+        let (value, random) = self.seal(&LOGIN_SEAL, &plain.concat());
+        (value, self.values(&random))
     }
 
     /// The sign-in of the login cookie `value`, when this server's key and settings made it.
     pub(crate) fn open(&self, value: &str) -> Option<(SignInStart, SignInValues)> {
-        let sealed = URL_SAFE_NO_PAD.decode(value.strip_prefix(VERSION)?).ok()?;
-        let sealed: [u8; SEALED] = sealed.try_into().ok()?;
-        let (random, sealed) = sealed.split_first_chunk::<RANDOM>()?;
-        let mut buf = Zeroizing::new(sealed.to_vec());
-        let (key, nonce) = self.seal_key(random);
-        let plain = key
-            .open_in_place(nonce, aead::Aad::from(&self.bound), &mut buf)
-            .ok()?;
+        let (plain, random) = self.unseal::<LOGIN>(&LOGIN_SEAL, value)?;
         let (started_at, rest) = plain.split_first_chunk::<8>()?;
         let (cancelled, rest) = rest.split_first_chunk::<8>()?;
-        let (changes, session) = rest.split_first_chunk::<8>()?;
-        let session = <[u8; 32]>::try_from(session).ok()?;
+        let (changes, rest) = rest.split_first_chunk::<8>()?;
+        let (session, account) = rest.split_first_chunk::<32>()?;
+        let step_up = if *session == [0; 32] {
+            None
+        } else {
+            Some(StepUpOf {
+                session: *session,
+                account: Account::from_bytes(account.try_into().ok()?)?,
+            })
+        };
         let start = SignInStart {
             started_at: i64::from_be_bytes(*started_at),
             counters: SignInCounters {
                 cancelled: i64::from_be_bytes(*cancelled),
                 changes: i64::from_be_bytes(*changes),
             },
-            step_up: (session != [0; 32]).then_some(session),
+            step_up,
         };
-        Some((start, self.values(random)))
+        Some((start, self.values(&random)))
     }
 
-    /// The key and the nonce of the seal over these random bytes.
-    fn seal_key(&self, random: &[u8; RANDOM]) -> (aead::LessSafeKey, aead::Nonce) {
-        let key = self.key.value(SEAL_KEY, random);
+    /// The account `subject` of `issuer`.
+    pub(crate) fn account(&self, issuer: &str, subject: &str, tenants_only: bool) -> Account {
+        let length = (issuer.len() as u64).to_be_bytes();
+        let parts = [&length[..], issuer.as_bytes(), subject.as_bytes()];
+        let mut tag = [0; 16];
+        tag.copy_from_slice(&self.key.value(ACCOUNT_TAG, &parts)[..16]);
+        Account { tag, tenants_only }
+    }
+
+    /// The browser cookie of `account`, which signed in on `day` (days since 1970).
+    pub(crate) fn browser(&self, account: Account, day: i64) -> String {
+        let plain = [&day.to_be_bytes()[..], &account.to_bytes()].concat();
+        self.seal(&BROWSER_SEAL, &plain).0
+    }
+
+    /// Whose browser cookie `value` is, and the day it was made on.
+    pub(crate) fn known(&self, value: &str) -> Option<(Account, i64)> {
+        let (plain, _) = self.unseal::<BROWSER>(&BROWSER_SEAL, value)?;
+        let (day, account) = plain.split_first_chunk::<8>()?;
+        let account = Account::from_bytes(account.try_into().ok()?)?;
+        Some((account, i64::from_be_bytes(*day)))
+    }
+
+    /// `plain` as a cookie of the kind `seal`, under random bytes made here, and those.
+    fn seal(&self, seal: &Seal, plain: &[u8]) -> (String, [u8; RANDOM]) {
+        let random = random32();
+        let mut sealed = Zeroizing::new(Vec::with_capacity(plain.len() + TAG));
+        sealed.extend_from_slice(plain);
+        let (key, nonce) = self.seal_key(seal, &random);
+        key.seal_in_place_append_tag(nonce, aead::Aad::from(&self.bound), &mut *sealed)
+            .expect("a cookie is shorter than the limit of AES-GCM");
+        let value = [&random[..], &sealed[..]].concat();
+        (format!("{VERSION}{}", b64(&value)), random)
+    }
+
+    /// The `N` bytes and the random bytes of a cookie of the kind `seal`.
+    fn unseal<const N: usize>(
+        &self,
+        seal: &Seal,
+        value: &str,
+    ) -> Option<(Zeroizing<[u8; N]>, [u8; RANDOM])> {
+        let raw = URL_SAFE_NO_PAD.decode(value.strip_prefix(VERSION)?).ok()?;
+        if raw.len() != RANDOM + N + TAG {
+            return None;
+        }
+        let (random, sealed) = raw.split_first_chunk::<RANDOM>()?;
+        let mut buf = Zeroizing::new(sealed.to_vec());
+        let (key, nonce) = self.seal_key(seal, random);
+        let plain = key
+            .open_in_place(nonce, aead::Aad::from(&self.bound), &mut buf)
+            .ok()?;
+        let mut out = Zeroizing::new([0; N]);
+        out.copy_from_slice(plain);
+        Some((out, *random))
+    }
+
+    /// The key and the nonce of a seal over these random bytes.
+    fn seal_key(&self, seal: &Seal, random: &[u8; RANDOM]) -> (aead::LessSafeKey, aead::Nonce) {
+        let key = self.key.value(seal.key, &[random]);
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &key[..])
             .expect("an AES-256 key has 32 bytes");
-        let nonce = self.key.value(SEAL_NONCE, random);
+        let nonce = self.key.value(seal.nonce, &[random]);
         let mut first = [0u8; aead::NONCE_LEN];
         first.copy_from_slice(&nonce[..aead::NONCE_LEN]);
         (
@@ -184,9 +299,9 @@ impl SignInCookies {
 
     fn values(&self, random: &[u8; RANDOM]) -> SignInValues {
         SignInValues {
-            state: b64(&self.key.value(STATE, random)[..]),
-            nonce: b64(&self.key.value(OIDC_NONCE, random)[..]),
-            verifier: Zeroizing::new(b64(&self.key.value(VERIFIER, random)[..])),
+            state: b64(&self.key.value(STATE, &[random])[..]),
+            nonce: b64(&self.key.value(OIDC_NONCE, &[random])[..]),
+            verifier: Zeroizing::new(b64(&self.key.value(VERIFIER, &[random])[..])),
         }
     }
 }
@@ -219,6 +334,16 @@ mod tests {
         }
     }
 
+    fn a_step_up() -> StepUpOf {
+        StepUpOf {
+            session: [9; 32],
+            account: Account {
+                tag: [7; 16],
+                tenants_only: true,
+            },
+        }
+    }
+
     /// A cookie gives back what it was made with, for a sign-in and a step-up alike, and both
     /// have one length.
     #[test]
@@ -226,7 +351,7 @@ mod tests {
         let c = cookies();
         let plain = a_start();
         let up = SignInStart {
-            step_up: Some([9; 32]),
+            step_up: Some(a_step_up()),
             ..plain
         };
         let mut lengths = Vec::new();
@@ -239,7 +364,7 @@ mod tests {
             assert_eq!(*values.verifier, *sent.verifier);
             lengths.push(value.len());
         }
-        assert_eq!(lengths, [142, 142]);
+        assert_eq!(lengths, [165, 165]);
     }
 
     /// The cookie and the values of a sign-in are these for these bytes: with another label,
@@ -248,10 +373,11 @@ mod tests {
     #[test]
     fn the_form_is_fixed() {
         let value = "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9MT7saOJ9xHfyVKvE8raSfXiuiEhq6\
-                     _6rNcZ8FZsCVHT5uSsLrYMURTA6oc69rC_VU5UIdMbK6tAUVmciZ6IqowKk4RL6PLcA";
+                     _6rNcZ8FZsCVHT5uSsLrYMURTA6oc69rC_VU5UIdMbK6tPUkUQ_iH2gjVo3kvwDRwDNLchGn5fSA7b\
+                     wEz362YG2pWA";
         let (start, values) = cookies().open(value).expect("it opens");
         let up = SignInStart {
-            step_up: Some([9; 32]),
+            step_up: Some(a_step_up()),
             ..a_start()
         };
         assert_eq!(start, up);
@@ -261,6 +387,41 @@ mod tests {
             *values.verifier,
             "YaY14mBRbZqz0T-zYkQBOuEEV07NrJlxjPRHb7GxwFQ"
         );
+        let browser = "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh_aixxzETWv4OnCI4jwxbkah8GA3H0l\
+                       1SqysqvjUP6FB0CpyJBakm7-OA";
+        let alice = cookies().account("https://idp.example", "alice", false);
+        assert_eq!(hex::encode(alice.tag), "17d34f6479afb980ae45e4b1dd150427");
+        assert_eq!(cookies().known(browser), Some((alice, 20_833)));
+    }
+
+    /// A browser cookie gives back its account and day, has one length, and is no login cookie,
+    /// as a login cookie is no browser cookie. An account is of one issuer and one subject.
+    #[test]
+    fn a_browser_cookie_says_whose_it_is() {
+        let c = cookies();
+        let a = c.account("https://idp.example", "a", true);
+        let value = c.browser(a, 20_000);
+        assert_eq!(value.len(), 101);
+        assert_eq!(c.known(&value), Some((a, 20_000)));
+        assert_ne!(c.browser(a, 20_000), value);
+        assert!(c.open(&value).is_none());
+        assert!(c.known(&c.start(&a_start()).0).is_none());
+        for (issuer, subject) in [
+            ("https://idp.example", "b"),
+            ("https://idp.exampl", "ea"),
+            ("https://idp.examplea", ""),
+        ] {
+            assert_ne!(c.account(issuer, subject, true).tag, a.tag);
+        }
+        let other = SignInCookies::new(key(b"K"), "https://idp.example", "console", "back");
+        assert_ne!(other.account("https://idp.example", "a", true).tag, a.tag);
+        assert!(other.known(&value).is_none());
+        let mut raw = URL_SAFE_NO_PAD.decode(&value[VERSION.len()..]).unwrap();
+        for i in 0..raw.len() {
+            raw[i] ^= 1;
+            assert!(c.known(&format!("{VERSION}{}", b64(&raw))).is_none(), "{i}");
+            raw[i] ^= 1;
+        }
     }
 
     /// Nothing the provider or the browser sees repeats between two sign-ins, or is one of the
@@ -300,7 +461,7 @@ mod tests {
         let c = cookies();
         let (value, _) = c.start(&a_start());
         let raw = URL_SAFE_NO_PAD.decode(&value[VERSION.len()..]).unwrap();
-        assert_eq!(raw.len(), SEALED);
+        assert_eq!(raw.len(), RANDOM + LOGIN + TAG);
         for i in 0..raw.len() {
             let mut other = raw.clone();
             other[i] ^= 1;
@@ -309,7 +470,7 @@ mod tests {
                 "{i}"
             );
         }
-        for n in [0, RANDOM, SEALED - 1] {
+        for n in [0, RANDOM, raw.len() - 1] {
             assert!(c.open(&format!("{VERSION}{}", b64(&raw[..n]))).is_none());
         }
         let longer = [&raw[..], &[0]].concat();
@@ -365,7 +526,7 @@ mod tests {
         let issuer = Issuer::generate(config());
         let again = Issuer::from_pem(config(), &issuer.private_key_pem()).unwrap();
         let other = Issuer::generate(config());
-        let value = |k: &SignInKey| *k.value(STATE, &[1; 32]);
+        let value = |k: &SignInKey| *k.value(STATE, &[&[1; 32]]);
         let ours = value(&SignInKey::of(&issuer, b"one"));
         assert_eq!(ours, value(&SignInKey::of(&again, b"two")));
         assert_ne!(ours, value(&SignInKey::of(&other, b"one")));

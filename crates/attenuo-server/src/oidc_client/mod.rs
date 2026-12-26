@@ -55,6 +55,8 @@ pub(crate) enum ProviderFault {
     Unavailable,
     /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
     CodeRefused,
+    /// The token endpoint refused this client (HTTP 401 or `invalid_client`), whatever the code.
+    ClientRefused,
     /// The token endpoint is asked too often (HTTP 429) or failed (HTTP 5xx): ask nothing for
     /// this long.
     AskLess(Duration),
@@ -326,6 +328,10 @@ impl OidcClient {
                 .take(64)
                 .collect();
             tracing::info!(target: LOG_TARGET, %status, error = ?error, "{}: the token endpoint refused the code", self.flow);
+            // RFC 6749 section 5.2.
+            if status == StatusCode::UNAUTHORIZED || error == "invalid_client" {
+                return Err(ProviderFault::ClientRefused);
+            }
             return Err(ProviderFault::CodeRefused);
         }
         doc.get("id_token")
