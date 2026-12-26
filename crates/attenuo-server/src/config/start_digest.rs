@@ -246,7 +246,9 @@ fn issuer_table(section: &IssuerSection) -> Table {
         default_ttl_seconds,
         max_ttl_seconds,
         lease_interval_seconds,
-        // In the `keys` digest: the keys these give.
+        // In the `keys` digest: the keys these give. The settings of delegated token keys in the
+        // last three (`token_signing` and its times) are in no digest. No section takes
+        // `"delegated"` yet (`token_signing::ACCEPTED_BY`); once one does, they belong here.
         private_key_pem_path: _,
         previous_key_paths: _,
         previous_audit_key_paths: _,
