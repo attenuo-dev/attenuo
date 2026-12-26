@@ -17,7 +17,10 @@
 //!    CONFLICT (seq) DO NOTHING` and the stored row read back, so a checkpoint another handle
 //!    (another process) stored at the same seq is the one used.
 //! 4. With no transaction open: the checkpoint hook, once for each checkpoint this pass
-//!    inserted.
+//!    inserted. No checkpoint at or past the record of a prune of its chain by this handle
+//!    reaches the hook before that prune's anchor: it waits until the prune has called its own
+//!    hooks ([`SignerState::hold_hooks`]). A checkpoint of the head stored just before the prune
+//!    does not wait, and can come after the anchor. Nothing orders the hooks of two handles.
 //!
 //! A pass needs no lock on the head: what it signs is committed, and the triggers keep a
 //! committed row from changing. It is level-triggered: what is owed is read from the database,
@@ -199,6 +202,9 @@ struct Flags {
     failed_passes: u64,
     /// The hooks that panicked ([`SignerStats::hook_panics`]).
     hook_panics: u64,
+    /// The chain (`None`: the default one) and the prune record's seq of each prune whose own
+    /// hooks are still to be called ([`SignerState::hold_hooks`]).
+    held_hooks: Vec<(Option<TenantId>, u64)>,
     /// The newest head and the newest signed checkpoint of the default chain that a commit, a
     /// pass or a prune of this handle knew of, whatever the order in which two of them say so.
     /// The newest checkpoint counts under the keys trusted then: when a key is dropped, those it
@@ -259,6 +265,24 @@ pub(super) struct SignerState {
     store: OnceLock<Weak<Inner>>,
 }
 
+/// A prune's hold on the checkpoint hook ([`SignerState::hold_hooks`]); dropping it lets
+/// what waits for it go on.
+pub(super) struct HooksHeld<'a> {
+    state: &'a SignerState,
+    held: (Option<TenantId>, u64),
+}
+
+impl Drop for HooksHeld<'_> {
+    fn drop(&mut self) {
+        let mut f = self.state.flags();
+        if let Some(i) = f.held_hooks.iter().position(|h| *h == self.held) {
+            f.held_hooks.swap_remove(i);
+        }
+        drop(f);
+        self.state.changed.notify_all();
+    }
+}
+
 impl SignerState {
     /// The chains that have no key now, by `keyless`, at the start of pass `pass`: the callers
     /// who wait on those of `waited` are told so. It is no failure of the signer, and it takes the
@@ -307,6 +331,39 @@ impl SignerState {
         }
         if f.head.as_ref().is_none_or(|(s, _)| head.0 >= *s) {
             f.head = Some(head);
+        }
+    }
+
+    /// A prune of `chain` is about to call its own hooks: keep the checkpoints of that chain at
+    /// or past its record at `prune_seq` from the hook until the returned hold is dropped, so
+    /// that none of them reaches the hook before the prune's anchor. Taken in the prune's
+    /// transaction, right before its `COMMIT`: a pass takes no prune gate, so it can read the
+    /// prune record as soon as it is committed.
+    ///
+    /// A hold orders the hooks of this handle only. It does not order a checkpoint below the
+    /// prune record that a pass stored before the prune and has not handed over yet: that one
+    /// can still come after the anchor.
+    pub(super) fn hold_hooks(&self, chain: &ChainRef, prune_seq: u64) -> HooksHeld<'_> {
+        // By the tenant alone: a pass and a prune can name one chain in two forms.
+        let held = (chain.tenant().cloned(), prune_seq);
+        self.flags().held_hooks.push(held.clone());
+        HooksHeld { state: self, held }
+    }
+
+    /// Wait while a prune of `chain` holds back what is at `seq` ([`Self::hold_hooks`]). A pass
+    /// calls this for a checkpoint that is about to go to the hook, with no lock held but
+    /// `pass`, which no prune takes while it has a hold. A prune calls it with the head it
+    /// began from before it calls its own hooks, with no lock held, so that the hooks of an
+    /// earlier prune of the chain go first.
+    ///
+    /// There is no cycle: a prune's own hold is at its record, one past the head it began
+    /// from, so it waits only for prunes of its chain whose records are at lower seqs, and
+    /// no prune waits for a pass while it has a hold.
+    pub(super) fn wait_for_prune_hooks(&self, chain: &ChainRef, seq: u64) {
+        let holds = |h: &(Option<TenantId>, u64)| h.0.as_ref() == chain.tenant() && h.1 <= seq;
+        let mut f = self.flags();
+        while f.held_hooks.iter().any(holds) {
+            f = self.changed.wait(f).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -1273,6 +1330,7 @@ impl Inner {
         // 4. The hook, after the commit.
         if let Some(hook) = &c.on_created {
             for cp in &created {
+                state.wait_for_prune_hooks(&chain, cp.seq);
                 state.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
@@ -1895,6 +1953,7 @@ impl Inner {
         // tenant (plan PR 5, part 5c), so the sink files them under the chain's own prefix.
         if let Some(hook) = &c.on_created {
             for cp in &created {
+                self.signer.wait_for_prune_hooks(chain, cp.seq);
                 self.signer.run_hook("checkpoint", cp.seq, || hook(cp));
             }
         }
@@ -1920,6 +1979,33 @@ fn run_hook(what: &'static str, seq: u64, f: impl FnOnce()) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule of a prune's hold is the SQLite signer's: it keeps back the checkpoints of its
+    /// chain from its prune record on, and none below it or of another chain.
+    #[test]
+    fn a_prunes_hold_keeps_back_only_the_checkpoints_of_its_chain_from_its_record_on() {
+        let state = SignerState::default();
+        let default = ChainRef::default_chain();
+        let [a, b] = ["chain-a", "chain-b"].map(|n| ChainRef::of(&TenantId::parse(n).unwrap()));
+        std::thread::scope(|s| {
+            // Held in here, so that a panic below lets the threads go.
+            let on_a = state.hold_hooks(&a, 3);
+            let (tx, rx) = mpsc::channel();
+            for asked in [(&a, 3), (&a, 2), (&default, 7), (&b, 7)] {
+                let (state, tx) = (&state, tx.clone());
+                s.spawn(move || {
+                    state.wait_for_prune_hooks(asked.0, asked.1);
+                    tx.send(asked).unwrap();
+                });
+            }
+            let long = Duration::from_secs(30);
+            let first: BTreeSet<_> = (0..3).map(|_| rx.recv_timeout(long).unwrap()).collect();
+            assert_eq!(first, BTreeSet::from([(&a, 2), (&default, 7), (&b, 7)]));
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(on_a);
+            assert_eq!(rx.recv_timeout(long), Ok((&a, 3)));
+        });
+    }
 
     /// A caller of tenants' chains leaves nothing behind, with an answer or without one in time.
     #[test]

@@ -423,6 +423,7 @@ impl PgTenantRetention<'_> {
             .chain_keys
             .kid_in(&held, tenant, &current.kid())
             .ok_or(AuditError::NoCheckpointSigner)?;
+        let mut hold = None;
         let done = inner.store.tenant_write_with(tenant, |tx| {
             tx.batch("SET LOCAL synchronous_commit = on")?;
             let limits =
@@ -438,6 +439,8 @@ impl PgTenantRetention<'_> {
             )?;
             ctx.flush()?;
             Ok(if pruned.wrote() {
+                // Before a pass can read the prune record, as in a prune of the default chain.
+                hold = Some(inner.signer.hold_hooks(chain, prepared.entry.seq));
                 super::End::Commit(pruned)
             } else {
                 super::End::Rollback(pruned)
@@ -445,6 +448,8 @@ impl PgTenantRetention<'_> {
         });
         drop(held);
         drop(current);
+        #[cfg(any(test, feature = "testing"))]
+        super::log::take_hook(&inner.hooks.on_prune_committed);
         if done.as_ref().is_ok_and(|p| p.created.is_some()) {
             inner.signer.hand_off_chain(
                 tenant,
@@ -457,6 +462,12 @@ impl PgTenantRetention<'_> {
         drop(gate);
         let pruned = done?;
         // Both name the tenant: the hooks route them to the chain's own place.
+        // The hooks of an earlier prune of this chain go first, its anchor too: its hold is at
+        // its record, at or below the head this prune began from, and this prune's own is one
+        // past that head.
+        if pruned.created.is_some() || pruned.created_before.is_some() {
+            inner.signer.wait_for_prune_hooks(chain, prepared.head);
+        }
         if let Some(cp) = &pruned.created_before {
             if let Some(hook) = &c.on_created {
                 inner.signer.run_hook("checkpoint", cp.seq, || hook(cp));
@@ -468,6 +479,7 @@ impl PgTenantRetention<'_> {
                 inner.signer.run_hook("anchor", seq, || hook(anchor));
             }
         }
+        drop(hold);
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.

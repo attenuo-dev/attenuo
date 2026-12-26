@@ -205,6 +205,9 @@ pub(super) struct TestHooks {
     pub(super) tenant_commit_fault: Mutex<Option<CommitFault>>,
     pub(super) prune_fail_at: std::sync::atomic::AtomicU8,
     pub(super) on_prune_signed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once in the next prune, right after its transaction, before it hands its record to
+    /// the signer and calls its hooks.
+    pub(super) on_prune_committed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) on_pending_insert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once after a failed commit, before its lookup.
     pub(super) before_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -550,6 +553,10 @@ impl PostgresAudit {
 
     /// Call `hook` once for every checkpoint this handle stores, after its commit. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs on the signer's thread, or in a prune for the checkpoint that the prune
+    /// signs itself, and should only queue: while it runs, this handle signs nothing else. It
+    /// must not prune this log, and must not wait for a checkpoint of it.
     pub fn with_checkpoint_hook(
         mut self,
         hook: impl Fn(&Checkpoint) + Send + Sync + 'static,
@@ -562,6 +569,11 @@ impl PostgresAudit {
 
     /// Call `hook` once for every prune anchor this handle stores, after its commit. No effect
     /// before [`with_checkpointing`](Self::with_checkpointing).
+    ///
+    /// The hook runs in the prune, before any checkpoint of the chain at or past the prune's
+    /// record is handed to the checkpoint hook, and should only queue. It must not prune this
+    /// log, and must not wait for a checkpoint of it: this handle's signer hands none of this
+    /// chain over until the hook has returned.
     pub fn with_anchor_hook(
         mut self,
         hook: impl Fn(&crate::checkpoint::Anchor) + Send + Sync + 'static,
@@ -1029,6 +1041,14 @@ impl PostgresAudit {
             .on_prune_signed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: run `f` once, right after the transaction of the next prune of any chain, before
+    /// it hands its record to the signer and calls its hooks (to have a pass run between the
+    /// two). The prune holds its gate then: `f` must not append through this handle.
+    #[doc(hidden)]
+    pub fn on_next_prune_committed(&self, f: impl FnOnce() + Send + 'static) {
+        set_hook(&self.inner.hooks.on_prune_committed, f);
     }
 
     /// Tests: run `f` once in the next change unit's `chain` (`RecordedChanges`), after the

@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use crate::check_count::{self, Bound};
 use crate::nesting::{self, NotParsed};
+use crate::policy_cost::{HeaviestPolicy, PolicyCosts};
 
 /// Whether an issue fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -42,7 +43,7 @@ pub enum LintSeverity {
 pub struct LintIssue {
     /// Whether the issue fails the lint.
     pub severity: LintSeverity,
-    /// `schema`, `parse`, `ids`, `actions`, `users`, `obligations` or `validate`.
+    /// `schema`, `parse`, `ids`, `actions`, `users`, `obligations`, `cost` or `validate`.
     pub stage: &'static str,
     /// The policy the issue is about, when Cedar names one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,6 +65,9 @@ pub struct LintReport {
     pub issues: Vec<LintIssue>,
     /// Ids of the policies that parsed (empty when parsing failed).
     pub policy_ids: Vec<String>,
+    /// The policy whose cost grows fastest with the size of an argument. `None` when none costs
+    /// more on a larger one, and when the policies did not parse.
+    pub heaviest_policy: Option<HeaviestPolicy>,
 }
 
 impl LintReport {
@@ -661,11 +665,20 @@ fn lint_on_this_stack(policy_text: &str, schema_text: &str, options: LintOptions
     }
     bare_action_issues(&mut report, &lines, options, bound);
     user_id_issues(&mut report, &lines, &policies, options, bound);
-    if let Err(errors) = crate::approval_obligations(&policies) {
-        let errors = errors.into_iter().map(of_policy("obligations"));
-        let stage = (LintSeverity::Error, "obligations");
-        tell(&mut report, bound, stage, errors);
-    }
+    let approvals = match crate::approval_obligations(&policies) {
+        Ok(approvals) => approvals,
+        Err(errors) => {
+            let errors = errors.into_iter().map(of_policy("obligations"));
+            let stage = (LintSeverity::Error, "obligations");
+            tell(&mut report, bound, stage, errors);
+            Default::default()
+        }
+    };
+    let costs = PolicyCosts::of(&policies, &approvals);
+    report.heaviest_policy = costs.heaviest();
+    let warning = costs.warning();
+    let warning = warning.map(|m| issue(LintSeverity::Warning, "cost", None, m, None));
+    report.issues.extend(warning);
 
     let mistakes = results.iter().flat_map(ValidationResult::validation_errors);
     let mistakes = mistakes.map(|e| (e.policy_id(), e as &dyn Diagnostic));
