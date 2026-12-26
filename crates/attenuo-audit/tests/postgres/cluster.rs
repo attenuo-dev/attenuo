@@ -15,10 +15,10 @@ use attenuo_audit::{
     AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
     ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore,
     DelegatedKeysIn, EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder,
-    HopLimit, IssuedLease, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector,
-    LeaseTree, NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound,
-    PostgresConfig, PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore, RunLabel,
-    RunLimits, RunState, StoreRetention, GENESIS_HASH,
+    HopLimit, IssuedLease, KeyHistoryIn, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry,
+    LeaseSelector, LeaseTree, NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords,
+    PlanBound, PostgresConfig, PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore,
+    RunLabel, RunLimits, RunState, StoreRetention, GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -701,6 +701,7 @@ const WRITE_ONCE: &str = "a record of a lease's issue, written once with the lea
 const NO_DATABASE: &str = "reaches no database";
 const TOKEN_KEYS: &str = "the certificates of the keys that tokens verify under: a standby \
     reads them too";
+const KEY_HISTORY: &str = "what the keys signed and since when: a standby reads it too";
 
 /// Every method of the store traits, as `(trait, method, class)`. The test below reads the
 /// trait sources: a method missing here, or here but not there, fails it.
@@ -823,6 +824,9 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("DelegatedKeysIn", "delegated_key", Plain(TOKEN_KEYS)),
         ("DelegatedKeysIn", "delegated_keys_in_force", Plain(TOKEN_KEYS)),
         ("DelegatedKeysIn", "withdraw_delegated_keys", Write),
+        ("KeyHistoryIn", "key_history", Plain(KEY_HISTORY)),
+        ("KeyHistoryIn", "add_key_history", Write),
+        ("KeyHistoryIn", "log_names_signer", Plain(KEY_HISTORY)),
         ("PendingRecords", "revoke_recorded", Write),
         ("PendingRecords", "revoke_selected_recorded", Write),
         ("PendingRecords", "refund_recorded", Write),
@@ -1001,6 +1005,7 @@ const TRAITS: &[(&str, &[&str])] = &[
     ("console.rs", &["ConsoleSessionStore"]),
     ("console_accounts.rs", &["ConsoleAccountStore"]),
     ("delegated_keys.rs", &["DelegatedKeysIn"]),
+    ("key_history.rs", &["KeyHistoryIn"]),
     (
         "pending.rs",
         &["PendingRecords", "RecordedChanges", "ChangeUnit"],
@@ -1464,6 +1469,11 @@ fn call(
         ("DelegatedKeysIn", "withdraw_delegated_keys") => {
             unit(s.withdraw_delegated_keys(&tenant, t))
         }
+        ("KeyHistoryIn", "key_history") => unit(log.key_history(&tenant)),
+        ("KeyHistoryIn", "add_key_history") => {
+            log.add_key_history(&tenant, &[crate::common::history::row(1, 1)])
+        }
+        ("KeyHistoryIn", "log_names_signer") => unit(log.log_names_signer(&tenant, "k")),
         ("PendingRecords", "revoke_recorded") => {
             unit(log.revoke_recorded(l, "r", t, &|_| record(1)))
         }

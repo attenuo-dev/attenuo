@@ -47,6 +47,7 @@ pub mod fsutil;
 mod hmac_keys;
 pub mod key_bundle;
 pub mod key_check;
+pub mod key_history;
 pub mod key_rows;
 mod key_waits;
 pub mod lease;
@@ -142,6 +143,9 @@ pub use export::{
 pub use hmac_keys::{run_limit_keys_open, RunLimitKeys, RunLimitKeysIn};
 pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
+pub use key_history::{
+    KeyHistoryEvent, KeyHistoryIn, KeyHistoryRow, KEY_HISTORY_MAX, KEY_SOURCE_FILE,
+};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;

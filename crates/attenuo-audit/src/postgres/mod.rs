@@ -139,6 +139,15 @@ macro_rules! delegation_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of the table of the key history
+/// ([`crate::key_history`]), so that the one list makes both [`HISTORY_TENANT_TABLES`] and the
+/// row-level security statements of its migration.
+macro_rules! history_tenant_tables {
+    ($then:ident) => {
+        $then!("key_history")
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -159,6 +168,7 @@ mod enable_encryption;
 mod encryption_rows;
 mod export_cursor;
 pub(crate) mod import;
+mod key_history;
 mod key_records;
 mod key_rows;
 mod leases;
@@ -931,14 +941,23 @@ pub(crate) const TENANT_TABLES_23: &[&str] = &TABLES_23;
 /// The table of what a rewrap replaced, with a `tenant` column.
 pub(crate) const REPLACED_TENANT_TABLES: &[&str] = replaced_tenant_tables!(table_names);
 
-const ALL_TENANT_TABLES: [&str; TENANT_TABLES_23.len() + REPLACED_TENANT_TABLES.len()] =
+const TABLES_28: [&str; TENANT_TABLES_23.len() + REPLACED_TENANT_TABLES.len()] =
     joined(TENANT_TABLES_23, REPLACED_TENANT_TABLES);
+
+/// [`TENANT_TABLES`] as the migration of the replaced keys leaves them.
+pub(crate) const TENANT_TABLES_28: &[&str] = &TABLES_28;
+
+/// The table of the key history (`history_tenant_tables`).
+pub(crate) const HISTORY_TENANT_TABLES: &[&str] = history_tenant_tables!(table_names);
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_28.len() + HISTORY_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_28, HISTORY_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
 /// tenants' audit chains from schema 14, the pending records from schema 15, the notices and
 /// the tenants' export cursors from schema 17, the tables of encryption keys from schema 21,
-/// then the delegated token keys and the replaced keys).
+/// then the delegated token keys, the replaced keys and the key history).
 /// The start-up check refuses a schema where one of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 

@@ -477,7 +477,7 @@ Added by [ADR-0038](../decisions/0038-single-writer-latch.md). The fence is advi
 
 Added for audit finding C-7. Before it, each store ran `CREATE TABLE IF NOT EXISTS` for every table at every open, the lease store added two `approvals` columns with `ALTER TABLE` when it found them missing, and the audit log built the record-id index the same way. Nothing recorded which layout a file had, so a later change had no single place to go and an old binary would run on a newer file.
 
-- **Version.** A file's schema version is SQLite's `PRAGMA user_version`. `attenuo_audit::SCHEMA_VERSION` is the newest one this build knows (28 today), and `crates/attenuo-audit/src/sqlite/migrations.rs` holds the one ordered list of migrations, each a number, a one-line description and a function. Migration 1 is the whole schema as of this change: the audit tables (`audit`, `checkpoints`, `audit_meta`, the record-id index), the lease tables (leases, bindings, subjects, sessions, run labels, approvals, run-limit counters and charges, `budget_meta` and its three keys, hop limits, the span index, per-user windows) and `notice_outbox`. The SQL stays in `schema.rs` and `outbox.rs`.
+- **Version.** A file's schema version is SQLite's `PRAGMA user_version`. `attenuo_audit::SCHEMA_VERSION` is the newest one this build knows (29 today), and `crates/attenuo-audit/src/sqlite/migrations.rs` holds the one ordered list of migrations, each a number, a one-line description and a function. Migration 1 is the whole schema as of this change: the audit tables (`audit`, `checkpoints`, `audit_meta`, the record-id index), the lease tables (leases, bindings, subjects, sessions, run labels, approvals, run-limit counters and charges, `budget_meta` and its three keys, hop limits, the span index, per-user windows) and `notice_outbox`. The SQL stays in `schema.rs` and `outbox.rs`.
 - **Migration 2: approval positions.** `GET /admin/approvals` pages by an approval's position in the store. In version 1 that was the implicit `rowid`, which SQLite gives as one more than the largest rowid in the table, so after the newest approvals were deleted (`remove_approval` when the request's audit record cannot be written, or the run-state prune) the next approval could get a position a client already held a cursor above, and `VACUUM` may renumber an implicit rowid. Migration 2 rebuilds `approvals` with `position INTEGER PRIMARY KEY AUTOINCREMENT` as its last column, copying every row with its rowid as its position in rowid order, and creates `approvals_call_idx` again; `id`, the old `TEXT PRIMARY KEY`, becomes `NOT NULL UNIQUE`. `AUTOINCREMENT` keeps the highest position ever given in `sqlite_sequence` and never gives one again, and an `INTEGER PRIMARY KEY` is the rowid, which `VACUUM` keeps. A position freed before the migration ran is unknown to it and can be given once more. Rejected: a counter row next to the implicit rowid, which avoids the rebuild but leaves the `VACUUM` caveat. `tests/migrations.rs` builds a version 1 file with gaps in its approvals' rowids and checks positions, values, the index, the uniqueness of `id` and the other tables after the migration.
 - **Migration 3: credential replay markers.** Creates `used_credentials (key BLOB PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID` and `used_credentials_expiry_idx` on `expires_at`, for the credential replay cache ([above](#hop-0-intake-from-an-identity-provider)). No other table changes. The table starts empty: what the build before the upgrade had recorded was in its memory, so the upgrade restart is the last one that forgets a redeemed credential. `tests/migrations.rs` makes a version 2 file with a log, checkpoints, leases, an approval and an outbox notice, migrates it, and checks that every row, the chain head and the signed checkpoints are unchanged, that the schema is that of a new file, and that a marker written after the migration survives a reopen.
 - **Migration 4: the issuer of a lease's subject.** `ALTER TABLE lease_subjects ADD COLUMN issuer TEXT NULL`. The server records the originating user's IdP issuer next to the subject it already kept per lease (`LeaseRegistry::record_originating_user`, at issue in `register_issued`), because per-user windows are keyed by issuer and subject together, and the admin lease tree reads a run's windows from its root lease (`LeaseRegistry::originating_user`; [run limits phase 3](run-limits-phase3.md) step 2). Existing rows keep their subject with a NULL issuer, and no step fills one in: a subject alone cannot pick a window, since one `sub` under two IdPs is two users, and trying each configured issuer in turn could show another person's figures. The tree answers `user_windows: null` for such a run. `record_originating_user` is write-once like `record_subject`, and a row with no issuer cannot be given one. Rejected: a table of its own keyed by lease, which needs its own prune and delete steps for the same rows. `tests/migrations.rs` (`a_version_3_file_gains_the_subject_issuer`) makes a version 3 file with a log, checkpoints, leases with subjects, an approval and an outbox notice, migrates it, and checks that every row is kept with a NULL issuer, the chain head and the signed checkpoints are unchanged, the table is that of a new file, an old lease has no originating user and cannot be given one, and one recorded after the migration has both across a reopen. A build whose list ends at 3 refuses the migrated file with `SchemaTooNew` (`a_build_before_migration_4_refuses_a_migrated_file`).
@@ -511,6 +511,15 @@ Added for audit finding C-7. Before it, each store ran `CREATE TABLE IF NOT EXIS
 - **Migration 26: a second key ceiling beside a 0** (the [tenancy design](tenancy-enable-and-import.md) section 4.18). SQLite: only the version moves. Postgres: the unique index `audit_key_ceilings_key` gets a fourth column, `chain IS NULL AND ceiling = 0`, so that a key of the default chain that was dropped twice under one signing key can have a ceiling above 0 beside its first, a 0. No row is written. `compatible_from` is 26.
 - **Migration 27: the notes of deliveries** (the [tenancy design](tenancy-enable-and-import.md) section 4.19). SQLite: the empty table `sink_notes`, one row for each audit chain and checkpoint sink, with the seq and the hash of the newest checkpoint that the sink took and the time. Postgres, which keeps signed rows in `checkpoint_deliveries`: only the version moves. No other table is read or changed. `compatible_from` is 27.
 - **Migration 28: what a rewrap replaced** ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md), amendment of 2026-12-25 on the stores of a rewrap). SQLite: only the version moves. Postgres: the empty table `encryption_replaced`, under row-level security, in which a wrapped key and a sealed run-limit key are kept as they were when a rewrap replaces them. The runtime role has no grant on it. Two `SECURITY DEFINER` functions, each with a fixed `search_path` and checked at open, write there and replace: `encryption_replace_wrapped` one row of `encryption_keys` of the transaction's tenant, and `encryption_replace_run_limit_keys` the three keys of `budget_meta`, sealed ones by sealed ones. `encryption_shred` is made again and deletes the tenant's rows of the new table too. `compatible_from` is 28.
+- **Migration 29: the key history** (the [plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4a). No server reads or writes this table yet. Both stores get one empty table, `key_history`, keyed by `(tenant, n)`: `event` (`audit`, `audit_before`, `audit_dropped`, `tokens_direct` or `tokens_delegated`), `kid`, `public_key` (32 raw bytes), `source` (a word of 1 to 32 of `a-z 0-9 _`: `file` or the key service), `at` (Unix seconds), `longest` (the longest lifetime of a token or an approval, in seconds, in the rows of tokens only), `first_known` and `epoch` (the writer's leader epoch on Postgres, else null). The platform has rows too, since its audit chain has a key of its own. A period begins at a row and ends at the next row of its kind.
+  - **A row is only added.** `n` is 1, 2, 3 ... for each tenant, and it is the order of the rows: `at` is a clock's time and may go back. No row is changed or deleted, and an insert must bring the number after the highest. SQLite: the triggers `key_history_next`, `key_history_no_update` and `key_history_no_delete`, on a `WITHOUT ROWID` table. Postgres: `key_history_guard`, compared with the migration's at start, which holds the schema's owner too, and `audit_refuse` for a truncate; the runtime role gets `SELECT` and `INSERT`, the prune role nothing. The table has row-level security as every tenant table.
+  - **What is checked.** `KeyHistoryIn` (`crates/attenuo-audit/src/key_history.rs`) checks every row before it writes it and after it read it. The two schemas hold every column to the same forms, `n` to 1 to 10,000, and refuse the source `file` for `audit_before` and `audit_dropped`, which only a key service has. That `kid` is the digest of `public_key` is checked by the guard on Postgres too, with `sha256(bytea)` (Postgres 11 and later; attenuo needs 15), so the table there takes no row that a read refuses. SQLite has no SHA-256, so there only the store's own check compares the two, at each write and each read.
+  - **What a read shows.** The rows that the table holds, or an error: a row of another form, an event this build does not know, a row that is missing before another one, and more than 10,000 rows are errors, and each names the tenant, the row and what to do. A `source` this build does not know is kept, and counts as a key outside the server. The table does not say how many rows there were, so rows that are missing after the last one, or all of them, do not show in a read. The audit log is the other side of the comparison: it is signed, and its checkpoints name their keys. The step that puts the table to use has the server compare the two at a start and at a takeover ([plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4a, item 3).
+  - **10,000 rows** are more than a server writes: at two rows for a change of a key and one change a day it takes 13 years. A full history is read and takes no further row. [Repairing the key history](#repairing-the-key-history) says how its owner shortens it.
+  - **Two writers at once** end in one row each or in an error for the second, which reads the history again. On SQLite the transaction is `IMMEDIATE`. On Postgres an advisory lock of the tenant's history comes before the read of the highest number, and the primary key stands behind it.
+  - **An add is durable before it returns**: `synchronous=FULL` on SQLite, `synchronous_commit = on` behind the leader fence on Postgres. On Postgres the rows can also go into a change unit of the cluster's rows (`ClusterChange::record_key_history`).
+  - **The imports.** `attenuo store import` copies the rows, the platform's too, with a null `epoch`; it refuses a row that fails the check above and a history with a gap (`bad_value`) before anything is written. `attenuo tenant import` leaves them in the source and reports how many.
+  - `compatible_from` is 29 on Postgres: the start-up check of an older build refuses a login with grants on a table it does not know. The record format does not change, so `READER_VERSION` stays as it is. No other table is read or changed (`the_migration_adds_the_history_and_rewrites_no_table`).
 - **Running them.** `SqliteAudit::from_connection` and `SqliteLeaseStore::from_connection` (and so every `open*`) call `migrate` on their writer connection first. A current file costs one read of `user_version` and no lock. Otherwise `migrate` holds the file's `WriteGate`, and runs each pending migration in its own `BEGIN IMMEDIATE` transaction that reads `user_version` again, applies the step and sets `user_version` to its number before it commits. A step that fails rolls back and leaves the file at the version before it; the open fails with the step's number and description.
 - **One file, two stores.** The list covers both stores because the server keeps them in one file (`[audit] sqlite_path`). `open_storage` takes the fence, opens the audit log, which migrates, then the lease store, which finds the file current. The audit log's read-only reader connection is opened at the end of `from_connection`, after the migration, so it never sees a file mid-migration and never writes. Two stores opening one new file at once (possible in the library, not in the server) both reach the gate and the `IMMEDIATE` lock, and the second finds the version already bumped, so a file is migrated once. A store on a file of its own migrates that file the same way, so such a file also holds the other store's tables, empty.
 - **Newer files.** A `user_version` above `SCHEMA_VERSION` is `AuditError::SchemaTooNew { found, supported }`, raised before anything is read or written, by either store. Start-up fails with both numbers; the fence is released on the way out. There is no downgrade path: an operator restores the backup taken before the upgrade ([deploying](../guides/deploying.md#the-database-schema)).
@@ -519,6 +528,232 @@ Added for audit finding C-7. Before it, each store ran `CREATE TABLE IF NOT EXIS
 - **Where an operator sees it.** The server logs `database schema migrated` with `from` and `to` when an open migrated the file, and `schema_version` on the `audit store opened (WAL)` line at every start. `SqliteAudit::schema()` and `SqliteLeaseStore::schema()` return it to library users. Not on `/readyz`, whose body has a fixed shape and needs no credentials, and there is no admin info endpoint or CLI command that opens the file.
 - **Adding migration N + 1.** Append a `Migration { version: N + 1, description, apply }` to `MIGRATIONS` and raise `SCHEMA_VERSION` (a compile-time assertion keeps them equal). Write the step as plain DDL and data changes against version N exactly: no `IF NOT EXISTS`, no probing for columns, since every file that reaches it is at N. Never edit, renumber or remove a merged migration: files that ran it will not run it again. Keep a step that rewrites hashed audit rows out of the list altogether; the log is append-only. Test the step on a file at version N with rows in each table it touches, and add a CHANGELOG line, since an older binary will then refuse the file.
 - **Rejected.** A `schema_migrations` table with one row per migration (as in many web frameworks): it says the same as one integer, needs its own creation step, and `user_version` is in the file header where `sqlite3` shows it (`PRAGMA user_version`). A separate version per store: the two share a file, and `user_version` is one number per file. Keeping the ad-hoc checks at every open next to the version: that is the drift this replaces.
+
+#### Repairing the key history
+
+A read of `key_history` that fails names the tenant and the row, and a full history takes no further row. The owner of the database repairs both with a script of this section: the owner of the schema on Postgres, whoever may write the file on SQLite.
+
+| The history | The script |
+|---|---|
+| is full | [Shorten it](#shorten-a-full-history) |
+| has a damaged or missing row, and a backup from before holds the rows | [Take the rows from the backup](#take-the-rows-from-a-backup) |
+| has one damaged or missing row, and no backup holds it | [Take the row out or correct it](#take-one-row-out-or-correct-it) |
+
+1. Stop every server.
+2. Make a backup. On SQLite, `attenuo audit backup`. On Postgres, `pg_dump` as a superuser or a role with `BYPASSRLS`: row-level security holds the owner of the schema too, so a dump as `attenuo_migrate` stops with an error.
+3. Copy the script into a file `repair.sql`, and put the name of the tenant in the place of `acme`, which stands there once. The name is `default` for a server without tenants, and `platform` for the platform's own chain.
+4. Run it. On Postgres `attenuo` in the search path is the name of the schema; use your own host and database. On SQLite `attenuo.sqlite` is the file of `[audit] sqlite_path`.
+
+   ```sh
+   PGOPTIONS='-c search_path=attenuo' psql -X -v ON_ERROR_STOP=1 -h db.internal -U attenuo_migrate -d attenuo -f repair.sql
+   ```
+
+   ```sh
+   sqlite3 -bail attenuo.sqlite < repair.sql
+   ```
+
+5. Read the last lines. They show the number of rows of every tenant and its highest `n`. The two are equal in a history without a gap. On SQLite the three triggers of the table follow: `key_history_next`, `key_history_no_delete` and `key_history_no_update`.
+
+After an error everything is as it was. A name that has no rows is an error too: `the key history of tenant acne has no rows` on Postgres, `CHECK constraint failed: rows_and_trigger_are_there` on SQLite. The rows go in through the same guards as any other, so a row that is not of the stored form is refused. On SQLite the guards do not compare a `kid` with its key; only a read by attenuo does. Servers read the table from the step on that also writes it ([plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4d). Such a server shows after a repair whether the history is whole, so start one and look at its log before you start the others. A server from before that step says nothing about the table.
+
+**Every script numbers the rows from 1 again.** A script that names a row by its number (`n = 3`) is therefore run once: after the first run another row, a good one, has that number. Read the number anew before each run. The other scripts change nothing when they run again.
+
+##### Shorten a full history
+
+This keeps the newest 1,000 rows, counted as rows and not by their numbers. Of the older ones it keeps those that are still needed: the last row of each audit event for every key that a checkpoint or a prune anchor still names, and the last `tokens_direct` and the last `tokens_delegated` row. It asks the chains of all tenants for the names, because the key of the default tenant also signs the chains of tenants without a key of their own. So a few rows more than needed may stay. The period of an older row that stays seems to last until the next row of its kind that stays.
+
+```sql
+-- Shorten a full key history, Postgres.
+BEGIN;
+SET LOCAL attenuo.tenant = 'acme';
+SET LOCAL attenuo.scope = 'platform';
+CREATE TABLE key_history_kept AS
+    SELECT * FROM (
+        SELECT *, row_number() OVER (ORDER BY n DESC) AS newest,
+               row_number() OVER (PARTITION BY event, CASE WHEN event LIKE 'audit%' THEN kid END
+                                  ORDER BY n DESC) AS last_of_its_kind
+        FROM key_history WHERE tenant = current_setting('attenuo.tenant')) h
+    WHERE newest <= 1000 OR (last_of_its_kind = 1 AND (event LIKE 'tokens%' OR kid IN (
+        SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors
+        UNION SELECT kid FROM tenant_checkpoints UNION SELECT kid FROM tenant_audit_anchors)));
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM key_history_kept) THEN
+        RAISE EXCEPTION 'the key history of tenant % has no rows', current_setting('attenuo.tenant');
+    END IF;
+END $$;
+ALTER TABLE key_history DISABLE TRIGGER key_history_changes;
+DELETE FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+ALTER TABLE key_history ENABLE TRIGGER key_history_changes;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
+           first_known, epoch
+    FROM key_history_kept ORDER BY n;
+DROP TABLE key_history_kept;
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+COMMIT;
+```
+
+```sql
+-- Shorten a full key history, SQLite.
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE key_history_kept AS
+    SELECT * FROM (
+        SELECT *, row_number() OVER (ORDER BY n DESC) AS newest,
+               row_number() OVER (PARTITION BY event, CASE WHEN event LIKE 'audit%' THEN kid END
+                                  ORDER BY n DESC) AS last_of_its_kind
+        FROM key_history WHERE tenant = 'acme') h
+    WHERE newest <= 1000 OR (last_of_its_kind = 1 AND (event LIKE 'tokens%' OR kid IN (
+        SELECT kid FROM checkpoints UNION SELECT kid FROM audit_anchors
+        UNION SELECT kid FROM tenant_checkpoints UNION SELECT kid FROM tenant_audit_anchors)));
+DROP TRIGGER IF EXISTS key_history_no_delete;
+DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
+           first_known, epoch
+    FROM key_history_kept ORDER BY n;
+-- Take all of it back unless the tenant has rows and the trigger is there.
+CREATE TEMP TABLE repaired (ok INTEGER CONSTRAINT rows_and_trigger_are_there CHECK (ok));
+INSERT OR ROLLBACK INTO repaired
+    SELECT count(*) > 0 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'key_history_no_delete')
+    FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'key_history' ORDER BY name;
+COMMIT;
+```
+
+##### Take the rows from a backup
+
+This puts the rows of the backup back and keeps the rows that are younger than it. The rest of the store stays as it is now, with the audit log, the revocations and the approvals since then. Use it only when no script of this section ran after the backup was made, since the numbers of the rows are others then.
+
+On Postgres, restore the backup into a database of its own, here `attenuo_restored`, and write the table to a file in the directory where you run the script:
+
+```sh
+PGOPTIONS='-c search_path=attenuo -c attenuo.scope=platform' psql -X -v ON_ERROR_STOP=1 -h db.internal -U attenuo_migrate -d attenuo_restored -c "\copy key_history TO 'key_history.csv' CSV"
+```
+
+```sql
+-- Take a key history from a backup, Postgres.
+BEGIN;
+SET LOCAL attenuo.tenant = 'acme';
+SET LOCAL attenuo.scope = 'platform';
+CREATE TABLE key_history_backup (LIKE key_history);
+\copy key_history_backup FROM 'key_history.csv' CSV
+CREATE TABLE key_history_kept AS
+    WITH old AS (SELECT * FROM key_history_backup WHERE tenant = current_setting('attenuo.tenant')),
+         old_end AS (SELECT tenant, max(n) AS n FROM old GROUP BY tenant)
+    SELECT * FROM old
+    UNION ALL
+    SELECT h.tenant, e.n + row_number() OVER (ORDER BY h.n), h.event, h.kid, h.public_key, h.source,
+           h.at, h.longest, h.first_known, h.epoch
+    FROM key_history h JOIN old_end e ON h.tenant = e.tenant AND h.n > e.n;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM key_history_kept) THEN
+        RAISE EXCEPTION 'the key history of tenant % has no rows', current_setting('attenuo.tenant');
+    END IF;
+END $$;
+ALTER TABLE key_history DISABLE TRIGGER key_history_changes;
+DELETE FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+ALTER TABLE key_history ENABLE TRIGGER key_history_changes;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, n, event, kid, public_key, source, at, longest, first_known, epoch
+    FROM key_history_kept ORDER BY n;
+DROP TABLE key_history_kept, key_history_backup;
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+COMMIT;
+```
+
+On SQLite, `backup.sqlite` is the backup, in the directory where you run the script:
+
+```sql
+-- Take a key history from a backup, SQLite.
+ATTACH 'backup.sqlite' AS backup;
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE key_history_kept AS
+    WITH old AS (SELECT * FROM backup.key_history WHERE tenant = 'acme'),
+         old_end AS (SELECT tenant, max(n) AS n FROM old GROUP BY tenant)
+    SELECT * FROM old
+    UNION ALL
+    SELECT h.tenant, e.n + row_number() OVER (ORDER BY h.n), h.event, h.kid, h.public_key, h.source,
+           h.at, h.longest, h.first_known, h.epoch
+    FROM main.key_history h JOIN old_end e ON h.tenant = e.tenant AND h.n > e.n;
+DROP TRIGGER IF EXISTS key_history_no_delete;
+DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, n, event, kid, public_key, source, at, longest, first_known, epoch
+    FROM key_history_kept ORDER BY n;
+-- Take all of it back unless the tenant has rows and the trigger is there.
+CREATE TEMP TABLE repaired (ok INTEGER CONSTRAINT rows_and_trigger_are_there CHECK (ok));
+INSERT OR ROLLBACK INTO repaired
+    SELECT count(*) > 0 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'key_history_no_delete')
+    FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'key_history' ORDER BY name;
+COMMIT;
+```
+
+##### Take one row out or correct it
+
+**Run this script once** (see above). It takes out row 3, prints it, and closes the gap. For a row that is missing, put its number there: no row is taken out, and the gap is closed. To correct a row instead, delete the line with `DELETE FROM key_history_kept` and take the two dashes away before the `UPDATE`, with your column and value. The only row of a history cannot be taken out, only corrected. When the history is also full, run this script first and then the one that shortens it.
+
+```sql
+-- Take one row out of a key history or correct it, Postgres. Run this once.
+BEGIN;
+SET LOCAL attenuo.tenant = 'acme';
+SET LOCAL attenuo.scope = 'platform';
+CREATE TABLE key_history_kept AS
+    SELECT * FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+DELETE FROM key_history_kept WHERE n = 3 RETURNING n, event, kid, source, at;
+-- UPDATE key_history_kept SET source = 'vault' WHERE n = 3 RETURNING n, event, kid, source, at;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM key_history_kept) THEN
+        RAISE EXCEPTION 'the key history of tenant % has no rows', current_setting('attenuo.tenant');
+    END IF;
+END $$;
+ALTER TABLE key_history DISABLE TRIGGER key_history_changes;
+DELETE FROM key_history WHERE tenant = current_setting('attenuo.tenant');
+ALTER TABLE key_history ENABLE TRIGGER key_history_changes;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
+           first_known, epoch
+    FROM key_history_kept ORDER BY n;
+DROP TABLE key_history_kept;
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+COMMIT;
+```
+
+```sql
+-- Take one row out of a key history or correct it, SQLite. Run this once.
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE key_history_kept AS
+    SELECT * FROM key_history WHERE tenant = 'acme';
+DELETE FROM key_history_kept WHERE n = 3 RETURNING n, event, kid, source, at;
+-- UPDATE key_history_kept SET source = 'vault' WHERE n = 3 RETURNING n, event, kid, source, at;
+DROP TRIGGER IF EXISTS key_history_no_delete;
+DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+INSERT INTO key_history (tenant, n, event, kid, public_key, source, at, longest, first_known, epoch)
+    SELECT tenant, row_number() OVER (ORDER BY n), event, kid, public_key, source, at, longest,
+           first_known, epoch
+    FROM key_history_kept ORDER BY n;
+-- Take all of it back unless the tenant has rows and the trigger is there.
+CREATE TEMP TABLE repaired (ok INTEGER CONSTRAINT rows_and_trigger_are_there CHECK (ok));
+INSERT OR ROLLBACK INTO repaired
+    SELECT count(*) > 0 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'key_history_no_delete')
+    FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
+SELECT tenant, count(*) AS row_count, max(n) AS highest_n FROM key_history GROUP BY tenant;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'key_history' ORDER BY name;
+COMMIT;
+```
+
+The tests in `tests/key_history.rs` and `tests/postgres/key_history.rs` of `attenuo-audit` run every script and both commands of `psql` as they stand here, and each script with each of its statements broken in turn. The tests have no `sqlite3` shell: they send its statements one by one, as it does.
 
 ### Upstream deadlines
 

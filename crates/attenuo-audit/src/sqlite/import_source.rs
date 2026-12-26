@@ -722,7 +722,8 @@ impl Source {
                 && spec.columns.iter().any(|(c, _)| *c == "tenant")
             {
                 // Every tenant named is a name a server could have written: the default tenant
-                // (a reserved name) or a name `TenantId::parse` takes.
+                // (a reserved name) or a name `TenantId::parse` takes, and in the key history
+                // the platform, whose chain has keys of its own.
                 let tenants: Vec<String> = conn
                     .prepare(&format!(
                         "SELECT DISTINCT CAST(tenant AS TEXT) FROM {} WHERE tenant IS NOT NULL",
@@ -733,6 +734,7 @@ impl Source {
                 if let Some(Err(e)) = tenants
                     .iter()
                     .filter(|t| *t != attenuo_core::tenant::DEFAULT_TENANT)
+                    .filter(|t| spec.name != "key_history" || *t != attenuo_core::tenant::PLATFORM)
                     .map(|t| attenuo_core::TenantId::parse(t))
                     .find(Result::is_err)
                 {

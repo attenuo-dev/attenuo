@@ -162,6 +162,7 @@ Open notices are deleted, never sent.
 |---|---|
 | The last checkpoint, and the tenant's rows in `chain_meta`, `tenant_audit_heads` (Postgres only) and `tenant_audit_anchors` | Positions, hashes, times and signatures. No content. Their "never delete" guards stay as they are |
 | `tenant_names`, `tenant_removals` | The name block and the proof |
+| `key_history` | Public keys, key ids, where each key was held, and times. They say which key signed the checkpoints that stay, and rows of this table are only ever added |
 | `used_credentials` | One key space for all tenants, so a credential is used once anywhere. The rows are digests and go when they expire |
 | `encryption_forget`, `encryption_state` | Markers with a name and a number or a time. Their guards refuse a delete |
 | `checkpoint_deliveries`, `audit_key_ceilings`, `cluster_in_force` (Postgres) | Hashes, public keys and digests in append-only tables. They can name the tenant |

@@ -520,6 +520,8 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
         // changed.
         add(&["SELECT", "INSERT"], &["delegated_keys"]);
         add(&["UPDATE"], &["delegated_keys(withdrawn_at)"]);
+        // The key history: rows are only added.
+        add(&["SELECT", "INSERT"], &["key_history"]);
     }
     if prune {
         add(

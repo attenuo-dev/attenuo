@@ -17,11 +17,11 @@ use std::sync::Arc;
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
-    ConsoleSessionStore, DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree,
-    LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn,
-    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunLimitKeysIn,
-    RunStatePrune, SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention,
-    TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    ConsoleSessionStore, DelegatedKeysIn, KeyHistoryIn, KeyRowsIn, LeasePrune, LeaseStore,
+    LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
+    NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore,
+    RunLimitKeysIn, RunStatePrune, SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore,
+    StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -54,7 +54,8 @@ pub enum Cap {
     AtomicRecords,
     /// [`Factory::plant_bad_key_row`]: leave a key row in a form the store's own checks
     /// refuse, as someone with write access to the database could; and
-    /// [`Factory::plant_bad_delegated_key`], the same for a delegated token key.
+    /// [`Factory::plant_bad_delegated_key`], the same for a delegated token key, and
+    /// [`Factory::edit_key_history`], for the key history.
     RawKeyRows,
 }
 
@@ -215,11 +216,11 @@ impl<S: StoreRetention + ReplayStore + ?Sized> Unscoped for TenantScoped<S> {
 }
 
 /// The unscoped audit log a backend implements: the default tenant's chain, every other
-/// tenant's chain by name ([`AuditChainsIn`]), and the store's tenancy state
-/// ([`AuditTenancy`]).
-pub trait RawLog: AuditSink + AuditChainsIn + AuditTenancy {}
+/// tenant's chain by name ([`AuditChainsIn`]), the store's tenancy state ([`AuditTenancy`]),
+/// and every tenant's key history ([`KeyHistoryIn`]).
+pub trait RawLog: AuditSink + AuditChainsIn + AuditTenancy + KeyHistoryIn {}
 
-impl<T: AuditSink + AuditChainsIn + AuditTenancy + ?Sized> RawLog for T {}
+impl<T: AuditSink + AuditChainsIn + AuditTenancy + KeyHistoryIn + ?Sized> RawLog for T {}
 
 /// The lease store as the cases use it: one tenant's handle on the store, with the retention
 /// passes for that tenant and the replay markers.
@@ -532,6 +533,15 @@ pub trait Factory: Sync {
         )
     }
 
+    /// Run `sql`, a change of `key_history`, past the guards and the checks of the table
+    /// ([`Cap::RawKeyRows`] only).
+    fn edit_key_history(&self, _db: &Db, _sql: &str) {
+        panic!(
+            "{} cannot change the key history behind the store (no Cap::RawKeyRows)",
+            self.name()
+        )
+    }
+
     /// A handle on the database of `db` with no sealing, as a process that was given none has
     /// ([`Cap::RawKeyRows`] only, as the four after it).
     fn open_unsealed(&self, _db: &Db) -> Db {
@@ -610,6 +620,10 @@ impl<F: Factory + ?Sized> Factory for &F {
         (**self).plant_bad_delegated_key(db, from, kid);
     }
 
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        (**self).edit_key_history(db, sql);
+    }
+
     fn value(&self, db: &Db, sql: &str) -> Option<String> {
         (**self).value(db, sql)
     }
@@ -654,6 +668,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        self.0.edit_key_history(db, sql);
     }
 
     fn value(&self, db: &Db, sql: &str) -> Option<String> {
@@ -722,6 +740,10 @@ impl<F: Factory> Factory for Sealed<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        self.0.edit_key_history(db, sql);
     }
 
     fn value(&self, db: &Db, sql: &str) -> Option<String> {
@@ -1129,6 +1151,24 @@ impl Factory for Sqlite {
                 Ok(())
             })
             .expect("write the delegated key");
+    }
+
+    /// A writer of the file drops the triggers and sets `ignore_check_constraints`.
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        db.raw_audit()
+            .with_connection(|c| {
+                c.execute_batch(
+                    "DROP TRIGGER IF EXISTS key_history_next; \
+                     DROP TRIGGER IF EXISTS key_history_no_update; \
+                     DROP TRIGGER IF EXISTS key_history_no_delete; \
+                     PRAGMA ignore_check_constraints = ON",
+                )?;
+                let changed = c.execute(sql, [])?;
+                c.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                assert_ne!(changed, 0, "{sql}");
+                Ok(())
+            })
+            .expect("change the key history");
     }
 }
 
@@ -1604,6 +1644,26 @@ mod pg {
                 .admin
                 .with_write_tx(|_, tx| tx.batch(&sql))
                 .expect("write the delegated key");
+        }
+
+        /// The owner drops the checks; the triggers are off for the transaction
+        /// (`session_replication_role = replica`, which takes a superuser).
+        fn edit_key_history(&self, db: &Db, sql: &str) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            schema
+                .admin
+                .with_write_tx(|_, tx| {
+                    tx.batch(&format!(
+                        "ALTER TABLE key_history DROP CONSTRAINT IF EXISTS \
+                         key_history_event_check, DROP CONSTRAINT IF EXISTS key_history_longest, \
+                         DROP CONSTRAINT IF EXISTS key_history_n_check, \
+                         DROP CONSTRAINT IF EXISTS key_history_at_check; \
+                         SET LOCAL session_replication_role = replica; \
+                         DO $edit$ BEGIN {sql}; IF NOT FOUND THEN RAISE EXCEPTION \
+                         'the edit changed nothing'; END IF; END $edit$"
+                    ))
+                })
+                .expect("change the key history");
         }
     }
 }
