@@ -10,6 +10,9 @@
 //! once in 200 runs under load in `admin_operators.rs`. With one test in the process, no other
 //! thread reaches the call site.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::path::Path;
 
 use attenuo_proxy::testing::spawn_router;

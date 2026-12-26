@@ -6,6 +6,9 @@
 //! buffer, so lines from the server's worker and blocking threads are captured too. Tests in
 //! this file run in parallel and share the buffers: each one looks only for its own markers.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

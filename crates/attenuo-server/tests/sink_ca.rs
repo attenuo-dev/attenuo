@@ -5,6 +5,9 @@
 //! PUT with a session token sends and signs `x-amz-security-token`, and an S3 error answer's
 //! `<Code>` (such as `ExpiredToken`) is in the error the sink logs.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

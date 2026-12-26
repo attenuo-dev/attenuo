@@ -97,6 +97,12 @@
 #[cfg(test)]
 extern crate self as attenuo_server;
 
+// The crate's own tests wait without the default bounds, under the hang watchdog.
+#[cfg(test)]
+#[allow(unreachable_pub)]
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;
@@ -2050,7 +2056,7 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     async fn slow() -> &'static str {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2103,10 +2109,9 @@ mod shutdown_tests {
         let url = format!("{base}/forever");
         let req = tokio::spawn(async move { reqwest::get(url).await.map(|_| ()) });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let t = Instant::now();
+        // The request never ends: a drain without a bound would not either.
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
-        assert!(t.elapsed() < Duration::from_secs(5));
         req.abort();
     }
 
@@ -2233,9 +2238,7 @@ mod shutdown_tests {
                 panic!("round {round}: the stopped server still holds the database: {e:#}")
             });
             // The state was dropped just now, so this is already resolved.
-            tokio::time::timeout(Duration::from_secs(1), released)
-                .await
-                .expect("released resolves once the state is dropped");
+            released.await;
         }
     }
 

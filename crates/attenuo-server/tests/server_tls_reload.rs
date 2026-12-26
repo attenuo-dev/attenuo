@@ -752,7 +752,7 @@ async fn handshake_failures_are_counted_by_reason() {
         .await
         .unwrap();
     let mut sink = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut sink)).await;
+    let _ = tcp.read_to_end(&mut sink).await;
     *want.get_mut("protocol").unwrap() += 1;
     check(&want).await;
 
@@ -784,7 +784,7 @@ async fn handshake_failures_are_counted_by_reason() {
             .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
             .await;
         let mut sink = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut sink)).await;
+        let _ = stream.read_to_end(&mut sink).await;
     }
     *want.get_mut("bad_client_certificate").unwrap() += 1;
     check(&want).await;

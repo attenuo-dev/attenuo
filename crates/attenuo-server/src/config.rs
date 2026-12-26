@@ -2017,10 +2017,13 @@ impl AuditSection {
                 anyhow::bail!("[audit] {name} must be between {min} and {max}, not {value}");
             }
         }
-        Ok((
-            usize::try_from(self.append_queue_max)?,
-            std::time::Duration::from_secs(self.append_timeout_seconds),
-        ))
+        // The default is the audit crate's own, which has no end in a process of tests.
+        let timeout = if self.append_timeout_seconds == default_append_timeout_seconds() {
+            attenuo_audit::default_append_timeout()
+        } else {
+            std::time::Duration::from_secs(self.append_timeout_seconds)
+        };
+        Ok((usize::try_from(self.append_queue_max)?, timeout))
     }
 }
 

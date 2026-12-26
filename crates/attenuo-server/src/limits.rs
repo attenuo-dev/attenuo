@@ -2975,21 +2975,16 @@ mod tests {
         tokio::spawn(async move { send(&app, "GET", path).await })
     }
 
-    /// Wait until `done`, failing when a started request ended early or after 10 seconds.
+    /// Wait until `done`, failing when a started request ended early.
     async fn until(
         what: &str,
         mut done: impl FnMut() -> bool,
         running: &[tokio::task::JoinHandle<Response>],
     ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(
                 !running.iter().any(tokio::task::JoinHandle::is_finished),
                 "{what}: a request that should hold its permit ended"
-            );
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{what}: not reached in time"
             );
             tokio::task::yield_now().await;
         }

@@ -1488,30 +1488,12 @@ async fn a_guard_path_that_names_a_fifo_is_refused_without_blocking() {
     crate::test_mkfifo(&fifo);
     std::fs::remove_file(f.guard_file()).unwrap();
     std::os::unix::fs::symlink(&fifo, f.guard_file()).unwrap();
-    let within = std::time::Duration::from_secs(10);
-    // When a read does block (the rule broken), open and close the FIFO's other end so the
-    // blocked thread ends and the test fails instead of hanging.
-    let unblock = |fifo: &std::path::Path| {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-            .open(fifo);
-    };
-    let Ok(answer) = tokio::time::timeout(within, reload_guard(&state)).await else {
-        unblock(&fifo);
-        panic!("the reload waited on the FIFO");
-    };
-    let err = answer.unwrap_err();
+    // A read that does block (the rule broken) waits for ever: the hang watchdog ends the run.
+    let err = reload_guard(&state).await.unwrap_err();
     assert_eq!(err.stable_code(), "guard_unreadable", "{}", err.detail);
     assert!(err.detail.contains("not a regular file"), "{}", err.detail);
     assert!(Arc::ptr_eq(&state.tenants().guard_in_force(), &before));
-    let Ok(disk) = tokio::time::timeout(within, crate::cluster_status::on_disk(&state)).await
-    else {
-        unblock(&fifo);
-        panic!("the report waited on the FIFO");
-    };
-    let disk = disk.unwrap();
+    let disk = crate::cluster_status::on_disk(&state).await.unwrap();
     assert_eq!(
         disk.digests
             .0
@@ -1527,16 +1509,8 @@ async fn a_guard_path_that_names_a_fifo_is_refused_without_blocking() {
     }
     // The default tenant's policy file, read bounded with tenancy on.
     let reading = fifo.clone();
-    let Ok(bounded) = tokio::time::timeout(
-        within,
-        tokio::task::spawn_blocking(move || crate::state::read_policy_bounded(&reading, 1024)),
-    )
-    .await
-    else {
-        unblock(&fifo);
-        panic!("the bounded read waited on the FIFO");
-    };
-    let bounded = bounded.unwrap();
+    let read = move || crate::state::read_policy_bounded(&reading, 1024);
+    let bounded = tokio::task::spawn_blocking(read).await.unwrap();
     assert!(bounded.is_err());
 }
 

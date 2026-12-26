@@ -36,10 +36,7 @@ impl Running {
     /// Stop the job; it ends at once, whatever it waits for.
     async fn end(self) {
         let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(5), self.task)
-            .await
-            .expect("the job went on after the stop")
-            .unwrap();
+        self.task.await.unwrap();
     }
 }
 

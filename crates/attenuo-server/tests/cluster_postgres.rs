@@ -104,7 +104,7 @@ struct Db {
 
 impl Db {
     async fn new(test: &str) -> Option<Self> {
-        common::hang_watchdog::hang_watchdog();
+        common::without_bounds::hang_watchdog::hang_watchdog();
         let Ok(url) = std::env::var(URL_ENV) else {
             let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
             assert!(!required, "{REQUIRE_ENV}=1 but {URL_ENV} is not set");
@@ -1397,11 +1397,7 @@ async fn a_stream_on_a_deposed_leader_ends_with_not_leader() {
     let mut stream = resp.bytes_stream();
     let mut text = String::new();
     while !text.contains("\n\n") {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .expect("first event")
-            .expect("stream open")
-            .unwrap();
+        let chunk = stream.next().await.expect("stream open").unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     db.run_out();
@@ -1750,11 +1746,7 @@ async fn a_stream_opened_in_one_term_ends_in_another() {
     let mut stream = resp.bytes_stream();
     let mut text = String::new();
     while !text.contains("\n\n") {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .expect("first event")
-            .expect("stream open")
-            .unwrap();
+        let chunk = stream.next().await.expect("stream open").unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     lose_and_take_back(&db, &a, &b, BodyComes::AfterTheReload).await;
@@ -3683,9 +3675,7 @@ impl Served {
             run: Some(run),
         };
         for addr in [console, scim] {
-            let begun = Instant::now();
             while tokio::net::TcpStream::connect(addr).await.is_err() {
-                assert!(begun.elapsed() < Duration::from_secs(10), "it listens");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }

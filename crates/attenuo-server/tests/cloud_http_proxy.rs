@@ -3,6 +3,9 @@
 //! loopback. A test binary of its own, with one test, since it sets
 //! the process's environment.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};

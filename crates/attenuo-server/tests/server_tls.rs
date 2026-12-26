@@ -334,8 +334,8 @@ async fn plain_http_to_the_tls_port_fails_and_the_server_goes_on() {
         .await
         .unwrap();
     let mut buf = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(15), plain.read_to_end(&mut buf)).await;
-    assert!(read.is_ok(), "the connection was not closed");
+    // Until the server closes the connection.
+    let _ = plain.read_to_end(&mut buf).await;
     assert!(
         !String::from_utf8_lossy(&buf).contains("HTTP/1.1"),
         "{buf:?}"
@@ -500,14 +500,9 @@ async fn shutdown_closes_open_tls_connections() {
     );
 
     let mut buf = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(15), open.read_to_end(&mut buf)).await;
-    assert!(read.is_ok(), "the open TLS connection was not closed");
-    let read = tokio::time::timeout(
-        Duration::from_secs(15),
-        handshaking.read_to_end(&mut Vec::new()),
-    )
-    .await;
-    assert!(read.is_ok(), "the handshaking connection was not closed");
+    // Both connections are closed, or these wait for ever.
+    let _ = open.read_to_end(&mut buf).await;
+    let _ = handshaking.read_to_end(&mut Vec::new()).await;
 }
 
 /// A request in progress over TLS when the shutdown comes finishes during the drain.
@@ -547,7 +542,7 @@ async fn a_tls_request_in_progress_finishes_during_the_drain() {
     stream.write_all(rest.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut buf)).await;
+    let _ = stream.read_to_end(&mut buf).await;
     let text = String::from_utf8_lossy(&buf);
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     assert!(text.contains("access_token"), "{text}");

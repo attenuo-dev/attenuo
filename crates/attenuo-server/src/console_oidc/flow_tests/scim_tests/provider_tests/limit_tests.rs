@@ -740,9 +740,7 @@ async fn a_server_runs_the_listener_beside_the_others() {
     running.await.unwrap().unwrap();
     assert!(get(&second).await.is_err());
     drop(state);
-    tokio::time::timeout(Duration::from_secs(10), released)
-        .await
-        .expect("the server let go of its store");
+    released.await;
 }
 
 /// The files of `[admin_ui.scim.tls]` are read at the start: one that cannot be used refuses it.

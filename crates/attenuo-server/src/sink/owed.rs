@@ -662,9 +662,7 @@ mod tests {
         let early = tokio::time::timeout(Duration::from_millis(200), &mut job).await;
         assert!(early.is_err(), "it waits for the takeover");
         stop.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), job)
-            .await
-            .expect("it waits no longer after the stop");
+        job.await;
         assert_eq!(state.leadership.counters().job_runs(Job::SinkOwed), 0);
     }
 }

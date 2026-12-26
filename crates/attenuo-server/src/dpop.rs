@@ -2119,14 +2119,9 @@ mod tests {
         assert!(matches!(auth, AuthError::UnavailableFor { seconds: 1, .. }));
     }
 
-    /// Wait (at most 5 s) until `cond` holds.
-    fn eventually(what: &str, cond: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    /// Wait until `cond` holds.
+    fn eventually(cond: impl Fn() -> bool) {
         while !cond() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for {what}"
-            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -2154,9 +2149,7 @@ mod tests {
             !live.admits(now()),
             "behind the clock: refused, and the heartbeat woken"
         );
-        eventually("the woken heartbeat to write", || {
-            live.alive_until() > first
-        });
+        eventually(|| live.alive_until() > first);
         assert!(live.admits(now()));
         assert!(marker.stored().unwrap() >= now() + LIVENESS_LEAD_SECONDS);
         drop(beat);
@@ -2178,7 +2171,7 @@ mod tests {
         )
         .unwrap();
         clock.advance(std::time::Duration::from_secs(30));
-        eventually("a periodic write", || live.alive_until() >= first + 30);
+        eventually(|| live.alive_until() >= first + 30);
     }
 
     /// A gated heartbeat (a node on Postgres, plan PR 7b-2b) writes only while the node
@@ -2209,7 +2202,7 @@ mod tests {
             .unwrap();
         rt.block_on(l.ensure_ready());
         let served = gate.scope().expect("serves");
-        eventually("writes in the term", || scopes.lock().unwrap().len() >= 3);
+        eventually(|| scopes.lock().unwrap().len() >= 3);
         let got = scopes.lock().unwrap().clone();
         assert!(
             got.iter().all(|s| *s == Some(served)),
@@ -2238,7 +2231,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!live.admits(now()), "the write fails");
         marker.fail.store(false, Ordering::SeqCst);
-        eventually("the retry", || live.admits(now()));
+        eventually(|| live.admits(now()));
     }
 
     /// With server nonces, a nonce from before the restart is still good (nonces are

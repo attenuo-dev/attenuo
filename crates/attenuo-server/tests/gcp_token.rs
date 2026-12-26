@@ -2,6 +2,9 @@
 //! metadata server over real HTTP on loopback. The tokens are made at run time. All log lines of
 //! the process, at every level, go to one buffer that the tests search for tokens.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

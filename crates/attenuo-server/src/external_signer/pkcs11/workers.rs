@@ -1338,7 +1338,7 @@ mod tests {
         fn hang_for(&self, class: SignatureClass) -> Result<Asked, Refused> {
             let (begun, begins) = channel();
             let asked = self.submit_with(class, TIMEOUT, move || begun.send(()).unwrap())?;
-            match begins.recv_timeout(Duration::from_secs(10)) {
+            match begins.recv() {
                 Ok(()) => Ok(asked),
                 Err(_) => Err(given(&asked.1).unwrap_err()),
             }
@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     fn given(answer: &Answer) -> Result<usize, Refused> {
-        answer.recv_timeout(Duration::from_secs(10)).unwrap()
+        answer.recv().unwrap()
     }
 
     /// Time for a thread that is free to fall asleep: from then on only a wake-up helps.
@@ -1870,7 +1870,7 @@ mod tests {
         // A start is made with whatever is left.
         let p = empty_pool(1, TIMEOUT, &Arc::default());
         let (_ticket, started) = p.start(Duration::ZERO).unwrap();
-        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        started.recv().unwrap();
         p.quiet(1);
     }
 

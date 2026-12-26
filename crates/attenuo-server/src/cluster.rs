@@ -434,7 +434,7 @@ impl Leadership {
         reload_timeout: Duration,
     ) -> Self {
         #[cfg(test)]
-        hang_watchdog::hang_watchdog();
+        crate::without_bounds::hang_watchdog::hang_watchdog();
         Self {
             kind,
             role,
@@ -2599,11 +2599,6 @@ impl Leadership {
 }
 
 #[cfg(test)]
-#[allow(unreachable_pub)]
-#[path = "../../attenuo-audit/tests/common/hang_watchdog.rs"]
-mod hang_watchdog;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2637,12 +2632,7 @@ mod tests {
         assert_eq!(seen, 1);
         l.set_serving(None);
         l.set_serving(Some(4));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            next_takeover(&mut rx, &mut seen),
-        )
-        .await
-        .expect("the takeover is seen");
+        next_takeover(&mut rx, &mut seen).await;
         assert_eq!(seen, 2);
         assert_eq!(l.state().role, Role::Leader { epoch: 4 });
     }
@@ -2796,10 +2786,7 @@ mod tests {
         gate.notify_one();
         first.await.unwrap();
         // Should the second run the hook again, it would wait here for good.
-        tokio::time::timeout(Duration::from_secs(10), second)
-            .await
-            .expect("the second caller found the term ready")
-            .unwrap();
+        second.await.unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(l.serving(), Some((1, 1)));
     }
@@ -2890,9 +2877,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         // The third does not wait for the reload.
-        tokio::time::timeout(Duration::from_secs(10), l.ensure_ready_bounded(long, 2))
-            .await
-            .expect("a request past the cap does not wait");
+        l.ensure_ready_bounded(long, 2).await;
         assert_eq!(c.gate_gave_up.load(Ordering::SeqCst), 1);
         assert_eq!(l.serving(), None);
         release.notify_one();
@@ -2940,11 +2925,7 @@ mod tests {
             assert_eq!(runs.load(Ordering::SeqCst), 1);
             gate.notify_one();
             // The reload's own task holds this until its end; no caller runs it again.
-            drop(
-                tokio::time::timeout(Duration::from_secs(10), l.reloading.lock())
-                    .await
-                    .expect("the reload ends"),
-            );
+            drop(l.reloading.lock().await);
             assert_eq!(runs.load(Ordering::SeqCst), 1);
             let c = l.counters();
             if fails {

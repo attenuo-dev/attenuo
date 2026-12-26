@@ -1,6 +1,9 @@
 //! Names of the Rust API that a release had under `attenuo_server` and that now live in another
 //! crate: each is still there, and is the same item.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 /// `[encryption]` moved to `attenuo-encryption`; 0.6.0 had it here.
 #[test]
 fn the_encryption_section_keeps_its_paths_of_0_6_0() {

@@ -6,9 +6,8 @@
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
 
-#[allow(dead_code)]
-#[path = "../../attenuo-audit/tests/common/hang_watchdog.rs"]
-mod hang_watchdog;
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,7 +45,6 @@ impl Harness {
     /// A server with every optional route mounted (discovery, `[[ext_authz]]`, the root mint,
     /// the console), whose leadership serves at `serving`.
     async fn start(serving: Option<u64>, recheck_seconds: u64) -> Self {
-        hang_watchdog::hang_watchdog();
         let dir = tempfile::tempdir().unwrap();
         let policy = dir.path().join("policies.cedar");
         std::fs::write(&policy, "permit(principal, action, resource);").unwrap();
@@ -426,11 +424,7 @@ async fn a_node_that_stops_leading_ends_its_streams() {
     let mut stream = resp.bytes_stream();
     let mut text = String::new();
     while !text.contains("\n\n") {
-        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
-            .await
-            .expect("first event")
-            .expect("stream open")
-            .unwrap();
+        let chunk = stream.next().await.expect("stream open").unwrap();
         text.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     let records = h.state.unscoped_audit().len().unwrap();
@@ -484,10 +478,7 @@ async fn raw(on: &Spawned, method: &str, target: &str) -> (u16, String) {
     );
     s.write_all(req.as_bytes()).await.unwrap();
     let mut out = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut out))
-        .await
-        .expect("the server answers and closes")
-        .unwrap();
+    s.read_to_end(&mut out).await.unwrap();
     let text = String::from_utf8_lossy(&out).into_owned();
     let status = text
         .split(' ')
@@ -678,12 +669,7 @@ async fn a_reload_admitted_in_a_term_that_ended_writes_no_record() {
                 .json(&json!({}))
                 .send();
             let answer = tokio::spawn(req);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while admitted() == was {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{path} never admitted"
-                );
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             if ended {

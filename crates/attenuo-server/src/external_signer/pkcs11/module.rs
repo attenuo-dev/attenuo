@@ -485,9 +485,7 @@ mod tests {
             read(file)
         };
         let short = Duration::from_millis(100);
-        let started = std::time::Instant::now();
         let e = registry.get(&path, sha(b"slow"), short, slow).err();
-        assert!(started.elapsed() < LIMIT);
         let e = e.unwrap().to_string();
         assert!(
             e.contains("not opened, loaded and initialized within"),

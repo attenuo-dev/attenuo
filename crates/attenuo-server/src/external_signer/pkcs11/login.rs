@@ -886,8 +886,8 @@ mod tests {
         std::thread::spawn(move || {
             let _ = send.send(of_thread.read_again(Instant::now() + SOON));
         });
-        let e = first.recv_timeout(Duration::from_secs(10));
-        let e = e.expect("a bound").unwrap().unwrap_err().to_string();
+        let e = first.recv().unwrap();
+        let e = e.unwrap().unwrap_err().to_string();
         assert!(e.contains("not been read within"), "{e}");
         let within = |d| file.read_again(Instant::now() + d);
         for _ in 0..3 {
