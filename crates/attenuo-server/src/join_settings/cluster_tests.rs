@@ -368,7 +368,11 @@ impl Node {
             for n in [1, 2] {
                 sessions.put_login(login(n), now).await.unwrap();
             }
-            sessions.take_login([1; 32], now).await.unwrap().unwrap();
+            sessions
+                .take_login([1; 32], [1; 32], now)
+                .await
+                .unwrap()
+                .unwrap();
             let session = ConsoleSession {
                 id_sha256: [7; 32],
                 issuer: ISSUER.into(),

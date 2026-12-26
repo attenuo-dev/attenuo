@@ -88,7 +88,7 @@ fn taken_sign_in(s: &dyn ConsoleSessionStore, n: u8) -> [u8; 32] {
     };
     s.console_put_login(&login, &LIMITS, NOW).unwrap();
     assert!(s
-        .console_take_login(&login.state_sha256, &LIMITS, NOW)
+        .console_take_login(&login.state_sha256, &login.binding_sha256, &LIMITS, NOW)
         .unwrap()
         .is_some());
     login.state_sha256

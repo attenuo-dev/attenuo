@@ -388,9 +388,9 @@ pub struct Leadership {
     /// The files an operator accepted over one record of the digests in force
     /// ([`accept_cluster_digests`](Self::accept_cluster_digests)).
     accepted_digests: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
-    /// The value that would have accepted this node's files at its last refused takeover
-    /// (`<combined>@<epoch>.<seq>`, as its log line printed it), for `GET /admin/cluster`.
-    refused_override: std::sync::Mutex<Option<crate::cluster_status::DigestOverride>>,
+    /// The last refused takeover of this node, and what a load refused, for
+    /// `GET /admin/cluster`.
+    refusals: std::sync::Mutex<crate::cluster_status::Refusals>,
     /// The records of the takeover attempt that runs, held back until its promotion record
     /// is written ([`crate::cluster_status::hold`]).
     pub(crate) held_records: crate::cluster_status::HeldRecords,
@@ -457,7 +457,7 @@ impl Leadership {
             in_force_ahead: std::sync::Mutex::default(),
             kept_keys: std::sync::Mutex::default(),
             accepted_digests: std::sync::Mutex::new(None),
-            refused_override: std::sync::Mutex::new(None),
+            refusals: std::sync::Mutex::default(),
             held_records: std::sync::Mutex::new(None),
             #[cfg(feature = "postgres")]
             cluster_store: std::sync::OnceLock::new(),
@@ -512,26 +512,39 @@ impl Leadership {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    /// Keep the value that would have accepted the files of a refused takeover; `None` once
-    /// a takeover went ahead.
+    /// What this node keeps of refusals for its report. Held for one statement at a time.
+    pub(crate) fn refusals(&self) -> std::sync::MutexGuard<'_, crate::cluster_status::Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep the value that would have accepted the files of a refused takeover, and what its
+    /// load refused.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub(crate) fn note_refused_override(
+    pub(crate) fn note_refused_takeover(
         &self,
         value: Option<crate::cluster_status::DigestOverride>,
+        load: crate::cluster_status::LoadRefusals,
     ) {
-        *self
-            .refused_override
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+        let mut refusals = self.refusals();
+        refusals.value = value;
+        refusals.takeover = Some(load);
+    }
+
+    /// A takeover went ahead: nothing is left of a refused one, and what is in memory is what
+    /// its load left.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn forget_refused_takeover(&self) {
+        let mut refusals = self.refusals();
+        refusals.value = None;
+        refusals.takeover = None;
     }
 
     /// The value that would have accepted the files of this node's last refused takeover.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn refused_override(&self) -> Option<crate::cluster_status::DigestOverride> {
-        self.refused_override
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.refusals().value.clone()
     }
 
     /// Tests: a node whose role the test sets with [`set_serving`](Self::set_serving), starting
@@ -3879,7 +3892,7 @@ mod tests {
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
-            ("cluster.rs", 55, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains of tenants that are not served, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, how many changes asked for a record of the digests in force and which of them the last try covered, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cluster.rs", 55, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains of tenants that are not served, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, how many changes asked for a record of the digests in force and which of them the last try covered, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests, and for the report alone what the last refused takeover and the last load refused, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("delegated_keys/mod.rs", 3, "the end of the keys' thread, the lock that holds that end off while a new key is recorded and published, and whether the thread runs"),
             ("delegated_keys/manager.rs", 8, "the keys the thread made, the certificates it read and the withdrawal still owed to the store, all of one (term, epoch) and dropped with it; the lock that makes one key at a time; the hold of a keys reload on the first of these locks; and whether its last try failed or has to wait, or the rows of a new term are not read yet, which only the metrics and readiness show. What of them is in force goes there through change_memory"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),

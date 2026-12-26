@@ -635,6 +635,16 @@ A keys reload that drops an issuer key keeps a signed ceiling for it (`audit_key
 
 - **A second table with rows that change.** From schema 25 on the record of the digests in force signs one digest for all tenants, and the tenants' own digests are rows of `cluster_in_force_entries`, for the newest record only ([tenancy design](../design/tenancy-enable-and-import.md), section 4.14). `cluster_in_force` stays insert-only. The runtime role may insert, change and delete the new rows, so the sentence above that it cannot change or remove a row of these tables does not hold for them. A set of rows that is not the one the record signs does not count: the reports say that the record does not verify, a takeover is refused, and the next record of the leader writes the rows again. The table is empty without tenancy.
 
+### Update 2026-12-25: a digest of the settings that only a start reads
+
+The digests in force held the sets that a reload can change, and `tls`. The rest of the config file is read at the start only, and section 2 compares what the new leader enforces with what the last one did. So there is one more digest, `config`, over the settings that only a start reads.
+
+- **It shows, and refuses nothing.** A changed setting of this kind reaches a cluster by a rolling restart. A refusal would make each such restart need `--accept-cluster-digests`, or stop a takeover in the middle of one. So a difference is in `drift`, in the gauge `cluster_digest_drift{set="config"}` and in the log, and a takeover goes ahead. `config` is not part of the combined digest that an operator accepts.
+- **The promotion record.** A takeover whose `config` differs does not enforce what the last leader did, so its record has the reason `admin_action` and not `promote_no_config_drift`. It is therefore written without the checkpoint slack, as the record of the first leader and of a takeover with accepted files is: at the bound of the unsigned entries the new leader signs a checkpoint first, and it does not serve before the record is written. Its arguments have `config_differs`: true, false, or null when the record in force has no such digest.
+- **What is in it.** A canonical JSON object of the settings in force, by its SHA-256. Keys at their default are left out, so an upgrade that only adds keys shows no difference. Of a secret and of the path of a file it has only whether one is set: the digest is shown to admins, and a short secret could be guessed from a digest of it. The catalog and the schema of the policies count by their content. What a node may have of its own is left out. The [guide](../guides/high-availability.md#settings-that-only-a-start-reads) has the lists.
+- **What it does not show.** The content of a CA file, and a default that is another one in another version.
+- **Mixed versions.** A node of a version without the digest records none. A takeover after it compares nothing for `config`, and an older node that takes over after a newer one passes over the digest it does not know.
+
 ### Facts used from memory, not verified
 
 Vendor documentation could not be reached. PR 5 to PR 10 must check:

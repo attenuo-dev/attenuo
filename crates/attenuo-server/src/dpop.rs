@@ -12,9 +12,11 @@
 //! | `optional` (default) | unbound token | bound token |
 //! | `required` | 401 `dpop_required` | bound token |
 //!
-//! **Use.** A bound token is accepted only with a valid proof from its key: by the proxy, as
-//! the bearer of `POST /token/renew` and of AuthZEN, and as the `subject_token` of an exchange.
-//! The proof must name the request's method (`htm`) and URL (`htu`: `[server] public_url` plus
+//! **Use.** A bound token is accepted only with a valid proof from its key: by the proxy, at
+//! `POST /token/renew`, AuthZEN and `GET /approvals/{id}`, and as the `subject_token` of an
+//! exchange. In an `Authorization` header it takes the `DPoP` scheme only: with `Bearer` it is
+//! `dpop_required`, also with a good proof (`crate::cert_binding::check_presented`). The
+//! proof must name the request's method (`htm`) and URL (`htu`: `[server] public_url` plus
 //! the request path, or `http://<Host>` plus the path when `public_url` is unset; scheme, host,
 //! port and path are compared, the query is not), carry `ath` = base64url(SHA-256(token)),
 //! have an `iat` at most `[token] dpop_max_age_seconds` behind the server's clock and at most
@@ -764,7 +766,8 @@ impl Dpop {
         self.replay.parts()
     }
 
-    /// A presented token (proxy bearer, renewal, AuthZEN bearer): when it is bound
+    /// A presented token (proxy, renewal, AuthZEN, approvals), its `Authorization` scheme
+    /// already judged by `crate::cert_binding::check_presented`: when it is bound
     /// (`cnf`), require a proof by its key for this request with `ath` of `token`. With
     /// `[token] dpop = "required"`, an unbound token is refused. Returns whether the request
     /// was bound. A proof sent with an unbound token is not checked.

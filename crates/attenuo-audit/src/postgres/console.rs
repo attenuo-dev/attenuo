@@ -19,7 +19,8 @@
 //! callback to commit, and its sessions statement, which reads after that, deletes the new
 //! session; when the revocation deleted it first, the callback waits, then finds nothing and
 //! makes no session. [`console_revoke_all`](ConsoleSessionStore::console_revoke_all) meets a
-//! callback in the same way.
+//! callback in the same way. A callback that ends without a session deletes its taken row with
+//! one statement of its own.
 //!
 //! **Accounts.** A write of an account or a group (`postgres/console_accounts.rs`), a callback
 //! and a step-up with an account rule all take the lock `console_sessions` first, so one of two
@@ -46,7 +47,8 @@
 //!   state row last. That is the one place out of the order. It is safe because a running
 //!   server writes the state row only under the lock `console_sessions`, and this path holds
 //!   that lock from its start: while it runs, no other path can hold the state row;
-//! - a take: one sign-in; a touch, a logout, the undo of a step-up: one session.
+//! - a take, the drop of a taken sign-in: one sign-in; a touch, a logout, the undo of a step-up:
+//!   one session.
 //!
 //! A statement that deletes several sessions of a revocation, an account, a second look or
 //! everyone comes after a `SELECT ... ORDER BY id_sha256 FOR UPDATE` of the same rows, because a
@@ -66,9 +68,9 @@ use tokio_postgres::Row;
 use super::console_accounts::{lock_accounts, PgRows};
 use super::{get, limit, End, PostgresLeaseStore, Tx};
 use crate::console::{
-    digest32, raised_auth_time, same_account, session_for, taken_login_key, ConsoleLimits,
-    ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut,
-    SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    check_client, digest32, raised_auth_time, same_account, session_for, taken_client,
+    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
+    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
 use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
@@ -456,11 +458,8 @@ impl ConsoleSessionStore for PostgresLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<LoginPut, AuditError> {
-        if login.client == TAKEN_CLIENT {
-            return Err(AuditError::Storage(
-                "a console sign-in cannot be put with the taken address key".into(),
-            ));
-        }
+        check_client(&login.client)?;
+        let taken = taken_client(&login.client);
         let per = limit(limits.max_pending_logins_per_client.max(1));
         let max = limit(limits.max_pending_logins.max(1));
         let state = login.state_sha256.to_vec();
@@ -469,22 +468,36 @@ impl ConsoleSessionStore for PostgresLeaseStore {
             tx.lock_keys([("console_logins", Vec::new())])?;
             delete_ended_logins(tx, limits, now, i64::MAX)?;
             let mut displaced = 0usize;
-            // A taken sign-in has the address key `TAKEN_CLIENT`: it is never the client's. A
-            // take does not wait for this lock, so a row picked here may be taken before it is
-            // deleted: the delete then re-reads the row, finds its new key, and leaves it.
-            let mine = count(
-                tx,
-                "SELECT count(*) FROM console_logins WHERE client = $1",
-                &[&login.client],
-            )?;
-            if mine >= per {
+            // The client's taken sign-ins count, and never go. A take does not wait for this
+            // lock, so a row picked here may be taken before it is deleted: the delete then
+            // re-reads the row, finds its new key, and leaves it, and the count is made again.
+            loop {
+                let mine = count(
+                    tx,
+                    "SELECT count(*) FROM console_logins WHERE client IN ($1, $2)",
+                    &[&login.client, &taken],
+                )?;
+                if mine < per {
+                    break;
+                }
                 let n = tx.execute(
                     "DELETE FROM console_logins WHERE state_sha256 IN (SELECT state_sha256 FROM \
                      console_logins WHERE client = $1 \
                      ORDER BY created_at, state_sha256 LIMIT $2)",
                     &[&login.client, &(mine - per + 1)],
                 )?;
-                displaced += usize::try_from(n).unwrap_or(usize::MAX);
+                if n > 0 {
+                    displaced += usize::try_from(n).unwrap_or(usize::MAX);
+                    continue;
+                }
+                let open = count(
+                    tx,
+                    "SELECT count(*) FROM console_logins WHERE client = $1",
+                    &[&login.client],
+                )?;
+                if open == 0 {
+                    return Ok(End::Rollback(LoginPut::Full));
+                }
             }
             loop {
                 let all = count(tx, "SELECT count(*) FROM console_logins", &[])?;
@@ -493,9 +506,11 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 }
                 let n = tx.execute(
                     "DELETE FROM console_logins WHERE state_sha256 = (SELECT state_sha256 FROM \
-                     console_logins WHERE client = (SELECT client FROM console_logins \
-                     WHERE client <> $1 GROUP BY client ORDER BY count(*) DESC, \
-                     min(created_at), client COLLATE \"C\" LIMIT 1) \
+                     console_logins WHERE client = (SELECT o.client FROM console_logins o \
+                     WHERE NOT starts_with(o.client, $1) GROUP BY o.client \
+                     ORDER BY count(*) + (SELECT count(*) FROM console_logins t \
+                     WHERE t.client = $1::text || ' ' || o.client) DESC, \
+                     min(o.created_at), o.client COLLATE \"C\" LIMIT 1) \
                      ORDER BY created_at, state_sha256 LIMIT 1)",
                     &[&TAKEN_CLIENT],
                 )?;
@@ -506,7 +521,7 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 // Nothing deleted: the row picked was taken meanwhile, or none is left to go.
                 let open = count(
                     tx,
-                    "SELECT count(*) FROM console_logins WHERE client <> $1",
+                    "SELECT count(*) FROM console_logins WHERE NOT starts_with(client, $1)",
                     &[&TAKEN_CLIENT],
                 )?;
                 if open == 0 {
@@ -534,21 +549,24 @@ impl ConsoleSessionStore for PostgresLeaseStore {
     fn console_take_login(
         &self,
         state_sha256: &[u8; 32],
+        binding_sha256: &[u8; 32],
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError> {
         let state = state_sha256.to_vec();
+        let binding = binding_sha256.to_vec();
         let key = taken_login_key(state_sha256).to_vec();
         self.write(|tx| {
             // The row is locked by the CTE, so its address key from before the move is the one
             // returned; a second take with the same `state` waits, then finds the new key.
             let Some(row) = tx.query_opt(
                 "WITH old AS (SELECT state_sha256, client FROM console_logins \
-                 WHERE state_sha256 = $1 FOR UPDATE) \
-                 UPDATE console_logins c SET state_sha256 = $2, client = $3 FROM old \
+                 WHERE state_sha256 = $1 AND binding_sha256 = $4 FOR UPDATE) \
+                 UPDATE console_logins c SET state_sha256 = $2, \
+                 client = $3::text || ' ' || old.client FROM old \
                  WHERE c.state_sha256 = old.state_sha256 \
                  RETURNING c.binding_sha256, old.client, c.created_at, c.expires_at",
-                &[&state, &key, &TAKEN_CLIENT],
+                &[&state, &key, &TAKEN_CLIENT, &binding],
             )?
             else {
                 return Ok(None);
@@ -562,6 +580,16 @@ impl ConsoleSessionStore for PostgresLeaseStore {
                 return Ok(None);
             }
             Ok(Some(l))
+        })
+    }
+
+    fn console_drop_taken_login(&self, state_sha256: &[u8; 32]) -> Result<bool, AuditError> {
+        let key = taken_login_key(state_sha256).to_vec();
+        self.write(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM console_logins WHERE state_sha256 = $1",
+                &[&key],
+            )? > 0)
         })
     }
 

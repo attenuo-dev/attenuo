@@ -115,8 +115,8 @@ pub use checkpoint::{
     PRUNE_TOOL,
 };
 pub use console::{
-    taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    taken_client, taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke,
+    ConsoleSession, ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
 pub use console_accounts::{
@@ -213,6 +213,10 @@ pub use sqlite::{
     backup, backup_with_timeout, compact, BackupError, BackupReport, CompactError, CompactOptions,
     CompactReport, CompactState, SpaceCheck, SpacePlace, TableDigest, TenantChainWalk,
     AFTER_VACUUM_STEPS, BACKUP_BUSY_TIMEOUT, COMPACT_BUSY_TIMEOUT,
+};
+pub use sqlite::{
+    backup_mark, BackupMark, BackupMarkAsk, BackupMarkReport, EndedAccess, RestoredAccess,
+    RestoredStart, BACKUP_MARK_KEY,
 };
 pub use sqlite::{
     checkpoint_slack, held_to_no_bound, ordinary_tail_limit, slack_eligible, slack_tail_limit,

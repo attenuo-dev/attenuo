@@ -254,12 +254,15 @@ pub(crate) struct Presented<'a> {
 
 /// Check the binding of a presented token (the MCP proxy's bearer, `POST /token/renew`, the
 /// AuthZEN bearer, an agent's `GET /approvals/{id}`): a certificate-bound token needs the
-/// request's certificate ([`check_cert`]) and no DPoP; any other token goes to
-/// [`Dpop::check_presented`] as before. Returns how the binding was proved.
+/// request's certificate ([`check_cert`]) and no DPoP; a key-bound token needs the `DPoP`
+/// scheme (RFC 9449 §7.1 and §7.2) and goes to [`Dpop::check_presented`], as an unbound token
+/// does with either scheme. The scheme is judged before the proof, so a request refused for it
+/// uses no proof up. Returns how the binding was proved.
 ///
 /// # Errors
 ///
-/// The [`CertFailure`]s of [`check_cert`], [`CertFailure::WithDpop`] (`issuing: false`), and
+/// The [`CertFailure`]s of [`check_cert`], [`CertFailure::WithDpop`] (`issuing: false`),
+/// [`DpopFailure::Required`] for a key-bound token sent with another scheme than `DPoP`, and
 /// the failures of [`Dpop::check_presented`].
 pub(crate) fn check_presented(
     dpop: &Dpop,
@@ -272,6 +275,14 @@ pub(crate) fn check_presented(
         }
         check_cert(bound, p.cert)?;
         return Ok(Binding::Cert);
+    }
+    if p.cnf.is_some() && !p.dpop_scheme {
+        return Err(DpopFailure::Required(
+            "the token is bound to a key: send it as `Authorization: DPoP <token>` with a DPoP \
+             proof"
+                .into(),
+        )
+        .into());
     }
     let dpop_bound =
         dpop.check_presented(p.cnf, p.token, p.proof, p.method, p.url, p.tenant, now)?;
@@ -656,6 +667,60 @@ mod tests {
         assert_eq!(args, serde_json::json!({"a": 1}));
         Binding::Cert.add_to(&mut args);
         assert_eq!(args, serde_json::json!({"a": 1, "cert_bound": true}));
+    }
+
+    /// Which scheme each kind of token takes: a key-bound token only `DPoP`, a
+    /// certificate-bound one only `Bearer`, an unbound one both. The scheme is judged before
+    /// the proof: the proof of a refused request is still good.
+    #[test]
+    fn a_key_bound_token_takes_the_dpop_scheme_only() {
+        let now = OffsetDateTime::now_utc();
+        let dpop = Dpop::new(crate::config::DpopMode::Optional, 300, 10, None);
+        let key = attenuo_token::DpopKey::generate().unwrap();
+        let shown = cert(b"a");
+        let url = "http://127.0.0.1/token/renew";
+        let proof = key.proof("POST", url, Some("tok"), now);
+        let tenant = attenuo_core::TenantId::default_tenant();
+        let check = |cnf: Option<&Confirmation>, proof: Option<&str>, dpop_scheme: bool| {
+            check_presented(
+                &dpop,
+                &Presented {
+                    cnf,
+                    token: "tok",
+                    proof,
+                    dpop_scheme,
+                    cert: Some(shown.sha256()),
+                    method: "POST",
+                    url,
+                    tenant: &tenant,
+                },
+                now,
+            )
+        };
+        let by_key = Confirmation::jkt(key.thumbprint());
+        for proof in [None, Some(proof.as_str()), Some("not a proof")] {
+            let refused = check(Some(&by_key), proof, false);
+            assert!(
+                matches!(refused, Err(BindingFailure::Dpop(DpopFailure::Required(_)))),
+                "{proof:?}: {refused:?}"
+            );
+        }
+        assert_eq!(check(Some(&by_key), Some(&proof), true), Ok(Binding::Dpop));
+        // Used up now, and only now.
+        assert!(matches!(
+            check(Some(&by_key), Some(&proof), true),
+            Err(BindingFailure::Dpop(DpopFailure::Invalid(_)))
+        ));
+
+        let by_cert = Confirmation::x5t_s256(shown.x5t_s256());
+        assert_eq!(check(Some(&by_cert), None, false), Ok(Binding::Cert));
+        assert_eq!(
+            check(Some(&by_cert), None, true),
+            Err(CertFailure::WithDpop { issuing: false }.into())
+        );
+        for scheme in [false, true] {
+            assert_eq!(check(None, None, scheme), Ok(Binding::None));
+        }
     }
 
     #[test]
