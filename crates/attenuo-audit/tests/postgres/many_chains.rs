@@ -5,8 +5,8 @@
 //! the number of chains of a page; and the reads use the indexes of schema 24.
 
 use attenuo_audit::postgres::{
-    statements_of_this_thread, DeliveryKind, PostgresLeaseStore, RollbackView, CHAINS_PER_READ,
-    POSTGRES_SCHEMA_VERSION,
+    judge_reference, statements_of_this_thread, DeliveryKind, PostgresLeaseStore, Reference,
+    RollbackVerdict, RollbackView, CHAINS_PER_READ, POSTGRES_SCHEMA_VERSION,
 };
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, ChainOptions, ChainRef, CheckpointTrust,
@@ -786,6 +786,53 @@ fn a_chain_is_read_under_the_keys_it_is_about_to_be_given() {
                     assert_eq!(view.checkpoint_at_reference == forged, is_acme, "{i}");
                     assert_eq!(view.anchor.is_none(), is_acme, "{i}");
                 }
+            }
+        }
+    }
+}
+
+/// A checkpoint of an empty chain is at seq 0, where no row ever is. The chain starts from its
+/// genesis hash however long it grows, so a sink that holds that checkpoint shows no lost row, on
+/// the default chain, on a tenant's, and on one the store has no row of. A checkpoint at seq 0 over
+/// another hash is of another history.
+#[test]
+fn a_checkpoint_of_an_empty_chain_is_judged_by_its_genesis_hash() {
+    let Some(db) = Bare::new("a_checkpoint_of_an_empty_chain_is_judged_by_its_genesis_hash") else {
+        return;
+    };
+    let (_lease, log) = led_log(&db, "sink-a", &issuer());
+    let judge = |chain: &ChainRef, view: &RollbackView, head_hash: String| {
+        assert_eq!(view.entry_at_reference, Some(chain.genesis_hash()));
+        let reference = Reference {
+            seq: 0,
+            head_hash,
+            signature: "signed".into(),
+        };
+        judge_reference(view, Ok(Some(&reference)), true)
+    };
+    let default = TenantId::default_tenant();
+    for written in [false, true] {
+        for tenant in [t("used"), t("never-seen"), default.clone()] {
+            if written && tenant.is_default() {
+                (0..3).for_each(|i| drop(log.append(record(i)).unwrap()));
+            } else if written && tenant == t("used") {
+                append(&log, &tenant, 0..3);
+            }
+            let chain = ChainRef::of(&tenant);
+            let views = [
+                log.rollback_view_in(&chain, Some(0)).unwrap(),
+                log.rollback_view_each(&[(tenant.clone(), Some(0))])
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap(),
+            ];
+            for view in views {
+                judge(&chain, &view, chain.genesis_hash()).unwrap();
+                assert!(matches!(
+                    judge(&chain, &view, "ab".repeat(32)),
+                    Err(RollbackVerdict::Rollback(_))
+                ));
             }
         }
     }

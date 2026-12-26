@@ -24,6 +24,8 @@ use crate::operators::AdminRole;
 use crate::state::AppState;
 use crate::tenancy::names::{hooks, Dir, Guard, PlatformRecords, Writes, NAMES_AT_ONCE};
 
+mod last_checkpoint_tests;
+
 /// A bearer made at run time for `who`.
 fn secret(who: &str) -> String {
     format!("{who}-{}", "0123456789abcdef".repeat(3))
@@ -212,6 +214,13 @@ impl Server {
         self.retire_as(tenant, &platform()).await
     }
 
+    /// [`retire`](Self::retire) of a tenant whose chain nothing signed, as the operator accepts.
+    async fn retire_unsigned(&self, tenant: &str) -> (StatusCode, Value) {
+        let body = r#"{"reason": "the contract ended", "accept_unsigned": true}"#;
+        let path = format!("/admin/tenants/{tenant}/retire");
+        self.send("POST", &path, &platform(), body).await
+    }
+
     /// The state of `tenant`'s row, `None` with no row.
     fn row(&self, tenant: &str) -> Option<NameState> {
         self.state
@@ -373,7 +382,7 @@ async fn a_retired_tenants_name_is_refused_after_a_restart() {
     assert!(s.serves("acme"));
     f.tenant("acme", false);
     s.reload().await;
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "retired");
     assert_eq!(s.row("acme"), Some(NameState::Retired));
@@ -447,7 +456,7 @@ async fn a_busy_store_is_asked_again_for_the_tenant_names() {
     f.tenant("acme", true);
     f.tenant("beta", false);
     let s = f.start();
-    assert_eq!(s.retire("beta").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("beta").await.0, StatusCode::OK);
     f.tenant("beta", true);
     let audit = &**s.state.unscoped_audit();
     crate::tenancy::names::hooks::start(audit);
@@ -575,7 +584,7 @@ async fn retire_needs_a_disabled_or_absent_tenant() {
     }
     assert_eq!(s.row("acme"), Some(NameState::Served));
     assert_eq!(s.row("beta"), Some(NameState::Served));
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = s.retire("acme").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -583,7 +592,7 @@ async fn retire_needs_a_disabled_or_absent_tenant() {
     // No directory at all: retired.
     f.remove("beta");
     s.reload().await;
-    let (status, body) = s.retire("beta").await;
+    let (status, body) = s.retire_unsigned("beta").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(s.row("beta"), Some(NameState::Retired));
 }
@@ -612,7 +621,7 @@ async fn retire_marks_the_export_cursors_inactive_and_records_it_in_both_chains(
     }
     f.tenant("acme", false);
     s.reload().await;
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["audit_id"].as_str().unwrap().to_owned();
     let acme = tenant_id("acme");
@@ -697,7 +706,7 @@ async fn a_disabled_tenant_is_retired_past_the_bound_of_unsigned_entries() {
     f.config.audit.checkpoint_every = 1;
     let s = f.start();
     assert_eq!(s.chain_kid("acme"), None);
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(s.row("acme"), Some(NameState::Retired));
     let mine = s.records_in(&tenant_id("acme"), TOOL_TENANT_RETIRED);
@@ -725,7 +734,7 @@ async fn a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries() {
     // The tenant's own record goes by, then the platform's is refused.
     let refused = attenuo_audit::CommitFault::BusyLeftOpen;
     s.state.unscoped_audit().fail_commit_after(1, refused, true);
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["code"], "admin_action_not_audited", "{body}");
     let rows = s
@@ -748,7 +757,7 @@ async fn a_retire_not_made_is_corrected_past_the_bound_of_unsigned_entries() {
     assert_eq!(retires(&s, Decision::Allow), [1, 0]);
     assert_eq!(s.row("acme"), Some(NameState::Served));
     assert!(still_loaded(&s));
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -1368,7 +1377,7 @@ async fn a_reuse_of_a_chain_nothing_signed_is_refused() {
     let mut f = Fixture::new();
     f.tenant("acme", false);
     let s = f.start();
-    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("acme").await.0, StatusCode::OK);
     f.tenant("acme", true);
     let body = s.reload().await;
     let confirm = confirm_in(body["changes"]["refused"][0]["reason"].as_str().unwrap());
@@ -1420,7 +1429,7 @@ async fn a_retire_whose_commit_answer_is_lost_is_answered_as_made() {
             attenuo_audit::CommitFault::ErrorAfterCommit,
             lookup_answers,
         );
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "retired");
         let id = body["audit_id"].as_str().unwrap().to_owned();
@@ -1450,7 +1459,7 @@ async fn a_retire_that_was_not_committed_leaves_the_tenant_as_it_was() {
         f.tenant("acme", false);
         let s = f.start();
         s.state.unscoped_audit().fail_commit_after(1, fault, true);
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["code"], "admin_action_not_audited", "{body}");
         assert_eq!(s.row("acme"), Some(NameState::Served), "{fault:?}");
@@ -1461,7 +1470,7 @@ async fn a_retire_that_was_not_committed_leaves_the_tenant_as_it_was() {
         drop(s);
         let s = f.start();
         assert!(still_loaded(&s), "{fault:?}");
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(s.row("acme"), Some(NameState::Retired));
     }
@@ -1485,7 +1494,7 @@ async fn a_retire_whose_outcome_cannot_be_read_waits_for_a_reload() {
         audit.fail_commit_after(1, fault, false);
         // The name's last act is read first, before anything is written.
         hooks::break_reads_after(&**audit, 1);
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         hooks::mend(&**audit);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["code"], "admin_action_not_audited", "{body}");
@@ -1524,7 +1533,7 @@ async fn retire_with_no_answer(s: &Server, tenant: &str, fault: attenuo_audit::C
     audit.fail_commit_after(1, fault, false);
     // The name's last act is read first, before anything is written.
     hooks::break_reads_after(&**audit, 1);
-    let (status, body) = s.retire(tenant).await;
+    let (status, body) = s.retire_unsigned(tenant).await;
     hooks::mend(&**audit);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["code"], "admin_action_not_audited", "{body}");
@@ -1559,7 +1568,7 @@ async fn an_open_retire_of_a_name_with_no_directory_is_shown_until_a_reload() {
         let shown = list["tenants"][0]["last_error"].as_str().unwrap();
         assert!(shown.contains("tenant_retire_unknown"), "{shown}");
         assert_eq!(list["tenants"][0]["loaded"], false, "{list}");
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "tenant_retire_unknown", "{body}");
         assert!(
@@ -1575,7 +1584,7 @@ async fn an_open_retire_of_a_name_with_no_directory_is_shown_until_a_reload() {
         // With no directory the pass does not judge the name: a retire shows the outcome.
         assert_eq!(s.row("acme"), Some(NameState::Served), "{fault:?}");
         let made = s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED);
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         if fault == ErrorAfterCommit {
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["code"], "tenant_name_retired", "{body}");
@@ -1612,7 +1621,7 @@ async fn a_retire_whose_row_was_not_written_is_not_recorded_again() {
         )
         .unwrap();
         for _ in 0..2 {
-            let (status, body) = s.retire("acme").await;
+            let (status, body) = s.retire_unsigned("acme").await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
             assert_eq!(body["code"], "tenant_names_unavailable", "{body}");
             assert_eq!(retires(&s, Decision::Allow), [1, 1], "{has_directory}");
@@ -1622,7 +1631,7 @@ async fn a_retire_whose_row_was_not_written_is_not_recorded_again() {
         let entry = s.state.tenants().others().entries.get("acme").cloned();
         assert_eq!(entry.is_some(), has_directory);
         assert!(entry.is_none_or(|e| e.spec.is_none()));
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         assert_eq!(status, StatusCode::CONFLICT, "{has_directory}: {body}");
         assert_eq!(body["code"], "tenant_name_retired", "{body}");
         assert_eq!(retires(&s, Decision::Allow), [1, 1], "{has_directory}");
@@ -1681,7 +1690,7 @@ async fn a_retire_that_cannot_read_the_last_act_of_the_name_writes_nothing() {
     };
     let before = chains();
     hooks::break_reads(&*audit);
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     hooks::mend(&*audit);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["code"], "tenant_names_unavailable", "{body}");
@@ -1689,7 +1698,7 @@ async fn a_retire_that_cannot_read_the_last_act_of_the_name_writes_nothing() {
     assert_eq!(s.row("acme"), Some(NameState::Served));
     assert!(still_loaded(&s));
     assert!(open_names(&s).is_empty());
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The step of the import refuses this one: a marker for a chain that was not imported.
     rusqlite::Connection::open(&f.config.audit.sqlite_path)
@@ -1706,7 +1715,7 @@ async fn a_retire_that_cannot_read_the_last_act_of_the_name_writes_nothing() {
         if broken {
             hooks::break_reads(&*audit);
         }
-        let (status, body) = s.retire("beta").await;
+        let (status, body) = s.retire_unsigned("beta").await;
         hooks::mend(&*audit);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["code"], code, "{body}");
@@ -1722,7 +1731,7 @@ async fn a_second_retire_of_an_open_name_says_to_reload_the_tenants() {
     let s = f.start();
     retire_with_no_answer(&s, "acme", attenuo_audit::CommitFault::AutoRolledBack).await;
     let before = [Decision::Allow, Decision::Deny].map(|d| retires(&s, d));
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "tenant_retire_unknown", "{body}");
     let detail = body["detail"].as_str().unwrap();
@@ -1732,7 +1741,7 @@ async fn a_second_retire_of_an_open_name_says_to_reload_the_tenants() {
     assert_eq!(before, after);
     assert_eq!(open_names(&s), ["acme"]);
     s.reload().await;
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -1821,7 +1830,7 @@ async fn a_reload_whose_request_is_gone_keeps_the_lock_until_its_step_ends() {
         hooks::break_reads_after(&*audit, 1);
         let retire = tokio::spawn({
             let s = Arc::clone(&s);
-            async move { s.retire("beta").await }
+            async move { s.retire_unsigned("beta").await }
         });
         for _ in 0..60 {
             assert!(!retire.is_finished(), "{held_at}: the retire waits");
@@ -1931,7 +1940,7 @@ async fn a_reload_that_fails_after_it_judged_the_names_leaves_the_tenant_dropped
         let shown = s.last_error("acme").unwrap();
         assert!(shown.contains("tenant_retire_unknown"), "{shown}");
         assert!(!still_loaded(&s));
-        let (status, body) = s.retire("acme").await;
+        let (status, body) = s.retire_unsigned("acme").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         // Also when the guard wrote the row before the reload failed.
         let row = if committed {
@@ -1966,7 +1975,7 @@ async fn a_retire_not_found_with_no_commit_after_it_is_not_taken_as_served() {
     s.state
         .unscoped_audit()
         .fail_commit_after(1, attenuo_audit::CommitFault::AutoRolledBack, true);
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     db.execute_batch("DROP TRIGGER no_deny").unwrap();
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     let detail = body["detail"].as_str().unwrap();
@@ -2026,7 +2035,7 @@ async fn a_record_that_does_not_read_is_told_with_its_tenant() {
             }
         }
         let s = f.start();
-        assert_eq!(s.retire(name).await.0, StatusCode::OK);
+        assert_eq!(s.retire_unsigned(name).await.0, StatusCode::OK);
         drop(s);
         let change = format!(
             "UPDATE tenant_audit SET record_json = 'x' WHERE tool = 'tenant.retired' \
@@ -2076,7 +2085,7 @@ async fn a_store_that_does_not_read_is_told_with_no_tenant() {
         assert!(why.contains(of_all), "{good}: {why}");
         assert!(why.contains("a broken store"), "{good}: {why}");
     }
-    assert_eq!(s.retire("beta").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("beta").await.0, StatusCode::OK);
     let change = "UPDATE tenant_audit SET record_json = 'x' WHERE tool = 'tenant.retired' \
                   AND tenant = 'beta'";
     assert_eq!(past_the_guards(&f, "tenant_audit", change), 1);
@@ -2149,7 +2158,7 @@ async fn a_stop_between_putting_a_row_back_and_retiring_it_still_refuses_the_nam
     let f = Fixture::new();
     f.tenant("acme", false);
     let s = f.start();
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["audit_id"].as_str().unwrap().to_owned();
     f.tenant("acme", true);
@@ -2184,7 +2193,7 @@ async fn a_reuse_entry_of_a_name_refused_by_its_chain_is_not_logged_as_stale() {
     f.tenant("acme", false);
     f.tenant("beta", true);
     let s = f.start();
-    let (status, body) = s.retire("acme").await;
+    let (status, body) = s.retire_unsigned("acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     drop(s);
     let none = "0".repeat(64);
@@ -2388,7 +2397,7 @@ async fn the_newest_act_of_a_name_wins() {
     f.tenant("beta", false);
     let s = f.start();
     for t in ["acme", "beta"] {
-        assert_eq!(s.retire(t).await.0, StatusCode::OK, "{t}");
+        assert_eq!(s.retire_unsigned(t).await.0, StatusCode::OK, "{t}");
     }
     // acme: reused, then retired again; beta: retired again, then reused.
     s.records_only("acme", TOOL_TENANT_NAME_REUSED, true);
@@ -2412,7 +2421,7 @@ async fn an_act_with_no_twin_is_passed_over() {
     let f = Fixture::new();
     f.tenant("acme", false);
     let s = f.start();
-    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("acme").await.0, StatusCode::OK);
     s.records_only("acme", TOOL_TENANT_NAME_REUSED, true);
     s.records_only("acme", TOOL_TENANT_NAME_REUSED, false);
     s.records_only("acme", TOOL_TENANT_NAME_REUSED, false);
@@ -2433,7 +2442,7 @@ async fn a_retire_drops_the_tenant_from_the_registry_at_once() {
     assert!(s.state.tenants().others().entries["acme"].spec.is_some());
     let built = || s.state.tenancy().unwrap().policy_checks.names();
     assert_eq!(built(), ["acme"]);
-    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("acme").await.0, StatusCode::OK);
     let entry = s.state.tenants().others().entries["acme"].clone();
     assert!(entry.spec.is_none());
     assert!(entry.last_error.unwrap().contains("tenant_name_retired"));
@@ -2448,7 +2457,7 @@ async fn a_stop_between_a_reuses_records_and_its_row_is_put_right_at_the_next_st
     let f = Fixture::new();
     f.tenant("acme", false);
     let s = f.start();
-    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    assert_eq!(s.retire_unsigned("acme").await.0, StatusCode::OK);
     s.records_only("acme", TOOL_TENANT_NAME_REUSED, true);
     f.tenant("acme", true);
     drop(s);
@@ -2471,9 +2480,9 @@ async fn a_retire_racing_a_reload_never_serves_a_retired_name() {
     for (i, t) in names.iter().enumerate() {
         f.tenant(t, true);
         let (retired, _) = if i % 2 == 0 {
-            tokio::join!(s.retire(t), s.reload())
+            tokio::join!(s.retire_unsigned(t), s.reload())
         } else {
-            let (b, a) = tokio::join!(s.reload(), s.retire(t));
+            let (b, a) = tokio::join!(s.reload(), s.retire_unsigned(t));
             (a, b)
         };
         match retired.0 {

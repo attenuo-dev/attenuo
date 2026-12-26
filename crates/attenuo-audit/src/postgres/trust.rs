@@ -1892,6 +1892,31 @@ pub(super) fn tenant_newest_unsigned(
         }))
 }
 
+/// The newest seq that a checkpoint or an anchor stored for the chain of `tenant` covers, of the
+/// tenant's own part of it (an import's part is left out), 0 for the checkpoint of a chain that had
+/// no record; `None` for none. Nothing is verified: it
+/// is for a chain that may have no trust in force, and says how far the store holds signatures,
+/// never that they are good.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_through(
+    tx: &mut Tx<'_>,
+    tenant: &TenantId,
+) -> Result<Option<u64>, AuditError> {
+    let row = tx.query_one(
+        "SELECT GREATEST((SELECT max(seq) FROM tenant_checkpoints \
+           WHERE tenant = $1 AND seq >= own.low), \
+           (SELECT max(through_seq) FROM tenant_audit_anchors \
+           WHERE tenant = $1 AND through_seq >= own.low)) \
+         FROM (SELECT COALESCE((SELECT v2_from_seq FROM chain_meta \
+           WHERE tenant = $1 AND genesis_version = 1), 0) AS low) own",
+        &[&tenant.as_str()],
+    )?;
+    get::<Option<i64>>(&row, 0)?.map(seq_of).transpose()
+}
+
 /// [`prune_blocker`] for the tenant chain `chain`.
 ///
 /// # Errors

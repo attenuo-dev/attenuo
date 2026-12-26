@@ -260,7 +260,8 @@ pub struct RollbackView {
     pub head_seq: u64,
     /// Its hash.
     pub head_hash: String,
-    /// The `entry_hash` of the row at the reference's seq, if there is such a row.
+    /// The `entry_hash` of the row at the reference's seq, if there is such a row. At seq 0, where
+    /// a checkpoint of an empty chain is, the chain's genesis hash: no row is lost there.
     pub entry_at_reference: Option<String>,
     /// `(head_hash, signature)` of the checkpoint row at the reference's seq, if any.
     pub checkpoint_at_reference: Option<(String, String)>,
