@@ -156,7 +156,7 @@
   - [ADR-0047: Tokens signed with ES256](decisions/0047-tokens-signed-with-es256.md)
   - [ADR-0048: Post-quantum cryptography (TLS key exchange built)](decisions/0048-post-quantum-cryptography.md)
   - [ADR-0049: Loopback hosts without a proxy (partly built)](decisions/0049-loopback-hosts-without-a-proxy.md)
-  - [ADR-0050: Console sign-in without a stored start (partly built)](decisions/0050-console-sign-in-without-a-stored-start.md)
+  - [ADR-0050: Console sign-in without a stored start](decisions/0050-console-sign-in-without-a-stored-start.md)
 
 # Research
 

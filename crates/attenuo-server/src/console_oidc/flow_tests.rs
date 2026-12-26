@@ -79,8 +79,8 @@ struct Knobs {
     discovery_issuer: Option<String>,
     /// Advertise an `end_session_endpoint`.
     end_session: bool,
-    /// The token endpoint answers 400 `server_error` to everything.
-    token_error: bool,
+    /// The token endpoint answers 400 with this `error` to everything.
+    token_error: Option<&'static str>,
     /// The token endpoint answers 307 with this `Location` to everything.
     token_redirect: Option<String>,
     /// The status of an answer with an ID token, in place of 200.
@@ -241,8 +241,8 @@ async fn token(
         }
         return answer;
     }
-    if s.knobs.lock().unwrap().token_error {
-        return bad("server_error");
+    if let Some(error) = s.knobs.lock().unwrap().token_error {
+        return bad(error);
     }
     if let Some(to) = s.knobs.lock().unwrap().token_redirect.clone() {
         return (AxStatus::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
@@ -720,6 +720,14 @@ fn assert_cookie_flags(cookies: &[String]) {
             vec!["HttpOnly", "Secure", "SameSite=Lax", "Path=/"]
         } else if c.starts_with(super::SESSION_COOKIE) {
             vec!["HttpOnly", "Secure", "SameSite=Strict", "Path=/"]
+        } else if c.starts_with(super::BROWSER_COOKIE) {
+            vec![
+                "HttpOnly",
+                "Secure",
+                "SameSite=Lax",
+                "Path=/",
+                "Max-Age=2592000",
+            ]
         } else {
             panic!("an unexpected cookie: {c}");
         }
@@ -1288,13 +1296,13 @@ async fn a_token_answer_with_another_status_than_200_signs_nobody_in() {
 async fn provider_failures_and_its_error_answer() {
     let h = H::start().await;
     // The token endpoint refuses.
-    h.idp.knobs(|k| k.token_error = true);
+    h.idp.knobs(|k| k.token_error = Some("server_error"));
     let (st, c, _) = h.sign_in_refused().await;
     assert_eq!(
         (st, c.as_str()),
         (StatusCode::BAD_REQUEST, "console_login_code_refused")
     );
-    h.idp.knobs(|k| k.token_error = false);
+    h.idp.knobs(|k| k.token_error = None);
 
     // An `error` from the provider, with script in it: a fixed answer, nothing reflected.
     let s = h.start_login().await;
@@ -1419,7 +1427,7 @@ async fn every_set_cookie_has_the_exact_flags() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     all.extend(set_cookies(r.headers()));
-    assert!(all.len() >= 7, "{all:?}");
+    assert!(all.len() >= 8, "{all:?}");
     assert_cookie_flags(&all);
 }
 
@@ -2333,6 +2341,7 @@ async fn work_that_goes_to_its_end_keeps_the_place_of_its_request() {
 }
 
 mod email_tests;
+mod known_browser_tests;
 mod lookup_tests;
 mod scim_tests;
 mod step_up_tests;

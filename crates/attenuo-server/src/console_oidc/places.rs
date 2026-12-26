@@ -7,6 +7,10 @@
 //! more than one turn. When the room is full, the newest of the key with the most waiting gives
 //! way.
 //!
+//! There are two lanes: the open one, and the one kept for known browsers and step-ups (section
+//! 4), whose keys are accounts. In that one a key has a share of its own, and the accounts of
+//! tenants ([`Group`]) have one together. [`RefusedCodes`] says which accounts may not use it.
+//!
 //! All of it is in memory: only the leader serves these routes. A [`Place`] and a turn are given
 //! back when they are dropped, so also when the client goes away.
 //!
@@ -29,6 +33,12 @@ pub(super) const WAIT: Duration = Duration::from_secs(10);
 /// over when it does; the look is for a call that only the rate or a pause held back.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
+/// After as many refused codes in a row an account has no kept place for [`UNKNOWN_FOR`].
+pub(super) const REFUSED_CODES_IN_A_ROW: u32 = 3;
+
+/// How long an account counts as unknown after that.
+pub(super) const UNKNOWN_FOR: Duration = Duration::from_secs(600);
+
 /// The bounds of a lane.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LaneLimits {
@@ -40,6 +50,10 @@ pub(super) struct LaneLimits {
     pub(super) burst: u32,
     /// Most callbacks that wait.
     pub(super) room: usize,
+    /// Most calls at once of one key.
+    pub(super) per_key: usize,
+    /// Most calls at once of all [`Group::Tenants`] together, who have half of the room too.
+    pub(super) tenants: usize,
 }
 
 impl LaneLimits {
@@ -49,11 +63,43 @@ impl LaneLimits {
     }
 }
 
+/// Who a callback is of, for a lane that does not serve everyone alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Group {
+    /// Anyone else.
+    Main,
+    /// Accounts whose roles all come from tenants.
+    Tenants,
+}
+
+impl Group {
+    fn other(self) -> Self {
+        match self {
+            Group::Main => Group::Tenants,
+            Group::Tenants => Group::Main,
+        }
+    }
+}
+
+/// Whose turns a callback waits in: an address, or an account.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Key {
+    tenants: bool,
+    name: String,
+}
+
 /// There was no place in time, or the room was full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NoPlace {
     /// When to try again, in seconds.
     pub(super) retry_after: u64,
+}
+
+impl NoPlace {
+    /// For one that may come back at once, to wait as another does.
+    pub(super) fn now() -> Self {
+        Self { retry_after: 1 }
+    }
 }
 
 /// A bounded number of places with a room to wait in.
@@ -67,15 +113,21 @@ pub(super) struct Lane {
 struct LaneState {
     /// Places in use.
     used: usize,
+    /// The places in use of each name that has one.
+    used_by: HashMap<String, usize>,
+    /// The places in use of [`Group::Tenants`].
+    used_by_tenants: usize,
     /// When the next call could start if there were no burst: each start moves it one interval
     /// on, and it may be at most the burst ahead of now.
     next_free: Option<Instant>,
     /// No call starts before.
     paused_until: Option<Instant>,
     /// Those who wait, by key, oldest first; no key has an empty queue.
-    waiting: HashMap<String, VecDeque<Waiter>>,
+    waiting: HashMap<Key, VecDeque<Waiter>>,
     /// The keys of `waiting`, the one whose turn is next first.
-    turns: VecDeque<String>,
+    turns: VecDeque<Key>,
+    /// The group that had the last turn: the other one goes first when both wait.
+    last: Option<Group>,
     /// The number of the next who waits.
     next_number: u64,
     #[cfg(test)]
@@ -103,7 +155,7 @@ impl LaneState {
     }
 
     /// Take the one who waits as `number` under `key` out of the room.
-    fn remove(&mut self, key: &str, number: u64) -> Option<Waiter> {
+    fn remove(&mut self, key: &Key, number: u64) -> Option<Waiter> {
         let queue = self.waiting.get_mut(key)?;
         let at = queue.iter().position(|w| w.number == number)?;
         let waiter = queue.remove(at);
@@ -114,24 +166,46 @@ impl LaneState {
         waiter
     }
 
-    /// Take the one whose turn it is: the oldest of the first key, which goes to the end.
-    fn next(&mut self) -> Option<Waiter> {
-        let key = self.turns.pop_front()?;
+    /// Whether one more call of `key` is within what its name and its group may have at once.
+    fn may_have(&self, key: &Key, limits: &LaneLimits) -> bool {
+        self.used_by.get(&key.name).copied().unwrap_or(0) < limits.per_key
+            && (!key.tenants || self.used_by_tenants < limits.tenants)
+    }
+
+    /// Take the one whose turn it is: the oldest of the first key, which goes to the end. The
+    /// two groups take turns, and a key that has as many places as it may keeps its turn.
+    fn next(&mut self, limits: &LaneLimits) -> Option<(Key, Waiter)> {
+        let first = self.last.map_or(Group::Main, Group::other);
+        let at = [first, first.other()].into_iter().find_map(|group| {
+            self.turns
+                .iter()
+                .position(|k| k.tenants == (group == Group::Tenants) && self.may_have(k, limits))
+        })?;
+        let key = self.turns.remove(at)?;
         let queue = self.waiting.get_mut(&key)?;
-        let waiter = queue.pop_front();
+        let waiter = queue.pop_front()?;
         if queue.is_empty() {
             self.waiting.remove(&key);
         } else {
-            self.turns.push_back(key);
+            self.turns.push_back(key.clone());
         }
-        waiter
+        Some((key, waiter))
     }
 
     /// Take the newest of the key with the most waiting; of several such keys, the newest of all.
-    fn newest_of_the_most(&mut self) -> Option<Waiter> {
+    /// It is one of [`Group::Tenants`] while they have more than half of the room.
+    fn newest_of_the_most(&mut self, limits: &LaneLimits) -> Option<Waiter> {
+        let of_tenants: usize = self
+            .waiting
+            .iter()
+            .filter(|(k, _)| k.tenants)
+            .map(|(_, q)| q.len())
+            .sum();
+        let tenants_only = of_tenants > limits.room / 2;
         let (key, number) = self
             .waiting
             .iter()
+            .filter(|(k, _)| k.tenants || !tenants_only)
             .filter_map(|(k, q)| Some((q.len(), q.back()?.number, k)))
             .max()
             .map(|(_, number, k)| (k.clone(), number))?;
@@ -172,29 +246,37 @@ impl Lane {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for a callback of `key`, at once or in turn.
+    /// A place for a callback of `name` in `group`, at once or in turn.
     ///
     /// # Errors
     ///
     /// [`NoPlace`] after [`WAIT`], or at once for the one that gives way in a full room.
-    pub(super) async fn place(self: &Arc<Self>, key: &str) -> Result<Place, NoPlace> {
+    pub(super) async fn place(
+        self: &Arc<Self>,
+        group: Group,
+        name: &str,
+    ) -> Result<Place, NoPlace> {
+        let key = Key {
+            tenants: group == Group::Tenants,
+            name: name.to_owned(),
+        };
         let until = Instant::now() + self.wait();
         let (answer, mut mine) = oneshot::channel();
         let number = {
             let mut state = self.state();
             let number = state.next_number;
             state.next_number += 1;
-            if !state.waiting.contains_key(key) {
-                state.turns.push_back(key.to_owned());
+            if !state.waiting.contains_key(&key) {
+                state.turns.push_back(key.clone());
             }
             state
                 .waiting
-                .entry(key.to_owned())
+                .entry(key.clone())
                 .or_default()
                 .push_back(Waiter { number, answer });
             self.serve(&mut state);
             if state.room_used() > self.limits.room {
-                if let Some(out) = state.newest_of_the_most() {
+                if let Some(out) = state.newest_of_the_most(&self.limits) {
                     // One that went away needs no answer.
                     let _ = out.answer.send(Err(self.no_place(&state)));
                 }
@@ -205,7 +287,7 @@ impl Lane {
         // Leaves the room on every way out: a place, no place, or the client gone.
         let _turn = Turn {
             lane: self,
-            key,
+            key: &key,
             number,
         };
         loop {
@@ -224,7 +306,7 @@ impl Lane {
             self.serve(&mut state);
             if Instant::now() >= until {
                 // Under the lock: a place given until now is in `mine`, and none comes later.
-                state.remove(key, number);
+                state.remove(&key, number);
                 let refused = self.no_place(&state);
                 self.show(&state);
                 drop(state);
@@ -244,13 +326,22 @@ impl Lane {
     fn serve(self: &Arc<Self>, state: &mut LaneState) {
         let now = Instant::now();
         while state.used < self.limits.places && state.may_start(&self.limits, now) <= now {
-            let Some(waiter) = state.next() else { break };
+            let Some((key, waiter)) = state.next(&self.limits) else {
+                break;
+            };
             let place = Place {
-                lane: Some(self.clone()),
+                lane: Some((self.clone(), key.clone())),
             };
             match waiter.answer.send(Ok(place)) {
                 Ok(()) => {
                     state.used += 1;
+                    state.used_by_tenants += usize::from(key.tenants);
+                    state.last = Some(if key.tenants {
+                        Group::Tenants
+                    } else {
+                        Group::Main
+                    });
+                    *state.used_by.entry(key.name).or_default() += 1;
                     let from = state.next_free.map_or(now, |t| t.max(now));
                     state.next_free = Some(from + self.limits.interval());
                 }
@@ -280,7 +371,7 @@ impl Lane {
 /// The turn of one who waits; dropped, it leaves the room.
 struct Turn<'a> {
     lane: &'a Arc<Lane>,
-    key: &'a str,
+    key: &'a Key,
     number: u64,
 }
 
@@ -296,7 +387,7 @@ impl Drop for Turn<'_> {
 /// The right to ask the provider now. Dropped, the place goes to the next.
 pub(super) struct Place {
     /// `None` for one that was never handed over.
-    lane: Option<Arc<Lane>>,
+    lane: Option<(Arc<Lane>, Key)>,
 }
 
 impl std::fmt::Debug for Place {
@@ -307,9 +398,16 @@ impl std::fmt::Debug for Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        if let Some(lane) = self.lane.take() {
+        if let Some((lane, key)) = self.lane.take() {
             let mut state = lane.state();
             state.used -= 1;
+            state.used_by_tenants -= usize::from(key.tenants);
+            if let Some(n) = state.used_by.get_mut(&key.name) {
+                *n -= 1;
+                if *n == 0 {
+                    state.used_by.remove(&key.name);
+                }
+            }
             lane.serve(&mut state);
         }
     }
@@ -348,6 +446,59 @@ impl Drop for Held {
     }
 }
 
+/// The codes that the provider refused, by the account whose browser or session brought them.
+/// Only for accounts that signed in here ([`super::sign_in_cookie::Account`]), so there are no
+/// more entries than accounts.
+#[derive(Default)]
+pub(super) struct RefusedCodes(Mutex<HashMap<[u8; 16], Refused>>);
+
+struct Refused {
+    in_a_row: u32,
+    last: Instant,
+}
+
+impl RefusedCodes {
+    fn all(&self) -> MutexGuard<'_, HashMap<[u8; 16], Refused>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether so many codes of the account were refused that it counts as unknown now.
+    pub(super) fn too_many(&self, account: &[u8; 16]) -> bool {
+        self.all()
+            .get(account)
+            .is_some_and(|r| r.in_a_row >= REFUSED_CODES_IN_A_ROW && r.last.elapsed() < UNKNOWN_FOR)
+    }
+
+    /// The provider refused a code of the account. True for the one after which it counts as
+    /// unknown.
+    pub(super) fn refused(&self, account: &[u8; 16]) -> bool {
+        let mut all = self.all();
+        all.retain(|_, r| r.last.elapsed() < UNKNOWN_FOR);
+        let r = all.entry(*account).or_insert(Refused {
+            in_a_row: 0,
+            last: Instant::now(),
+        });
+        // One that came while the third was under way does not begin the time again.
+        if r.in_a_row >= REFUSED_CODES_IN_A_ROW {
+            return false;
+        }
+        r.in_a_row += 1;
+        r.last = Instant::now();
+        r.in_a_row == REFUSED_CODES_IN_A_ROW
+    }
+
+    /// The provider took a code of the account, which does not end the time it is unknown for.
+    pub(super) fn taken(&self, account: &[u8; 16]) {
+        let mut all = self.all();
+        if all
+            .get(account)
+            .is_some_and(|r| r.in_a_row < REFUSED_CODES_IN_A_ROW)
+        {
+            all.remove(account);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +510,21 @@ mod tests {
             per_second,
             burst,
             room,
+            per_key: places,
+            tenants: places,
+        };
+        Lane::new(limits, Arc::default())
+    }
+
+    /// A lane where a key has at most 2 places, and the keys of tenants 3 together.
+    fn shared(places: usize, room: usize) -> Arc<Lane> {
+        let limits = LaneLimits {
+            places,
+            per_second: MANY,
+            burst: MANY,
+            room,
+            per_key: 2,
+            tenants: 3,
         };
         Lane::new(limits, Arc::default())
     }
@@ -366,10 +532,16 @@ mod tests {
     /// As many places and as much rate as nobody needs.
     const MANY: u32 = 1_000_000;
 
-    /// A callback of `key` that waits in a task, once it is in the room or has its place.
+    /// A callback of `key` that waits in a task, once it is in the room or has its place. The
+    /// keys of tenants begin with `t`.
     async fn arrive(lane: &Arc<Lane>, key: &str) -> JoinHandle<Result<Place, NoPlace>> {
         let (lane, key) = (lane.clone(), key.to_owned());
-        let task = tokio::spawn(async move { lane.place(&key).await });
+        let group = if key.starts_with('t') {
+            Group::Tenants
+        } else {
+            Group::Main
+        };
+        let task = tokio::spawn(async move { lane.place(group, &key).await });
         settle().await;
         task
     }
@@ -392,7 +564,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn places_go_to_the_keys_in_turns() {
         let lane = lane(1, MANY, MANY, 100);
-        let mut place = lane.place("a").await.unwrap();
+        let mut place = lane.place(Group::Main, "a").await.unwrap();
         let mut waiting = Vec::new();
         for (n, key) in ["a", "a", "a", "b", "a", "c", "b"].into_iter().enumerate() {
             waiting.push((n, arrive(&lane, key).await));
@@ -419,7 +591,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_full_room_takes_from_the_key_with_the_most() {
         let lane = lane(1, MANY, MANY, 4);
-        let place = lane.place("a").await.unwrap();
+        let place = lane.place(Group::Main, "a").await.unwrap();
         let a: Vec<_> = [
             arrive(&lane, "a").await,
             arrive(&lane, "a").await,
@@ -443,6 +615,145 @@ mod tests {
         drop(place);
     }
 
+    /// Which of these have a place, by their number; the ones that wait are left alone.
+    fn in_place(all: &[JoinHandle<Result<Place, NoPlace>>]) -> Vec<usize> {
+        (0..all.len()).filter(|i| all[*i].is_finished()).collect()
+    }
+
+    /// Take the place of `all[at]` and give it back.
+    async fn end(all: &mut Vec<JoinHandle<Result<Place, NoPlace>>>, at: usize) {
+        drop(all.remove(at).await.unwrap().unwrap());
+        settle().await;
+    }
+
+    /// A key has no more places than its share, however many are free, and its next one when one
+    /// of its own comes free. It does not hold up those behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_has_no_more_than_its_share() {
+        let lane = shared(10, 100);
+        let mut all = Vec::new();
+        for key in ["a", "a", "a", "a", "b", "c", "b", "b"] {
+            all.push(arrive(&lane, key).await);
+        }
+        assert_eq!(in_place(&all), [0, 1, 4, 5, 6]);
+        // One of `c` ends: nobody else may have more.
+        end(&mut all, 5).await;
+        assert_eq!(in_place(&all), [0, 1, 4, 5]);
+        // One of `a` ends: its third has the place.
+        end(&mut all, 0).await;
+        assert_eq!(in_place(&all), [0, 1, 3, 4]);
+        drop(all);
+    }
+
+    /// The keys of tenants have no more places together than theirs, and the others the rest.
+    #[tokio::test(start_paused = true)]
+    async fn tenants_have_no_more_than_theirs_together() {
+        let lane = shared(5, 100);
+        let mut all = Vec::new();
+        for key in ["t1", "t2", "t3", "t4", "t1", "a", "b", "c"] {
+            all.push(arrive(&lane, key).await);
+        }
+        assert_eq!(in_place(&all), [0, 1, 2, 5, 6]);
+        // One of the others ends: the place is not for a tenant.
+        end(&mut all, 5).await;
+        assert_eq!(in_place(&all), [0, 1, 2, 5, 6]);
+        end(&mut all, 5).await;
+        assert_eq!(in_place(&all), [0, 1, 2, 5]);
+        // One of a tenant ends: the next of a tenant has it.
+        end(&mut all, 0).await;
+        assert_eq!(in_place(&all), [0, 1, 2, 4]);
+        drop(all);
+        settle().await;
+        assert_eq!(room_and_used(&lane), (0, 0));
+        assert_eq!(lane.state().used_by_tenants, 0);
+        assert!(lane.state().used_by.is_empty());
+    }
+
+    /// The keys of tenants and the others take turns as two groups: many accounts of tenants
+    /// hold an account of the platform back by one turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_groups_take_turns() {
+        let lane = shared(1, 100);
+        let mut place = lane.place(Group::Main, "a").await.unwrap();
+        let mut waiting = Vec::new();
+        for (n, key) in ["t1", "t2", "t3", "t4", "a", "b", "t1"]
+            .into_iter()
+            .enumerate()
+        {
+            waiting.push((n, arrive(&lane, key).await));
+        }
+        let mut order = Vec::new();
+        while !waiting.is_empty() {
+            drop(place);
+            settle().await;
+            let at = (0..waiting.len())
+                .find(|i| waiting[*i].1.is_finished())
+                .unwrap();
+            let (n, task) = waiting.remove(at);
+            order.push(n);
+            place = task.await.unwrap().unwrap();
+        }
+        assert_eq!(order, [0, 4, 1, 5, 2, 3, 6]);
+    }
+
+    /// Tenants give way in a full room while they have more than half of it, whatever each of
+    /// their accounts has, and up to the half they are treated as the others.
+    #[tokio::test(start_paused = true)]
+    async fn tenants_hold_no_more_than_half_of_a_full_room() {
+        let lane = shared(1, 4);
+        let place = lane.place(Group::Main, "x").await.unwrap();
+        let t: Vec<_> = [
+            arrive(&lane, "t1").await,
+            arrive(&lane, "t2").await,
+            arrive(&lane, "t3").await,
+        ]
+        .into();
+        let a = arrive(&lane, "a").await;
+        assert_eq!(room_and_used(&lane), (4, 1));
+        // Two of one account, and still a tenant gives way.
+        let a2 = arrive(&lane, "a").await;
+        assert_eq!(in_place(&t), [2]);
+        assert!(!a.is_finished() && !a2.is_finished());
+        // Two and two: the account with the most gives way, which is not a tenant's.
+        let b = arrive(&lane, "b").await;
+        assert_eq!(in_place(&t), [2]);
+        assert!(!a.is_finished() && a2.is_finished() && !b.is_finished());
+        // A third of a tenant takes nothing from the others.
+        let more = arrive(&lane, "t4").await;
+        assert!(more.is_finished());
+        assert_eq!(in_place(&t), [2]);
+        assert!(!a.is_finished() && !b.is_finished());
+        drop(place);
+    }
+
+    /// The third refused code in a row makes an account unknown for ten minutes, a good one
+    /// before it begins the row again, and one during the ten minutes does not end them.
+    #[tokio::test(start_paused = true)]
+    async fn refused_codes_make_an_account_unknown_for_a_time() {
+        let codes = RefusedCodes::default();
+        let (a, b) = ([1; 16], [2; 16]);
+        assert!(!codes.refused(&a) && !codes.refused(&a));
+        assert!(!codes.too_many(&a));
+        codes.taken(&a);
+        assert!(!codes.refused(&a) && !codes.refused(&a) && !codes.too_many(&a));
+        assert!(codes.refused(&a), "the third says so");
+        assert!(codes.too_many(&a) && !codes.too_many(&b));
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(!codes.refused(&a), "only the third does");
+        codes.taken(&a);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(codes.too_many(&a));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            !codes.too_many(&a),
+            "one after the third does not make it longer"
+        );
+        // Nothing stays of it.
+        assert!(!codes.refused(&b));
+        assert_eq!(codes.all().len(), 1);
+        assert!(!codes.refused(&a) && !codes.refused(&a) && !codes.too_many(&a));
+    }
+
     /// The calls start in a burst and then at the rate, and a quiet time gives the burst back,
     /// and no more than it.
     #[tokio::test(start_paused = true)]
@@ -452,7 +763,7 @@ mod tests {
             let begin = Instant::now();
             let mut at = Vec::new();
             for _ in 0..14 {
-                drop(lane.place("a").await.unwrap());
+                drop(lane.place(Group::Main, "a").await.unwrap());
                 at.push(begin.elapsed().as_millis());
             }
             assert_eq!(at[..6], [0; 6], "round {round}");
@@ -473,7 +784,7 @@ mod tests {
         for i in 0..60u64 {
             let (lane, now) = (lane.clone(), now.clone());
             tasks.push(tokio::spawn(async move {
-                let place = lane.place(&format!("k{}", i % 7)).await?;
+                let place = lane.place(Group::Main, &format!("k{}", i % 7)).await?;
                 let n = now.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 tokio::time::sleep(Duration::from_millis(50 + i)).await;
                 now.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -493,16 +804,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_wait_ends() {
         let lane = lane(1, MANY, MANY, 100);
-        let place = lane.place("a").await.unwrap();
+        let place = lane.place(Group::Main, "a").await.unwrap();
         let begin = Instant::now();
-        let refused = lane.place("b").await.unwrap_err();
+        let refused = lane.place(Group::Main, "b").await.unwrap_err();
         assert_eq!(refused, NoPlace { retry_after: 10 });
         let waited = begin.elapsed();
         assert!(waited >= WAIT && waited <= WAIT + LOOK_EVERY, "{waited:?}");
         assert_eq!(room_and_used(&lane), (0, 1));
         drop(place);
         assert_eq!(room_and_used(&lane), (0, 0));
-        lane.place("b").await.unwrap();
+        lane.place(Group::Main, "b").await.unwrap();
     }
 
     /// A client that goes away leaves the room, and its place too when it was handed one it
@@ -510,7 +821,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn who_goes_away_leaves_nothing() {
         let lane = lane(1, MANY, MANY, 100);
-        let place = lane.place("a").await.unwrap();
+        let place = lane.place(Group::Main, "a").await.unwrap();
         let gone = arrive(&lane, "b").await;
         let stays = arrive(&lane, "c").await;
         gone.abort();
@@ -519,13 +830,13 @@ mod tests {
         drop(place);
         drop(stays.await.unwrap().unwrap());
         // Handed over, and gone before it looked.
-        let place = lane.place("a").await.unwrap();
+        let place = lane.place(Group::Main, "a").await.unwrap();
         let gone = arrive(&lane, "b").await;
         drop(place);
         gone.abort();
         settle().await;
         assert_eq!(room_and_used(&lane), (0, 0));
-        lane.place("c").await.unwrap();
+        lane.place(Group::Main, "c").await.unwrap();
     }
 
     /// A pause starts no call, a shorter one after it does not end it, and one that waits goes
@@ -536,14 +847,14 @@ mod tests {
         let begin = Instant::now();
         lane.pause(Duration::from_secs(4));
         lane.pause(Duration::from_secs(1));
-        drop(lane.place("a").await.unwrap());
+        drop(lane.place(Group::Main, "a").await.unwrap());
         let waited = begin.elapsed();
         assert!(
             (Duration::from_secs(4)..Duration::from_millis(4_200)).contains(&waited),
             "{waited:?}"
         );
         lane.pause(Duration::from_secs(30));
-        let refused = lane.place("a").await.unwrap_err();
+        let refused = lane.place(Group::Main, "a").await.unwrap_err();
         assert!((20..=21).contains(&refused.retry_after), "{refused:?}");
     }
 

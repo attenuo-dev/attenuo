@@ -626,7 +626,8 @@ pub struct Metrics {
     /// Look-ups of the session of a request's cookie, by [`ConsoleLookup`].
     console_session_lookups: [AtomicU64; ConsoleLookup::ALL.len()],
     /// The callbacks of console sign-ins that ask the identity provider, or wait to.
-    sign_in_callbacks: std::sync::Arc<SignInCallbacks>,
+    /// Those of the open places, and those of the kept ones.
+    sign_in_callbacks: [std::sync::Arc<SignInCallbacks>; 2],
     /// How the last signature of each class asked of the external signer went: 0 none yet,
     /// 1 it verified, 2 it failed (for `/readyz`), by [`attenuo_token::SignatureClass::ALL`].
     signer_last: [std::sync::atomic::AtomicU8; 2],
@@ -783,7 +784,7 @@ impl Default for Metrics {
             console_token_logins: AtomicU64::new(0),
             console_tenant_share_refusals: AtomicU64::new(0),
             console_session_lookups: Default::default(),
-            sign_in_callbacks: std::sync::Arc::default(),
+            sign_in_callbacks: Default::default(),
             signer_last: Default::default(),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
             signer_credentials: Mutex::default(),
@@ -812,30 +813,42 @@ impl SignInCallbacks {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn render(&self, out: &mut String) {
+    /// The series of the open and of the kept places.
+    fn render(both: &[std::sync::Arc<Self>; 2], out: &mut String) {
+        let both = [("open", &both[0]), ("kept", &both[1])];
         header_lines(
             out,
             "console_sign_in_callbacks",
-            "Callbacks of console sign-ins ([admin_ui.oidc]) by state: asking the identity \
-             provider, or waiting for a place to ask from. Written only when sign-in is on.",
+            "Callbacks of console sign-ins ([admin_ui.oidc]) by the places they use (open, or \
+             kept for known browsers and step-ups) and state: asking the identity provider, or \
+             waiting for a place to ask from. Written only when sign-in is on.",
             "gauge",
         );
-        for (state, n) in [("asking", &self.asking), ("waiting", &self.waiting)] {
-            let n = n.load(Ordering::Relaxed);
-            let _ = writeln!(
-                out,
-                "{PREFIX}_console_sign_in_callbacks{{state=\"{state}\"}} {n}"
-            );
+        for (places, of) in both {
+            for (state, n) in [("asking", &of.asking), ("waiting", &of.waiting)] {
+                let n = n.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_console_sign_in_callbacks{{places=\"{places}\",state=\"{state}\"}} \
+                     {n}"
+                );
+            }
         }
         header_lines(
             out,
             "console_sign_ins_refused_total",
             "Console sign-ins refused because no place to ask the identity provider from came \
-             free in time (console_sign_ins_full). Written only when sign-in is on.",
+             free in time (console_sign_ins_full), by the places they waited for. Written only \
+             when sign-in is on.",
             "counter",
         );
-        let n = self.refused.load(Ordering::Relaxed);
-        let _ = writeln!(out, "{PREFIX}_console_sign_ins_refused_total {n}");
+        for (places, of) in both {
+            let n = of.refused.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_console_sign_ins_refused_total{{places=\"{places}\"}} {n}"
+            );
+        }
     }
 }
 
@@ -1409,8 +1422,8 @@ impl Metrics {
     }
 
     /// The numbers of the callbacks of console sign-ins.
-    pub(crate) fn sign_in_callbacks(&self) -> &std::sync::Arc<SignInCallbacks> {
-        &self.sign_in_callbacks
+    pub(crate) fn sign_in_callbacks(&self, kept: bool) -> &std::sync::Arc<SignInCallbacks> {
+        &self.sign_in_callbacks[usize::from(kept)]
     }
 
     /// Count one console sign-in refused at the tenant sessions' share of the cap.
@@ -2641,7 +2654,7 @@ impl Metrics {
                     n.load(Ordering::Relaxed)
                 );
             }
-            self.sign_in_callbacks.render(&mut out);
+            SignInCallbacks::render(&self.sign_in_callbacks, &mut out);
             // Only from the first refusal on: a server that never refused one (tenancy off
             // among them) writes the series it always wrote.
             let n = self.console_tenant_share_refusals.load(Ordering::Relaxed);

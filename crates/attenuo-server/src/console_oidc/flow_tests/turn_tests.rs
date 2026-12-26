@@ -7,7 +7,7 @@ use std::time::Instant;
 use tower::ServiceExt;
 
 use super::*;
-use crate::console_oidc::{CALLBACK_PLACES, LOGIN_COOKIE, SESSION_COOKIE};
+use crate::console_oidc::{BROWSER_COOKIE, CALLBACK_PLACES, LOGIN_COOKIE, SESSION_COOKIE};
 
 /// `GET /admin/ui/callback` of the sign-in `s` with `code`, from the client address `peer`.
 fn callback_from(
@@ -16,12 +16,27 @@ fn callback_from(
     s: &Started,
     code: &str,
 ) -> impl std::future::Future<Output = axum::response::Response> + Send + 'static {
+    callback_with(h, peer, s, code, None)
+}
+
+/// [`callback_from`], of a browser that has this [`BROWSER_COOKIE`].
+pub(super) fn callback_with(
+    h: &H,
+    peer: &str,
+    s: &Started,
+    code: &str,
+    browser: Option<&str>,
+) -> impl std::future::Future<Output = axum::response::Response> + Send + 'static {
+    let mut cookies = format!("{LOGIN_COOKIE}={}", s.login_cookie);
+    if let Some(value) = browser {
+        cookies.push_str(&format!("; {BROWSER_COOKIE}={value}"));
+    }
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("code", code)
         .append_pair("state", &s.state)
         .finish();
     let mut request = axum::http::Request::get(format!("/admin/ui/callback?{query}"))
-        .header("cookie", format!("{LOGIN_COOKIE}={}", s.login_cookie))
+        .header("cookie", cookies)
         .header("x-forwarded-for", "203.0.113.9")
         .body(axum::body::Body::empty())
         .unwrap();
@@ -33,8 +48,13 @@ fn callback_from(
     async move { app.oneshot(request).await.unwrap() }
 }
 
-/// What the metrics say of the callbacks: asking, waiting and refused.
+/// What the metrics say of the callbacks at the open places: asking, waiting and refused.
 fn callbacks(h: &H) -> (u64, u64, u64) {
+    callbacks_of(h, "open")
+}
+
+/// What the metrics say of the callbacks at these places: asking, waiting and refused.
+pub(super) fn callbacks_of(h: &H, places: &str) -> (u64, u64, u64) {
     let text = h.state.metrics.render();
     let of = |name: &str| {
         text.lines()
@@ -42,25 +62,37 @@ fn callbacks(h: &H) -> (u64, u64, u64) {
             .unwrap_or_else(|| panic!("{name} is not in the metrics"))
     };
     (
-        of("attenuo_console_sign_in_callbacks{state=\"asking\"}"),
-        of("attenuo_console_sign_in_callbacks{state=\"waiting\"}"),
-        of("attenuo_console_sign_ins_refused_total"),
+        of(&format!(
+            "attenuo_console_sign_in_callbacks{{places=\"{places}\",state=\"asking\"}}"
+        )),
+        of(&format!(
+            "attenuo_console_sign_in_callbacks{{places=\"{places}\",state=\"waiting\"}}"
+        )),
+        of(&format!(
+            "attenuo_console_sign_ins_refused_total{{places=\"{places}\"}}"
+        )),
     )
 }
 
-/// Wait until the callbacks that ask and that wait are these.
+/// Wait until the callbacks that ask and that wait at the open places are these.
 async fn callbacks_are(h: &H, asking: u64, waiting: u64) {
+    callbacks_of_are(h, "open", asking, waiting).await;
+}
+
+/// Wait until the callbacks that ask and that wait at these places are so many.
+pub(super) async fn callbacks_of_are(h: &H, places: &str, asking: u64, waiting: u64) {
     for _ in 0..3_000 {
-        let now = callbacks(h);
+        let now = callbacks_of(h, places);
         if (now.0, now.1) == (asking, waiting) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("{:?} and not {:?}", callbacks(h), (asking, waiting));
+    let now = callbacks_of(h, places);
+    panic!("{places}: {now:?} and not {:?}", (asking, waiting));
 }
 
-async fn code_of(r: axum::response::Response) -> String {
+pub(super) async fn code_of(r: axum::response::Response) -> String {
     let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
     v["code"].as_str().unwrap().to_owned()

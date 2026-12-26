@@ -22,15 +22,17 @@
 //!   and no provider, that the sign-in started at most [`LOGIN_TTL_SECONDS`] ago and that `state`
 //!   is its own. Then it needs a place (`places`): so many callbacks ask the provider at once
 //!   and in a second, the others wait in turns by client address, and one that gets none in time
-//!   is refused (`console_sign_ins_full`) and keeps its cookie. With a place it redeems the code
-//!   with the verifier and the client secret, checks the ID token with the `[[idps]]` verifier
-//!   (`IdpRegistry`: JWKS signature and algorithm allow-list, `iss`, `aud`, `azp`, `exp`,
-//!   `iat`), gives the place back, compares `nonce` in constant time, maps the claims to a role,
-//!   makes a session and sets [`SESSION_COOKIE`]. The transaction that makes the session marks
-//!   the sign-in as used, by the SHA-256 of `state`, and compares the store's cancel counter with
-//!   the one the sign-in started at: a second callback of the sign-in and one after a revocation
-//!   make no session (`console_login_state_invalid`). From the place on it is one task, which
-//!   goes on when the client goes away.
+//!   is refused (`console_sign_ins_full`) and keeps its cookie. A step-up, and a browser that
+//!   shows [`BROWSER_COOKIE`], have [`KEPT_PLACES`] of their own, with turns by account; that
+//!   cookie gives nothing else. With a place it redeems the code with the verifier and the
+//!   client secret, checks the ID token with the `[[idps]]` verifier (`IdpRegistry`: JWKS
+//!   signature and algorithm allow-list, `iss`, `aud`, `azp`, `exp`, `iat`), gives the place
+//!   back, compares `nonce` in constant time, maps the claims to a role, makes a session and
+//!   sets [`SESSION_COOKIE`] and a new [`BROWSER_COOKIE`]. The transaction that makes the session
+//!   marks the sign-in as used, by the SHA-256 of `state`, and compares the store's cancel
+//!   counter with the one the sign-in started at: a second callback of the sign-in and one after
+//!   a revocation make no session (`console_login_state_invalid`). From the place on it is one
+//!   task, which goes on when the client goes away.
 //! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
 //!   cookie and answers the provider's `end_session_endpoint` when it has one. It needs no key
 //!   on an encrypted platform, so it also ends a session that cannot be opened.
@@ -78,8 +80,8 @@
 //! # Where the cookies are read
 //!
 //! Only here, and only on the console listener: [`console_auth`] (the console's admin routes,
-//! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie) and
-//! [`logout`]. The main and admin listeners never read a cookie.
+//! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie and
+//! [`BROWSER_COOKIE`]) and [`logout`]. The main and admin listeners never read a cookie.
 //!
 //! The look-up of a session takes a turn first (`lookups`); a request that gets none is
 //! `503 overloaded`.
@@ -156,27 +158,43 @@ use attenuo_audit::{
     ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, JoinSettings, StepUp,
 };
 use attenuo_core::display_text::is_invisible;
-use places::{Held, Lane, LaneLimits, NoPlace, Place, UnderWay};
+use places::{Group, Held, Lane, LaneLimits, NoPlace, Place, RefusedCodes, UnderWay};
 pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 pub use sign_in_cookie::SignInKey;
-use sign_in_cookie::{SignInCookies, SignInStart, SignInValues};
+use sign_in_cookie::{Account, SignInCookies, SignInStart, SignInValues, StepUpOf};
 
 /// The cookie that keeps a sign-in in progress in the browser that started it.
 pub const LOGIN_COOKIE: &str = "__Host-attenuo-login";
 /// The session cookie.
 pub const SESSION_COOKIE: &str = "__Host-attenuo-session";
+/// The cookie of a browser that signed in here before. It gives no access: at a callback it gives
+/// one of the [`KEPT_PLACES`], and nothing else reads it.
+pub const BROWSER_COOKIE: &str = "__Host-attenuo-browser";
+/// How long [`BROWSER_COOKIE`] is good for, in days: a new sign-in makes a new one.
+pub const BROWSER_COOKIE_DAYS: i64 = 30;
 /// The header a cookie-authenticated request carries its CSRF token in.
 pub const CSRF_HEADER: &str = "x-attenuo-csrf";
 /// How long a sign-in may take, from `GET /admin/ui/login` to the callback: 10 minutes.
 pub const LOGIN_TTL_SECONDS: i64 = 600;
-/// Most callbacks that ask the provider at once.
+/// Most callbacks that ask the provider at once, beside the [`KEPT_PLACES`].
 pub const CALLBACK_PLACES: usize = 32;
 /// Most callbacks that may start to ask the provider at once after a quiet time; then
 /// `[admin_ui.oidc] sign_in_calls_per_second` of them start in a second.
 pub const CALLBACK_BURST: u32 = 32;
 /// Most callbacks that wait for a place, of all client addresses together.
 pub const MAX_WAITING_CALLBACKS: usize = 256;
+/// Places kept for the callbacks of known browsers ([`BROWSER_COOKIE`]) and of step-ups.
+pub const KEPT_PLACES: usize = 16;
+/// Most of [`KEPT_PLACES`] that one account has at once.
+pub const KEPT_PLACES_PER_ACCOUNT: usize = 2;
+/// Most of [`KEPT_PLACES`] that accounts whose roles all come from tenants have together.
+pub const KEPT_PLACES_OF_TENANTS: usize = 8;
+/// Most callbacks that may start at once from [`KEPT_PLACES`] after a quiet time; then one starts
+/// in a second.
+pub const KEPT_BURST: u32 = 16;
+/// Most callbacks that wait for one of [`KEPT_PLACES`].
+pub const MAX_WAITING_KNOWN: usize = 64;
 /// A session last seen, or a sign-in made, more than this many seconds after the server's
 /// clock reads now was stamped by a clock ahead of it (the clock went back, or another node's
 /// clock is ahead): the session ends and the sign-in cannot be completed.
@@ -313,8 +331,12 @@ pub struct ConsoleOidc {
     roles: std::sync::RwLock<Arc<Vec<ConsoleRoleMapping>>>,
     /// Makes and opens the login cookies.
     sign_ins: SignInCookies,
-    /// The places of the callbacks that ask the provider.
+    /// The places of the callbacks that ask the provider, in turns by client address.
     places: Arc<Lane>,
+    /// The places kept for known browsers and step-ups, in turns by account.
+    kept: Arc<Lane>,
+    /// The accounts whose codes the provider refused.
+    refused_codes: RefusedCodes,
     /// The sign-ins a callback is completing.
     under_way: UnderWay,
     /// [`REVOCATIONS_PER_MINUTE`] per caller.
@@ -384,8 +406,21 @@ impl ConsoleOidc {
                 per_second: section.sign_in_calls_per_second,
                 burst: CALLBACK_BURST,
                 room: MAX_WAITING_CALLBACKS,
+                per_key: CALLBACK_PLACES,
+                tenants: CALLBACK_PLACES,
             },
-            metrics.sign_in_callbacks().clone(),
+            metrics.sign_in_callbacks(false).clone(),
+        );
+        let kept = Lane::new(
+            LaneLimits {
+                places: KEPT_PLACES,
+                per_second: 1,
+                burst: KEPT_BURST,
+                room: MAX_WAITING_KNOWN,
+                per_key: KEPT_PLACES_PER_ACCOUNT,
+                tenants: KEPT_PLACES_OF_TENANTS,
+            },
+            metrics.sign_in_callbacks(true).clone(),
         );
         tracing::warn!(
             issuer = %section.issuer,
@@ -418,6 +453,8 @@ impl ConsoleOidc {
                 &section.redirect_uri,
             ),
             places,
+            kept,
+            refused_codes: RefusedCodes::default(),
             under_way: UnderWay::default(),
             revocations: crate::limits::RateLimiter::new(
                 REVOCATIONS_PER_MINUTE,
@@ -873,7 +910,7 @@ impl From<ProviderFault> for Refusal {
     fn from(e: ProviderFault) -> Self {
         match e {
             ProviderFault::Unavailable | ProviderFault::AskLess(_) => Refusal::IdpUnavailable,
-            ProviderFault::CodeRefused => Refusal::CodeRefused,
+            ProviderFault::CodeRefused | ProviderFault::ClientRefused => Refusal::CodeRefused,
         }
     }
 }
@@ -895,6 +932,15 @@ pub fn csrf_token_of(session_id: &[u8; 32]) -> String {
 /// provider's top-level redirect back to the callback carries it.
 fn login_cookie(value: &str) -> HeaderValue {
     set_cookie(LOGIN_COOKIE, value, "Lax")
+}
+
+/// `Set-Cookie` of [`BROWSER_COOKIE`]: as [`login_cookie`], for [`BROWSER_COOKIE_DAYS`].
+fn browser_cookie(value: &str) -> HeaderValue {
+    let max_age = BROWSER_COOKIE_DAYS * 24 * 60 * 60;
+    let cookie = format!(
+        "{BROWSER_COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={max_age}"
+    );
+    HeaderValue::from_str(&cookie).expect("base64url and digits")
 }
 
 fn clear_login_cookie() -> HeaderValue {
@@ -1292,10 +1338,10 @@ async fn start_login(ctx: &Ctx) -> Result<Response, Refusal> {
 }
 
 /// Start a sign-in and build the provider's authorization URL; nothing is stored. `step_up`
-/// names the session (the SHA-256 of its id) a step-up is for: the request then asks the
+/// names the session a step-up is for, and whose it is: the request then asks the
 /// provider for a new sign-in (`prompt=login`, `max_age=0`) and `step_up_acr`. The URL and the
 /// login cookie's value.
-async fn begin_sign_in(ctx: &Ctx, step_up: Option<[u8; 32]>) -> Result<(String, String), Refusal> {
+async fn begin_sign_in(ctx: &Ctx, step_up: Option<StepUpOf>) -> Result<(String, String), Refusal> {
     let d = ctx.oidc.client.discovery().await?;
     let counters = ctx.oidc.sessions.sign_in_counters().await?;
     let (sealed, values) = ctx.oidc.sign_ins.start(&SignInStart {
@@ -1327,12 +1373,20 @@ async fn begin_sign_in(ctx: &Ctx, step_up: Option<[u8; 32]>) -> Result<(String, 
 /// `{"authorization_url": <url>}` and sets the login cookie; the page navigates to the URL.
 pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
-    let (_, session, _) =
+    let (_, session, roles) =
         match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
             Ok(s) => s,
             Err(refused) => return refused.answer,
         };
-    match begin_sign_in(&ctx, Some(session.id_sha256)).await {
+    let of = StepUpOf {
+        session: session.id_sha256,
+        account: ctx.oidc.sign_ins.account(
+            &session.issuer,
+            &session.subject,
+            of_tenants_only(&ctx.state, &roles),
+        ),
+    };
+    match begin_sign_in(&ctx, Some(of)).await {
         Ok((url, sealed)) => {
             let mut resp = Json(json!({ "authorization_url": url })).into_response();
             resp.headers_mut()
@@ -1391,6 +1445,8 @@ struct InHand {
     _sign_in: Held,
     /// The right to ask the provider, until it answered.
     place: Place,
+    /// Whose kept place it is.
+    known: Option<Account>,
 }
 
 async fn finish_login(
@@ -1425,16 +1481,45 @@ async fn finish_login(
         .under_way
         .hold(sign_in.state_sha256)
         .ok_or(Refusal::BeingCompleted)?;
-    let place = match oidc.places.place(client).await {
+    // A step-up is known by its session, another sign-in by the cookie of an earlier one.
+    let known = start
+        .step_up
+        .map(|s| s.account)
+        .or_else(|| known_browser(oidc, headers, ctx.state.now()))
+        .filter(|account| !oidc.refused_codes.too_many(&account.tag));
+    let place = match known {
+        Some(account) => {
+            let group = if account.tenants_only {
+                Group::Tenants
+            } else {
+                Group::Main
+            };
+            let place = oidc.kept.place(group, &hex::encode(account.tag)).await;
+            // Codes of the account were refused while this one waited: it comes back as unknown.
+            place.and_then(|place| {
+                if oidc.refused_codes.too_many(&account.tag) {
+                    drop(place);
+                    return Err(NoPlace::now());
+                }
+                Ok(place)
+            })
+        }
+        None => oidc.places.place(Group::Main, client).await,
+    };
+    let place = match place {
         Ok(place) => place,
         Err(none) => {
-            ctx.state.metrics.sign_in_callbacks().refused();
+            ctx.state
+                .metrics
+                .sign_in_callbacks(known.is_some())
+                .refused();
             return Err(Refusal::NoPlace(none));
         }
     };
     let hand = InHand {
         _sign_in: held,
         place,
+        known,
     };
     let ctx = ctx.clone();
     to_the_end(
@@ -1466,16 +1551,59 @@ fn in_time(started_at: i64, now: i64) -> bool {
 async fn ask_and_finish(
     ctx: &Ctx,
     sign_in: &ConsoleSignIn,
-    step_up: Option<[u8; 32]>,
+    step_up: Option<StepUpOf>,
     values: &SignInValues,
     code: &str,
     hand: InHand,
 ) -> Result<Response, Refusal> {
-    let InHand { _sign_in, place } = hand;
+    let InHand {
+        _sign_in,
+        place,
+        known,
+    } = hand;
     let now = ctx.state.now();
-    let verified = ask_provider(&ctx.oidc, values, code, now).await;
+    let verified = ask_provider(&ctx.oidc, values, code, known, now).await;
     drop(place);
     finish_verified(ctx, sign_in, step_up, &verified?, &values.nonce, now).await
+}
+
+/// The provider refused a code that came with the kept place of `known`.
+fn code_refused(oidc: &ConsoleOidc, known: Option<Account>) {
+    let Some(account) = known else { return };
+    if oidc.refused_codes.refused(&account.tag) {
+        tracing::warn!(
+            account = %hex::encode(account.tag),
+            "console sign-in: the provider refused {} codes in a row from browsers or sessions \
+             of one account, so its sign-ins have no place of their own for {} minutes; the log \
+             line of each finished sign-in names the account beside the same value",
+            places::REFUSED_CODES_IN_A_ROW,
+            places::UNKNOWN_FOR.as_secs() / 60
+        );
+    }
+}
+
+/// The account of [`BROWSER_COOKIE`], when this server made it at most [`BROWSER_COOKIE_DAYS`]
+/// ago.
+fn known_browser(
+    oidc: &ConsoleOidc,
+    headers: &HeaderMap,
+    now: time::OffsetDateTime,
+) -> Option<Account> {
+    let (account, made_on) = oidc.sign_ins.known(cookie(headers, BROWSER_COOKIE)?)?;
+    // A day ahead: the clock of the node that made it may be past midnight already.
+    let age = day_of(now.unix_timestamp()).saturating_sub(made_on);
+    (-1..=BROWSER_COOKIE_DAYS).contains(&age).then_some(account)
+}
+
+/// The day of the Unix time `at`, in days since 1970.
+fn day_of(at: i64) -> i64 {
+    at.div_euclid(24 * 60 * 60)
+}
+
+/// Whether an account with these roles has all of them from tenants' files. Its sessions stop
+/// short of the cap ([`sessions::tenant_share`]), and its callbacks of [`KEPT_PLACES`].
+fn of_tenants_only(state: &AppState, roles: &SessionRoles) -> bool {
+    state.tenancy().is_some() && !roles.from_platform_config()
 }
 
 /// Redeem `code` and check the ID token: every call a callback makes to the provider.
@@ -1483,6 +1611,7 @@ async fn ask_provider(
     oidc: &ConsoleOidc,
     values: &SignInValues,
     code: &str,
+    known: Option<Account>,
     now: time::OffsetDateTime,
 ) -> Result<crate::idp::VerifiedAssertion, Refusal> {
     let d = oidc.client.discovery().await?;
@@ -1490,11 +1619,15 @@ async fn ask_provider(
         .client
         .redeem(&d, code, &values.verifier)
         .await
-        .inspect_err(|e| {
-            if let ProviderFault::AskLess(pause) = e {
-                oidc.places.pause(*pause);
-            }
+        .inspect_err(|e| match e {
+            // The kept places go on: their few calls are what the provider should get then.
+            ProviderFault::AskLess(pause) => oidc.places.pause(*pause),
+            ProviderFault::CodeRefused => code_refused(oidc, known),
+            ProviderFault::ClientRefused | ProviderFault::Unavailable => {}
         })?;
+    if let Some(account) = known {
+        oidc.refused_codes.taken(&account.tag);
+    }
     oidc.verifier
         .verify_approval(&id_token, Some(&oidc.section.client_id), "", now)
         .await
@@ -1520,7 +1653,7 @@ async fn ask_provider(
 async fn finish_verified(
     ctx: &Ctx,
     sign_in: &ConsoleSignIn,
-    step_up: Option<[u8; 32]>,
+    step_up: Option<StepUpOf>,
     verified: &crate::idp::VerifiedAssertion,
     nonce: &str,
     now: time::OffsetDateTime,
@@ -1565,8 +1698,8 @@ async fn finish_verified(
     if !nonce_ok {
         return Err(refuse(Refusal::IdTokenInvalid("nonce_mismatch")).await);
     }
-    if let Some(session) = step_up {
-        return finish_step_up(ctx, session, sign_in, verified, operator.clone()).await;
+    if let Some(of) = step_up {
+        return finish_step_up(ctx, of.session, sign_in, verified, operator.clone()).await;
     }
     // Absent, the session has none and no step-up action; present, it must be a number.
     let auth_time = match crate::idp::optional_numeric_date(claims, "auth_time") {
@@ -1598,8 +1731,7 @@ async fn finish_verified(
     let Some(role) = mapped.highest() else {
         return Err(refuse(Refusal::NoRole).await);
     };
-    // Roles from tenant files only: such sessions stop short of the cap (see `tenant_share`).
-    let tenant_only = ctx.state.tenancy().is_some() && !mapped.from_platform_config();
+    let tenant_only = of_tenants_only(&ctx.state, &mapped);
     let id = random32();
     let csrf = csrf_token_of(&id);
     let id_sha256 = sha256(&id);
@@ -1689,7 +1821,11 @@ async fn finish_verified(
         }
         return Ok(crate::routes::not_audited("admin.console.login", &e).into_response());
     }
+    let account = oidc
+        .sign_ins
+        .account(&verified.issuer, &verified.subject, tenant_only);
     tracing::info!(
+        account = %hex::encode(account.tag),
         issuer = %verified.issuer,
         sub = ?verified.subject,
         display = ?who.name,
@@ -1704,6 +1840,10 @@ async fn finish_verified(
         HeaderValue::from_str(&oidc.checked.ui_path).map_err(|_| Refusal::Store)?,
     );
     h.append(header::SET_COOKIE, session_cookie(&b64(&id)));
+    h.append(
+        header::SET_COOKIE,
+        browser_cookie(&oidc.sign_ins.browser(account, day_of(now_s))),
+    );
     Ok(resp)
 }
 
