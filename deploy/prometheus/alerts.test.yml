@@ -1,0 +1,97 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  # Same job and address, different clusters. Only one is making decisions.
+  - interval: 1m
+    input_series:
+      - series: 'attenuo_audit_checkpoint_last_timestamp_seconds{job="att",instance="a",cluster="active"}'
+        values: '60x22 1380'
+      - series: 'attenuo_audit_checkpoint_last_timestamp_seconds{job="att",instance="a",cluster="idle"}'
+        values: '60x23'
+      - series: 'attenuo_decisions_total{job="att",instance="a",cluster="idle",decision="allow",reason="policy_permit"}'
+        values: '9x23'
+      - series: 'attenuo_decisions_total{job="att",instance="a",cluster="active",decision="allow",reason="policy_permit"}'
+        values: '0+1x23'
+      - series: 'attenuo_decisions_total{job="att",instance="a",cluster="active",decision="deny",reason="policy_deny"}'
+        values: '0+2x23'
+      - series: 'attenuo_audit_wal_last_complete_timestamp_seconds{job="att",instance="a",cluster="idle"}'
+        values: '60x22 1380'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: AttenuoCheckpointStale
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: AttenuoCheckpointStale
+        exp_alerts:
+          - exp_labels: {job: att, instance: a, cluster: active}
+            exp_annotations:
+              summary: Decisions continue without a recent signed checkpoint. Check the signer.
+      - eval_time: 23m
+        alertname: AttenuoCheckpointStale
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: AttenuoWalCheckpointStale
+        exp_alerts:
+          - exp_labels: {job: att, instance: a, cluster: idle}
+            exp_annotations:
+              summary: No recent complete SQLite WAL checkpoint. Check disk latency and long reads.
+      - eval_time: 23m
+        alertname: AttenuoWalCheckpointStale
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'attenuo_audit_checkpoint_last_timestamp_seconds{instance="new"}'
+        values: '0x19 1200'
+      - series: 'attenuo_decisions_total{instance="new",decision="deny",reason="policy_deny"}'
+        values: '0x15 1+1x5'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: AttenuoCheckpointStale
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'attenuo_audit_append_errors_total{instance="a"}'
+        values: '0 1 1 1 1 1'
+      - series: 'attenuo_audit_sink_dropped_total{instance="b"}'
+        values: '0 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AttenuoAuditAppendFailed
+        exp_alerts:
+          - exp_labels: {instance: a}
+            exp_annotations:
+              summary: Audit append failed. Check storage errors and available disk space.
+      - eval_time: 2m
+        alertname: AttenuoAuditSinkDropped
+        exp_alerts:
+          - exp_labels: {instance: b}
+            exp_annotations:
+              summary: Audit delivery dropped records. Check the sink and its backlog.
+      - eval_time: 5m
+        alertname: AttenuoAuditAppendFailed
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'attenuo_budget_exhausted_total{instance="busy",kind="calls",at="check"}'
+        values: '0x120 60+60x10'
+      - series: 'attenuo_budget_exhausted_total{instance="quiet",kind="calls",at="check"}'
+        values: '0+1x131'
+      - series: 'attenuo_run_lock_wait_seconds_bucket{instance="busy",le="0.01"}'
+        values: '0x12'
+      - series: 'attenuo_run_lock_wait_seconds_bucket{instance="busy",le="0.1"}'
+        values: '0+1x12'
+      - series: 'attenuo_run_lock_wait_seconds_bucket{instance="busy",le="+Inf"}'
+        values: '0+1x12'
+    alert_rule_test:
+      - eval_time: 131m
+        alertname: AttenuoBudgetExhaustedSpike
+        exp_alerts:
+          - exp_labels: {instance: busy}
+            exp_annotations:
+              summary: Budget refusals spiked. Check for repeated calls or low limits.
+      - eval_time: 11m
+        alertname: AttenuoRunLockWaitHigh
+        exp_alerts:
+          - exp_labels: {instance: busy}
+            exp_annotations:
+              summary: Run lock wait p99 exceeds 50 ms. Check concurrent calls in the same run.
