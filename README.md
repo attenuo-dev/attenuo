@@ -121,19 +121,19 @@ All measured on a shared 4-core development container, so read them as indicativ
 - **With a model that follows attacks** (AgentDojo, local `qwen2.5:14b`, grants written by a planner model): 207 of 936 attacks landed alone and 25 of 936 behind attenuo. The cost: with no attack, 38 instead of 49 of 96 tasks finished. One model, one run per case ([details](docs/evaluation/agentdojo-local-model.md)).
 - **Replay with no model** (AgentDojo's own attack calls): 592 of 609 attacks landed without attenuo, 13 of 609 with planner-written grants and the suite policy, keeping 75 of 97 benign tasks ([details](docs/evaluation/agentdojo-planner-grants.md)).
 - **Own injection suite, held-out split:** 7 of 38 attack calls got through and 3 of 29 benign calls were refused. The cases and the policies have the same author, so this checks the corpus against the code and does not measure effectiveness ([details](docs/evaluation/injection-suite.md)).
-- **Latency added:** about 0.4 to 0.8 ms at the median per proxied call with one client; a Cedar decision takes about 12 to 13 microseconds on a cache hit ([performance](docs/design/performance.md)).
-- **Throughput:** 1,252 to 6,254 allowed calls per second at 1 to 32 clients, one hop, file-backed audit log at `durability = "normal"`.
+- **Latency added (October 2026):** about 0.4 to 0.8 ms at the median per proxied call with one client; a Cedar decision takes about 12 to 13 microseconds on a cache hit ([performance](docs/design/performance.md)).
+- **Throughput (30 November 2026):** with a SQLite file and `durability = "normal"`, the server handled 1,207 to 1,246 allowed calls per second at 8 clients and 974 to 1,022 at 32. See [Capacity](docs/guides/capacity.md#calls-per-second) for the workload and how to measure your own.
 
 ## Status
 
 attenuo is pre-alpha and has not been used in production. Release 0.6.0 was tagged and published on 2026-12-22 ([release notes](docs/release/0.6.0.md)). The full account is in [docs/status.md](docs/status.md).
 
-- **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and 28 fuzz targets with no open crash.
+- **Tests and fuzzing.** Unit, property and integration tests in Rust and in both SDKs, the SDKs against a real server, and [fuzz targets](fuzz/README.md) run by a [weekly workflow](.github/workflows/fuzz.yml).
 - **Proof.** A Lean model of the covering rule proves that delegation never widens authority in the model. The Rust code is not verified against it; a differential test finds the two in agreement on 31,500 generated cases.
 - **Security review.** 149 review passes recorded 2,436 findings. Each is fixed or accepted with reasons, except nine (two Medium) open before customer-held keys are turned on; fifty of them are fixed in part, with the rest stated in their report. All passes were done by the project itself. One outside review by a contributor in December 2026 led to a [published advisory](https://github.com/attenuo-dev/attenuo/security/advisories/GHSA-mghr-97gv-fmjc). There has been no paid or formal third-party audit and no penetration test.
 - **Experimental: Postgres and high availability.** Since 0.3.0, `[store] backend = "postgres"` lets two or more servers share one Postgres database, one leading and the others taking over when it stops ([high availability](docs/guides/high-availability.md)). SQLite with one server stays the default. It has a fault suite and was failed over on one machine, not on a managed database.
 - **Experimental: multi-tenancy.** On main and not in a release yet: one server can serve several tenants, each with its own agents, policies, signing key and audit log. It is off unless you configure it, and turning it on cannot be undone for a store ([Turning tenancy on](docs/guides/turning-tenancy-on.md)).
-- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, a real Vault, Google Cloud KMS (`[issuer.gcp_kms]`, in no release yet), and a hardware HSM (`[issuer.pkcs11]`, in no release yet). The release workflow has finished six full runs, for 0.2.1, 0.3.0, 0.4.0, 0.4.1, 0.5.0 and 0.6.0. No load test on reference hardware.
+- **Not tested.** Hosted identity providers (Auth0, Okta, Entra ID, Google), AWS S3, a production SPIRE or Keycloak, a real Vault, Google Cloud KMS (`[issuer.gcp_kms]`, in no release yet), and a hardware HSM (`[issuer.pkcs11]`, in no release yet). No load test on reference hardware.
 
 ## Where to look
 
