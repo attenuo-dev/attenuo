@@ -589,7 +589,9 @@ fn a_request_to_a_cleartext_server_warns_once() {
             .env("ATTENUO_ADMIN_TOKEN", "adm")
             .env("ATTENUO_CLIENT_SECRET", "s3cret")
             .env("ATTENUO_TOKEN", "J.W.T")
-            .env("NO_PROXY", "*")
+            // The fake server uses a non-loopback address. Override both spellings.
+            .env("NO_PROXY", "0.0.0.0,127.0.0.1")
+            .env("no_proxy", "0.0.0.0,127.0.0.1")
             .args(args)
             .output()
             .unwrap();

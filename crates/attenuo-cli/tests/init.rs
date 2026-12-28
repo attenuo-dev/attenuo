@@ -213,6 +213,7 @@ async fn init_reads_answers_sent_as_sse() {
 /// The tools become the catalog, so a list that crosses the network in cleartext is warned of.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cleartext_server_that_is_not_loopback_is_warned_of() {
+    // Set both spellings below. An inherited no_proxy can take precedence over NO_PROXY.
     const LINE: &str = "warning: --upstream is http:// to a host that is not loopback";
     let upstream = fake().spawn().await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -226,7 +227,8 @@ async fn a_cleartext_server_that_is_not_loopback_is_warned_of() {
         (2, &remote, &["--no-discover"], 0),
     ] {
         let mut cmd = init(spec, &tmp.path().join(n.to_string()), extra);
-        cmd.env("NO_PROXY", "*");
+        cmd.env("NO_PROXY", "0.0.0.0,127.0.0.1")
+            .env("no_proxy", "0.0.0.0,127.0.0.1");
         let out = run(cmd).await;
         assert!(!ok(&out).contains(LINE));
         let err = text(&out.stderr);
@@ -243,7 +245,9 @@ async fn a_cleartext_server_that_is_not_loopback_is_warned_of() {
         let dir = tmp.path().join("full");
         let mut cmd = init(&remote, &dir, &[]);
         let full = std::fs::File::options().write(true).open("/dev/full");
-        cmd.env("NO_PROXY", "*").stderr(full.unwrap());
+        cmd.env("NO_PROXY", "0.0.0.0,127.0.0.1")
+            .env("no_proxy", "0.0.0.0,127.0.0.1")
+            .stderr(full.unwrap());
         let status = tokio::task::spawn_blocking(move || cmd.status().unwrap());
         assert_eq!(status.await.unwrap().code(), Some(0));
         assert!(dir.join("attenuo.toml").exists());
