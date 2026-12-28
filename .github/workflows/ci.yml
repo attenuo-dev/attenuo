@@ -648,12 +648,14 @@ jobs:
   # - scripts/old-sdk-smoke.sh: the released Python and TypeScript SDKs, with their own
   #   integration tests and configs, against this server.
   # - scripts/backup-restore-smoke.sh: a backup under load, a restore and the checks after it.
+  # - This checkout's SDKs too. A server-only change skips the separate SDK workflows.
+  #   Reuse the same binaries here instead of building the server again for each SDK.
   upgrade:
     name: upgrade from the last release
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -680,6 +682,29 @@ jobs:
         if: ${{ !cancelled() }}
       - run: bash scripts/backup-restore-smoke.sh
         if: ${{ !cancelled() }}
+      - name: Build the delegated keys fixture for both SDKs
+        if: ${{ !cancelled() && env.BIN_DIR != '' }}
+        run: cargo build --locked -p attenuo-server --features testing --example delegated_keys
+      - name: Test this checkout's Python SDK against this server
+        if: ${{ !cancelled() && env.BIN_DIR != '' }}
+        working-directory: sdk/python
+        env:
+          ATTENUO_BIN_DIR: ${{ env.BIN_DIR }}
+          ATTENUO_INTEGRATION: "1"
+        run: |
+          python -m pip install -e '.[dev]' mcp
+          python -m pytest -q -rf -m integration
+      - name: Test this checkout's TypeScript SDK against this server
+        if: ${{ !cancelled() && env.BIN_DIR != '' }}
+        working-directory: sdk/typescript
+        env:
+          ATTENUO_BIN_DIR: ${{ env.BIN_DIR }}
+          ATTENUO_INTEGRATION: "1"
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          (cd ../../examples/typescript-agent && npm ci --ignore-scripts)
+          npx --no-install vitest run test/integration.test.ts test/readme.test.ts
 
   # Builds the release and demo images and plays the leak demo through docker-compose.yml
   # (scripts/compose-smoke.sh): release image contents, `attenuo health` as the HEALTHCHECK, the
