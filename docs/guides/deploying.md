@@ -1255,36 +1255,25 @@ listen = "127.0.0.1:9100"
 | `client_certificate_crl_unchecked_total{list}` | Only under `tls_client_crl_missing = "allow"`: client certificates accepted with no revocation check, through an intermediate CA the client sent that has no CRL in its entry. Any increase means revocation does not cover those clients; a warning names the intermediate. |
 | `lease_notify_dropped_total`, `lease_notify_outbox_rows` | The same for `[leases.notify]` revocation notices. A dropped one costs only time: the PEP still learns of the revocation when it next asks. |
 
-Alert on any increase of `audit_append_errors_total`, on a rising share of `reason="lease_expired"`, on `audit_sink_dropped_total` and on `readyz` returning 503. Example Prometheus rules for the newer series; tune the thresholds to your traffic:
+The [Prometheus alert rules](https://github.com/attenuo-dev/attenuo/blob/main/deploy/prometheus/alerts.yml) keep each scrape target's labels. Check the rules and their sample inputs from the repository root.
 
-```yaml
-groups:
-  - name: attenuo
-    rules:
-      # Run limits refusing far more calls than usual: an agent looping on a tool, or limits
-      # set too low for real work.
-      - alert: AttenuoBudgetExhaustedSpike
-        expr: |
-          sum(rate(attenuo_budget_exhausted_total[5m]))
-            > 5 * sum(rate(attenuo_budget_exhausted_total[1h] offset 1h)) + 0.1
-        for: 10m
-      # Calls of one run waiting on each other: many concurrent calls in one limited run.
-      - alert: AttenuoRunLockWaitHigh
-        expr: |
-          histogram_quantile(0.99, sum by (le) (rate(attenuo_run_lock_wait_seconds_bucket[5m])))
-            > 0.05
-        for: 10m
-      # No signed checkpoint for three timer periods although decisions are being made, or
-      # the WAL checkpointer stopped completing rounds (the WAL file then grows).
-      - alert: AttenuoCheckpointStale
-        expr: |
-          (time() - attenuo_audit_checkpoint_last_timestamp_seconds > 900
-            and on() sum(rate(attenuo_decisions_total[15m])) > 0)
-          or (time() - attenuo_audit_wal_last_complete_timestamp_seconds > 300)
-        for: 5m
+```sh
+cd deploy/prometheus
+promtool check rules alerts.yml
+promtool test rules alerts.test.yml
 ```
 
-The 900 seconds assume the default `[audit] checkpoint_interval_seconds = 300`: with entries arriving, a checkpoint is signed at least that often. The checkpoint timestamp is 0 until the process writes its first checkpoint, so a fresh process that takes traffic counts as stale until it does, which the default timer settles within five minutes. `audit_wal_backstops_total` going up means the background checkpointer fell behind the writer (a slow disk under sustained load).
+Copy `alerts.yml` to the Prometheus host, add its path under `rule_files` in your Prometheus configuration and reload Prometheus. Keep the test file out of that directory if you load rules with a wildcard.
+
+Tune these thresholds to your traffic and scrape interval.
+
+- An audit append error or a dropped sink record in the last five minutes triggers an alert.
+- The signed checkpoint alert needs decisions on the **same target** in the last 15 minutes. It fires when the checkpoint stays over 900 seconds old for five minutes. This assumes the default `[audit] checkpoint_interval_seconds = 300`. The timestamp starts at zero, so the alert can be pending until the first signature. Allow more time if you increase the signing interval.
+- The SQLite WAL alert runs independently of decisions. It fires if the last complete round stays over 300 seconds old for five minutes. A rising `audit_wal_backstops_total` means the background checkpointer fell behind the writer. Check disk latency and long reads.
+- The five-minute budget refusal rate must exceed five times the rate from one to two hours ago plus 0.1 refusals per second for ten minutes. This comparison needs historical samples.
+- A p99 run lock wait above 50 ms for ten minutes can mean too many concurrent calls in one limited run.
+
+Also probe `/readyz` for HTTP 503, monitor scrape failures and watch for a rising share of `reason="lease_expired"`.
 
 Beyond the metrics, watch these:
 
