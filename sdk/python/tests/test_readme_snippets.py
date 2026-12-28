@@ -26,7 +26,6 @@ import importlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import time
 from collections.abc import Iterator
@@ -191,17 +190,14 @@ def test_some_snippets_are_runnable() -> None:
 
 
 @pytest.fixture(scope="module")
-def example_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+def example_server(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[str]:
     """attenuo-server on config/example.toml with the dev root mint on, and the fake upstream."""
-    if os.environ.get("ATTENUO_INTEGRATION") != "1":
-        pytest.skip("set ATTENUO_INTEGRATION=1 to run")
-    from tests.test_integration import binaries, reserve_ports
+    from tests.test_integration import reserve_ports
 
     work = tmp_path_factory.mktemp("attenuo-readme")
-    built_server, built_fake = binaries()
-    server_bin, fake_bin = work / "attenuo-server", work / "fake_mcp"
-    shutil.copy2(built_server, server_bin)
-    shutil.copy2(built_fake, fake_bin)
+    server_bin, fake_bin = stack_bins
     port, mcp_port = reserve_ports(2)
     config = (REPO / "config" / "example.toml").read_text()
     for old, new in {

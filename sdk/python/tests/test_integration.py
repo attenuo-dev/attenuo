@@ -173,20 +173,28 @@ class Stack:
 
 
 @pytest.fixture(scope="module")
-def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
-    yield from run_stack(tmp_path_factory.mktemp("attenuo-it"))
+def stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
+    yield from run_stack(stack_bins, tmp_path_factory.mktemp("attenuo-it"))
 
 
 @pytest.fixture(scope="module")
-def nonce_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def nonce_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The same stack with ``[token] dpop_nonce = "required"`` (RFC 9449 §8)."""
     yield from run_stack(
-        tmp_path_factory.mktemp("attenuo-it-nonce"), '[token]\ndpop_nonce = "required"\n\n'
+        stack_bins,
+        tmp_path_factory.mktemp("attenuo-it-nonce"),
+        '[token]\ndpop_nonce = "required"\n\n',
     )
 
 
 @pytest.fixture(scope="module")
-def sink_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def sink_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The same stack with an issuer key the test holds (the stolen key of SR-21) and the file
     checkpoint sink on (``[audit.sink]``)."""
     work = tmp_path_factory.mktemp("attenuo-it-sink")
@@ -195,6 +203,7 @@ def sink_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     pem.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
     pem.chmod(0o600)
     stack = run_stack(
+        stack_bins,
         work,
         '[audit.sink]\nkind = "file"\npath = "{work}/shipped.jsonl"\n\n',
         issuer_key=pem,
@@ -205,10 +214,13 @@ def sink_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
 
 
 @pytest.fixture(scope="module")
-def sse_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def sse_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The same stack with a fake upstream that streams its answers (``fake_mcp --sse``) and the
     proxy's stream re-check every second (``[proxy] stream_recheck_seconds = 1``)."""
     yield from run_stack(
+        stack_bins,
         tmp_path_factory.mktemp("attenuo-it-sse"),
         "[proxy]\nstream_recheck_seconds = 1\n\n",
         fake_args=["--sse"],
@@ -216,7 +228,9 @@ def sse_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
 
 
 @pytest.fixture(scope="module")
-def decimal_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def decimal_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The same stack with ``amount`` declared ``decimal`` for ``github/read_file`` and a policy
     that refuses an amount of 100 or more."""
     work = tmp_path_factory.mktemp("attenuo-it-decimal")
@@ -228,6 +242,7 @@ def decimal_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
         + 'when { context.input has amount && !context.input.amount.lessThan(decimal("100.0")) };\n'
     )
     yield from run_stack(
+        stack_bins,
         work,
         policy=policy,
         edits={
@@ -239,6 +254,7 @@ def decimal_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
 
 
 def run_stack(
+    stack_bins: tuple[Path, Path],
     work: Path,
     token_section: str = "",
     issuer_key: Path | None = None,
@@ -251,13 +267,11 @@ def run_stack(
     """``tls`` is the server certificate, its key and the CA that signed it: the main listener
     then speaks TLS (``[server.tls]`` with ``client_certificates = "optional"``). ``server`` is
     another program than ``attenuo-server`` to run."""
-    built_server, built_fake = binaries()
-    built_server = server or built_server
-    # Copy them: a shared CARGO_TARGET_DIR can be rebuilt under us mid-test.
-    server_bin = work / "attenuo-server"
-    fake_bin = work / "fake_mcp"
-    shutil.copy2(built_server, server_bin)
-    shutil.copy2(built_fake, fake_bin)
+    server_bin, fake_bin = stack_bins
+    if server is not None:
+        # Snapshot the delegated-keys example separately from the standard server.
+        server_bin = server_bin.with_name("delegated_keys")
+        shutil.copy2(server, server_bin)
     ob_port, mcp_port = reserve_ports(2)
 
     config = (
@@ -710,18 +724,24 @@ def signer_agent(key: DpopKey) -> str:
 
 
 @pytest.fixture(scope="module")
-def assertion_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def assertion_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The stack with `[token] dpop_nonce = "required"` and the `signer` agent, which has a
     client key and no secret."""
     key = DpopKey.generate()
     work = tmp_path_factory.mktemp("attenuo-it-assertion")
-    for s in run_stack(work, '[token]\ndpop_nonce = "required"\n\n' + signer_agent(key)):
+    for s in run_stack(
+        stack_bins, work, '[token]\ndpop_nonce = "required"\n\n' + signer_agent(key)
+    ):
         s.client_key = key
         yield s
 
 
 @pytest.fixture(scope="module")
-def limited_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def limited_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The stack with `[limits] token_requests_per_minute = 1` and the `signer` agent. Its
     issuer key and audit store (leases, spent credentials) are files, so a restart keeps the
     tokens and every spent assertion and forgets only the rate limit's minute: the tests
@@ -733,6 +753,7 @@ def limited_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     pem.write_bytes(issuer.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
     pem.chmod(0o600)
     for s in run_stack(
+        stack_bins,
         work,
         "[limits]\ntoken_requests_per_minute = 1\n\n" + signer_agent(key),
         issuer_key=pem,
@@ -1117,10 +1138,12 @@ def test_example_mcp_client(stack: Stack) -> None:
 
 
 @pytest.fixture
-def fresh_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def fresh_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """A stack of its own, for a test that must be the first to open an MCP session (the fake
     upstream hands every caller the same session id, and the proxy binds it to the first)."""
-    yield from run_stack(tmp_path_factory.mktemp("attenuo-it-fresh"))
+    yield from run_stack(stack_bins, tmp_path_factory.mktemp("attenuo-it-fresh"))
 
 
 def test_export_filtered_on_tool_and_decision(stack: Stack, tmp_path: Path) -> None:
@@ -1873,13 +1896,15 @@ def _b64(data: bytes) -> str:
 
 
 @pytest.fixture(scope="module")
-def idp_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Stack, Idp]]:
+def idp_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[tuple[Stack, Idp]]:
     """The demo stack with ``[[idps]]`` trusting a local issuer, so a test can sign the
     originating user's ID token."""
     idp = Idp()
     section = f'[[idps]]\nissuer = "{Idp.ISSUER}"\njwks_url = "{idp.url}"\n\n'
     try:
-        for s in run_stack(tmp_path_factory.mktemp("attenuo-it-idp"), section):
+        for s in run_stack(stack_bins, tmp_path_factory.mktemp("attenuo-it-idp"), section):
             yield s, idp
     finally:
         idp.server.shutdown()
@@ -1933,6 +1958,7 @@ def test_user_decides_an_approval_with_their_id_token(idp_stack: tuple[Stack, Id
 @pytest.fixture(scope="module")
 def idp_assertion_stack(
     tmp_path_factory: pytest.TempPathFactory,
+    stack_bins: tuple[Path, Path],
 ) -> Iterator[tuple[Stack, Idp]]:
     """The stack with `[token] dpop_nonce = "required"`, `[[idps]]` trusting a local issuer,
     and the `signer` agent (client key, no secret) granted alice's root tokens."""
@@ -1945,7 +1971,9 @@ def idp_assertion_stack(
         'capabilities = ["github:*"]\n\n'
     )
     try:
-        for s in run_stack(tmp_path_factory.mktemp("attenuo-it-idp-assertion"), section):
+        for s in run_stack(
+            stack_bins, tmp_path_factory.mktemp("attenuo-it-idp-assertion"), section
+        ):
             s.client_key = key
             yield s, idp
     finally:
@@ -1975,13 +2003,15 @@ def test_hop0_client_assertion_survives_the_nonce_retry(
 
 
 @pytest.fixture
-def reload_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def reload_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """A stack of its own whose issuer key is a file, for tests that edit its config file and
     reload it."""
     work = tmp_path_factory.mktemp("attenuo-it-reload")
     pem = work / "issuer.pem"
     write_key(pem)
-    yield from run_stack(work, issuer_key=pem)
+    yield from run_stack(stack_bins, work, issuer_key=pem)
 
 
 def write_key(path: Path) -> None:
@@ -2051,13 +2081,16 @@ def test_keys_reload_rotates_the_signing_key(reload_stack: Stack) -> None:
 
 
 @pytest.fixture(scope="module")
-def delegated_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def delegated_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The same stack with a server whose tokens delegated keys sign, its issuer key and its
     store in files."""
     work = tmp_path_factory.mktemp("attenuo-it-delegated")
     pem = work / "issuer.pem"
     write_key(pem)
     yield from run_stack(
+        stack_bins,
         work,
         issuer_key=pem,
         edits={'sqlite_path = ":memory:"': f'sqlite_path = "{work}/audit.sqlite"'},
@@ -2129,7 +2162,9 @@ def test_a_token_of_a_delegated_key_verifies_with_the_jwks_alone(delegated_stack
 
 
 @pytest.fixture
-def prune_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def prune_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """A stack that can prune: a file audit log with a checkpoint every 3 entries, the file
     checkpoint sink, ``prune = "manual"``, and ``min_age_seconds = 5``. The run-state
     retentions are 0 (keep everything) so that the start-up floor on ``min_age_seconds`` is 0,
@@ -2137,6 +2172,7 @@ def prune_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     deletes the pruned rows, runs every second."""
     work = tmp_path_factory.mktemp("attenuo-it-prune")
     yield from run_stack(
+        stack_bins,
         work,
         "[leases]\nretention_seconds = 0\nrun_state_retention_seconds = 0\n"
         "user_window_retention_seconds = 0\nmaintenance_interval_seconds = 1\n\n"
@@ -2236,7 +2272,9 @@ def test_audit_prune_plan_prune_and_anchors(prune_stack: Stack) -> None:
 
 
 @pytest.fixture(scope="module")
-def tls_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def tls_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The stack on a TLS listener (``[server.tls]``, ``client_certificates = "optional"``),
     with the ``coder`` agent pinned by a client certificate in place of its secret."""
     from .tlsutil import Ca, ClientCert
@@ -2252,6 +2290,7 @@ def tls_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
     coder.write(work, "coder")
     pin = f'tls_client_cert_sha256 = ["{coder.sha256}"]'
     yield from run_stack(
+        stack_bins,
         work,
         tls=(work / "server.crt", work / "server.key", work / "ca.pem"),
         edits={f'secret_sha256 = "{CODER_SECRET_SHA256}"': pin},
@@ -2265,7 +2304,9 @@ CODER_SPIFFE_ID = "spiffe://example.org/ns/agents/sa/coder"
 
 
 @pytest.fixture(scope="module")
-def pki_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+def pki_stack(
+    tmp_path_factory: pytest.TempPathFactory, stack_bins: tuple[Path, Path]
+) -> Iterator[Stack]:
     """The stack on a TLS listener with ``coder`` known by a CA-issued certificate
     (``tls_client_auth``): its SPIFFE ID under the agents' root CA, in place of its secret.
     ``coder-chain.crt`` holds the leaf and the intermediate that issued it, ``coder-leaf.crt``
@@ -2292,6 +2333,7 @@ def pki_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
         f'tls_client_auth_san_uri = "{CODER_SPIFFE_ID}"'
     )
     yield from run_stack(
+        stack_bins,
         work,
         tls=(work / "server.crt", work / "server.key", work / "ca.pem"),
         edits={f'secret_sha256 = "{CODER_SECRET_SHA256}"': by_ca},
