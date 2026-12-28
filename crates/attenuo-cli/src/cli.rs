@@ -178,6 +178,9 @@ pub(crate) enum Command {
     #[command(subcommand)]
     Token(TokenCmd),
     /// Call a tool through the proxy (`tools/call`).
+    #[command(after_long_help = r#"Examples:
+  Read a file using the token in ATTENUO_TOKEN.
+  attenuo call --upstream github --tool read_file --arg repo=alice/public-docs --arg path=README.md"#)]
     Call(CallArgs),
     /// List the tools the token may see (`tools/list`).
     Tools(ToolsArgs),
@@ -212,6 +215,9 @@ pub(crate) enum Command {
     /// Check that the server is up (`GET /healthz`), or ready with `--ready` (`GET /readyz`).
     /// Exits 0 when it is and 1 when it is not or cannot be reached, never 2, so it can be a
     /// container `HEALTHCHECK` (Docker reserves exit status 2 there). Needs no token.
+    #[command(after_long_help = r#"Examples:
+  Check readiness with a two-second timeout.
+  attenuo health --ready --timeout 2"#)]
     Health(HealthArgs),
     /// Run a local STDIO MCP server as a child process and serve it as a Streamable HTTP MCP
     /// endpoint at `http://<listen>/mcp`, so it can be an `[[upstreams]]` entry of the
@@ -1486,6 +1492,12 @@ pub(crate) enum LeaseCmd {
     /// delegation chain or MCP session's chain, each with its descendants
     /// (`POST /admin/leases/revoke`), and list them.
     #[command(group(clap::ArgGroup::new("selector").args(["user", "chain_id", "session"]).multiple(false)))]
+    #[command(after_long_help = r#"Examples:
+  Preview which leases would be revoked for a user.
+  attenuo lease revoke --user alice --preview
+
+  Revoke a lease and its descendants.
+  attenuo lease revoke "$ROOT_LEASE" --reason demo"#)]
     Revoke {
         /// The lease to revoke.
         #[arg(required_unless_present_any = ["user", "chain_id", "session"], conflicts_with_all = ["user", "chain_id", "session"])]
@@ -1584,6 +1596,9 @@ pub(crate) enum ApprovalCmd {
     /// Show one approval: the exact call, the run's labels, state and expiry.
     Show { id: String },
     /// Grant a pending approval as the operator. The agent's identical retry then runs once.
+    #[command(after_long_help = r#"Examples:
+  Grant a pending request using its approval ID.
+  attenuo approval grant "$APPROVAL_ID""#)]
     Grant { id: String },
     /// Decline a pending approval.
     Decline { id: String },
@@ -1684,6 +1699,12 @@ pub(crate) enum AuditCmd {
     /// The record id of a sealed entry must be on no other entry of any of the files.
     /// It reports where the set starts: from genesis, right after a prune, or at a later seq
     /// whose earlier entries are not covered.
+    #[command(after_long_help = r#"Examples:
+  Check the server's audit chain.
+  attenuo audit verify
+
+  Verify an export ending at a signed checkpoint with saved audit keys.
+  attenuo audit verify --file audit.jsonl --jwks audit-keys.json"#)]
     Verify {
         /// An export made with `audit export` or `audit prune` (JSON Lines, or the `--format
         /// json` object). Repeat it, oldest file first, to verify several files as one log.
@@ -2156,6 +2177,9 @@ pub(crate) enum PolicyCmd {
     /// Run YAML policy test files, offline by default (`--via` sends them to a server). Exit 0
     /// if every case passes, 2 if any fails, 1 if a file cannot be run. Ends with the policies
     /// no case exercised.
+    #[command(after_long_help = r#"Examples:
+  Run the GitHub demo's policy cases offline from the repository root.
+  attenuo policy test examples/github-leak-demo/policy_test.yaml"#)]
     Test(TestArgs),
     /// Parse a Cedar policy file and validate it against the generated schema, printing
     /// errors with line and column. Exit 0 if clean, 2 if it has errors.
@@ -2386,6 +2410,44 @@ mod tests {
     fn clap_definition_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn long_help_examples_parse() {
+        for command in [
+            "call",
+            "lease revoke",
+            "approval grant",
+            "audit verify",
+            "policy test",
+            "health",
+        ] {
+            let help = |flag: &str| {
+                let mut args: Vec<_> = command.split_whitespace().collect();
+                args.push(flag);
+                let error = parse(&args).unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+                error.to_string()
+            };
+            assert!(!help("-h").contains("Examples:"));
+            let long = help("--help");
+            let (_, examples) = long
+                .split_once("Examples:")
+                .unwrap_or_else(|| panic!("{command} has no examples"));
+            let mut count = 0;
+            // Each example is a single command with no spaces inside argument values.
+            for line in examples
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("attenuo "))
+            {
+                assert!(line.starts_with(&format!("attenuo {command}")), "{line}");
+                Cli::try_parse_from(line.split_whitespace())
+                    .unwrap_or_else(|e| panic!("{line}: {e}"));
+                count += 1;
+            }
+            assert!(count > 0, "{command} has no example command");
+        }
     }
 
     #[test]
