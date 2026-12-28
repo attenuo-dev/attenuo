@@ -4364,8 +4364,8 @@ async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
 }
 
 /// Every reload that takes the tenants reload's lock, whole or shared, runs beside the others
-/// and beside requests, many times: none waits for ever, none is refused, and the tenants'
-/// policies in force at the end are the ones on the disk.
+/// and beside requests, many times. Requests can race a change of tenant state. All finish,
+/// both tenants answer afterwards and the policies in force are the ones on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_reloads_and_requests_neither_deadlock_nor_lose_a_change() {
     const ROUNDS: usize = 15;
@@ -4411,10 +4411,23 @@ async fn mixed_reloads_and_requests_neither_deadlock_nor_lose_a_change() {
                 let keys = post(&app, &path, &token, json!({})).await;
                 let path = format!("/t/{name}/admin/whoami");
                 let whoami = get(&app, &path, &token).await;
-                for (status, body) in [keys, whoami] {
-                    let no_routes = body["code"] == "tenant_unknown";
-                    assert!(status == StatusCode::OK || no_routes, "{name}: {body}");
+                // Only the keys POST reads a body. A concurrent reload can replace its
+                // tenant between authentication and the end of that read.
+                let check = |route: &str, (status, body): (StatusCode, Value)| match status {
+                    StatusCode::OK => {}
+                    StatusCode::NOT_FOUND => {
+                        assert_eq!(body["code"], "tenant_unknown", "{name} {route}: {body}")
+                    }
+                    _ => panic!("{name} {route}: {status} {body}"),
+                };
+                if keys.0 == StatusCode::SERVICE_UNAVAILABLE {
+                    crate::tenancy::routes::routes_tests::in_force_tests::assert_replaced(
+                        name, &keys,
+                    );
+                } else {
+                    check("keys/reload", keys);
                 }
+                check("whoami", whoami);
             }
         }));
     }
@@ -4447,6 +4460,9 @@ async fn mixed_reloads_and_requests_neither_deadlock_nor_lose_a_change() {
         crate::tenancy::policy_reload::reload_tenant_policies(&state, name, who)
             .await
             .unwrap();
+        let path = format!("/t/{name}/admin/keys/reload");
+        let (status, body) = post(&app, &path, &tenant_op(name, "admin"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
         let path = format!("/t/{name}/admin/whoami");
         let (status, body) = get(&app, &path, &tenant_op(name, "admin")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
