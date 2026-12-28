@@ -171,7 +171,9 @@ async fn the_time_a_look_up_waited_counts() {
     assert_eq!(body["code"], "step_up_required", "{body}");
 
     let audit = ("GET", "/t/alpha/admin/audit");
-    let (status, body) = waited(&h, audit, &session, || later(899)).await;
+    // ManualClock also advances with real time. Leave a minute for the live request.
+    // The paused-clock test in sessions.rs covers the last second of the idle window.
+    let (status, body) = waited(&h, audit, &session, || later(14 * 60)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let none = counted(&h, "none");
     let (status, body) = waited(&h, audit, &session, || later(901)).await;
