@@ -85,4 +85,14 @@ CHECKPOINT_EVERY=100 DURATION=60 scripts/capacity-growth.sh
 
 It starts a server with a SQLite file and a fake upstream, drives allowed calls through the proxy with `attenuo-bench`, and prints one line of JSON: calls per second and latency, entries, file size and bytes per entry, signed checkpoints, resident memory, the largest `-wal`, the backup times, and whether `audit verify` passed. `attenuo-bench` first measures the upstream directly for `DURATION` seconds, so a run takes about twice `DURATION`. For the full matrix (memory and file stores, 1 to 32 clients, 1 and 3 hops), run `scripts/bench-e2e.sh` ([Performance](../design/performance.md#end-to-end-proxy-versus-direct)).
 
+To collect three independent samples for one matrix cell on Linux, use the same output directory for each run. The script uses `flock` from util-linux when it saves the reports.
+
+```sh
+for sample in 1 2 3; do
+  OUT_DIR=results scripts/bench-e2e.sh --concurrency 8 --depths 3 --audit file --outcomes allow || break
+done
+```
+
+The first JSON and Markdown pair uses the UTC date and hostname. Later runs on the same day append `-2`, `-3` and so on. The Markdown records the arguments, commit and machine details. Compare runs with the same settings. The `hot-path` subcommand has its own sequence.
+
 To get numbers you can plan on, run them on the hardware you will deploy on, with nothing else running, more than once, with your own policies and realistic argument and result sizes. Several agents in several runs will behave better than the bench's one run.

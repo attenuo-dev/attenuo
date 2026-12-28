@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end latency and throughput benchmark: builds release binaries, runs the matrix with
 # attenuo-bench, and writes docs/design/bench/<date>-<host>.json plus a markdown summary.
+# Repeating a run on the same day adds -2, -3, ... to both names. Needs flock (util-linux).
 #
 #   scripts/bench-e2e.sh                 full matrix (about 9 minutes)
 #   DURATION=10 WARMUP=2 scripts/bench-e2e.sh
@@ -44,33 +45,49 @@ BIN="$TARGET/release"
 
 # The target dir may be shared with other checkouts; run copies of what was just built.
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/attenuo-bench-bin.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+REPORT=""
+trap 'rm -rf -- "$STAGE" "${REPORT:-}"' EXIT
+REPORT="$(mktemp -d "$OUT_DIR/.attenuo-report.XXXXXX")"
 cp "$BIN/attenuo-bench" "$BIN/attenuo-server" "$STAGE/"
 cp "$BIN/examples/fake_mcp" "$STAGE/"
 
 "$STAGE/attenuo-bench" "${SUB[@]}" --bin-dir "$STAGE" --duration "$DURATION" --warmup "$WARMUP" \
-  --json "$BASE.json" --markdown "$BASE.tables.md" "$@" >/dev/null
+  --json "$REPORT/data.json" --markdown "$REPORT/tables.md" "$@" >/dev/null
 
 {
   echo "# End-to-end benchmark, $DATE, $HOST"
   echo
   echo "Commit \`$(git rev-parse --short HEAD)\`, release profile, $(rustc --version)."
   echo "Per cell: ${WARMUP} s warm-up (discarded), ${DURATION} s measured, closed loop."
-  [ "${#SUB[@]}" -gt 0 ] && echo "Command: attenuo-bench ${SUB[*]} $*, load average $(cut -d' ' -f1-3 /proc/loadavg) at the end."
+  printf 'Command: `DURATION=%q WARMUP=%q scripts/bench-e2e.sh' "$DURATION" "$WARMUP"
+  for arg in "${SUB[@]}" "$@"; do printf ' %q' "$arg"; done
+  echo '`'
+  echo
+  echo "Load average at the end: $(cut -d' ' -f1-3 /proc/loadavg)."
   [ -n "${NOTE:-}" ] && { echo; echo "$NOTE"; }
   echo
   echo "## Hardware"
   echo
   echo '```'
   echo "\$ nproc"; nproc
-  echo "\$ lscpu | head -15"; lscpu | head -15
+  echo "\$ lscpu | sed -n '1,15p'"; lscpu | sed -n '1,15p'
   echo "\$ uname -sr"; uname -sr
   echo '```'
   echo
   echo "## Results"
   echo
-  cat "$BASE.tables.md"
-} > "$BASE.md"
-rm -f "$BASE.tables.md"
+  cat "$REPORT/tables.md"
+} > "$REPORT/summary.md"
 
+# Serialize only publication. Even a lone file from an interrupted run owns its name.
+exec 9<"$OUT_DIR"
+flock 9
+prefix="$BASE"
+sample=1
+while [[ -e "$BASE.json" || -L "$BASE.json" || -e "$BASE.md" || -L "$BASE.md" ]]; do
+  sample=$((sample + 1))
+  BASE="$prefix-$sample"
+done
+mv -- "$REPORT/data.json" "$BASE.json"
+mv -- "$REPORT/summary.md" "$BASE.md"
 echo "wrote $BASE.json and $BASE.md" >&2
