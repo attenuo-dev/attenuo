@@ -19,6 +19,8 @@ Open an issue for anything bigger than a small fix so the approach can be agreed
 
 ## Running the checks locally
 
+On Linux, run `cat /proc/sys/fs/protected_hardlinks` as the user who will run the tests, inside the same container if you use one. Expect `1`. If the value is different or unreadable, tests that start a server with tenancy enabled can fail during setup. The server checks this setting to protect files across tenant directories. Use a host or VM where the test user can read `1`, or check the Linux CI results for those tests. See the [tenancy prerequisites](docs/guides/turning-tenancy-on.md).
+
 Run these workspace checks before pushing. CI also runs checks for specific changes.
 
 ```sh
