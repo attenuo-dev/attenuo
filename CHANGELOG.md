@@ -10,6 +10,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Added
 
+- Release drafts include a Sigstore bundle for `SHA256SUMS`. See [Verify a signed release](README.md#verify-a-signed-release) for how to check the workflow, tag and archive before extraction.
 - The CLI shows examples in `--help` for `call`, `lease revoke`, `approval grant`, `audit verify`, `policy test` and `health`. Short help (`-h`) stays compact.
 - `[[idps]] id_token_required_claims`: claims that an ID token of this issuer must carry, for example `["nonce"]`, for an issuer that signs other tokens for the same client with the same key. One without them is refused with `missing_claim` ([config reference](docs/reference/config.md#idps)).
 - BREAKING (Rust API): `attenuo_server::config::IdpConfig` has a new public field, `id_token_required_claims` (`Vec<String>`, empty for no rule), and `attenuo_server::routes::extract::Body` extracts only on a router whose state is `Arc<AppState>`; `UncheckedBody` takes any state. Config files need no change for this.

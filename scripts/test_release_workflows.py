@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tests of three rules of the release workflows, which run only at a release:
+"""Tests of the rules of the release workflows, which run only at a release:
 
 - the jobs whose files or image are published, or that publish them, use no Actions cache, so
   nothing that another workflow run saved goes into a published file or image;
+- release archives and the SBOM are checked against a signed manifest before drafting;
 - every image that takes part in the build of the release image is named by its digest;
 - `python-publish` of release-packages.yml uploads only the files `python-build` built: the
   shell steps that write and compare the sha256 of each file are run here as they stand in the
@@ -30,6 +31,7 @@ PACKAGES = "release-packages.yml"
 PUBLISHING = [
     (RELEASE, "build"),
     (RELEASE, "image"),
+    (RELEASE, "checksums"),
     (RELEASE, "release"),
     (PACKAGES, "python-build"),
     (PACKAGES, "python-publish"),
@@ -155,6 +157,80 @@ class NoCache(unittest.TestCase):
         self.assertEqual(set(jobs(RELEASE)), known)
         known = {job for name, job in PUBLISHING if name == PACKAGES}
         self.assertEqual(set(jobs(PACKAGES)), known | {"python", "typescript"})
+
+
+class ReleaseChecksums(unittest.TestCase):
+    """Run the actual manifest steps with fake assets. Stand in for the OIDC service."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        self.dist = root / "dist"
+        self.dist.mkdir()
+        sbom = root / "dist-sbom"
+        sbom.mkdir()
+        (sbom / "artifact").write_bytes(b"{}")
+        self.jobs = jobs(RELEASE)
+        targets = re.findall(r"- target: (\S+)", self.jobs["build"])
+        self.archives = [self.dist / f"attenuo-v1.2.3-{target}.tar.gz" for target in targets]
+        for archive in self.archives:
+            archive.write_text(archive.name)
+        self.env = dict(os.environ, GITHUB_REPOSITORY="example/project", GITHUB_REF="refs/tags/v1.2.3",
+                        GITHUB_REF_NAME="v1.2.3", PATH=f"{root}:{os.environ['PATH']}")
+        cosign = root / "cosign"
+        cosign.write_text("""#!/bin/bash
+set -eu
+case $1 in
+  sign-blob)
+    [[ "$*" == 'sign-blob --yes --new-bundle-format --bundle SHA256SUMS.sigstore.json SHA256SUMS' ]]
+    cp SHA256SUMS SHA256SUMS.sigstore.json ;;
+  verify-blob)
+    [[ "$*" == 'verify-blob --new-bundle-format --bundle SHA256SUMS.sigstore.json --certificate-identity https://github.com/example/project/.github/workflows/release.yml@refs/tags/v1.2.3 --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS' ]]
+    cmp SHA256SUMS SHA256SUMS.sigstore.json ;;
+  *) exit 1 ;;
+esac
+""")
+        cosign.chmod(0o700)
+
+    def step(self, job, name):
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", script(self.jobs[job], name)],
+                              cwd=self.dist, env=self.env, capture_output=True)
+
+    def verify(self):
+        return self.step("release", "Verify the manifest and every asset before drafting")
+
+    def test_only_complete_sets_are_signed(self):
+        self.archives[0].unlink()
+        self.assertNotEqual(self.step("checksums", "SHA256SUMS").returncode, 0)
+
+    def test_signature_and_exact_files_required(self):
+        for name in ("SHA256SUMS", "Sign the manifest"):
+            result = self.step("checksums", name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        extra = self.dist / "extra.tar.gz"
+        extra.write_bytes(b"extra")
+        self.assertNotEqual(self.verify().returncode, 0)
+        extra.unlink()
+        self.archives[0].write_bytes(b"changed")
+        self.assertNotEqual(self.verify().returncode, 0)
+        self.archives[0].write_text(self.archives[0].name)
+        self.env["GITHUB_REF"] = "refs/tags/v1.2.4"
+        self.assertNotEqual(self.verify().returncode, 0)
+        self.env["GITHUB_REF"] = "refs/tags/v1.2.3"
+        (self.dist / "SHA256SUMS.sigstore.json").unlink()
+        self.assertNotEqual(self.verify().returncode, 0)
+
+    def test_separate_permissions_and_draft(self):
+        self.assertIn("id-token: write", self.jobs["checksums"])
+        self.assertNotIn("contents: write", self.jobs["checksums"])
+        release = self.jobs["release"]
+        self.assertNotIn("id-token: write", release)
+        self.assertIn("needs: checksums", release)
+        self.assertLess(release.index("Verify the manifest"), release.index("Create draft release"))
+        self.assertIn("dist/SHA256SUMS.sigstore.json", release)
 
 
 class PinnedImages(unittest.TestCase):

@@ -60,6 +60,26 @@ curl -fsSL https://raw.githubusercontent.com/attenuo-dev/attenuo/main/scripts/in
 
 The script downloads the latest release's archive for your machine, checks its SHA-256 against the release's `SHA256SUMS`, and puts `attenuo` (the CLI) and `attenuo-server` in `~/.local/bin`. It does not use `sudo`. Set `ATTENUO_VERSION=v0.6.0` to pin a release and `ATTENUO_INSTALL_DIR` to choose the directory; [read the script](scripts/install.sh) first if you prefer. There is also a container image, `ghcr.io/attenuo-dev/attenuo`, and you can [build from source](CONTRIBUTING.md).
 
+### Verify a signed release
+
+Releases through v0.6.0 have no signed checksum bundle. For a release with
+`SHA256SUMS.sigstore.json`, download that file, `SHA256SUMS` and the archive for
+your platform into a fresh directory. Before extracting, set `tag` to the exact
+release tag and `archive` to the expected filename. With Cosign 2.5.2 and GNU
+coreutils, run the following in that directory. The install script checks the
+archive checksum only.
+
+```sh
+cosign verify-blob --new-bundle-format --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/attenuo-dev/attenuo/.github/workflows/release.yml@refs/tags/${tag:?}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS &&
+  sha256sum -- "${archive:?}" | grep -Fx -f - SHA256SUMS
+```
+
+Proceed only if Cosign verifies the expected workflow and tag and the matching
+checksum line is printed. A missing bundle on a release that promises one is a
+verification failure.
+
 ## Try it
 
 - **Quickest:** the demo at the top of this page.
