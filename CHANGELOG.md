@@ -271,6 +271,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- In the admin console, pressing Escape to cancel a lease revocation returns keyboard focus to the Revoke button.
 - With tenancy on: the checkpoint signer tries again every second for as long as the last try of any tenant's chain failed, not only when the last pass did. Before, when a key came back while more than 32 chains had failed, the checkpoints of some of them could wait until something else woke the signer, such as the checkpoint timer. A tenant whose chain failed and then lost its key no longer keeps `audit_checkpoint_signer_failing` at 1, unless the signer was stopped at a bad or changed row of that chain.
 - With the Postgres store: when the newest checkpoint that the checkpoint sink holds is of an audit chain that had no record yet (seq 0), the full check of the database compares it with the hash that the chain starts from.
 - A key set fetched from a client's `jwks_url` that holds a key with a curve or an `alg` attenuo has no name for, such as `secp256k1` or `ES512`, is no longer refused whole: that key is skipped, as [the reference](docs/reference/config.md) says.
