@@ -233,13 +233,36 @@ That is so with Postgres, and with attenuo 0.6.0 or older, which does not mark a
 
 On the experimental Postgres store ([high availability](high-availability.md)) the database holds everything the SQLite file holds, in the schema `[store] schema`, and `attenuo audit backup` does not apply (it copies a SQLite file). What to keep:
 
-- **The database**, with your Postgres tools: the provider's snapshots and point-in-time recovery, `pg_basebackup` with WAL archiving, or `pg_dump --schema=<schema>` of a consistent snapshot. A dump must be restored by the schema's owner (`attenuo_migrate`), and the roles of `roles.sql` must exist first: roles belong to the whole cluster and are not in a dump of one database.
+- **The database**, with your Postgres tools: the provider's snapshots and point-in-time recovery, `pg_basebackup` with WAL archiving, or `pg_dump --schema=<schema>` of a consistent snapshot. For a full logical backup, use a database backup role that can read every row. The schema owner is subject to forced row-level security on some tables, so an ordinary dump as that role can fail. Do not accept a filtered dump as a complete backup. Restore as the schema's owner (`attenuo_migrate`). The roles of `roles.sql` must exist first: roles belong to the whole cluster and are not in a dump of one database.
 - **The issuer key, the config and the other files** of the table above, as for SQLite. Every node needs the same ones.
 - **The shipped checkpoints.** With `[store] rollback_reference = "required"` they are also what the servers check a restored database against.
 
 What a restore of an older backup means is the same as above: revocations, counters, labels, approvals and single-use markers go back to the backup. On Postgres the servers also notice it: a database whose audit head is behind the newest checkpoint the sink holds, or behind what a node saw, is a rollback. No node starts or leads on it (`503 audit_rollback_detected`, `cluster_rollback_detected` 1), so a restore of an older backup needs the steps in [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected) before attenuo serves again. The servers do not revoke the leases of a restored Postgres database, so do what [When the server does not end the old access](#when-the-server-does-not-end-the-old-access) says, with every version, and steps 4 to 6 of [What to do about it](#what-to-do-about-it). Stop every node before you restore, and run `attenuo store migrate` with the version you start if the backup is from an older one. After the restore, check it as above with `attenuo audit verify` against the leader, and read `replication` in `GET /admin/cluster`.
 
-The Postgres steps on this page were not run by `scripts/backup-restore-smoke.sh`, which uses SQLite.
+A schema dump omits database permissions. On a fresh destination, let the
+migration login create the schema during restore, then withdraw that database
+`CREATE` grant. Reapply [roles.sql](https://github.com/attenuo-dev/attenuo/blob/main/crates/attenuo-audit/src/postgres/roles.sql)
+as the database administrator on the destination before starting a node. In
+particular, a new database can grant `TEMPORARY` to `PUBLIC`, which the
+runtime login must not have.
+
+### Rehearse a logical restore
+
+Run `scripts/postgres-restore-smoke.sh` as a non-root user on Linux with
+Cargo, Postgres server and client tools of the same version, OpenSSL, Python 3,
+curl and jq. Set `PG_BIN` to the directory containing `initdb` and `pg_dump`
+if it differs from `pg_config --bindir`. Set `BIN_DIR` to reuse binaries built
+with the `postgres` feature. The script creates a disposable cluster on loopback
+and uses its own credentials. It never needs the URL of an existing database.
+
+The script takes a dump as the fixture administrator, restores as
+`attenuo_migrate` into a second database and starts the same server version
+with the runtime login. It checks the issuer key ID and audit verification.
+A lease revoked before the dump stays revoked. A lease revoked afterwards is
+active again until the script reapplies the revocation. This fixture has no
+external rollback reference. It does not exercise recovery from a shipped
+checkpoint, a provider snapshot or point-in-time recovery. The SQLite drill
+above is separate.
 
 ## What was checked, and how
 
