@@ -3,6 +3,9 @@
 //! the file does nothing, and each answer says where the path came from. In its own test
 //! binary, as it sets a variable of the process.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use attenuo_proxy::testing::spawn_router;
 use attenuo_server::Config;
 use attenuo_token::{Issuer, IssuerConfig};

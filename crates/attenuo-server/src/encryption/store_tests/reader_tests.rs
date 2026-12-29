@@ -267,15 +267,12 @@ async fn readers_that_wait_for_the_key_service_hold_up_neither_the_calls_nor_eac
         for _ in 0..5 {
             works(&s, &token).await;
         }
-        began.elapsed()
+        readers.free()
     };
     let (((status, page), waited), refused, decided) = tokio::join!(fifth, refused, calls);
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(decided < PLACE_WAIT, "{decided:?}");
-    assert!(
-        waited >= PLACE_WAIT && waited < 2 * PLACE_WAIT,
-        "{waited:?}"
-    );
+    assert_eq!(decided, 0, "the calls waited for a place");
+    assert!(waited >= PLACE_WAIT, "{waited:?}");
     // Nothing is wrong with the keys, and the answer does not say so.
     for (refused, why) in [refused.0, refused.1, refused.2] {
         assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "{why}");

@@ -854,7 +854,7 @@ impl PostgresAudit {
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
-            let deadline = std::time::Instant::now() + chain_engine::SIGNING_BUDGET;
+            let deadline = inner.signer.caller_deadline();
             let _ = self.request_pass(deadline, None);
             // The prune committed: a node deposed since then answers what is true, the prune
             // with no "after" checkpoint (the new leader's signer owes it), not `NotLeader`.

@@ -13,6 +13,9 @@
 //! `ATTENUO_TEST_PGBOUNCER_URL` (PgBouncer in transaction mode in front of the test database).
 #![cfg(feature = "postgres")]
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 

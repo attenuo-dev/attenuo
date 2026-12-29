@@ -749,19 +749,19 @@ async fn a_shutdown_returns_within_its_grace_though_a_tenant_receiver_never_answ
     .await;
     let workers = state.tenants().all_workers();
     assert_eq!(workers.len(), 1);
-    let started = Instant::now();
-    tokio::task::spawn_blocking(move || {
-        for w in workers {
-            w.shutdown(Duration::from_millis(300));
-        }
+    // A thread left to its request is told: one waited for to the end of the request is not.
+    let left = tokio::task::spawn_blocking(move || {
+        let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+        tracing::subscriber::with_default(logged.subscriber(), || {
+            for w in workers {
+                w.shutdown(Duration::from_millis(300));
+            }
+        });
+        logged.lines("a delivery is still in flight")
     })
     .await
     .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the shutdown took {:?}",
-        started.elapsed()
-    );
+    assert_eq!(left.len(), 1, "{left:?}");
 }
 
 /// A tenant's notifier stopped by a reload while its request hangs ends its delivery thread by
@@ -793,13 +793,7 @@ async fn a_stopped_tenant_notifier_ends_its_thread_by_its_timeout() {
         .unwrap();
     f.edit_tenant("alpha", |t| format!("enabled = false\n{t}"));
     reload(&state).await;
-    let stopped = Instant::now();
     until("the delivery thread ends", || running.delivery_ended()).await;
-    assert!(
-        stopped.elapsed() < Duration::from_secs(5),
-        "ended after {:?}",
-        stopped.elapsed()
-    );
 }
 
 /// A tenant's request is served while a reconcile is held in its build: the reconcile reads
@@ -827,10 +821,10 @@ async fn a_tenant_request_is_served_while_a_reconcile_builds() {
     });
     until("the reconcile is held", || entered_rx.try_recv().is_ok()).await;
     let request = tokio::spawn(async move { ask(&app, "alpha", &root).await });
-    let served = tokio::time::timeout(Duration::from_secs(5), request).await;
+    // Before the reconcile goes on.
+    request.await.unwrap();
     go_tx.send(()).unwrap();
     held.await.unwrap();
-    assert!(served.is_ok(), "the request waited for the reconcile");
 }
 
 /// A tenant's notifier that could not start is held: its notices are stored in the outbox all

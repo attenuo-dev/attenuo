@@ -777,7 +777,6 @@ async fn a_slow_sink_does_not_delay_mints() {
     let srv = up(&cfg).await;
     srv.append(1, RecordKind::Admin, now());
     wait_for(|| c.held.lock().unwrap().len() == 1).await;
-    let started = Instant::now();
     for _ in 0..5 {
         let (status, v) = srv
             .post(
@@ -788,11 +787,8 @@ async fn a_slow_sink_does_not_delay_mints() {
             .await;
         assert_eq!(status, StatusCode::OK, "{v}");
     }
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
+    // The collector still holds the one request it got: no call waited for it.
+    assert_eq!(c.held.lock().unwrap().len(), 1);
     let (code, _) = srv.readyz().await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(

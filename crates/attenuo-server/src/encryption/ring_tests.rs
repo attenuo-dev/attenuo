@@ -4762,8 +4762,7 @@ fn sealing(ring: &Arc<KeyRing>) -> Receiver<Result<(), RingError>> {
 /// The answer of `seal`, which waits for nothing.
 #[track_caller]
 fn at_once(seal: &Receiver<Result<(), RingError>>) -> Result<(), RingError> {
-    let answer = seal.recv_timeout(Duration::from_secs(10));
-    answer.expect("an answer while the call runs")
+    seal.recv().expect("an answer while the call runs")
 }
 
 /// `seal` has no answer yet.

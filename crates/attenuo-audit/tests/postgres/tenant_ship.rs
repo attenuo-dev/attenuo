@@ -406,15 +406,13 @@ fn pending_records_reach_the_platform_chain_only() {
     // An append to the default chain starts the drain and takes only its own chain's records.
     log.append(record(3)).unwrap();
     let id = waiting.id.to_string();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let found = loop {
-        let found = log.chain_entry_by_record_id(&platform, &id).unwrap();
-        if found.is_some() || std::time::Instant::now() > until {
+        if let Some(found) = log.chain_entry_by_record_id(&platform, &id).unwrap() {
             break found;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(found.expect("drained to the platform chain").seq, 2);
+    assert_eq!(found.seq, 2);
     assert_eq!(db.value("SELECT count(*) FROM audit_pending"), 0);
     assert_eq!(log.chain_head(&acme).unwrap().unwrap().seq, 1);
     assert_eq!(log.head().unwrap().unwrap().seq, 1);

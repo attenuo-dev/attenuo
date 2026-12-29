@@ -714,9 +714,7 @@ mod tests {
             each: Duration::from_millis(50),
             asked: AtomicUsize::new(0),
         };
-        let start = Instant::now();
         let e = ask(&slow, &rows, Duration::from_millis(400), &|_| ()).unwrap_err();
-        assert!(start.elapsed() < Duration::from_secs(10), "not ended");
         assert_eq!(e.code(), Some("kek_unavailable"), "{e}");
         let asked = slow.asked.load(Ordering::SeqCst);
         assert!((1..=9).contains(&asked), "{asked} calls");

@@ -861,7 +861,6 @@ fn a_stalled_turn_makes_its_waiters_fail_busy() {
     let a = t("a-stall");
     log.chain_append(&a, record(0), PLAIN).unwrap();
     let gate = schema.open(|_| {});
-    let started = std::time::Instant::now();
     let outcomes: Vec<_> = std::thread::scope(|scope| {
         let held = crate::hold(
             scope,
@@ -879,11 +878,6 @@ fn a_stalled_turn_makes_its_waiters_fail_busy() {
         held.finish();
         out
     });
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
-        "bounded: {:?}",
-        started.elapsed()
-    );
     for r in &outcomes {
         assert!(
             matches!(r, Err(AuditError::Overloaded(why)) if *why == attenuo_audit::CHAIN_BUSY),

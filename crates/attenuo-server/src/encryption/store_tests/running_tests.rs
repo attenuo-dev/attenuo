@@ -90,8 +90,7 @@ async fn the_timer_of_a_running_server_records_an_outage_and_its_end() {
     d.clock.advance(Duration::from_secs(60));
     let states = ["encryption.key_unreachable", "encryption.key_restored"];
     until("the end of the outage", || s.key_states() == states).await;
-    let took = running.stop().await;
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    running.stop().await;
     s.stop().await;
 }
 
@@ -146,16 +145,14 @@ async fn a_key_service_that_hangs_holds_up_neither_the_others_nor_the_stop() {
         };
         let others = async {
             until("a call waits", || service.waiting() > 0).await;
-            let asked = std::time::Instant::now();
             let (status, v) = s.admin("/healthz", None).await;
             assert_eq!(status, StatusCode::OK, "{v}");
             s.admin("/readyz", None).await;
             let (status, v) = s.admin("/admin/approvals", None).await;
             assert_eq!(status, StatusCode::OK, "{v}");
-            asked.elapsed()
+            assert!(service.waiting() > 0, "they waited for the call that hangs");
         };
-        let (answers, others) = tokio::join!(calls, others);
-        assert!(others < Duration::from_secs(5), "{others:?}");
+        let (answers, ()) = tokio::join!(calls, others);
         for v in [answers.0, answers.1, answers.2] {
             assert_eq!(
                 v["error"]["data"]["reason"], "encryption_key_unavailable",
@@ -174,8 +171,7 @@ async fn a_key_service_that_hangs_holds_up_neither_the_others_nor_the_stop() {
     d.clock.advance(MAKE_BACKOFF);
     let running = Running::start(&s).await;
     until("the timer waits", || service.waiting() > 0).await;
-    let took = running.stop().await;
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    running.stop().await;
     assert!(service.waiting() > 0, "it still hangs");
     // The call holds the file of the store until it ends, at its deadline at the latest.
     service.hang(false);

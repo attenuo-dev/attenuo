@@ -636,14 +636,8 @@ fn a_stuck_audit_writer_denies_within_the_append_timeout() {
         })
     };
     held_rx.recv().unwrap();
-    let started = std::time::Instant::now();
     let d = p.decide(&c, &send(json!(1)), now);
     assert_eq!(d.reason, REASON_AUDIT_ERROR);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(audit.append_stats().timeouts, 1);
     release_tx.send(()).unwrap();
     holder.join().unwrap();

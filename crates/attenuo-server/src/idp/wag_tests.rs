@@ -1319,11 +1319,8 @@ fn rendezvous(n: usize) -> impl Fn() + Send + Sync + 'static {
         let mut c = count.lock().unwrap();
         *c += 1;
         all.notify_all();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while *c < n {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!left.is_zero(), "the other request never came");
-            c = all.wait_timeout(c, left).unwrap().0;
+            c = all.wait(c).unwrap();
         }
     }
 }

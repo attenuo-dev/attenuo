@@ -192,7 +192,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RustlsStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
     /// A host name a certificate cannot be checked against fails the TLS connection before
@@ -217,9 +216,11 @@ mod tests {
                     .expect("making the connector never fails");
             let (ours, mut theirs) = tokio::io::duplex(4096);
             rt.block_on(async {
-                let out = tokio::time::timeout(Duration::from_secs(5), connect.connect(ours))
-                    .await
-                    .unwrap_or_else(|_| panic!("{name:?}: a handshake was started"));
+                // A handshake that is started sends its first bytes, and then waits for ever.
+                let out = tokio::select! {
+                    out = connect.connect(ours) => out,
+                    _ = theirs.read_u8() => panic!("{name:?}: a handshake was started"),
+                };
                 let Err(e) = out else {
                     panic!("{name:?}: connected")
                 };

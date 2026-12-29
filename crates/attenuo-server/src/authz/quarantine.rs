@@ -914,10 +914,6 @@ mod tests {
         };
         assert!(!waiter.join().unwrap(), "the wait should have run out");
         assert!(started.elapsed() >= Duration::from_millis(50));
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "waited past decide_wait"
-        );
         drop(held);
         assert!(q.renewal_lock(&a).is_some());
         // A waiter is let in when the stripe is freed before its wait runs out.

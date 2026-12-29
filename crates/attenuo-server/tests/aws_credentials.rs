@@ -3,6 +3,9 @@
 //! loopback. Every token, key and ARN is made at run time. All log lines of the process, at
 //! every level, go to one buffer that the tests search for secrets.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

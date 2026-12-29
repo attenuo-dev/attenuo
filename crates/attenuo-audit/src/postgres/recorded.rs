@@ -524,7 +524,8 @@ impl<'a> PgUnit<'a> {
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let inner: &'a super::log::Inner = &self.audit.inner;
         let every = inner.every();
-        let deadline = Instant::now() + signer_wait(self.store().io_timeout());
+        let deadline =
+            Instant::now() + signer_wait(inner.signer.caller_wait(), self.store().io_timeout());
         let other = self.tenant.clone().filter(|t| !t.is_default());
         let unscoped = self.tenant.is_none();
         let seal = st.seal.clone();
@@ -651,8 +652,11 @@ impl<'a> PgUnit<'a> {
 /// while it waits, so a takeover and the writes behind them wait too; the bound keeps that
 /// wait apart from, and shorter than, the deadline of the transaction itself, which still
 /// leaves time for the records and the commit.
-pub(crate) fn signer_wait(io_timeout: std::time::Duration) -> std::time::Duration {
-    crate::SIGNING_BUDGET.min(io_timeout / 2)
+pub(crate) fn signer_wait(
+    caller_wait: std::time::Duration,
+    io_timeout: std::time::Duration,
+) -> std::time::Duration {
+    caller_wait.min(io_timeout / 2)
 }
 
 /// The error of a unit that cannot go on.
@@ -1151,16 +1155,16 @@ mod tests {
     #[test]
     fn a_unit_waits_for_the_signer_less_than_its_io_timeout() {
         assert_eq!(
-            super::signer_wait(Duration::from_secs(10)),
+            super::signer_wait(crate::SIGNING_BUDGET, Duration::from_secs(10)),
             crate::SIGNING_BUDGET
         );
         assert_eq!(
-            super::signer_wait(Duration::from_secs(3)),
+            super::signer_wait(crate::SIGNING_BUDGET, Duration::from_secs(3)),
             Duration::from_millis(1500)
         );
         for ms in [1, 100, 1000, 2500, 5000, 60_000] {
             let io = Duration::from_millis(ms);
-            let wait = super::signer_wait(io);
+            let wait = super::signer_wait(crate::SIGNING_BUDGET, io);
             assert!(
                 wait < io && wait <= crate::SIGNING_BUDGET,
                 "{ms} ms: {wait:?}"

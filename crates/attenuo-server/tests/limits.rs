@@ -483,10 +483,7 @@ async fn a_slow_body_holds_a_permit_until_its_deadline() {
         assert_eq!(resp.status(), StatusCode::OK, "{probe}");
     }
     let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), slow.read_to_end(&mut buf))
-        .await
-        .expect("the slow request is answered and closed")
-        .unwrap();
+    slow.read_to_end(&mut buf).await.unwrap();
     let text = String::from_utf8_lossy(&buf);
     assert!(text.starts_with("HTTP/1.1 408"), "{text}");
     assert!(text.contains("request_timeout"), "{text}");
@@ -640,11 +637,7 @@ async fn a_listen_stream_is_neither_cut_nor_counted() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut stream = resp.bytes_stream();
-    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("first event")
-        .expect("stream open")
-        .unwrap();
+    let first = stream.next().await.expect("stream open").unwrap();
     assert!(!first.is_empty());
     // Past the handler deadline, the cap's one permit free for other requests.
     tokio::time::sleep(Duration::from_millis(2_500)).await;

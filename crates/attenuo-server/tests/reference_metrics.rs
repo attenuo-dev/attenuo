@@ -11,6 +11,9 @@
 //! `audit_export_unopened_records_total`, which appears with the first such record. A row is a
 //! table line whose first cell is a backticked name.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

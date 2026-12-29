@@ -488,6 +488,18 @@ impl KeyWaits {
         !st.behind.is_empty() || st.beside.values().any(|b| b.end.is_none())
     }
 
+    /// Whether the chain of one of `tenants`, or the default chain when there is none, waits for its
+    /// keys now.
+    pub(crate) fn waits(&self, tenants: &[TenantId]) -> bool {
+        let st = self.0.state();
+        let own: Vec<ChainRef> = tenants.iter().map(ChainRef::of).collect();
+        let default = [ChainRef::default_chain()];
+        let chains = if own.is_empty() { &default[..] } else { &own };
+        chains
+            .iter()
+            .any(|c| st.beside.get(c).is_some_and(|b| b.end.is_none()))
+    }
+
     /// Whether the log names a chain that waits.
     pub(crate) fn any_told(&self) -> bool {
         self.0.state().behind.values().any(|b| b.told)

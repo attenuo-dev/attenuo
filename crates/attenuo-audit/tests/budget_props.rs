@@ -10,6 +10,9 @@
 //! and with each other; a `distinct` count is its number of value rows with `used > 0`; no
 //! counter exceeds its `max`; and refunding every decision leaves every counter at 0.
 
+#[path = "common/without_bounds.rs"]
+mod without_bounds;
+
 use std::collections::BTreeMap;
 
 use attenuo_audit::{

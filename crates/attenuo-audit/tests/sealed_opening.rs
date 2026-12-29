@@ -122,8 +122,8 @@ fn a_chain_waits_for_a_thread_when_more_key_services_hang() {
 #[test]
 fn a_log_that_closes_signs_what_has_its_keys_in_time() {
     on_file_of(&encrypted(), 5, |s, path, issuer| {
-        a_log_that_closes_waits_for_keys_for_a_while(s, 5, || {
-            let log = SqliteAudit::open(path).unwrap();
+        a_log_that_closes_waits_for_keys_for_a_while(s, 5, |wait| {
+            let log = SqliteAudit::open(path).unwrap().with_signer_wait(wait);
             log.with_checkpointing(issuer.detached_signer(), 5)
         });
     });

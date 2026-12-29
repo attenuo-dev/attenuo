@@ -510,7 +510,7 @@ impl TenantRetention<'_> {
         let mut outcome = pruned.outcome;
         if pruned.created.is_some() {
             // 4. The "after" checkpoint, the signer's; its error leaves it for a later pass.
-            let deadline = std::time::Instant::now() + super::SIGNING_BUDGET;
+            let deadline = audit.inner.signer.caller_deadline();
             let _ = audit.request_chain_pass(chain, deadline, None);
             let conn = audit.read_conn()?;
             outcome.checkpoint_after = TenantTx::new(&conn, chain)

@@ -7,6 +7,9 @@
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::time::Duration;
 
 use attenuo_proxy::testing::{spawn_router, Spawned};
@@ -47,10 +50,7 @@ async fn read_answer(conn: &mut TcpStream) -> Answer {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while !buf.ends_with(b"\r\n\r\n") {
-        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut byte))
-            .await
-            .expect("answer in time")
-            .unwrap();
+        let n = conn.read(&mut byte).await.unwrap();
         assert_eq!(n, 1, "connection closed before the answer's headers");
         buf.push(byte[0]);
     }

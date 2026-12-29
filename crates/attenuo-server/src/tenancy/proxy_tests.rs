@@ -630,18 +630,14 @@ async fn a_dpop_proof_at_a_tenants_mcp_endpoint_names_its_own_url() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 }
 
-/// Read `body` until it ends, at most 15 s: its text.
+/// Read `body` until it ends: its text.
 async fn read_to_end(body: Body) -> String {
     let mut stream = body.into_data_stream();
     let mut text = String::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
-            Ok(Some(Err(_)) | None) => return text,
-            Err(_) => panic!("the stream did not end: {text}"),
-        }
+    while let Some(Ok(chunk)) = stream.next().await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
     }
+    text
 }
 
 /// Open the `GET` listen stream of `session` at `alpha` with `token`, and read its first event.
@@ -657,11 +653,7 @@ async fn listen(app: &axum::Router, token: &str, session: &str) -> Body {
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let mut stream = res.into_body().into_data_stream();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
-        .await
-        .expect("a first event")
-        .expect("a first event")
-        .unwrap();
+    let first = stream.next().await.expect("a first event").unwrap();
     assert!(String::from_utf8_lossy(&first).contains("notifications/message"));
     Body::from_stream(stream)
 }
@@ -1674,9 +1666,7 @@ async fn an_overloaded_node_answers_a_tenants_mcp_route_in_json_rpc() {
             .await
         }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
-        .await
-        .expect("the held call reached the upstream");
+    entered.notified().await;
     let r = mcp(&app, "POST", p, Some(&a), None, &[], Some(initialize())).await;
     assert_unavailable_rpc(&r, "overloaded", p);
     let r = mcp(
@@ -2213,9 +2203,7 @@ async fn an_older_set_of_tenants_is_never_put_in_force_last() {
             }));
             crate::tenancy::forget_unserved(st);
         });
-        paused_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the first call read the tenants");
+        paused_rx.recv().expect("the first call read the tenants");
         // A later change that removes beta, followed by its own call.
         s.spawn(move || {
             st.leadership

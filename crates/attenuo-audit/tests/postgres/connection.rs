@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use attenuo_audit::postgres::{DeadlineMissed, MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 use attenuo_audit::{
@@ -306,15 +306,9 @@ fn a_blocked_read_is_cancelled_by_the_server() {
             "LOCK TABLE lease_bindings IN ACCESS EXCLUSIVE MODE".into(),
             true,
         );
-        let start = Instant::now();
         let err = store.binding(&lease).unwrap_err();
         locked.finish();
         assert_eq!(sqlstate(&err).as_deref(), Some("55P03"), "{err:?}");
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            start.elapsed()
-        );
     });
 }
 

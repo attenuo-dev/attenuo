@@ -2500,18 +2500,9 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/");
         // Bounded: were the connection kept, the listener would wait for the end of the
         // request and the client for an answer.
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client(&e, &url).get(&url).send(),
-        )
-        .await
-        .expect("the connection was dropped at once")
-        .unwrap_err();
+        let err = client(&e, &url).get(&url).send().await.unwrap_err();
         assert!(chain(&err).contains("own listeners"), "{}", chain(&err));
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(10), received)
-            .await
-            .expect("the connection ended")
-            .unwrap();
+        let bytes = received.await.unwrap();
         assert_eq!(bytes, 0, "nothing was sent to the listener");
         assert_eq!(e.counters().by_stage()[2], ("connect", 1));
     }

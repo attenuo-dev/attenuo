@@ -102,15 +102,12 @@ fn concurrent_appends_with_verify_running_and_background_checkpoints() {
 
     // With the writer idle, the background thread copies everything into the database file
     // (and truncates the WAL) without being asked.
-    wait_for("the idle checkpoint", Duration::from_secs(10), || {
-        rows_in_main_file(&path) == total as i64
-    });
-    wait_for("the WAL truncation", Duration::from_secs(10), || {
-        std::fs::metadata(wal_path(&path))
-            .map(|m| m.len())
-            .unwrap_or(0)
-            == 0
-    });
+    while rows_in_main_file(&path) != total as i64 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while std::fs::metadata(wal_path(&path)).is_ok_and(|m| m.len() != 0) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

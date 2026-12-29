@@ -859,9 +859,7 @@ async fn a_crash_between_the_archive_and_the_prune_recovers() {
     drop(server);
     let released = state.released();
     drop(state);
-    tokio::time::timeout(StdDuration::from_secs(10), released)
-        .await
-        .expect("the first server let go of its state");
+    released.await;
 
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     let _server = spawn_router(router).await.unwrap();
@@ -1238,9 +1236,7 @@ async fn files_left_in_archive_dir_are_checked_used_or_left_alone() {
     drop(server);
     let released = state.released();
     drop(state);
-    tokio::time::timeout(StdDuration::from_secs(10), released)
-        .await
-        .expect("the first server let go of its state");
+    released.await;
     cfg.audit.retention.max_entries_per_run = None;
     std::fs::remove_file(&written.path).unwrap();
     let (router, state) = attenuo_server::build(&cfg).unwrap();
@@ -1450,9 +1446,7 @@ async fn planted(tamper: impl FnOnce(&str) -> String) -> String {
     drop(server);
     let released = state.released();
     drop(state);
-    tokio::time::timeout(StdDuration::from_secs(10), released)
-        .await
-        .expect("the first server let go of its state");
+    released.await;
     let text = std::fs::read_to_string(&written.path).unwrap();
     let forged = tamper(&text);
     assert_ne!(forged, text);

@@ -307,8 +307,7 @@ async fn plain_http_to_the_tls_console_is_refused() {
         .unwrap();
     let mut buf = Vec::new();
     // The server closes the connection; a reset counts as closed too.
-    let read = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut buf)).await;
-    assert!(read.is_ok(), "the plain connection was not closed");
+    let _ = tcp.read_to_end(&mut buf).await;
     let text = String::from_utf8_lossy(&buf);
     assert!(!text.contains("HTTP/1."), "{text}");
     assert!(!text.contains("<html"), "{text}");

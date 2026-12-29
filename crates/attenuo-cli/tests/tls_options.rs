@@ -7,6 +7,8 @@
 #![allow(clippy::field_reassign_with_default)]
 
 mod common;
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
 
 // The server tests' CA and certificate helpers.
 #[allow(dead_code)]

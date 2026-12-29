@@ -1,5 +1,8 @@
 //! Operational endpoints: readiness, metrics, key rotation.
 
+#[path = "../../attenuo-audit/tests/common/without_bounds.rs"]
+mod without_bounds;
+
 use std::sync::Arc;
 
 use attenuo_proxy::testing::{spawn_router, Spawned};

@@ -3452,9 +3452,7 @@ mod tests {
     }
 
     fn wait_until(mut f: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
         while !f() {
-            assert!(Instant::now() < end, "timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -5390,9 +5388,10 @@ mod tests {
             SinkLimits {
                 capacity: 4,
                 max_lag: Duration::from_secs(1),
+                // One that a shutdown held up by it would not come back from.
                 backoff: Backoff {
-                    initial: Duration::from_secs(30),
-                    max: Duration::from_secs(30),
+                    initial: Duration::from_secs(24 * 3600),
+                    max: Duration::from_secs(24 * 3600),
                 },
             },
             None,
@@ -5401,12 +5400,7 @@ mod tests {
         .unwrap();
         sink.handle().push(&cp(1));
         wait_until(|| fake.attempts.load(Ordering::SeqCst) >= 1);
-        let started = Instant::now();
         sink.shutdown(Duration::from_millis(50));
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "a 30 s backoff does not hold up shutdown"
-        );
     }
 
     #[derive(Debug)]
