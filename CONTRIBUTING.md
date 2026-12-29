@@ -21,6 +21,50 @@ Open an issue for anything bigger than a small fix so the approach can be agreed
 
 On Linux, run `cat /proc/sys/fs/protected_hardlinks` as the user who will run the tests, inside the same container if you use one. Expect `1`. If the value is different or unreadable, tests that start a server with tenancy enabled can fail during setup. The server checks this setting to protect files across tenant directories. Use a host or VM where the test user can read `1`, or check the Linux CI results for those tests. See the [tenancy prerequisites](docs/guides/turning-tenancy-on.md).
 
+### Start with the part you changed
+
+Run one of these from the repository root while you work. The SDK examples use
+a POSIX shell and leave the real-server integration suites to CI.
+
+**Markdown** (Python 3, Git, no Rust build). Stage any new pages first so the
+checks that read Git's list of tracked files include them.
+
+```sh
+python3 scripts/check-links.py
+python3 scripts/check-public-hygiene.py
+python3 scripts/check-upgrading.py
+```
+
+**One Rust library** (the toolchain in `rust-toolchain.toml`). Replace
+`attenuo-core` with your library's package name. Drop `--lib` to include the
+package's integration tests and doctests.
+
+```sh
+cargo test --locked -p attenuo-core --lib
+```
+
+**Python SDK** (Python 3.10 or later with venv, tested here with 3.13). The first three commands set
+up the environment. Repeat the last command as you edit.
+
+```sh
+cd sdk/python
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/python -m pytest -q -m 'not integration'
+```
+
+**TypeScript SDK** (Node.js 22.12 or later and npm). Install once per lockfile
+change. Rebuild and test after editing.
+
+```sh
+cd sdk/typescript
+npm ci
+npm run build
+npm test
+```
+
+### Full workspace
+
 Run these workspace checks before pushing. CI also runs checks for specific changes.
 
 ```sh
