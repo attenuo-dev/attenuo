@@ -354,7 +354,8 @@ fn the_migration_adds_one_table_and_rewrites_none() {
                      ORDER BY c.relname) FROM pg_class c WHERE c.relkind = 'r' \
                      AND c.relnamespace = '{s}'::regnamespace \
                      AND c.relname NOT IN ('delegated_keys', 'cluster_in_force_entries', \
-                     'encryption_replaced', 'console_used_sign_ins', 'console_logins')"
+                     'encryption_replaced', 'console_used_sign_ins', 'console_logins', \
+                     'key_history')"
                 ))
             })
             .unwrap()

@@ -114,9 +114,10 @@ struct UnitState<'a> {
 }
 
 /// A change unit of the audit log that also writes the cluster's rows of the digests in force
-/// and of the key ceilings ([`ClusterStore::begin_change`](super::ClusterStore::begin_change)):
-/// those rows and the unit's records commit in one transaction, or none of them does. The
-/// rows are written first, then the records are chained, then the unit commits, as any unit.
+/// and of the key ceilings, and rows of the key history
+/// ([`ClusterStore::begin_change`](super::ClusterStore::begin_change)): those rows and the
+/// unit's records commit in one transaction, or none of them does. The rows are written first,
+/// then the records are chained, then the unit commits, as any unit.
 pub struct ClusterChange<'a> {
     unit: PgUnit<'a>,
     node_id: &'a str,
@@ -222,6 +223,38 @@ impl<'a> ClusterChange<'a> {
         let signer_key = signer.public_key();
         self.unit
             .step(|tx| super::nodes::insert_ceiling(tx, &row, &signer_key).map(End::Commit))
+    }
+
+    /// Add `rows` to the key history of the unit's tenant in the unit's transaction, as
+    /// [`KeyHistoryIn::add_key_history`](crate::KeyHistoryIn::add_key_history) does in one of
+    /// its own: a unit of the default chain writes for the default tenant. The rows get the
+    /// unit's epoch. They commit with the unit, or not at all. The unit goes on after rows that
+    /// were refused, without them.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyHistoryIn::add_key_history`](crate::KeyHistoryIn::add_key_history).
+    pub fn record_key_history(&self, rows: &[crate::KeyHistoryRow]) -> Result<(), AuditError> {
+        let default = TenantId::default_tenant();
+        let tenant = self.unit.tenant.as_ref().unwrap_or(&default);
+        crate::key_history::check_new(tenant, rows)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // A unit of the cluster's rows reaches no tenant's rows, and the table has row-level
+        // security: this write runs in the default tenant's scope, and the unit's scope is put
+        // back right after it. An error rolls the write back, and the scope with it.
+        let unscoped = self.unit.tenant.is_none();
+        self.unit.step(|tx| {
+            if unscoped {
+                tx.batch(&super::Scope::Tenant(tenant).settings_sql()?)?;
+            }
+            super::key_history::insert_rows(tx, tenant, rows)?;
+            if unscoped {
+                tx.batch(&super::Scope::None.settings_sql()?)?;
+            }
+            Ok(End::Commit(()))
+        })
     }
 
     /// Retire the name of `tenant` in the unit's transaction, as

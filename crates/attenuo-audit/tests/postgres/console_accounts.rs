@@ -550,7 +550,10 @@ fn migration_22_adds_the_accounts_and_groups() {
             ))
         })
         .unwrap();
-    assert_eq!(steps, "22 23 24 25 26 27 28 29 30");
+    let all: Vec<String> = (22..=POSTGRES_SCHEMA_VERSION)
+        .map(|v| v.to_string())
+        .collect();
+    assert_eq!(steps, all.join(" "));
     assert_eq!(files(), before, "a table was rewritten");
     for t in [
         "console_accounts",
@@ -559,6 +562,7 @@ fn migration_22_adds_the_accounts_and_groups() {
         "console_scim_state",
         "delegated_keys",
         "console_used_sign_ins",
+        "key_history",
     ] {
         assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
     }
