@@ -1,7 +1,8 @@
 //! A tenant's chain whose pass of the checkpoint signer failed: the signer looks at it again by
 //! itself until it is signed or owes nothing, also when the last pass left it out and failed at
-//! nothing; and a chain that lost its key meanwhile keeps no pass running. The same tests for
-//! SQLite are in `src/sqlite/tenant_signer_tests.rs`.
+//! nothing; and a chain that lost its key meanwhile keeps no pass running. And for the default
+//! chain: what a caller is told when another pass follows the one that served it. The same tests
+//! for SQLite are in `src/sqlite/tenant_signer_tests.rs` and `src/sqlite/signer_tests.rs`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -354,4 +355,63 @@ fn the_heads_of_many_chains_have_one_budget() {
     assert_eq!(answers.len(), chains.len());
     assert!(answers[0].is_err(), "{:?}", answers[0]);
     drop(ends);
+}
+
+/// What `ask` is told when the key is down, or not, as `first` says in the pass that serves it and
+/// as `then` says in the next one, which ends before the caller looks for its answer.
+fn told_after_another_pass(
+    test: &str,
+    (first, then): (bool, bool),
+    ask: impl FnOnce(&PostgresAudit) -> Result<(), AuditError>,
+) -> Option<Result<(), AuditError>> {
+    let schema = ready(test)?;
+    let (switch, key) = switched_issuer();
+    let log = Arc::new(signed(&schema, &key, 2));
+    // The signer has looked at the empty log: of what follows it signs the boundaries.
+    log.settle_checkpoints().unwrap();
+    switch.set_down(first);
+    // A boundary is owed, and the head is past it.
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    let (asked, (ran, done)) = (log.clone(), std::sync::mpsc::channel());
+    log.once_a_pass_is_asked(move |own| {
+        let ended = |pass: u64, down: bool| {
+            let end = || asked.signer_passes() >= pass && asked.signer_state().0 == down;
+            assert!(eventually(end), "no pass ended with the key down: {down}");
+        };
+        ended(own, first);
+        switch.set_down(then);
+        // The next boundary is owed. What is owed since the failure is signed without one.
+        if then {
+            asked.append(record(3)).unwrap();
+        }
+        ended(own + 1, then);
+        ran.send(()).unwrap();
+    });
+    let told = ask(&log);
+    done.try_recv().expect("the other pass ended first");
+    Some(told)
+}
+
+/// A caller is told what the pass that served it answered. Another pass ends before the caller
+/// looks, with another answer: a failure takes no checkpoint back that is stored, and a pass that
+/// fails at nothing hides no failure.
+#[test]
+fn a_caller_is_told_what_its_own_pass_answered() {
+    let test = "a_caller_is_told_what_its_own_pass_answered";
+    let head = |log: &PostgresAudit| log.checkpoint_signed(now()).map(drop);
+    let settle = |log: &PostgresAudit| log.settle_checkpoints();
+    let down = |r: &Result<(), AuditError>| {
+        matches!(r, Err(AuditError::Signer(e))
+            if e.kind == attenuo_token::SignerErrorKind::Unavailable)
+    };
+    for ask in [&head as &dyn Fn(&PostgresAudit) -> _, &settle] {
+        let Some(signed) = told_after_another_pass(test, (false, true), ask) else {
+            return;
+        };
+        assert!(signed.is_ok(), "{signed:?}");
+        let failed = told_after_another_pass(test, (true, false), ask).unwrap();
+        assert!(down(&failed), "{failed:?}");
+    }
 }

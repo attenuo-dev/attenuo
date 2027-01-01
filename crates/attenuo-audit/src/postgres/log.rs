@@ -979,6 +979,13 @@ impl PostgresAudit {
         self.inner.signer.passes()
     }
 
+    /// Tests: run `f` once, when the next caller has asked the signer for a pass over the default
+    /// chain and before it looks for its answer, with the number of that pass.
+    #[doc(hidden)]
+    pub fn once_a_pass_is_asked(&self, f: impl FnOnce(u64) + Send + 'static) {
+        self.inner.signer.once_asked.set(f);
+    }
+
     /// Tests: serve at most `cap` tenant chains in each signer pass.
     #[doc(hidden)]
     #[must_use]

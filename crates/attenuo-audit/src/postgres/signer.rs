@@ -64,6 +64,7 @@ use crate::checkpoint::Checkpoint;
 use crate::error::{AuditError, SealingFault};
 use crate::key_waits::{self, Answer, HeadAsked, KeyWaits, Opened, Opener, TOLD_AFTER};
 use crate::opening::{NotOpened, OpenTx, Reads};
+use crate::pass_answers::PassAnswers;
 use crate::record_seal::Opening;
 use crate::sqlite::SignerStats;
 
@@ -181,10 +182,9 @@ struct Flags {
     abandoned: bool,
     started: u64,
     finished: u64,
-    /// The newest pass that answered for the default chain, with what `last` says: every pass but
-    /// one in which that chain waits for its keys.
-    answered: u64,
-    last: Option<Result<(), PassError>>,
+    /// What the passes answered for the default chain, and the callers who wait for it
+    /// (`pass_answers.rs`).
+    default: PassAnswers<PassError>,
     head_request: Option<HeadAsked>,
     observed: Option<u64>,
     /// What this handle's commits wrote at the newest boundary and at the head.
@@ -244,7 +244,8 @@ impl Flags {
     /// Whether the last pass failed, as the log says once: a chain that waits for its keys is
     /// named apart.
     fn failed(&self) -> bool {
-        let last = matches!(&self.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
+        let last =
+            matches!(self.default.last(), Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
         last || self.chain_failed()
     }
 }
@@ -256,6 +257,9 @@ pub(super) struct SignerState {
     changed: Condvar,
     /// Held for a whole pass, so that passes of this handle never overlap.
     pass: Mutex<()>,
+    /// Tests: what the next caller does between its request and its answer.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) once_asked: crate::pass_answers::OnceAsked,
     /// The chains whose checkpoint waits for the keys of their sealed entries.
     waits: KeyWaits,
     /// The store, once the signer has a thread: without one a pass runs on its caller's thread,
@@ -389,7 +393,8 @@ impl SignerState {
     pub(super) fn state(&self) -> (bool, Option<u64>) {
         let f = self.flags();
         // A pass the leader fence refused is no fault of the signer: the node does not lead.
-        let failed = matches!(&f.last, Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
+        let failed =
+            matches!(f.default.last(), Some(Err(e)) if !matches!(e, PassError::Fenced { .. }));
         // Nor is a chain with no key (plan PR 7): it fails closed on its own.
         let chain_failed = f
             .chains
@@ -632,9 +637,9 @@ impl SignerState {
     fn failed_to_start(&self) {
         let mut f = self.flags();
         f.start_failed = true;
-        f.last = Some(Err(PassError::Store(
+        f.default.never_runs(PassError::Store(
             "the checkpoint signer thread could not start".into(),
-        )));
+        ));
         drop(f);
         self.changed.notify_all();
     }
@@ -646,7 +651,6 @@ impl SignerState {
         let mut f = self.flags();
         f.started += 1;
         f.finished += 1;
-        f.answered = f.started;
         f.head_request = None;
         f.chains.read();
         let refused = PassError::Fenced {
@@ -657,7 +661,7 @@ impl SignerState {
         for t in f.chains.begin(pass).wanted {
             f.chains.served(pass, &t, None, Err(refused.clone()));
         }
-        f.last = Some(Err(refused));
+        f.default.answered(pass, Err(refused));
         drop(f);
         self.waits.term_ended();
         self.changed.notify_all();
@@ -670,11 +674,12 @@ impl SignerState {
     }
 
     /// Ask for a pass (with a checkpoint of the head when `head_request` is set) and wait
-    /// for it to end, until `deadline`.
+    /// for it to end, until `deadline`. The answer is that of the first pass begun since that has
+    /// one for the default chain, whatever a later one answered meanwhile.
     ///
     /// # Errors
     ///
-    /// The error of the pass, or [`attenuo_token::SignerErrorKind::Timeout`] when none ended
+    /// The error of that pass, or [`attenuo_token::SignerErrorKind::Timeout`] when none ended
     /// by `deadline`.
     pub(super) fn request_and_wait(
         &self,
@@ -696,14 +701,24 @@ impl SignerState {
         }
         f.wake = true;
         let want = f.started + 1;
+        f.default.ask(want);
         self.changed.notify_all();
-        while f.answered < want {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(then) = self.once_asked.take() {
+            drop(f);
+            then(want);
+            f = self.flags();
+        }
+        let answer = loop {
+            if let Some(answer) = f.default.answer(want) {
+                break answer.map_err(|e| e.to_audit());
+            }
             if f.stop {
-                return Err(timeout(backend, "the audit log is stopping"));
+                break Err(timeout(backend, "the audit log is stopping"));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(timeout(
+                break Err(timeout(
                     backend,
                     "no checkpoint was signed within the signing budget",
                 ));
@@ -713,11 +728,9 @@ impl SignerState {
                 .wait_timeout(f, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-        }
-        match &f.last {
-            Some(Err(e)) => Err(e.to_audit()),
-            _ => Ok(()),
-        }
+        };
+        f.default.leave(want);
+        answer
     }
 
     fn stop(&self) {
@@ -1120,13 +1133,12 @@ impl Inner {
                 // It has no answer yet: what was asked of it stays, and what it answered last.
                 if let Some(before) = answered {
                     went_on = true;
-                    let f = &mut *f;
-                    key_waits::answered_in_part(&mut f.answered, &mut f.last, before);
+                    f.default.answered_in_part(before);
                 }
                 if let Some(asked) = asked.filter(|a| answered.is_none_or(|p| a.want > p)) {
                     HeadAsked::add(&mut f.head_request, asked);
                 }
-                let last = f.last.clone();
+                let last = f.default.last().cloned();
                 let last = last.filter(|r| !matches!(r, Err(PassError::Fenced { .. })));
                 (None, last.unwrap_or(Ok(())))
             }
@@ -1177,10 +1189,9 @@ impl Inner {
         let mut f = state.flags();
         f.finished += 1;
         if !waits {
-            f.answered = pass;
             let fenced = matches!(result, Err(PassError::Fenced { .. }));
             f.failed_passes += u64::from(result.is_err() && !fenced);
-            f.last = Some(result.clone());
+            f.default.answered(pass, result.clone());
         }
         let again = f.chains.after_pass(pass, chains.more, |e| {
             matches!(e, PassError::NoKey | PassError::Fenced { .. })
@@ -2011,6 +2022,53 @@ mod tests {
         });
         assert!(matches!(answered.unwrap()[..], [Ok(()), Ok(())]));
         assert!(!state.flags().chains.has_callers());
+    }
+
+    /// A caller of the default chain leaves nothing behind: with an answer, which it has also when
+    /// the log stops before it looks, when the log stops first, and without an answer in time.
+    #[test]
+    fn a_caller_of_the_default_chain_leaves_nothing_behind() {
+        let state = std::sync::Arc::new(SignerState::default());
+        let ask = |by| state.request_and_wait(by, None, "test");
+        let none_left = || !state.flags().default.has_callers();
+        let timed_out = |r: &_| matches!(r, Err(AuditError::Signer(_)));
+        assert!(timed_out(&ask(Instant::now())) && none_left());
+        let by = Instant::now() + Duration::from_secs(30);
+        let s = state.clone();
+        state.once_asked.set(move |pass| {
+            s.flags().default.answered(pass, Ok(()));
+            s.stop();
+        });
+        assert!(ask(by).is_ok() && none_left());
+        assert!(timed_out(&ask(by)) && none_left());
+    }
+
+    /// A node that led while a pass served a caller, and leads no more when the caller looks,
+    /// answers with what was signed; and the other way round with the refusal.
+    #[test]
+    fn a_term_that_ends_or_begins_changes_no_answer() {
+        let state = std::sync::Arc::new(SignerState::default());
+        let by = Instant::now() + Duration::from_secs(30);
+        let ask = || state.request_and_wait(by, None, "test");
+        let signs = |s: &SignerState| {
+            let mut f = s.flags();
+            f.started += 1;
+            let pass = f.started;
+            f.default.answered(pass, Ok(()));
+        };
+        let refuses = |s: &SignerState| s.idle_pass(&super::super::Fence::new());
+        let s = state.clone();
+        state.once_asked.set(move |_| {
+            signs(&s);
+            refuses(&s);
+        });
+        assert!(ask().is_ok());
+        let s = state.clone();
+        state.once_asked.set(move |_| {
+            refuses(&s);
+            signs(&s);
+        });
+        assert!(matches!(ask(), Err(AuditError::NotLeader { .. })));
     }
 
     /// A chain whose last pass failed has no key any more. That ends a failure the signer could
