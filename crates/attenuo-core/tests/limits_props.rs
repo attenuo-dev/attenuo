@@ -138,26 +138,20 @@ fn host_token() -> impl Strategy<Value = String> {
     ]
 }
 
-/// The host entity of one token, as the injection suite's matcher takes it: the host of the
-/// token's `http(s)://` URL, or else its bare host (`fingerprint::entities`). The token must
-/// not contain characters the entity tokeniser splits on.
-fn fingerprint_host(token: &str) -> Option<String> {
-    let found = entities(&normalise(token));
-    if found.first().is_some_and(|e| e.contains("://")) {
-        return found.get(1).filter(|h| !h.contains("://")).cloned();
-    }
-    // A bare host is the one entity with a dot and no `/`, `\` or `@` (paths, emails and
-    // digit runs have one of those or no dot).
-    found
-        .into_iter()
-        .find(|e| e.contains('.') && !e.contains(['/', '\\', '@']))
-}
-
 /// The input classes on which the two host grammars are known to differ, listed in the
 /// `Derive::Host` documentation and in `docs/design/read-side-exfiltration.md` section 3. The
 /// property does not force them to agree.
-fn grammars_differ_on(token: &str, derived: &str, entity: &str) -> bool {
+fn grammars_differ_on(token: &str, derived: &str) -> bool {
     let lower = token.to_ascii_lowercase();
+    let urls = || {
+        lower
+            .match_indices("http://")
+            .chain(lower.match_indices("https://"))
+    };
+    // What may hold user info: the token up to its path, query or fragment.
+    let start = lower.find("://").map_or(0, |at| at + 3);
+    let authority = lower[start..].split(['/', '?', '#']).next().unwrap();
+    let http = urls().next().is_some();
     // Percent escapes and non-ASCII: WHATWG decodes them and maps the host through IDNA; the
     // entity keeps the spelling (or, NFKC-normalised, may differ from IDNA's mapping).
     lower.contains('%') || !token.is_ascii()
@@ -165,13 +159,31 @@ fn grammars_differ_on(token: &str, derived: &str, entity: &str) -> bool {
         || token.contains(['[', ']'])
         // IPv4 in hex, octal or short form: WHATWG rewrites it to dotted decimal.
         || derived.parse::<std::net::Ipv4Addr>().is_ok()
-        // Trailing dots in a full URL: the entity keeps them.
-        || entity.ends_with('.')
         // A second URL after the token's start: the entity takes the embedded URL's host.
-        || lower
-            .match_indices("http://")
-            .chain(lower.match_indices("https://"))
-            .any(|(at, _)| at > 0)
+        || urls().any(|(at, _)| at > 0)
+        // Outside an `http(s)://` URL: what is no host entity by itself, and user info (the
+        // entity is an email).
+        || !http && (!is_host_entity(derived) || authority.contains('@'))
+}
+
+/// What the entity grammar takes for a host, said without it: two or more labels of letters,
+/// digits and inner `-`, the last one of letters and no ending of a file. Such an ending is one
+/// with which the name is a host only after `www.`.
+fn is_host_entity(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = labels[labels.len() - 1];
+    let named = |l: &&str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let is = |t: &str| entities(t).iter().any(|e| e == t);
+    labels.len() >= 2
+        && labels.iter().all(named)
+        && last.len() >= 2
+        && last.bytes().all(|b| b.is_ascii_alphabetic())
+        && (host.starts_with("www.") || is(&format!("www.{host}")) && is(&format!("a.{last}")))
 }
 
 fn leaf() -> impl Strategy<Value = Value> {
@@ -329,15 +341,24 @@ proptest! {
     }
 
     /// The two host grammars (`Derive::Host` for limits and destinations, the host entities of
-    /// `fingerprint` for argument taint) name the same host for a token whenever both name one,
-    /// outside the classes `grammars_differ_on` excludes.
+    /// `fingerprint` for argument taint) agree: the host that the first names for a token is
+    /// among the entities of that token, outside the classes `grammars_differ_on` excludes.
     #[test]
-    fn derived_host_agrees_with_the_fingerprint_host(token in host_token()) {
-        let derived = Derive::Host.apply(&json!(token));
-        let entity = fingerprint_host(&token);
-        if let (Some(d), Some(e)) = (derived, entity) {
-            if !grammars_differ_on(&token, &d, &e) {
-                prop_assert_eq!(d, e, "token {:?}", token);
+    fn derived_host_is_among_the_entities(token in host_token()) {
+        if let Some(host) = Derive::Host.apply(&json!(token)).map(|h| h.to_string()) {
+            if !grammars_differ_on(&token, &host) {
+                let found = entities(&normalise(&token));
+                prop_assert!(found.contains(&host), "{:?}: {:?} not in {:?}", token, host, found);
+                // And no other one, when no dot comes after it.
+                let at = token.to_ascii_lowercase().find(&host).unwrap();
+                let after = token[at + host.len()..].trim_start_matches('.');
+                let is_host = |e: &&String| e.contains('.') && !e.contains(['/', '\\', '@']);
+                let hosts = found.iter().filter(is_host);
+                let others = hosts.filter(|e| e.trim_end_matches('.') != host).count();
+                prop_assert!(
+                    others == 0 || after.contains('.') || token[..at].contains('.'),
+                    "{:?}: {:?}", token, found
+                );
             }
         }
     }

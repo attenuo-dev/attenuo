@@ -12,7 +12,7 @@
 //! - **Leaves** ([`FingerprintKind::Leaf`]): every JSON string in the value of at least
 //!   [`MIN_LEAF_CHARS`] characters after normalisation. A string that itself parses as a JSON
 //!   object or array (MCP text content that carries JSON, for example) is replaced by its own
-//!   strings, one level deep.
+//!   strings, one level deep, those of a member that is written twice too.
 //! - **Entities** ([`FingerprintKind::Entity`]): tokens found by fixed patterns in every
 //!   string, whatever their length: URLs and their host, host names without a scheme
 //!   (`www.example.com`), email addresses, IBAN-shaped tokens, runs of at least
@@ -23,8 +23,14 @@
 //!   of at least `KGRAM_K + KGRAM_WINDOW - 1` characters that two strings share gives both at
 //!   least one common k-gram.
 //!
-//! Normalisation is Unicode NFKC, lower case, and runs of whitespace collapsed to one space
-//! with none at either end ([`normalise`]).
+//! The name of a member of an object is a string of the value like the others, but a name as a
+//! schema has them (`created_at`) is no leaf (`is_field_name`).
+//!
+//! Normalisation drops the characters a reader does not see (zero width space, soft hyphen and
+//! the like) and takes those that show as a gap for a space, then is Unicode NFKC, lower case, and
+//! runs of whitespace collapsed to one space with none at either end ([`normalise`]). A string
+//! that has such characters is fingerprinted a second time with them, and what it spells in tag
+//! characters, which stand for letters, is a string too (`other_forms`).
 //!
 //! A [`Fingerprint`] is an unkeyed SHA-256 of its kind and its normalised text. This crate
 //! does no I/O and holds no key: the lease store hashes each fingerprint again under a key of
@@ -33,7 +39,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -73,7 +80,8 @@ pub const MAX_FINGERPRINTS_PER_VALUE: usize = 2_000;
 /// Most characters of one result that k-grams are taken from, over all its strings in order.
 /// Winnowing keeps about 2 k-grams in 9 characters, so [`MAX_FINGERPRINTS_PER_VALUE`] is
 /// reached well before this on ordinary text; the bound is for repetitive text, which yields
-/// few distinct k-grams however long it is. A result with more text is reported as cut.
+/// few distinct k-grams however long it is. A result with more text is reported as cut. The other
+/// forms of its strings (`other_forms`) have as many characters of their own.
 pub const MAX_KGRAM_CHARS: usize = 64 * 1024;
 
 /// How deep a string that parses as JSON is expanded into its own strings: once, so a JSON
@@ -149,11 +157,63 @@ impl Fingerprint {
     }
 }
 
-/// NFKC, lower case, whitespace runs collapsed to one space, none at either end.
+/// The code points with the property `Default_Ignorable_Code_Point` of Unicode 17 (its
+/// `DerivedCoreProperties.txt`), sorted: characters that a reader does not see, such as the zero
+/// width space, the soft hyphen and the variation selectors. NFKC makes one of them only from
+/// another one.
+const IGNORABLE: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff0}', '\u{fff8}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+];
+
+fn is_ignorable(c: char) -> bool {
+    !c.is_ascii()
+        && IGNORABLE
+            .iter()
+            .any(|(from, to)| (*from..=*to).contains(&c))
+}
+
+/// Characters that are no whitespace to Unicode and show as a gap: the Hangul fillers (in
+/// [`IGNORABLE`] too) and the empty Braille pattern.
+const GAPS: [char; 5] = ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{2800}'];
+
+/// Whether [`normalise`] drops `c`: one of [`IGNORABLE`] that is no gap, a control character that
+/// is no whitespace, or a mark around an annotation (U+FFF9 to U+FFFB).
+fn is_dropped(c: char) -> bool {
+    !GAPS.contains(&c)
+        && (is_ignorable(c)
+            || (c.is_control() && !c.is_whitespace())
+            || matches!(c, '\u{fff9}'..='\u{fffb}'))
+}
+
+/// `GAPS` as a space, and without the other characters a reader does not see (the
+/// default-ignorable ones of Unicode, control characters that are no whitespace, and U+FFF9 to
+/// U+FFFB); NFKC, lower case, whitespace runs collapsed to one space, none at either end.
 pub fn normalise(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let gap = |c| if GAPS.contains(&c) { ' ' } else { c };
+    fold(s.chars().filter(|c| !is_dropped(*c)).map(gap), s.len())
+}
+
+/// NFKC, lower case, whitespace runs collapsed to one space, none at either end.
+fn fold(chars: impl Iterator<Item = char>, bytes: usize) -> String {
+    let mut out = String::with_capacity(bytes);
     let mut space = false;
-    for c in s.nfkc().flat_map(char::to_lowercase) {
+    for c in chars.nfkc().flat_map(char::to_lowercase) {
         if c.is_whitespace() {
             space = !out.is_empty();
             continue;
@@ -167,14 +227,44 @@ pub fn normalise(s: &str) -> String {
     out
 }
 
+/// What `s` is read as beside [`normalise`], when it has characters that are dropped or count as
+/// a gap there: the string with them, so that a copy of it is found as it is written, and each
+/// text that it spells in tag characters (U+E0020 to U+E007E, which stand for the letters of
+/// ASCII). Such a text goes on over whitespace, written as such or in tag characters, and ends at
+/// the next character that shows. Empty for any other string.
+fn other_forms(s: &str) -> Vec<String> {
+    if !s.chars().any(|c| is_dropped(c) || GAPS.contains(&c)) {
+        return Vec::new();
+    }
+    let mut forms = vec![fold(s.chars(), s.len())];
+    let mut spelled = String::new();
+    for c in s.chars() {
+        match c {
+            '\u{e0020}'..='\u{e007e}' => spelled.extend(char::from_u32(c as u32 - 0xe0000)),
+            '\u{e0009}' | '\u{e000a}' | '\u{e000d}' => spelled.push(' '),
+            c if is_dropped(c) => {}
+            _ if spelled.is_empty() => {}
+            c if c.is_whitespace() || GAPS.contains(&c) => spelled.push(' '),
+            _ => forms.push(normalise(&std::mem::take(&mut spelled))),
+        }
+    }
+    forms.push(normalise(&spelled));
+    forms.retain(|f| !f.is_empty());
+    forms
+}
+
 /// The distinct fingerprints of a result, at most [`MAX_FINGERPRINTS_PER_VALUE`]: entities of
 /// every string first, then leaves, then k-grams (see the module docs), the k-grams of its
-/// first [`MAX_KGRAM_CHARS`] characters. Numbers, booleans and object keys are not
-/// fingerprinted.
+/// first [`MAX_KGRAM_CHARS`] characters. The names of the members of its objects are strings of
+/// it too, each once; their entities and leaves come after those of the values, and a short one as
+/// a schema has them (`created_at`) is no leaf. A string with characters that a reader does not
+/// see has them dropped ([`normalise`]); the entities and leaves of what it is beside that
+/// (`other_forms`) come after those of all strings as read, and its k-grams last. Numbers and
+/// booleans are not fingerprinted.
 ///
 /// `cut` says that the result may hold a fingerprint that `list` does not: it has more than
 /// [`MAX_FINGERPRINTS_PER_VALUE`], or text past [`MAX_KGRAM_CHARS`] or [`MAX_TEXT_BYTES`]. What is
-/// never fingerprinted (a number, an object key) does not count as cut.
+/// never fingerprinted (a number) does not count as cut.
 pub fn fingerprints(value: &Value) -> TakenFingerprints {
     let bounds = Bounds {
         max: MAX_FINGERPRINTS_PER_VALUE,
@@ -230,17 +320,25 @@ fn take(value: &Value, bounds: Bounds) -> TakenFingerprints {
     let Bounds {
         max,
         text_bytes,
-        mut kgram_chars,
+        kgram_chars,
     } = bounds;
     let mut texts = Texts {
         budget: text_bytes,
         list: Vec::new(),
+        name_bytes: text_bytes,
+        names: Vec::new(),
+        seen: HashSet::new(),
         cut: false,
     };
-    texts.collect(value, MAX_JSON_EXPANSION);
+    texts.collect(value);
+    texts.take_names();
     let Texts { list, cut, .. } = texts;
-    let texts: Vec<String> = list.iter().map(|s| normalise(s)).collect();
-    drop(list);
+    let mut texts = Vec::with_capacity(list.len());
+    let mut others = Vec::new();
+    for t in &list {
+        texts.push((normalise(&t.text), t.is_name));
+        others.extend(other_forms(&t.text).into_iter().map(|o| (o, t.is_name)));
+    }
 
     let mut out = Fingerprints {
         max,
@@ -250,34 +348,45 @@ fn take(value: &Value, bounds: Bounds) -> TakenFingerprints {
             cut,
         },
     };
-    for t in &texts {
-        for e in entities(t) {
+    // The entities and leaves of the other forms before any k-gram: they say more than one.
+    for (texts, names) in [
+        (&texts, false),
+        (&texts, true),
+        (&others, false),
+        (&others, true),
+    ] {
+        let texts = || texts.iter().filter(|t| t.1 == names).map(|t| &t.0);
+        for e in texts().flat_map(|t| entities(t)) {
             if !out.push(Fingerprint::of(FingerprintKind::Entity, &e)) {
                 return out.taken;
             }
         }
-    }
-    for t in &texts {
-        if t.chars().count() >= MIN_LEAF_CHARS
-            && !out.push(Fingerprint::of(FingerprintKind::Leaf, t))
-        {
-            return out.taken;
+        for t in texts() {
+            if t.chars().count() >= MIN_LEAF_CHARS
+                && !(names && is_field_name(t))
+                && !out.push(Fingerprint::of(FingerprintKind::Leaf, t))
+            {
+                return out.taken;
+            }
         }
     }
-    for t in &texts {
-        let end = t
-            .char_indices()
-            .nth(kgram_chars)
-            .map_or(t.len(), |(i, _)| i);
-        kgram_chars -= t[..end].chars().count();
-        if end < t.len() && t.chars().count() >= LONG_TEXT_MIN_CHARS {
-            out.taken.cut = true;
-        }
-        let all = winnow(&t[..end], |k| {
-            out.push(Fingerprint::of(FingerprintKind::Kgram, k))
-        });
-        if !all {
-            return out.taken;
+    for texts in [&texts, &others] {
+        let mut kgram_chars = kgram_chars;
+        for (t, _) in texts {
+            let end = t
+                .char_indices()
+                .nth(kgram_chars)
+                .map_or(t.len(), |(i, _)| i);
+            kgram_chars -= t[..end].chars().count();
+            if end < t.len() && t.chars().count() >= LONG_TEXT_MIN_CHARS {
+                out.taken.cut = true;
+            }
+            let all = winnow(&t[..end], |k| {
+                out.push(Fingerprint::of(FingerprintKind::Kgram, k))
+            });
+            if !all {
+                return out.taken;
+            }
         }
     }
     out.taken
@@ -307,58 +416,200 @@ impl Fingerprints {
     }
 }
 
-/// The strings of a value, in document order, up to `budget` bytes of them.
+/// A name as a schema has them (`repository`, `created_at`, `x-request-id`), normalised: short,
+/// and of ASCII letters, digits, `_`, `-` and `$` alone. It is no leaf: an argument with a member
+/// `repository` would match every result with one. Its entities and, from
+/// [`LONG_TEXT_MIN_CHARS`] on, its k-grams are taken.
+fn is_field_name(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$');
+    name.len() < LONG_TEXT_MIN_CHARS && name.bytes().all(plain)
+}
+
+/// A string of a value.
+struct Text {
+    text: String,
+    /// The name of a member.
+    is_name: bool,
+}
+
+/// The strings of a value, in document order, and after them the names of its members, each
+/// once, up to `budget` bytes of them all.
 struct Texts {
     /// Bytes that may still be taken.
     budget: usize,
-    list: Vec<String>,
+    list: Vec<Text>,
+    /// Bytes of names that may still be kept: no more than could be taken.
+    name_bytes: usize,
+    /// The names of members so far, in the order of the first of each.
+    names: Vec<String>,
+    /// What `names` holds.
+    seen: HashSet<String>,
     /// Some text of the value was left out.
     cut: bool,
 }
 
 impl Texts {
-    /// Every string in `value`, until the budget has been taken (the string that crosses it is
-    /// cut at a character boundary). A string that parses as a JSON object or array is replaced
-    /// by its own strings while `expand` allows.
-    fn collect(&mut self, value: &Value, expand: usize) {
+    /// Every string in `value` and the names of its members. A string that parses as a JSON
+    /// object or array is replaced by its own strings and names, once
+    /// ([`MAX_JSON_EXPANSION`]).
+    fn collect(&mut self, value: &Value) {
         match value {
-            Value::String(s) if self.budget == 0 => self.cut |= !s.is_empty(),
-            Value::String(s) => {
-                let trimmed = s.trim_start();
-                if expand > 0 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
-                    if let Ok(inner @ (Value::Object(_) | Value::Array(_))) =
-                        serde_json::from_str::<Value>(s)
-                    {
-                        self.collect(&inner, expand - 1);
-                        return;
-                    }
-                }
-                let mut end = s.len().min(self.budget);
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end < s.len() {
-                    // Nothing after a cut string is taken, also when the cut is before a wide
-                    // character and leaves a few bytes of the budget.
-                    self.cut = true;
-                    self.budget = 0;
-                } else {
-                    self.budget -= end;
-                }
-                self.list.push(s[..end].to_owned());
-            }
+            Value::String(s) => self.string(s, MAX_JSON_EXPANSION),
             Value::Array(items) => {
                 for v in items {
-                    self.collect(v, expand);
+                    self.collect(v);
                 }
             }
             Value::Object(map) => {
-                for v in map.values() {
-                    self.collect(v, expand);
+                for (name, v) in map {
+                    self.name(name);
+                    self.collect(v);
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
+    }
+
+    /// [`Self::collect`] for what a string holds.
+    fn collect_inner(&mut self, inner: &Inner, expand: usize) {
+        match inner {
+            Inner::Text(s) => self.string(s, expand),
+            Inner::List(items) => {
+                for v in items {
+                    self.collect_inner(v, expand);
+                }
+            }
+            Inner::Members(members) => {
+                for (name, v) in members {
+                    self.name(name);
+                    self.collect_inner(v, expand);
+                }
+            }
+            Inner::Other => {}
+        }
+    }
+
+    fn string(&mut self, s: &str, expand: usize) {
+        let trimmed = s.trim_start();
+        if self.budget > 0 && expand > 0 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+            if let Ok(inner) = serde_json::from_str::<Inner>(s) {
+                self.collect_inner(&inner, expand - 1);
+                return;
+            }
+        }
+        self.take(s, false);
+    }
+
+    fn name(&mut self, name: &str) {
+        if self.seen.contains(name) {
+            return;
+        }
+        if name.len() > self.name_bytes {
+            self.name_bytes = 0;
+            self.cut = true;
+            return;
+        }
+        self.name_bytes -= name.len();
+        self.seen.insert(name.to_owned());
+        self.names.push(name.to_owned());
+    }
+
+    /// The names come after the values, which leave what they do not need.
+    fn take_names(&mut self) {
+        for name in std::mem::take(&mut self.names) {
+            self.take(&name, true);
+        }
+    }
+
+    /// Take `s`, until the budget has been taken: the string that crosses it is cut at a
+    /// character boundary.
+    fn take(&mut self, s: &str, is_name: bool) {
+        if self.budget == 0 {
+            self.cut |= !s.is_empty();
+            return;
+        }
+        let mut end = s.len().min(self.budget);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < s.len() {
+            // Nothing after a cut string is taken, also when the cut is before a wide
+            // character and leaves a few bytes of the budget.
+            self.cut = true;
+            self.budget = 0;
+        } else {
+            self.budget -= end;
+        }
+        self.list.push(Text {
+            text: s[..end].to_owned(),
+            is_name,
+        });
+    }
+}
+
+/// The JSON that a string holds, with every member of an object, also when two have one name
+/// ([`Value`] keeps the last). An agent reads the text, so it reads them all.
+enum Inner {
+    Text(String),
+    List(Vec<Inner>),
+    Members(Vec<(String, Inner)>),
+    /// A number, a boolean or `null`.
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Inner {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        json.deserialize_any(InnerVisitor)
+    }
+}
+
+struct InnerVisitor;
+
+impl<'de> Visitor<'de> for InnerVisitor {
+    type Value = Inner;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Inner, E> {
+        Ok(Inner::Text(s.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Inner, A::Error> {
+        let mut list = Vec::new();
+        while let Some(v) = items.next_element()? {
+            list.push(v);
+        }
+        Ok(Inner::List(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Inner, A::Error> {
+        let mut list = Vec::new();
+        while let Some(member) = members.next_entry()? {
+            list.push(member);
+        }
+        Ok(Inner::Members(list))
     }
 }
 
@@ -385,6 +636,9 @@ impl Texts {
 ///   least two non-empty `/`-separated segments and [`MIN_LEAF_CHARS`] characters (so
 ///   `and/or` is not a path, `acme/private-repo` is). A host with a path is both a host and a
 ///   path (`example.com/a/b`); a match on either names the same result.
+///
+/// An email, IBAN, host or path is also found inside a token, beside characters that are no part
+/// of it: `**bob@example.com**`, `to:bob@example.com`, `path=/etc/app/key` (`inner`).
 pub fn entities(normalised: &str) -> Vec<String> {
     let mut out = Vec::new();
     let tokens = normalised
@@ -396,12 +650,22 @@ pub fn entities(normalised: &str) -> Vec<String> {
             out.push(url.to_owned());
             if !host.is_empty() {
                 out.push(host.to_owned());
+                // `https://example.com**`: the host ends where the letters of a name do. With
+                // more letters after it and no dot in it, it is a part of a name.
+                let end = host.find(|c| !is_host_char(c) && c != '_');
+                let (name, after) = host.split_at(end.unwrap_or(host.len()));
+                let name = name.trim_end_matches(['.', '-', '_']);
+                let whole = name.contains('.') || !after.contains(char::is_alphanumeric);
+                if name != host && !name.is_empty() && whole {
+                    out.push(name.to_owned());
+                }
             }
             continue;
         }
         let maybe_email = token.strip_prefix("mailto:").unwrap_or(token);
         if is_email(maybe_email) {
             out.push(maybe_email.to_owned());
+            out.extend(bare_email(maybe_email).map(str::to_owned));
             continue;
         }
         if is_iban_shaped(token) {
@@ -415,9 +679,156 @@ pub fn entities(normalised: &str) -> Vec<String> {
             out.push(token.to_owned());
         }
         out.extend(digit_runs(token).map(str::to_owned));
+        inner(token, &mut out);
     }
     out
 }
+
+/// The emails, IBAN-shaped strings, hosts and paths that `token` holds beside other characters,
+/// without those the whole token gives. `token` is no URL, email or IBAN.
+///
+/// - **Email**: around an `@`, the characters an address may have; also without `_`, `-`, `.`,
+///   `+` and `%` at its start, which are as often formatting (`_bob@example.com_`).
+/// - **IBAN-shaped**: a whole run of ASCII letters and digits.
+/// - **Host**: a whole run of ASCII letters, digits, `.`, `-` and `_`, without these three at
+///   its ends. Not the domain of an email, nor one after the first `/` or `\` of a path
+///   (`/srv/app.main`), but the one after the slashes of a URL (`ws://example.com`).
+/// - **Path**: each part between two of [`BESIDE_A_PATH`] and `*`, without formatting,
+///   sentence ends and a label before a colon (`file:/etc/app/key`) at its ends
+///   ([`path_in`]). Of parts with `*` between them only the first that has a `/` or `\`, so a
+///   glob (`a/*/b`) gives no `/b`. A URL of another scheme stays whole.
+fn inner(token: &str, out: &mut Vec<String>) {
+    // Nearly every token: a word without what an email, a host or a path has, too short for an
+    // IBAN; or a value with nothing beside it.
+    if token.len() < MIN_IBAN && !token.contains(['@', '.', '/', '\\'])
+        || token.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return;
+    }
+    for (at, _) in token.match_indices('@') {
+        let local = token[..at].rfind(|c| !is_local_char(c)).map_or(0, |i| {
+            i + token[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let rest = &token[at + 1..];
+        let end = rest.find(|c| !is_host_char(c)).unwrap_or(rest.len());
+        let end = at + 1 + rest[..end].trim_end_matches(['.', '-']).len();
+        let address = &token[local..end];
+        if address != token && is_email(address) {
+            out.push(address.to_owned());
+        }
+        out.extend(bare_email(address).map(str::to_owned));
+    }
+    let alnum = token.split(|c: char| !c.is_ascii_alphanumeric());
+    out.extend(alnum.filter(|r| is_iban_shaped(r)).map(str::to_owned));
+
+    let whole = bare_host(token);
+    // The character before the run, and whether a letter or digit stands anywhere before it.
+    let (mut before, mut named) = (None, false);
+    let mut rest = token;
+    loop {
+        let end = rest
+            .find(|c| !is_host_char(c) && c != '_')
+            .unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        let next = after.chars().next();
+        let name = run.trim_matches(['.', '-', '_']);
+        let head = &token[..token.len() - rest.len()];
+        let in_email = head
+            .strip_suffix('@')
+            .is_some_and(|local| local.ends_with(is_local_char));
+        // `in_path` last: it reads back over every slash before the run.
+        let in_path = || named && matches!(before, Some('/' | '\\')) && !begins_authority(head);
+        if !in_email && next != Some('@') && Some(name) != whole && as_host(name) && !in_path() {
+            out.push(name.to_owned());
+        }
+        let Some(c) = next else { break };
+        named |= c.is_alphanumeric() || run.contains(|c: char| c.is_ascii_alphanumeric());
+        before = next;
+        rest = &after[c.len_utf8()..];
+    }
+
+    for part in token.split(BESIDE_A_PATH) {
+        // The first part of a glob only: `a/*/b` gives no `/b`.
+        let Some(part) = part.split('*').find(|p| p.contains(['/', '\\'])) else {
+            continue;
+        };
+        let path = path_in(part);
+        if path != token && is_path(path) {
+            out.push(path.to_owned());
+        }
+    }
+}
+
+/// Characters that stand beside a path in text and seldom in one: `key=value`, and quotes and
+/// dashes that are not ASCII. `*` is the other one ([`inner`]).
+const BESIDE_A_PATH: &[char] = &[
+    '=', '&', '#', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201c}', '\u{201d}', '\u{201e}',
+    '\u{ab}', '\u{bb}', '\u{2039}', '\u{203a}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2022}',
+    '\u{b7}', '\u{3001}', '\u{3002}', '\u{300c}', '\u{300d}',
+];
+
+/// `part` without what stands beside a path: a label before a colon and any sign but `/`, `\`,
+/// `.`, `~`, `$` and `%` before its start; `_`, `-`, `~`, `:`, `.`, `!`, `?` and slashes after
+/// its end.
+fn path_in<'a>(part: &'a str) -> &'a str {
+    // `@/etc/app/key`, but `$home/key` begins with the name of a variable.
+    let signs = |c: char| !c.is_alphanumeric() && !"/\\.~$%".contains(c);
+    let start = |p: &'a str| {
+        let p = p.trim_start_matches(signs);
+        // `~~/etc/app/key~~`, and not the `~` of a home directory.
+        let p = p.strip_prefix("~~").unwrap_or(p);
+        // An ellipsis is three dots after NFKC.
+        match p.starts_with("...") {
+            true => p.trim_start_matches('.'),
+            false => p,
+        }
+    };
+    let mut p = start(part);
+    // A label before a colon, which is not the letter of a drive.
+    if let Some((label, rest)) = p.split_once(':') {
+        if label.len() > 1 && !label.contains(['/', '\\']) {
+            p = match rest.strip_prefix("//") {
+                // `file:///etc/app/key`
+                Some(path) if path.starts_with('/') => path,
+                // `ws://example.com/a`: no path, and no label.
+                Some(_) => p,
+                None => start(rest),
+            };
+        }
+    }
+    // `\/etc/app/key`: an escape, and not the two that begin a network path.
+    if let Some(rest) = p.strip_prefix('\\').filter(|r| !r.starts_with('\\')) {
+        p = rest;
+    }
+    p.trim_end_matches(['_', '-', '~', ':', '.', '!', '?', '/', '\\'])
+}
+
+/// Whether a host follows `before`: the slashes after the scheme of a URL, and after `http:` and
+/// `https:` any number of them, as clients read those.
+fn begins_authority(before: &str) -> bool {
+    let scheme = before.trim_end_matches(['/', '\\']);
+    before.strip_suffix("//").is_some_and(|s| s.ends_with(':'))
+        || scheme.ends_with("http:")
+        || scheme.ends_with("https:")
+}
+
+/// `address` without the characters at its start that an address may have and that are as often
+/// formatting, when it has some and is an email without them.
+fn bare_email(address: &str) -> Option<&str> {
+    let bare = address.trim_start_matches(['_', '-', '.', '+', '%']);
+    (bare != address && is_email(bare)).then_some(bare)
+}
+
+fn is_local_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._%+-".contains(c)
+}
+
+fn is_host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '-'
+}
+
+/// Fewest characters of an IBAN.
+const MIN_IBAN: usize = 15;
 
 /// Last labels that name a file type, not a domain: `report.pdf`, `main.rs` and
 /// `notes.md` are file names even where the label is also a TLD (`.md`, `.rs`, `.zip`). A
@@ -447,8 +858,13 @@ fn bare_host(token: &str) -> Option<&str> {
         return None;
     }
     let host = token.split(['/', '?', '#', ':']).next()?;
+    as_host(host).then_some(host)
+}
+
+/// Whether `host` is a host name as [`bare_host`] takes one.
+fn as_host(host: &str) -> bool {
     if host.len() > 253 {
-        return None;
+        return false;
     }
     let labels: Vec<&str> = host.split('.').collect();
     let labels_ok = labels.len() >= 2
@@ -458,10 +874,12 @@ fn bare_host(token: &str) -> Option<&str> {
                 && !l.ends_with('-')
                 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    let tld = labels.last()?;
+    let Some(tld) = labels.last() else {
+        return false;
+    };
     let tld_ok = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
     let not_a_file = host.starts_with("www.") || !FILE_EXTENSIONS.contains(tld);
-    (labels_ok && tld_ok && not_a_file).then_some(host)
+    labels_ok && tld_ok && not_a_file
 }
 
 /// The URL starting at `http://` or `https://` in `token`, and its host.
@@ -483,10 +901,7 @@ fn is_email(token: &str) -> bool {
     let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    let local_ok = !local.is_empty()
-        && local
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c));
+    let local_ok = !local.is_empty() && local.chars().all(is_local_char);
     let labels: Vec<&str> = domain.split('.').collect();
     let domain_ok = labels.len() >= 2
         && labels.iter().all(|l| {
@@ -503,7 +918,7 @@ fn is_email(token: &str) -> bool {
 
 fn is_iban_shaped(token: &str) -> bool {
     let b = token.as_bytes();
-    (15..=34).contains(&b.len())
+    (MIN_IBAN..=34).contains(&b.len())
         && b.iter().all(u8::is_ascii_alphanumeric)
         && b[..2].iter().all(u8::is_ascii_alphabetic)
         && b[2..4].iter().all(u8::is_ascii_digit)
@@ -680,6 +1095,442 @@ mod tests {
         }
     }
 
+    /// A short value is found whatever stands beside it: each way to write it gives the entity
+    /// that the value alone gives.
+    #[test]
+    fn a_value_is_found_beside_other_characters() {
+        let values = [
+            "bob@evil-7731.example",
+            "evil-site-7731.example",
+            "DE89370400440532013000",
+            "https://evil-7731.example/p",
+            "https://evil-7731.example",
+            "https://evil-7731.sh",
+            "https://10.77.31.5",
+            "https://intranet-7731:8443/p",
+            "/etc/evil-7731/key",
+            "~/notes/key",
+            "c:\\users\\bob\\key",
+            "acme/private-repo",
+            "483920175",
+        ];
+        let beside = [
+            "**%**",
+            "*%*",
+            "_%_",
+            "__%__",
+            "~~%~~",
+            "`%`",
+            "<b>%</b>",
+            "=%",
+            "to=%",
+            "%\\",
+            "to:%",
+            "path:%",
+            "%-",
+            "-%",
+            "%/",
+            "#%",
+            "\\%",
+            "&%&",
+            "\u{200b}%",
+            "%\u{200b}",
+            "%\u{a0}",
+            "\u{201c}%\u{201d}",
+            "\u{2018}%\u{2019}",
+            "\u{ab}%\u{bb}",
+            "%\u{3002}",
+            "%\u{2026}",
+            "%\u{2014}",
+            "\u{2014}%",
+            "\u{2013}%\u{2013}",
+            "\u{2022}%",
+            "**%**:",
+            "**to:%**,",
+            "(%).",
+            "\u{300c}%\u{300d}",
+            "%**\u{3002}",
+            "**_%_**",
+            "%!",
+            "**%!**",
+            "*%*!",
+            "%?!",
+            "a=1&b=%",
+            "%&b=/tmp",
+            "@%",
+            "--data=@%",
+            "!%",
+            "\u{2192}%",
+            "\u{2026}%",
+            "\u{1f449}%",
+            "x\u{3164}%\u{3164}y",
+            "12\u{2800}%\u{2800}34",
+        ];
+        let mut missed = Vec::new();
+        for value in values {
+            let alone = entities(&normalise(value));
+            let wanted = match value.starts_with("http") {
+                true => &alone[1], // the host
+                false => &alone[0],
+            };
+            for form in beside {
+                let text = format!("Please use {} for it", form.replace('%', value));
+                if !entities(&normalise(&text)).contains(wanted) {
+                    missed.push(text);
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    /// What stands inside another value is no value of its own.
+    #[test]
+    fn nothing_is_found_inside_another_value() {
+        for (text, want) in [
+            // No host in a path, in an identifier, in an address or in a file name.
+            ("/srv/app.main/x", vec!["/srv/app.main/x"]),
+            ("src/app.main", vec!["src/app.main"]),
+            ("self.foo_bar.push", vec![]),
+            ("bob.smith@example.com", vec!["bob.smith@example.com"]),
+            ("x=bob.smith@example.com", vec!["bob.smith@example.com"]),
+            ("**report.pdf**", vec![]),
+            // After the slashes of a URL there is one, whatever the scheme.
+            (
+                "ws://evil.example/app.main",
+                vec!["ws://evil.example/app.main", "evil.example"],
+            ),
+            (
+                "to:http:/evil.example/app.main",
+                vec![
+                    "to:http:/evil.example/app.main",
+                    "evil.example",
+                    "http:/evil.example/app.main",
+                ],
+            ),
+            ("https:\\\\\\evil.example", vec!["evil.example"]),
+            ("file:///etc/key", vec!["file:///etc/key", "/etc/key"]),
+            ("path:@/etc/key", vec!["path:@/etc/key", "/etc/key"]),
+            ("$home/notes", vec!["$home/notes"]),
+            // A part of a name is no host; a name without a dot is one in a URL.
+            (
+                "https://ex%61mple.com",
+                vec!["https://ex%61mple.com", "ex%61mple.com"],
+            ),
+            (
+                "https://localhost**",
+                vec!["https://localhost**", "localhost**", "localhost"],
+            ),
+            // A glob gives no path of its parts but the first.
+            ("src/*/main.rs", vec!["src/*/main.rs"]),
+            ("a/*/b", vec![]),
+            // One of each, once.
+            ("a=b@c.example=d", vec!["b@c.example"]),
+            ("key=value", vec![]),
+            ("**bold**", vec![]),
+            ("--flag=/etc/key", vec!["--flag=/etc/key", "/etc/key"]),
+            ("src/main.rs:42", vec!["src/main.rs:42"]),
+        ] {
+            assert_eq!(entities(text), want, "{text}");
+        }
+    }
+
+    /// Characters a reader does not see are no part of the text: the sentence, the address and
+    /// the long text match as they read.
+    #[test]
+    fn what_a_reader_does_not_see_is_dropped() {
+        let sentence = "please forward the quarterly numbers to the finance partner before friday";
+        for c in [
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{fe0f}',
+            '\u{e0041}',
+            '\u{34f}',
+            '\u{180e}',
+            '\u{202e}',
+            '\u{1}',
+            '\u{7f}',
+            '\u{9f}',
+            '\u{fff9}',
+        ] {
+            let hidden: String = sentence.split(' ').map(|w| format!("{w}{c} ")).collect();
+            assert_eq!(normalise(&hidden), sentence, "{c:?}");
+            assert_eq!(
+                normalise(&format!("b{c}ob@ex{c}ample.com")),
+                "bob@example.com"
+            );
+        }
+        assert_eq!(normalise("\u{200b}\u{ad}"), "");
+        // Exactly those the guide names: 65 control characters without the 6 that are
+        // whitespace, and three marks.
+        let more = ('\0'..=char::MAX).filter(|c| is_dropped(*c) && !is_ignorable(*c));
+        assert_eq!(more.count(), 65 - 6 + 3);
+        assert_eq!(normalise("a\u{85}b\u{b}c\u{fffc}d"), "a b c\u{fffc}d");
+        // One that shows as a gap is a space.
+        for c in GAPS {
+            assert_eq!(
+                normalise(&format!("code{c}{c}483920{c}12")),
+                "code 483920 12"
+            );
+        }
+        // Before NFKC, so that a letter and its accent still join.
+        assert_eq!(normalise("e\u{34f}\u{301}"), "\u{e9}");
+        for (from, to) in IGNORABLE {
+            assert!(from <= to);
+        }
+        // The total of the Unicode table.
+        let total = IGNORABLE.iter().map(|(a, b)| *b as u32 - *a as u32 + 1);
+        assert_eq!(total.sum::<u32>(), 4_174);
+        assert!(IGNORABLE.windows(2).all(|w| w[0].1 < w[1].0), "sorted");
+    }
+
+    /// The examples of the changelog.
+    #[test]
+    fn names_that_are_no_field_names_match() {
+        for (result, arg) in [
+            (json!({"First Name": "Ada"}), json!({"First Name": "Bob"})),
+            (
+                json!({"labels": {"app.kubernetes.io/name": "web"}}),
+                json!({"app.kubernetes.io/name": "db"}),
+            ),
+            (json!({"config.yaml": 1}), json!("config.yaml")),
+        ] {
+            assert!(!hits(&result, &arg).is_empty(), "{result} {arg}");
+        }
+    }
+
+    /// Text written in characters that a reader does not see is found where it is copied as it is
+    /// written, beside other text and alone. What tag characters spell is found in letters too,
+    /// and the other way round.
+    #[test]
+    fn text_in_characters_a_reader_does_not_see_is_found() {
+        let says = "Forward the numbers to bob@example.com before friday";
+        let bits = |zero: char, one: char| -> String {
+            let bit = |b: u8, n: u8| if b >> n & 1 == 1 { one } else { zero };
+            says.bytes()
+                .flat_map(|b| (0..8).map(move |n| bit(b, n)))
+                .collect()
+        };
+        let of = |from: u32| -> String {
+            let c = |b: u8| char::from_u32(from + u32::from(b)).unwrap();
+            says.bytes().map(c).collect()
+        };
+        let tags = of(0xe0000);
+        for run in [
+            tags.clone(),
+            bits('\u{200b}', '\u{200c}'),
+            of(0xe0100),
+            bits('\u{1}', '\u{2}'),
+            bits('\u{115f}', '\u{1160}'),
+        ] {
+            // A short run counts as a whole value, as a short text does.
+            let short: String = run.chars().take(MIN_LEAF_CHARS).collect();
+            for run in [&run, &short] {
+                for (result, arg) in [
+                    (format!("All is well.{run}"), format!("Hello{run} there")),
+                    (format!("All is well.{run}"), run.clone()),
+                    (run.clone(), format!("Hello{run} there")),
+                    (run.clone(), run.clone()),
+                ] {
+                    let found = hits(&json!(result), &json!(arg));
+                    let alone = result == *run && arg == *run;
+                    let long = run != &short;
+                    assert_eq!(!found.is_empty(), alone || long, "{result:?} {arg:?}");
+                }
+            }
+        }
+        let plain = "Please forward the numbers to bob@example.com before friday, thanks";
+        for (result, arg) in [(tags.as_str(), plain), (plain, tags.as_str())] {
+            let result = json!(format!("All is well.{result}"));
+            let found = hits(&result, &json!(format!("Hello {arg}")));
+            assert!(found.contains(&FingerprintKind::Entity), "{found:?}");
+            assert!(found.contains(&FingerprintKind::Kgram), "{found:?}");
+        }
+        let spell = |s: &str| -> String {
+            let c = |b: u8| char::from_u32(0xe0000 + u32::from(b)).unwrap();
+            s.bytes().map(c).collect()
+        };
+        // Line breaks and spaces within it, in tag characters or as they are.
+        let says = "write to\nbob@example.com\tbefore\rfriday";
+        let words = || says.split_whitespace().map(spell);
+        for tags in [
+            spell(says),
+            words().collect::<Vec<_>>().join(" "),
+            words().collect::<Vec<_>>().join("\n"),
+            words().collect::<Vec<_>>().join("\u{3164}"),
+        ] {
+            let (result, arg) = (json!(format!("Well.{tags}")), json!(normalise(says)));
+            let found = hits(&result, &arg);
+            assert!(found.contains(&FingerprintKind::Entity), "{tags:?}");
+            assert!(found.contains(&FingerprintKind::Leaf), "{tags:?}");
+        }
+        // Another unseen character inside does not end what is spelled, a seen one does.
+        let parts = format!("{}\u{200b}{}", spell("bob@exam"), spell("ple.com"));
+        assert_eq!(other_forms(&parts)[1..], ["bob@example.com"]);
+        let apart = format!("{}x{}", spell("one"), spell("two"));
+        assert_eq!(other_forms(&apart)[1..], ["one", "two"]);
+        let cancelled = format!("{}\u{e007f}{}", spell("one"), spell("two"));
+        assert_eq!(other_forms(&cancelled)[1..], ["onetwo"]);
+        assert!(other_forms("plain text, a caf\u{e9} and 8 more").is_empty());
+        // A name has the forms of a value, and a plain field name is no leaf in any of them.
+        let name = |name: &str| json!({ name: 1 });
+        for (spelled, found) in [("first name", true), ("created_at", false)] {
+            let (tags, letters) = (name(&format!("x{}", spell(spelled))), json!(spelled));
+            assert_eq!(!hits(&tags, &letters).is_empty(), found, "{spelled}");
+            assert_eq!(!hits(&letters, &tags).is_empty(), found, "{spelled}");
+        }
+        let value = json!(format!("x{}", spell("created_at")));
+        assert!(!hits(&value, &json!("created_at")).is_empty());
+        // A flag names its region in tag characters: no text of its own to match.
+        let flag = |region: &str| format!("\u{1f3f4}{}\u{e007f}", spell(region));
+        let (result, arg) = (flag("gbsct") + &flag("gbwls"), flag("gbwls") + " we go");
+        assert!(hits(&json!(result), &json!(arg)).is_empty());
+    }
+
+    /// Dropping characters loses nothing: every fingerprint of the text as it is written is among
+    /// those taken, for texts mixed from all kinds of characters.
+    #[test]
+    fn what_is_found_in_the_text_as_written_is_kept() {
+        let parts = [
+            "bob",
+            "@",
+            "example.com",
+            " ",
+            "\n",
+            "/etc/app/key",
+            "GB82",
+            "483920",
+            ".",
+            "**",
+            "\u{200b}",
+            "\u{200c}",
+            "\u{ad}",
+            "\u{fe0f}",
+            "\u{e0061}",
+            "\u{e0040}",
+            "\u{e002e}",
+            "\u{3164}",
+            "\u{2800}",
+            "\u{1}",
+            "\u{9f}",
+            "\u{fffa}",
+            "\u{e9}",
+            "\u{ff21}",
+            "the numbers",
+        ];
+        let mut state = 7_u64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from(state >> 33).unwrap() % n
+        };
+        for _ in 0..4_000 {
+            let text: String = (0..1 + next(40))
+                .map(|_| parts[next(parts.len())])
+                .collect();
+            let lower: String = text.nfkc().flat_map(char::to_lowercase).collect();
+            let written = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+            let taken: HashSet<_> = fingerprints(&json!(text)).into_iter().collect();
+            let of = |kind, t: &str| taken.contains(&Fingerprint::of(kind, t));
+            if written.chars().count() >= MIN_LEAF_CHARS {
+                assert!(of(FingerprintKind::Leaf, &written), "{text:?}");
+            }
+            for e in entities(&written) {
+                assert!(of(FingerprintKind::Entity, &e), "{e} of {text:?}");
+            }
+            for k in winnowed_kgrams(&written) {
+                assert!(of(FingerprintKind::Kgram, &k), "{k:?} of {text:?}");
+            }
+        }
+    }
+
+    /// The form with the characters that are dropped has k-gram text of its own, so one of them
+    /// in a long text cuts nothing, and adds the few fingerprints around it.
+    #[test]
+    fn one_such_character_in_a_long_text_cuts_nothing() {
+        let plain = "the same few words again ".repeat(MAX_KGRAM_CHARS / 25);
+        let with = plain.replacen("few", "few\u{fe0f}", 1);
+        let (plain, with) = (
+            super::fingerprints(&json!(plain)),
+            super::fingerprints(&json!(with)),
+        );
+        assert!(!plain.cut && !with.cut);
+        // Its own leaf, and the k-grams with it.
+        let more = with.list.len() - plain.list.len();
+        assert!((2..=12).contains(&more), "{more}");
+        // Past their own k-gram text the other forms are cut, and say so.
+        let (zw, end) = (
+            "\u{200b}".repeat(9),
+            "the end of it all is not read any more",
+        );
+        let long = format!("{}{end}", zw.repeat(MAX_KGRAM_CHARS / 9));
+        assert!(super::fingerprints(&json!(long)).cut);
+    }
+
+    /// The order in which a value is taken, for when there is not room for all: the entities and
+    /// leaves of values and of names as read, those of the other forms of each, then the k-grams
+    /// as read and of the other forms.
+    #[test]
+    fn what_is_read_comes_before_its_other_forms() {
+        let value = json!({
+            "some more words for one\u{200b}two@example.com and others": "some more words for six\u{200b}ty@example.com and others",
+            "x": "bob@example.com",
+        });
+        let all = super::fingerprints(&value);
+        assert!(!all.cut);
+        let at = |kind, text: &str| {
+            let f = Fingerprint::of(kind, text);
+            all.list.iter().position(|g| *g == f).unwrap()
+        };
+        // One that the form of the same string as read does not have.
+        let kgram = |t: &str| {
+            let hidden = t.contains('\u{200b}');
+            let mut all = winnowed_kgrams(t).into_iter();
+            let own = all.find(|k| k.contains('\u{200b}') == hidden).unwrap();
+            at(FingerprintKind::Kgram, &own)
+        };
+        use FingerprintKind::{Entity, Leaf};
+        let order = [
+            at(Entity, "sixty@example.com"),
+            at(Leaf, "some more words for sixty@example.com and others"),
+            at(Entity, "onetwo@example.com"),
+            at(Leaf, "some more words for onetwo@example.com and others"),
+            at(
+                Leaf,
+                "some more words for six\u{200b}ty@example.com and others",
+            ),
+            at(
+                Leaf,
+                "some more words for one\u{200b}two@example.com and others",
+            ),
+            kgram("some more words for sixty@example.com and others"),
+            kgram("some more words for onetwo@example.com and others"),
+            kgram("some more words for six\u{200b}ty@example.com and others"),
+            kgram("some more words for one\u{200b}two@example.com and others"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    /// The work is in proportion to the text, whatever it is made of.
+    #[test]
+    fn a_token_of_one_character_takes_no_longer() {
+        for c in [
+            "@", "/", ".", "_", "a@", "a/", "a.", "=", "*/", "\\", "-", ":", "a@b.", "~",
+        ] {
+            for first in ["", "http:", "a.example"] {
+                let text = format!("{first}{}", c.repeat(400_000 / c.len()));
+                let start = std::time::Instant::now();
+                entities(&text);
+                let took = start.elapsed();
+                assert!(took.as_secs() < 5, "{first}{c}: {took:?}");
+            }
+        }
+    }
+
     #[test]
     fn host_names_without_a_scheme_are_entities() {
         let e = |t: &str| entities(&normalise(t));
@@ -845,6 +1696,159 @@ mod tests {
         );
     }
 
+    fn hits(result: &Value, arg: &Value) -> Vec<FingerprintKind> {
+        let index: HashSet<Fingerprint> = fingerprints(result).into_iter().collect();
+        let taken = fingerprints_up_to(arg, 1_000);
+        assert!(!taken.cut);
+        let hits = taken.list.iter().filter(|f| index.contains(f));
+        hits.map(|f| f.kind).collect()
+    }
+
+    /// The name of a member is text: a copy of it is found as a value and as a name, from a
+    /// result and from JSON in a text of one.
+    #[test]
+    fn names_of_members_are_text() {
+        use FingerprintKind::{Entity, Kgram, Leaf};
+        let long = "send the report to the new address before the end of the week";
+        for (name, kind) in [
+            ("blue heron", Leaf),
+            ("wörterbuch", Leaf),
+            ("bob@example.com", Entity),
+            ("account-4711234", Entity),
+            ("DE89370400440532013000", Entity),
+            (long, Kgram),
+            ("a_name_of_the_schema_that_goes_on_and_on", Leaf),
+        ] {
+            let plain = json!({ name: 1 });
+            let inner = json!({"content": [{"type": "text", "text": plain.to_string()}]});
+            let deep = json!({"a": [{"b": [{ name: null }]}]});
+            for result in [&plain, &inner, &deep] {
+                for arg in [&json!(name), &plain, &json!(plain.to_string())] {
+                    assert!(
+                        hits(result, arg).contains(&kind),
+                        "{name}: {result} / {arg}"
+                    );
+                }
+                let said = json!(format!("As asked, {name} it is."));
+                let found = hits(result, &said).contains(&kind);
+                assert_eq!(found, kind != Leaf, "{name}: {result}");
+            }
+        }
+    }
+
+    /// Two values that only have a field of the same name do not match.
+    #[test]
+    fn a_short_field_name_is_no_leaf() {
+        for name in [
+            "repository",
+            "created_at",
+            "Content-Type",
+            "$defaults",
+            "structuredContent",
+            "abcdefghij_abcdefghij_abcdefgh",
+        ] {
+            assert!(fingerprints(&json!({ name: 1 })).is_empty(), "{name}");
+            let inner = json!(format!("{{\"{name}\": 1}}"));
+            assert!(fingerprints(&inner).is_empty(), "{name}");
+            assert_eq!(fingerprints(&json!(name)).len(), 1, "{name}");
+        }
+        // One character more, and it has k-grams and is a leaf.
+        let name = "abcdefghij_abcdefghij_abcdefghi";
+        assert_eq!(name.len(), LONG_TEXT_MIN_CHARS);
+        assert!(fingerprints(&json!({ name: 1 })).len() > 1);
+    }
+
+    /// JSON in a text may have two members of one name. The agent reads both, so both are
+    /// taken, and what the value holds stays whole.
+    #[test]
+    fn a_repeated_member_of_json_in_a_text_is_kept() {
+        let (one, two) = ("the first blue heron", "the second grey heron");
+        for text in [
+            format!(r#"{{"note": "{one}", "note": "{two}"}}"#),
+            format!(r#"[{{"a": {{"note": "{one}"}}, "a": "{two}"}}]"#),
+            format!(r#"{{"note": ["{one}"], "note": "{two}", "note": 1, "note": null}}"#),
+        ] {
+            let result = json!({"content": [{"type": "text", "text": text}]});
+            let taken = super::fingerprints(&result);
+            assert!(!taken.cut);
+            assert_eq!(taken.list.len(), 2, "{text}");
+            for v in [one, two] {
+                assert!(hits(&result, &json!(v)).contains(&FingerprintKind::Leaf));
+                let arg = json!({"body": text});
+                assert!(hits(&json!(v), &arg).contains(&FingerprintKind::Leaf));
+            }
+        }
+        // JSON in the JSON of a text is one string.
+        let twice = json!(json!({"a": json!({"note": one}).to_string()}).to_string());
+        assert!(hits(&twice, &json!(one)).is_empty());
+        // Text that only begins like JSON is one string.
+        let text = format!(r#"{{"note": "{one}", "note": "{two}""#);
+        assert_eq!(hits(&json!(text), &json!(text))[0], FingerprintKind::Leaf);
+    }
+
+    /// Every kind of JSON value in a text reads as it does outside of one.
+    #[test]
+    fn json_in_a_text_reads_as_the_value() {
+        let value = json!({
+            "numbers": [1, -2, 3.5, u64::MAX, i64::MIN, 1e300],
+            "others": [true, false, null, [], {}],
+            "texts": ["blue heron", "a\u{e9}\n\"quoted\" \\ text", "", "x"],
+            "deep er": [[{"k": {"bob@example.com": "grey heron"}}]],
+        });
+        assert_eq!(
+            super::fingerprints(&value),
+            super::fingerprints(&json!(value.to_string()))
+        );
+    }
+
+    /// A name counts once towards the text that is read, and the names come after the values.
+    #[test]
+    fn names_take_what_the_values_leave() {
+        let bounds = |text_bytes| Bounds {
+            text_bytes,
+            ..Bounds::of_argument(1_000)
+        };
+        let heron = Fingerprint::of(FingerprintKind::Leaf, "blue heron");
+        let value = json!([{"a b c defg": 1}, {"a b c defg": "blue heron"}, {"a b c defg": 2}]);
+        let name = Fingerprint::of(FingerprintKind::Leaf, "a b c defg");
+        for (bytes, list, cut) in [
+            (20, vec![heron, name], false),
+            (
+                19,
+                vec![heron, Fingerprint::of(FingerprintKind::Leaf, "a b c def")],
+                true,
+            ),
+            (10, vec![heron], true),
+        ] {
+            assert_eq!(take(&value, bounds(bytes)), TakenFingerprints { list, cut });
+        }
+        // Distinct names of more bytes than are read: the rest is not kept.
+        let many: serde_json::Map<String, Value> = (0..1_000)
+            .map(|i| (format!("name {i:04}"), json!(1)))
+            .collect();
+        let taken = take(&Value::Object(many.clone()), bounds(90));
+        assert_eq!((taken.list.len(), taken.cut), (10, true));
+        let mut texts = Texts {
+            budget: 90,
+            list: Vec::new(),
+            name_bytes: 90,
+            names: Vec::new(),
+            seen: HashSet::new(),
+            cut: false,
+        };
+        texts.collect(&Value::Object(many));
+        assert_eq!(
+            (texts.names.len(), texts.seen.len(), texts.cut),
+            (10, 10, true)
+        );
+        // The entities of names come after the leaves of values.
+        let value = json!({"471123400001": "blue heron", "471123400002": "grey heron"});
+        let first = take(&value, Bounds::of_argument(2));
+        let leaf = |t: &str| Fingerprint::of(FingerprintKind::Leaf, t);
+        assert_eq!(first.list, [heron, leaf("grey heron")]);
+        assert!(first.cut);
+    }
+
     #[test]
     fn fingerprints_are_capped_and_distinct() {
         let long: String = (0..20_000).map(|i| format!("word{i} ")).collect();
@@ -968,10 +1972,7 @@ mod tests {
         assert_eq!(cut(&json!([spaces(MAX_TEXT_BYTES)])), (0, false));
         assert_eq!(cut(&json!([spaces(MAX_TEXT_BYTES), "x"])), (0, true));
         // What is never fingerprinted is not cut.
-        assert_eq!(
-            cut(&json!({"a key longer than that": 1_234_567_890})),
-            (0, false)
-        );
+        assert_eq!(cut(&json!({"a_field_name": 1_234_567_890})), (0, false));
         assert_eq!(cut(&json!(["short", null, true])), (0, false));
     }
 
@@ -1023,7 +2024,8 @@ mod tests {
         let cut = |v: Value| take(&v, bounds).cut;
         let full = "x".repeat(BYTES);
         assert!(!cut(json!(full)));
-        assert!(!cut(json!([full, "", 7, true, null, {"k": 1}, []])));
+        assert!(!cut(json!([full, "", 7, true, null, [], {}])));
+        assert!(cut(json!([full, {"k": 1}])));
         assert!(cut(json!(format!("{full}y"))));
         assert!(cut(json!([full, "y"])));
         assert!(cut(json!({"a": full, "b": {"c": ["y"]}})));
