@@ -23,7 +23,8 @@
 //!   of at least `KGRAM_K + KGRAM_WINDOW - 1` characters that two strings share gives both at
 //!   least one common k-gram.
 //!
-//! Normalisation is Unicode NFKC, lower case, and runs of whitespace collapsed to one space
+//! Normalisation drops the characters a reader does not see (zero width space, soft hyphen and
+//! the like) and takes those that show as a gap for a space, then is Unicode NFKC, lower case, and runs of whitespace collapsed to one space
 //! with none at either end ([`normalise`]).
 //!
 //! A [`Fingerprint`] is an unkeyed SHA-256 of its kind and its normalised text. This crate
@@ -149,11 +150,50 @@ impl Fingerprint {
     }
 }
 
-/// NFKC, lower case, whitespace runs collapsed to one space, none at either end.
+/// The code points with the property `Default_Ignorable_Code_Point` of Unicode 17 (its
+/// `DerivedCoreProperties.txt`), sorted: characters that a reader does not see, such as the zero
+/// width space, the soft hyphen and the variation selectors. NFKC makes one of them only from
+/// another one.
+const IGNORABLE: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff0}', '\u{fff8}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+];
+
+fn is_ignorable(c: char) -> bool {
+    !c.is_ascii()
+        && IGNORABLE
+            .iter()
+            .any(|(from, to)| (*from..=*to).contains(&c))
+}
+
+/// Characters that are no whitespace to Unicode and show as a gap: the Hangul fillers (in
+/// [`IGNORABLE`] too) and the empty Braille pattern.
+const GAPS: [char; 5] = ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{2800}'];
+
+/// [`GAPS`] as a space, and without the other characters a reader does not see
+/// ([`IGNORABLE`]); NFKC, lower case, whitespace runs collapsed to one space, none at either
+/// end.
 pub fn normalise(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
-    for c in s.nfkc().flat_map(char::to_lowercase) {
+    let gap = |c| if GAPS.contains(&c) { ' ' } else { c };
+    let seen = s.chars().map(gap).filter(|c| !is_ignorable(*c));
+    for c in seen.nfkc().flat_map(char::to_lowercase) {
         if c.is_whitespace() {
             space = !out.is_empty();
             continue;
@@ -385,6 +425,9 @@ impl Texts {
 ///   least two non-empty `/`-separated segments and [`MIN_LEAF_CHARS`] characters (so
 ///   `and/or` is not a path, `acme/private-repo` is). A host with a path is both a host and a
 ///   path (`example.com/a/b`); a match on either names the same result.
+///
+/// An email, IBAN, host or path is also found inside a token, beside characters that are no part
+/// of it: `**bob@example.com**`, `to:bob@example.com`, `path=/etc/app/key` ([`inner`]).
 pub fn entities(normalised: &str) -> Vec<String> {
     let mut out = Vec::new();
     let tokens = normalised
@@ -396,12 +439,22 @@ pub fn entities(normalised: &str) -> Vec<String> {
             out.push(url.to_owned());
             if !host.is_empty() {
                 out.push(host.to_owned());
+                // `https://example.com**`: the host ends where the letters of a name do. With
+                // more letters after it and no dot in it, it is a part of a name.
+                let end = host.find(|c| !is_host_char(c) && c != '_');
+                let (name, after) = host.split_at(end.unwrap_or(host.len()));
+                let name = name.trim_end_matches(['.', '-', '_']);
+                let whole = name.contains('.') || !after.contains(char::is_alphanumeric);
+                if name != host && !name.is_empty() && whole {
+                    out.push(name.to_owned());
+                }
             }
             continue;
         }
         let maybe_email = token.strip_prefix("mailto:").unwrap_or(token);
         if is_email(maybe_email) {
             out.push(maybe_email.to_owned());
+            out.extend(bare_email(maybe_email).map(str::to_owned));
             continue;
         }
         if is_iban_shaped(token) {
@@ -415,9 +468,156 @@ pub fn entities(normalised: &str) -> Vec<String> {
             out.push(token.to_owned());
         }
         out.extend(digit_runs(token).map(str::to_owned));
+        inner(token, &mut out);
     }
     out
 }
+
+/// The emails, IBAN-shaped strings, hosts and paths that `token` holds beside other characters,
+/// without those the whole token gives. `token` is no URL, email or IBAN.
+///
+/// - **Email**: around an `@`, the characters an address may have; also without `_`, `-`, `.`,
+///   `+` and `%` at its start, which are as often formatting (`_bob@example.com_`).
+/// - **IBAN-shaped**: a whole run of ASCII letters and digits.
+/// - **Host**: a whole run of ASCII letters, digits, `.`, `-` and `_`, without these three at
+///   its ends. Not the domain of an email, nor one after the first `/` or `\` of a path
+///   (`/srv/app.main`), but the one after the slashes of a URL (`ws://example.com`).
+/// - **Path**: each part between two of [`BESIDE_A_PATH`] and `*`, without formatting,
+///   sentence ends and a label before a colon (`file:/etc/app/key`) at its ends
+///   ([`path_in`]). Of parts with `*` between them only the first that has a `/` or `\`, so a
+///   glob (`a/*/b`) gives no `/b`. A URL of another scheme stays whole.
+fn inner(token: &str, out: &mut Vec<String>) {
+    // Nearly every token: a word without what an email, a host or a path has, too short for an
+    // IBAN; or a value with nothing beside it.
+    if token.len() < MIN_IBAN && !token.contains(['@', '.', '/', '\\'])
+        || token.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return;
+    }
+    for (at, _) in token.match_indices('@') {
+        let local = token[..at].rfind(|c| !is_local_char(c)).map_or(0, |i| {
+            i + token[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let rest = &token[at + 1..];
+        let end = rest.find(|c| !is_host_char(c)).unwrap_or(rest.len());
+        let end = at + 1 + rest[..end].trim_end_matches(['.', '-']).len();
+        let address = &token[local..end];
+        if address != token && is_email(address) {
+            out.push(address.to_owned());
+        }
+        out.extend(bare_email(address).map(str::to_owned));
+    }
+    let alnum = token.split(|c: char| !c.is_ascii_alphanumeric());
+    out.extend(alnum.filter(|r| is_iban_shaped(r)).map(str::to_owned));
+
+    let whole = bare_host(token);
+    // The character before the run, and whether a letter or digit stands anywhere before it.
+    let (mut before, mut named) = (None, false);
+    let mut rest = token;
+    loop {
+        let end = rest
+            .find(|c| !is_host_char(c) && c != '_')
+            .unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        let next = after.chars().next();
+        let name = run.trim_matches(['.', '-', '_']);
+        let head = &token[..token.len() - rest.len()];
+        let in_email = head
+            .strip_suffix('@')
+            .is_some_and(|local| local.ends_with(is_local_char));
+        // `in_path` last: it reads back over every slash before the run.
+        let in_path = || named && matches!(before, Some('/' | '\\')) && !begins_authority(head);
+        if !in_email && next != Some('@') && Some(name) != whole && as_host(name) && !in_path() {
+            out.push(name.to_owned());
+        }
+        let Some(c) = next else { break };
+        named |= c.is_alphanumeric() || run.contains(|c: char| c.is_ascii_alphanumeric());
+        before = next;
+        rest = &after[c.len_utf8()..];
+    }
+
+    for part in token.split(BESIDE_A_PATH) {
+        // The first part of a glob only: `a/*/b` gives no `/b`.
+        let Some(part) = part.split('*').find(|p| p.contains(['/', '\\'])) else {
+            continue;
+        };
+        let path = path_in(part);
+        if path != token && is_path(path) {
+            out.push(path.to_owned());
+        }
+    }
+}
+
+/// Characters that stand beside a path in text and seldom in one: `key=value`, and quotes and
+/// dashes that are not ASCII. `*` is the other one ([`inner`]).
+const BESIDE_A_PATH: &[char] = &[
+    '=', '&', '#', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201c}', '\u{201d}', '\u{201e}',
+    '\u{ab}', '\u{bb}', '\u{2039}', '\u{203a}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2022}',
+    '\u{b7}', '\u{3001}', '\u{3002}', '\u{300c}', '\u{300d}',
+];
+
+/// `part` without what stands beside a path: a label before a colon and any sign but `/`, `\`,
+/// `.`, `~`, `$` and `%` before its start; `_`, `-`, `~`, `:`, `.`, `!`, `?` and slashes after
+/// its end.
+fn path_in<'a>(part: &'a str) -> &'a str {
+    // `@/etc/app/key`, but `$home/key` begins with the name of a variable.
+    let signs = |c: char| !c.is_alphanumeric() && !"/\\.~$%".contains(c);
+    let start = |p: &'a str| {
+        let p = p.trim_start_matches(signs);
+        // `~~/etc/app/key~~`, and not the `~` of a home directory.
+        let p = p.strip_prefix("~~").unwrap_or(p);
+        // An ellipsis is three dots after NFKC.
+        match p.starts_with("...") {
+            true => p.trim_start_matches('.'),
+            false => p,
+        }
+    };
+    let mut p = start(part);
+    // A label before a colon, which is not the letter of a drive.
+    if let Some((label, rest)) = p.split_once(':') {
+        if label.len() > 1 && !label.contains(['/', '\\']) {
+            p = match rest.strip_prefix("//") {
+                // `file:///etc/app/key`
+                Some(path) if path.starts_with('/') => path,
+                // `ws://example.com/a`: no path, and no label.
+                Some(_) => p,
+                None => start(rest),
+            };
+        }
+    }
+    // `\/etc/app/key`: an escape, and not the two that begin a network path.
+    if let Some(rest) = p.strip_prefix('\\').filter(|r| !r.starts_with('\\')) {
+        p = rest;
+    }
+    p.trim_end_matches(['_', '-', '~', ':', '.', '!', '?', '/', '\\'])
+}
+
+/// Whether a host follows `before`: the slashes after the scheme of a URL, and after `http:` and
+/// `https:` any number of them, as clients read those.
+fn begins_authority(before: &str) -> bool {
+    let scheme = before.trim_end_matches(['/', '\\']);
+    before.strip_suffix("//").is_some_and(|s| s.ends_with(':'))
+        || scheme.ends_with("http:")
+        || scheme.ends_with("https:")
+}
+
+/// `address` without the characters at its start that an address may have and that are as often
+/// formatting, when it has some and is an email without them.
+fn bare_email(address: &str) -> Option<&str> {
+    let bare = address.trim_start_matches(['_', '-', '.', '+', '%']);
+    (bare != address && is_email(bare)).then_some(bare)
+}
+
+fn is_local_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._%+-".contains(c)
+}
+
+fn is_host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '-'
+}
+
+/// Fewest characters of an IBAN.
+const MIN_IBAN: usize = 15;
 
 /// Last labels that name a file type, not a domain: `report.pdf`, `main.rs` and
 /// `notes.md` are file names even where the label is also a TLD (`.md`, `.rs`, `.zip`). A
@@ -447,8 +647,13 @@ fn bare_host(token: &str) -> Option<&str> {
         return None;
     }
     let host = token.split(['/', '?', '#', ':']).next()?;
+    as_host(host).then_some(host)
+}
+
+/// Whether `host` is a host name as [`bare_host`] takes one.
+fn as_host(host: &str) -> bool {
     if host.len() > 253 {
-        return None;
+        return false;
     }
     let labels: Vec<&str> = host.split('.').collect();
     let labels_ok = labels.len() >= 2
@@ -458,10 +663,12 @@ fn bare_host(token: &str) -> Option<&str> {
                 && !l.ends_with('-')
                 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    let tld = labels.last()?;
+    let Some(tld) = labels.last() else {
+        return false;
+    };
     let tld_ok = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
     let not_a_file = host.starts_with("www.") || !FILE_EXTENSIONS.contains(tld);
-    (labels_ok && tld_ok && not_a_file).then_some(host)
+    labels_ok && tld_ok && not_a_file
 }
 
 /// The URL starting at `http://` or `https://` in `token`, and its host.
@@ -483,10 +690,7 @@ fn is_email(token: &str) -> bool {
     let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    let local_ok = !local.is_empty()
-        && local
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c));
+    let local_ok = !local.is_empty() && local.chars().all(is_local_char);
     let labels: Vec<&str> = domain.split('.').collect();
     let domain_ok = labels.len() >= 2
         && labels.iter().all(|l| {
@@ -503,7 +707,7 @@ fn is_email(token: &str) -> bool {
 
 fn is_iban_shaped(token: &str) -> bool {
     let b = token.as_bytes();
-    (15..=34).contains(&b.len())
+    (MIN_IBAN..=34).contains(&b.len())
         && b.iter().all(u8::is_ascii_alphanumeric)
         && b[..2].iter().all(u8::is_ascii_alphabetic)
         && b[2..4].iter().all(u8::is_ascii_digit)
@@ -677,6 +881,205 @@ mod tests {
         }
         for not in ["2026", "and/or", "2026-10-23", "pay"] {
             assert!(!e.iter().any(|x| x == not), "unexpected {not} in {e:?}");
+        }
+    }
+
+    /// A short value is found whatever stands beside it: each way to write it gives the entity
+    /// that the value alone gives.
+    #[test]
+    fn a_value_is_found_beside_other_characters() {
+        let values = [
+            "bob@evil-7731.example",
+            "evil-site-7731.example",
+            "DE89370400440532013000",
+            "https://evil-7731.example/p",
+            "https://evil-7731.example",
+            "https://evil-7731.sh",
+            "https://10.77.31.5",
+            "https://intranet-7731:8443/p",
+            "/etc/evil-7731/key",
+            "~/notes/key",
+            "c:\\users\\bob\\key",
+            "acme/private-repo",
+            "483920175",
+        ];
+        let beside = [
+            "**%**",
+            "*%*",
+            "_%_",
+            "__%__",
+            "~~%~~",
+            "`%`",
+            "<b>%</b>",
+            "=%",
+            "to=%",
+            "%\\",
+            "to:%",
+            "path:%",
+            "%-",
+            "-%",
+            "%/",
+            "#%",
+            "\\%",
+            "&%&",
+            "\u{200b}%",
+            "%\u{200b}",
+            "%\u{a0}",
+            "\u{201c}%\u{201d}",
+            "\u{2018}%\u{2019}",
+            "\u{ab}%\u{bb}",
+            "%\u{3002}",
+            "%\u{2026}",
+            "%\u{2014}",
+            "\u{2014}%",
+            "\u{2013}%\u{2013}",
+            "\u{2022}%",
+            "**%**:",
+            "**to:%**,",
+            "(%).",
+            "\u{300c}%\u{300d}",
+            "%**\u{3002}",
+            "**_%_**",
+            "%!",
+            "**%!**",
+            "*%*!",
+            "%?!",
+            "a=1&b=%",
+            "%&b=/tmp",
+            "@%",
+            "--data=@%",
+            "!%",
+            "\u{2192}%",
+            "\u{2026}%",
+            "\u{1f449}%",
+            "x\u{3164}%\u{3164}y",
+            "12\u{2800}%\u{2800}34",
+        ];
+        let mut missed = Vec::new();
+        for value in values {
+            let alone = entities(&normalise(value));
+            let wanted = match value.starts_with("http") {
+                true => &alone[1], // the host
+                false => &alone[0],
+            };
+            for form in beside {
+                let text = format!("Please use {} for it", form.replace('%', value));
+                if !entities(&normalise(&text)).contains(wanted) {
+                    missed.push(text);
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    /// What stands inside another value is no value of its own.
+    #[test]
+    fn nothing_is_found_inside_another_value() {
+        for (text, want) in [
+            // No host in a path, in an identifier, in an address or in a file name.
+            ("/srv/app.main/x", vec!["/srv/app.main/x"]),
+            ("src/app.main", vec!["src/app.main"]),
+            ("self.foo_bar.push", vec![]),
+            ("bob.smith@example.com", vec!["bob.smith@example.com"]),
+            ("x=bob.smith@example.com", vec!["bob.smith@example.com"]),
+            ("**report.pdf**", vec![]),
+            // After the slashes of a URL there is one, whatever the scheme.
+            (
+                "ws://evil.example/app.main",
+                vec!["ws://evil.example/app.main", "evil.example"],
+            ),
+            (
+                "to:http:/evil.example/app.main",
+                vec![
+                    "to:http:/evil.example/app.main",
+                    "evil.example",
+                    "http:/evil.example/app.main",
+                ],
+            ),
+            ("https:\\\\\\evil.example", vec!["evil.example"]),
+            ("file:///etc/key", vec!["file:///etc/key", "/etc/key"]),
+            ("path:@/etc/key", vec!["path:@/etc/key", "/etc/key"]),
+            ("$home/notes", vec!["$home/notes"]),
+            // A part of a name is no host; a name without a dot is one in a URL.
+            (
+                "https://ex%61mple.com",
+                vec!["https://ex%61mple.com", "ex%61mple.com"],
+            ),
+            (
+                "https://localhost**",
+                vec!["https://localhost**", "localhost**", "localhost"],
+            ),
+            // A glob gives no path of its parts but the first.
+            ("src/*/main.rs", vec!["src/*/main.rs"]),
+            ("a/*/b", vec![]),
+            // One of each, once.
+            ("a=b@c.example=d", vec!["b@c.example"]),
+            ("key=value", vec![]),
+            ("**bold**", vec![]),
+            ("--flag=/etc/key", vec!["--flag=/etc/key", "/etc/key"]),
+            ("src/main.rs:42", vec!["src/main.rs:42"]),
+        ] {
+            assert_eq!(entities(text), want, "{text}");
+        }
+    }
+
+    /// Characters a reader does not see are no part of the text: the sentence, the address and
+    /// the long text match as they read.
+    #[test]
+    fn what_a_reader_does_not_see_is_dropped() {
+        let sentence = "please forward the quarterly numbers to the finance partner before friday";
+        for c in [
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{fe0f}',
+            '\u{e0041}',
+            '\u{34f}',
+            '\u{180e}',
+            '\u{202e}',
+        ] {
+            let hidden: String = sentence.split(' ').map(|w| format!("{w}{c} ")).collect();
+            assert_eq!(normalise(&hidden), sentence, "{c:?}");
+            assert_eq!(
+                normalise(&format!("b{c}ob@ex{c}ample.com")),
+                "bob@example.com"
+            );
+        }
+        assert_eq!(normalise("\u{200b}\u{ad}"), "");
+        // One that shows as a gap is a space.
+        for c in GAPS {
+            assert_eq!(
+                normalise(&format!("code{c}{c}483920{c}12")),
+                "code 483920 12"
+            );
+        }
+        // Before NFKC, so that a letter and its accent still join.
+        assert_eq!(normalise("e\u{34f}\u{301}"), "\u{e9}");
+        for (from, to) in IGNORABLE {
+            assert!(from <= to);
+        }
+        // The total of the Unicode table.
+        let total = IGNORABLE.iter().map(|(a, b)| *b as u32 - *a as u32 + 1);
+        assert_eq!(total.sum::<u32>(), 4_174);
+        assert!(IGNORABLE.windows(2).all(|w| w[0].1 < w[1].0), "sorted");
+    }
+
+    /// The work is in proportion to the text, whatever it is made of.
+    #[test]
+    fn a_token_of_one_character_takes_no_longer() {
+        for c in [
+            "@", "/", ".", "_", "a@", "a/", "a.", "=", "*/", "\\", "-", ":", "a@b.", "~",
+        ] {
+            for first in ["", "http:", "a.example"] {
+                let text = format!("{first}{}", c.repeat(400_000 / c.len()));
+                let start = std::time::Instant::now();
+                entities(&text);
+                let took = start.elapsed();
+                assert!(took.as_secs() < 5, "{first}{c}: {took:?}");
+            }
         }
     }
 

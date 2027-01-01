@@ -127,16 +127,16 @@ pub enum Derive {
     /// (`tel:911` counts host `tel`), which counts a destination where refusing would also be
     /// safe.
     ///
-    /// The injection suite's host entities (`fingerprint::entities`) are a separate,
-    /// deliberately looser grammar. Where both give a host for one token they give the same
-    /// one, except for: a host with non-canonical spelling that WHATWG rewrites (IPv4 in hex, octal or short form, IDNA and other non-ASCII, trailing dots in
-    /// a full URL), an IPv6 literal (whose brackets the entity tokeniser splits on), and a
-    /// token that holds a second `http(s)://` URL after its start (the entity grammar takes
-    /// the embedded URL's host, this one the leading host). For a bare host only the last
-    /// class arises, since the entity grammar takes only ASCII names that end in a label of
-    /// letters, and no user info. The property test
-    /// `derived_host_agrees_with_the_fingerprint_host` in `tests/limits_props.rs` checks the
-    /// rest.
+    /// The host entities of argument taint (`fingerprint::entities`) are a separate,
+    /// deliberately looser grammar, which can find more than one host in a token. The host
+    /// counted here is among them, except for: a host with non-canonical spelling that WHATWG
+    /// rewrites (IPv4 in hex, octal or short form, IDNA and other non-ASCII), an IPv6 literal
+    /// (whose brackets the entity tokeniser splits on), a token that holds a second
+    /// `http(s)://` URL after its start (the entity grammar takes the embedded URL's host,
+    /// this one the leading host), and, outside an `http(s)://` URL, a name that is no entity
+    /// by itself (without a dot, or with the ending of a file) and a host after user info. The
+    /// property test `derived_host_is_among_the_entities` in `tests/limits_props.rs` checks
+    /// the rest.
     ///
     /// A bare value counts the host a client reaches when it adds `http://` to it. For a tool
     /// that resolves its argument against a current page, give the argument as a full URL in
