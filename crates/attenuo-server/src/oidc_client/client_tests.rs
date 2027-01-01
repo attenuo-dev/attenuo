@@ -43,7 +43,7 @@ fn endpoints(base: &str) -> Discovery {
 /// was worked out apart from this code.
 #[test]
 fn the_csrf_token_of_a_session_is_fixed() {
-    let id = cookie_bytes(SECRET).unwrap();
+    let id = URL_SAFE_NO_PAD.decode(SECRET).unwrap().try_into().unwrap();
     assert_eq!(
         csrf_token_of(&id),
         "zWLZwtRb7ECxIPctYO8CI3mjNJz4ad5c8VCxZ2LGwYw"

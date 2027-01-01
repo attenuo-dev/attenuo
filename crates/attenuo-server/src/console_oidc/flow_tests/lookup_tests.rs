@@ -7,7 +7,7 @@ use super::*;
 
 /// Each kind of route whose gate looks a cookie up: the admin API's, a revoke, the console's
 /// own, and another tenant's.
-const LOOKED_UP: &[(&str, &str)] = &[
+pub(super) const LOOKED_UP: &[(&str, &str)] = &[
     ("GET", "/admin/whoami"),
     ("GET", "/admin/audit"),
     ("POST", "/admin/leases/revoke"),
@@ -21,7 +21,12 @@ const LOOKED_UP: &[(&str, &str)] = &[
 
 /// The answer to `method path` with `cookie`: status, the headers but the date and
 /// `Connection` (which a request with a body nobody read gets), and the body.
-async fn answer(h: &H, method: &str, path: &str, cookie: &str) -> (StatusCode, String, Value) {
+pub(super) async fn answer(
+    h: &H,
+    method: &str,
+    path: &str,
+    cookie: &str,
+) -> (StatusCode, String, Value) {
     let mut req = h.session_req(method.parse().unwrap(), path, cookie);
     if method == "POST" {
         req = req.header("origin", &h.origin).json(&json!({}));
@@ -38,7 +43,7 @@ async fn answer(h: &H, method: &str, path: &str, cookie: &str) -> (StatusCode, S
     (status, headers.join("\n"), r.json().await.unwrap())
 }
 
-fn counted(h: &H, result: &str) -> u64 {
+pub(super) fn counted(h: &H, result: &str) -> u64 {
     let name = format!("attenuo_console_session_lookups_total{{result=\"{result}\"}} ");
     let text = h.state.metrics.render();
     let line = text.lines().find_map(|l| l.strip_prefix(&name));
@@ -52,7 +57,7 @@ fn counted(h: &H, result: &str) -> u64 {
 async fn a_cookie_that_cannot_be_looked_up_is_overloaded_on_every_route() {
     let h = tenant_views_tests::start("alpha-op-of-the-look-up-tests").await;
     let session = h.sign_in().await;
-    let made_up = super::super::b64(&super::super::random32());
+    let made_up = h.made_cookie(super::super::random32());
     let taken = h.oidc.sessions().lookups().take_all(true);
     let before = counted(&h, "overloaded");
     let mut asked = 0;
@@ -96,7 +101,7 @@ async fn a_cookie_that_cannot_be_looked_up_is_overloaded_on_every_route() {
 async fn a_look_up_waits_for_its_turn_on_every_route() {
     let h = tenant_views_tests::start("alpha-op-of-the-waiting-tests").await;
     let lookups = h.oidc.sessions().lookups().clone();
-    let made_up = super::super::b64(&super::super::random32());
+    let made_up = h.made_cookie(super::super::random32());
     let (turns, room) = lookups.free();
     for (method, path) in LOOKED_UP {
         let taken = lookups.take_all(false);

@@ -541,7 +541,7 @@ async fn with_tenancy_off_the_console_has_no_tenant_views() {
 
 /// The session id of a session cookie's value, as the store keys it.
 fn session_key(cookie: &str) -> [u8; 32] {
-    super::super::sha256(&super::super::cookie_bytes(cookie).expect("a session cookie"))
+    super::super::sha256(&session_id(cookie))
 }
 
 /// Unprefixed `whoami` takes its top-level role and its scope from one place: the platform's
@@ -675,10 +675,7 @@ async fn a_tenant_the_session_does_not_reach_answers_as_unknown_before_any_write
     });
     let session = h.sign_in().await;
     let csrf = h.csrf(&session).await;
-    let made_up = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(super::super::random32())
-    };
+    let made_up = h.made_cookie(super::super::random32());
     let now = || h.state.now().unix_timestamp();
     let before = h
         .oidc

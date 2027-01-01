@@ -237,8 +237,11 @@ pub enum TimeoutKind {
 pub(crate) enum ConsoleLookup {
     /// A live session.
     Live,
-    /// No live session has this id.
+    /// No live session has this id, or the time in the cookie has passed.
     None,
+    /// No server with this issuer key and these settings made the cookie. The store was not
+    /// asked.
+    Foreign,
     /// The look-up got no turn: too many others ran and waited.
     Overloaded,
     /// The store did not answer, or what it holds cannot be read.
@@ -247,12 +250,19 @@ pub(crate) enum ConsoleLookup {
 
 impl ConsoleLookup {
     /// In the order of the variants, which index the counters.
-    const ALL: [Self; 4] = [Self::Live, Self::None, Self::Overloaded, Self::Failed];
+    const ALL: [Self; 5] = [
+        Self::Live,
+        Self::None,
+        Self::Foreign,
+        Self::Overloaded,
+        Self::Failed,
+    ];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
             Self::None => "none",
+            Self::Foreign => "foreign",
             Self::Overloaded => "overloaded",
             Self::Failed => "failed",
         }
@@ -2652,7 +2662,8 @@ impl Metrics {
                 &mut out,
                 "console_session_lookups_total",
                 "Look-ups of the session of a request's cookie, by result: live, none (no live \
-                 session has this id), overloaded (too many look-ups were waiting, answered 503) \
+                 session has this id, or its time has passed), foreign (the cookie was not made \
+                 with this issuer key and these settings, the store was not asked), overloaded (too many look-ups were waiting, answered 503) \
                  or failed (the store). Written only when sign-in is on.",
                 "counter",
             );

@@ -413,12 +413,6 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     found
 }
 
-/// The 32 bytes of a random cookie value, if it is exactly that in base64url.
-pub(crate) fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
-    let v = URL_SAFE_NO_PAD.decode(value).ok()?;
-    v.try_into().ok()
-}
-
 /// Log that the identity provider `issuer` failed (`what`, a fixed key) with `detail`: a warn
 /// line when `limit` allows one at `now`, with the count left out, else a line at debug.
 /// The key is `what` and the issuer of the configuration,
