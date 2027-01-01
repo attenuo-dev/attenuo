@@ -474,6 +474,9 @@ max_sessions = 1000
 dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
 
+[limits]
+max_decisions_at_once = 8
+
 [tenancy.overrides.acme]
 max_in_flight = 32
 rate_limit_max_keys = 500

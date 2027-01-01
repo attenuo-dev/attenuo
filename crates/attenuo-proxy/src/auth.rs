@@ -5,6 +5,7 @@
 //! decision. The real implementation (token verification + policy engine + audit log) plugs in
 //! behind this trait; tests use `testing::StaticAuthorizer` (behind the `testing` feature).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -674,6 +675,9 @@ pub trait Authorizer: Send + Sync {
     /// and its chain as the call's decision record does, with the digest of its arguments and
     /// not the arguments: what the proxy keeps of a call while it waits.
     ///
+    /// `result` is counted so that an implementation can work on it on another thread without a
+    /// copy. It should have let go of its own count when it returns, else the proxy copies it.
+    ///
     /// Implementations that keep an audit log must append a `tool_result` record and, for an
     /// untrusted result, add a label to the delegation run's taint state. `Err` carries a
     /// reason code (normally [`REASON_LABEL_ERROR`]) and the proxy then withholds the result:
@@ -683,7 +687,7 @@ pub trait Authorizer: Send + Sync {
         &self,
         call: &ResultCall,
         decision_id: Uuid,
-        result: &Value,
+        result: &Arc<Value>,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<(), String> {
@@ -709,7 +713,7 @@ pub trait Authorizer: Send + Sync {
     async fn record_upstream_message(
         &self,
         message: &ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         now: OffsetDateTime,
     ) -> Result<(), String> {
         let _ = (message, value, now);

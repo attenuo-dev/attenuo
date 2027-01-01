@@ -1438,6 +1438,124 @@ async fn a_unit_on_postgres_keeps_the_tenants_lease_quota() {
     );
 }
 
+/// A tenant's call with a granted approval waits for its turn with no transaction open: on
+/// Postgres it waits longer than a transaction may stand idle, and is allowed by its approval.
+/// So also when it waits again, since another approval was there when it came to take its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waits_for_its_turn_with_no_transaction_open_on_postgres() {
+    let Some(db) = Db::new("a_call_waits_for_its_turn_with_no_transaction_open_on_postgres").await
+    else {
+        return;
+    };
+    let page = "[approvals]\nclient_id = \"approval-page\"\n";
+    db.write_tenant(
+        "acme",
+        &format!("{page}{WITH_POLICIES}unknown_tools = \"allow\"\n"),
+    );
+    let asks = "permit (principal, action, resource);\n@obligation(\"approval\")\n\
+                forbid (principal, action, resource) when { !context.approval.present };\n";
+    std::fs::write(db.tenants().join("acme/policies.cedar"), asks).unwrap();
+    db.set_in_config("limits", "max_decisions_at_once", 1);
+    db.set_in_config("limits", "decision_wait_seconds", 60);
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let scope = crate::cluster::Scope::Term { term, epoch };
+    crate::cluster::scoped(Some(scope), async move {
+        let id = attenuo_core::TenantId::parse("acme").unwrap();
+        let acme = super::routes::resolve(&state, &id).await;
+        let acme = acme.unwrap_or_else(|| {
+            let others = state.tenants().others();
+            let why = others.entries.get("acme").map(|e| e.last_error.clone());
+            panic!("no routes: {why:?} {:?}", others.refused)
+        });
+        state.blocking(move |s| waits_idle(s, &acme)).await;
+    })
+    .await;
+}
+
+/// The part of [`a_call_waits_for_its_turn_with_no_transaction_open_on_postgres`] that blocks.
+fn waits_idle(s: &AppState, acme: &Arc<crate::tenant::TenantState>) {
+    use crate::authz::decision_turn_tests::grant_anew;
+    use crate::authz::turns::Asker;
+    use attenuo_audit::{Approval, ApprovalMethod, ApprovalStore as _, LeaseRegistry as _};
+    use attenuo_core::{AgentId, Capability, CapabilitySet, DelegationChain, ToolCall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Longer than `idle_in_transaction_session_timeout`, as the store sets it.
+    let idle = PostgresConfig::new("").idle_in_transaction_timeout + Duration::from_secs(1);
+    let (now, hour) = (s.now(), time::Duration::hours(1));
+    let lease = attenuo_core::LeaseId::new("waits-idle");
+    let leases = &acme.stores.leases;
+    leases.register(&lease, None, now + hour).unwrap();
+    leases.record_cnf(&lease, None).unwrap();
+    let user = attenuo_core::OriginatingUser {
+        subject: "alice".into(),
+        issuer: "https://idp.example".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let caps = CapabilitySet::from_iter([Capability::new("mail", "send")]);
+    let chain = DelegationChain::root(user, AgentId::new("a"), caps, now, hour, lease).unwrap();
+    let chain = crate::authz::bind_hops(&**leases, chain);
+    let call = ToolCall::new("mail", "send", json!({"to": "bob"}));
+    let ctx = attenuo_proxy::CallContext {
+        token_presented: true,
+        ..Default::default()
+    };
+    let p = &acme.pipeline;
+    let asked = p.decide_with(&chain, &call, &ctx, now);
+    let why = format!("an approval is opened: {asked:?}");
+    let asked = asked.approval.expect(&why).approval_id;
+    let like = leases.approval(&asked.to_string()).unwrap().unwrap();
+    // Declined, so that no new one joins it.
+    let by = attenuo_audit::Approver {
+        subject: "operator".into(),
+        method: ApprovalMethod::AdminToken,
+    };
+    leases.decide_approval(&like.id, false, &by, now).unwrap();
+    let with = |id: uuid::Uuid| Approval {
+        id: id.to_string(),
+        ..like.clone()
+    };
+
+    // The evaluation that waits is the first one, and then the second one: before it another
+    // call takes the approval, and a user grants a new one.
+    for waits_at in [0, 1] {
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        grant_anew(&**leases, &with(first), ApprovalMethod::AdminToken, now);
+        let (acme, new) = (Arc::clone(acme), with(second));
+        let asked = AtomicUsize::new(0);
+        *p.mid_decision_hook.lock().unwrap() = Some(Box::new(move || {
+            let n = asked.fetch_add(1, Ordering::Relaxed);
+            if n < waits_at {
+                let (run, hop, call) = (&new.chain_id, &new.lease, &new.call_hash);
+                let none = attenuo_audit::Holder::default();
+                let leases = &acme.stores.leases;
+                let took = leases.take_approval(run, hop, call, none, "another", now);
+                took.unwrap();
+                grant_anew(&**leases, &new, ApprovalMethod::IdToken, now);
+            } else if n == waits_at {
+                let other = attenuo_core::TenantId::parse("other").unwrap();
+                let turns = acme.pipeline.turns().expect("tenancy is on");
+                let busy = turns.take(&other, None, &Asker::default()).unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(idle);
+                    drop(busy);
+                });
+            }
+        }));
+        let started = Instant::now();
+        let d = p.decide_with(&chain, &call, &ctx, now);
+        assert!(started.elapsed() >= idle, "it waited");
+        assert!(d.is_allow(), "{waits_at}: {d:?}");
+        let used = [first, second][waits_at];
+        assert_eq!(d.consumed_approval.map(|(id, _)| id), Some(used));
+    }
+}
+
 /// On Postgres, the node that takes over delivers the notices left open, each by its own
 /// tenant's notifier and to its receiver only (`acme`'s never at `beta`'s, the default tenant's
 /// at neither), through the connections of the notify work.

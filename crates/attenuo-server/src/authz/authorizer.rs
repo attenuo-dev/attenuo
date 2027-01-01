@@ -15,7 +15,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::pipeline::on_blocking_pool;
+use super::pipeline::{on_blocking_pool, record_on_blocking_pool};
 use super::usage::micros;
 use super::{
     result_digest, untrusted_args_json, usage_json, LimitHit, Pipeline, REASON_LABEL_ERROR,
@@ -654,22 +654,22 @@ impl Authorizer for ServerAuthorizer {
         &self,
         call: &ResultCall,
         decision_id: Uuid,
-        result: &Value,
+        result: &Arc<Value>,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<(), String> {
-        // The canonical form and the fingerprints are computed here, so the result itself is
-        // not copied to the blocking pool; only its digest and fingerprints are.
-        let digest = result_digest(result).map_err(|e| {
-            tracing::error!(error = %e, "result has no canonical form; withholding it");
-            REASON_LABEL_ERROR.to_string()
-        })?;
-        let spans = spans_of(
-            self.pipeline.output_label_of(&call.server, &call.tool),
-            result,
-        );
-        let call = call.clone();
-        on_blocking_pool(&self.pipeline, move |p| {
+        // The digest and the fingerprints take a core for as long as the result is long, so
+        // they are worked out on the thread that writes the record, in a turn of the tenant's.
+        let (call, result) = (call.clone(), Arc::clone(result));
+        record_on_blocking_pool(&self.pipeline, move |p| {
+            let (digest, spans) = p.in_turn_to_the_end(|| {
+                let label = p.output_label_of(&call.server, &call.tool);
+                (result_digest(&result), spans_of(label, &result))
+            });
+            let digest = digest.map_err(|e| {
+                tracing::error!(error = %e, "result has no canonical form; withholding it");
+                REASON_LABEL_ERROR.to_string()
+            })?;
             p.record_result(&call, decision_id, digest, &spans, is_error, now)
         })
         .await
@@ -679,7 +679,7 @@ impl Authorizer for ServerAuthorizer {
     async fn record_upstream_message(
         &self,
         message: &ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         now: OffsetDateTime,
     ) -> Result<(), String> {
         // The name it is recorded, labelled and counted under.
@@ -714,13 +714,15 @@ impl Authorizer for ServerAuthorizer {
                 return Err(attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD.to_string());
             }
         }
-        // As for a result: only the digest and the fingerprints go to the blocking pool.
-        let digest = result_digest(value).map_err(|e| {
-            tracing::error!(error = %e, "upstream message has no canonical form; withholding it");
-            REASON_LABEL_ERROR.to_string()
-        })?;
-        let spans = fingerprints(value);
-        on_blocking_pool(&self.pipeline, move |p| {
+        let value = Arc::clone(value);
+        record_on_blocking_pool(&self.pipeline, move |p| {
+            // As for a result.
+            let (digest, spans) =
+                p.in_turn_to_the_end(|| (result_digest(&value), fingerprints(&value)));
+            let digest = digest.map_err(|e| {
+                tracing::error!(error = %e, "upstream message has no canonical form; withholding it");
+                REASON_LABEL_ERROR.to_string()
+            })?;
             p.record_upstream_message(&message, digest, &spans, now)
         })
         .await

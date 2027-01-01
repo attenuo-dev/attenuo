@@ -1590,7 +1590,7 @@ impl Authorizer for StaticAuthorizer {
         &self,
         call: &attenuo_core::ResultCall,
         decision_id: uuid::Uuid,
-        result: &Value,
+        result: &Arc<Value>,
         is_error: bool,
         _now: OffsetDateTime,
     ) -> Result<(), String> {
@@ -1600,7 +1600,7 @@ impl Authorizer for StaticAuthorizer {
             .push(RecordedResult {
                 call: call.clone(),
                 decision_id,
-                result: result.clone(),
+                result: Value::clone(result),
                 is_error,
             });
         if self.fail_results.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1613,7 +1613,7 @@ impl Authorizer for StaticAuthorizer {
     async fn record_upstream_message(
         &self,
         message: &attenuo_core::ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         _now: OffsetDateTime,
     ) -> Result<(), String> {
         self.messages
@@ -1621,7 +1621,7 @@ impl Authorizer for StaticAuthorizer {
             .expect("messages mutex")
             .push(RecordedMessage {
                 message: message.clone(),
-                value: value.clone(),
+                value: Value::clone(value),
             });
         let failing = self.fail_messages.lock().expect("fail messages mutex");
         if failing.contains(&message.tool) {

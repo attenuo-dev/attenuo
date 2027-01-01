@@ -3003,7 +3003,7 @@ mod tests {
         // (file, how many, how the work is scoped)
         const PLACES: &[(&str, usize, &str)] = &[
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
-            ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
+            ("authz/pipeline.rs", 3, "on_blocking_pool and record_on_blocking_pool: Carry takes the caller's scope along, also through the task in which a record waits for its place"),
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
             ("lib.rs", 26, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), the timer that tries again a tenant's notifier that could not start (a reconcile, under the lock of forget_unserved, as at a tenants reload; a notifier it starts is gated as any other), sink shutdown waits (the tenants' notifiers and export sinks among them), the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node); the pod label task, which reads the leadership and the DPoP fence in memory and calls the Kubernetes API, no store; the timer of the keys of [encryption] and its run on a thread that may block, under Scope::Term of its JobTimer, whose rows and records go through stores that check the term, and which on a node that does not lead only forgets keys"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
@@ -3460,9 +3460,10 @@ mod tests {
             ("routes/encryption_keys.rs", 1, "what is still to be sent of one key bundle, which a clock lets go of: one answer's own state"),
             ("routes/shown_entry.rs", 1, "with tenancy on, how many reads of the audit log of each tenant may ask for keys at once: places taken and given back, which decide no call"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
-            ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
+            ("authz/pipeline.rs", 2, "test hooks"),
             ("authz/quarantine.rs", 12, "holds: they only refuse; one goes only after its request's own store write or record went in, which the stores refuse outside the request's term"),
             ("authz/shared_policy.rs", 1, "the policy set in force: changed through change_memory"),
+            ("authz/turns.rs", 6, "the line of turns for policy work, who waits in it and whether their request is still there, and the run and user locks: they say when a decision is made, not what it is"),
             ("audit_export/mod.rs", 6, "the export thread's state: each step acts in one term (Workers), and a batch of an earlier term is never sent; a test record of the kind of background work the thread ran as"),
             ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
             ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
@@ -3505,7 +3506,9 @@ mod tests {
             (
                 "console_oidc/places.rs",
                 2,
-                "the places and turns of the callbacks that ask the identity provider, the \
+                "the places and turns of the callbacks that ask the identity provider, those of \
+                 the look-ups of sessions and of the console's requests at a tenant's admin \
+                 share, which only make one wait or refuse it; the \
                  sign-ins that a callback is completing, and which accounts have no kept place \
                  after refused codes: which callback goes first, never who may sign in",
             ),

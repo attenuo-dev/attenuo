@@ -1749,6 +1749,25 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
+/// The place of [`result_part`] in `msg`, and its second answer.
+fn result_slot(msg: &mut Value) -> (&mut Value, bool) {
+    let (part, is_error) = result_part(msg);
+    let name = match () {
+        () if std::ptr::eq(part, msg) => return (msg, is_error),
+        () if is_error => "error",
+        () => "result",
+    };
+    (&mut msg[name], is_error)
+}
+
+/// The place of [`message_part`] in `msg`. `None`: it has no `params`, and the part is `null`.
+fn message_slot(msg: &mut Value) -> Option<&mut Value> {
+    if std::ptr::eq(message_part(msg), msg) {
+        return Some(msg);
+    }
+    msg.get_mut("params")
+}
+
 /// Is `msg` a response that names no request: no string `method`, and an `id` that is `null` or
 /// missing? No entry is ever awaited under such an id, so it is the answer to no call, yet a
 /// client may take it for the answer to the one request it waits for. The proxy records it as
@@ -2052,10 +2071,17 @@ impl Labeller {
             return false;
         }
         let message = origin.message(method);
+        // Lent for the call and put back: the authorizer may read it on another thread, and a
+        // copy would cost as much as the message is long.
+        let mut slot = message_slot(msg);
+        let part = Arc::new(slot.as_deref_mut().map_or(Value::Null, Value::take));
         let recorded = self
             .authorizer
-            .record_upstream_message(&message, message_part(msg), OffsetDateTime::now_utc())
+            .record_upstream_message(&message, &part, OffsetDateTime::now_utc())
             .await;
+        if let Some(slot) = slot {
+            *slot = Arc::unwrap_or_clone(part);
+        }
         match recorded {
             Ok(()) => false,
             Err(reason) if reason == attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD => {
@@ -2169,7 +2195,6 @@ impl Labeller {
             }
             return Labelled::Kept;
         };
-        let (part, is_error) = result_part(msg);
         // The exported `attenuo.record_result` span: a child of the response span when the
         // body is buffered, or (on a stream, after the request returned) a new span linked to
         // the request that made the call. The authorizer fills in the label and the audit seq.
@@ -2184,17 +2209,21 @@ impl Labeller {
         if let (Some(hook), Some(origin)) = (self.authorizer.trace(), pending.origin) {
             hook.link_detached(&span, origin);
         }
+        // Lent for the call and put back, as in `record_message`.
+        let (slot, is_error) = result_slot(msg);
+        let part = Arc::new(slot.take());
         let recorded = self
             .authorizer
             .record_result(
                 &pending.call,
                 pending.decision_id,
-                part,
+                &part,
                 is_error,
                 OffsetDateTime::now_utc(),
             )
             .instrument(span.clone())
             .await;
+        *slot = Arc::unwrap_or_clone(part);
         match recorded {
             Ok(()) if refuse => {
                 // Recorded as the call's answer, which it is; the client gets the refusal.
@@ -2471,6 +2500,27 @@ mod tests {
     fn admitted(l: &Labeller, mut body: Value) -> Value {
         l.answers.admit_body(&mut body);
         body
+    }
+
+    /// What is lent to the authorizer is the part that is read, in each form of a message.
+    #[test]
+    fn the_slots_are_the_places_of_the_parts() {
+        for msg in [
+            json!({"id": 1, "result": {"a": 1}}),
+            json!({"id": 1, "error": {"code": 1}}),
+            json!({"id": 1, "error": {"code": 1}, "params": ["x"]}),
+            json!({"id": 1, "result": 1, "error": 2}),
+            json!({"id": 1, "result": {}, "method": ["x"]}),
+            json!({"method": "notifications/message", "params": {"data": "x"}}),
+            json!({"method": "notifications/message"}),
+            json!({"method": "notifications/message", "other": "x"}),
+            json!("text"),
+        ] {
+            let (part, is_error) = result_part(&msg);
+            assert_eq!(result_slot(&mut msg.clone()), (&mut part.clone(), is_error));
+            let slot = message_slot(&mut msg.clone()).map(|s| s.clone());
+            assert_eq!(slot.unwrap_or(Value::Null), *message_part(&msg), "{msg}");
+        }
     }
 
     #[test]
