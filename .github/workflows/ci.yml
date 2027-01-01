@@ -997,6 +997,8 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test proxy benchmark comparisons on fixtures
+        run: python3 scripts/test_compare_bench.py
       - name: Check relative links in Markdown
         run: python3 scripts/check-links.py
       - name: Check public hygiene of the tracked tree
