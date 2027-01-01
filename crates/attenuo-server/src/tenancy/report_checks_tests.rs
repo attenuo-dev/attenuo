@@ -164,8 +164,14 @@ async fn the_files_are_checked_with_the_guard_on_disk() {
     assert_eq!(named(&state), ["alpha", "beta"]);
     std::fs::remove_file(f.guard_file()).unwrap();
     assert_eq!(named(&state), ["alpha", "beta"]);
+    // A pass that ends at the guard is one too, so a long one has a pause after it.
+    std::fs::write(f.guard_file(), "no guard").unwrap();
+    assert_eq!(named(&state), ["alpha", "beta"]);
+    last_took(&state, QUICK);
     std::fs::write(f.guard_file(), GUARD).unwrap();
-    assert!(named(&state).is_empty());
+    assert_eq!(named_by_the_next(&state), ["alpha", "beta"]);
+    last_is_over(&state);
+    assert!(named_by_the_next(&state).is_empty());
 }
 
 /// Policies are built once for each change, also those that do not build, and nothing of it is
@@ -274,9 +280,14 @@ async fn files_that_changed_meanwhile_are_not_known() {
 fn last_took(state: &AppState, took: Duration) {
     let mut last = state.tenancy().unwrap().report_checks.last.lock().unwrap();
     let last = last.as_mut().unwrap();
-    last.quick = took < QUICK;
+    *last = Pass::new(
+        &last.changed,
+        last.guard.clone(),
+        last.refused.clone(),
+        took,
+    );
     // The test does not depend on how fast this machine is.
-    last.until = Instant::now() + serves_for(took) * 100;
+    last.until += Duration::from_secs(600);
 }
 
 /// As when what the last pass found does not count any more.
@@ -285,7 +296,7 @@ fn last_is_over(state: &AppState) {
     last.as_mut().unwrap().until = Instant::now();
 }
 
-/// The passes take a fifth of a core at most, and no pause is longer than five minutes.
+/// The passes take a fifth of a core, as long as the pause is not the longest one.
 #[test]
 fn a_pause_grows_with_the_pass_before_it() {
     let ms = Duration::from_millis;

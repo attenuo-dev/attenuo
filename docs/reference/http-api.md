@@ -1605,9 +1605,9 @@ A withdrawal does not wait for a delegated key that is being certified. It does 
 On a node with Postgres, each report checks the tenants whose files are not the ones in force. It checks them as a tenants reload does, with the guard file that is on disk. Nothing is put in force and nothing is recorded.
 
 - `files.unsettled` names a tenant that a load would refuse.
-- It names every tenant with changed files while the guard file cannot be read or is no valid policy, and while the checks are not done in time. If that does not clear although the files can be read, restart the node.
+- It names every tenant with changed files while the guard file cannot be read or is no valid policy, and while the checks are not done in time. If that does not clear although the files can be read and a pause (below) is over, restart the node.
 - A refusal is kept for about a minute while the files and the guard stay the same. A repair that changes neither, such as another mode of a secret file, shows after that. A tenant that this node's last load or a refused takeover refused stays named until its files change, or until a tenants reload, a takeover or a restart loads them.
-- One pass over the changed tenants runs at a time. When it took a second or more (many changed tenants, or large policies), the next one starts after a pause of four times as long, at most 5 minutes. Until then `files.unsettled` names each tenant whose files changed after that pass, and every changed tenant when the guard file changed. So files that change again and again do not keep a core busy. A repair shows after the pause too.
+- One pass over the changed tenants runs at a time. When it took a second or more (many changed tenants, large policies, or files that answer slowly), the next one starts after a pause of four times as long, at most 5 minutes. So files that change again and again do not keep a core busy. Until then `files.unsettled` names each tenant whose files changed during or after that pass, and every changed tenant when the guard file changed. What the pass found of the others counts until then. So a change that no digest shows, such as another mode of a secret file, shows after the pause, and a repair too.
 
 What it does not check:
 

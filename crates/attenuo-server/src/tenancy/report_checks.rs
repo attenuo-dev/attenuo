@@ -50,11 +50,12 @@ use crate::state::AppState;
 const KEPT: Duration = Duration::from_secs(60);
 
 /// A pass that took less is followed by the next one as soon as files changed. A node makes a
-/// report every 5 seconds, so these passes take less than a fifth of the time.
+/// report of its own every 5 seconds, and these passes take less than a fifth of that time. Each
+/// `GET /admin/cluster` makes one more.
 const QUICK: Duration = Duration::from_secs(1);
 
-/// How many times as long as a pass took the pause after it is: the passes then take a fifth of
-/// the time of one core.
+/// How many times as long as a pass took the pause after it is. The passes then take a fifth of
+/// the time of one core, and more only when one takes so long that the pause is the longest one.
 const PAUSE: u32 = 4;
 
 /// The longest pause, also after a pass that waited long for a file that did not answer.
@@ -90,6 +91,22 @@ struct Pass {
 }
 
 impl Pass {
+    /// The pass that ends now and took `took`.
+    fn new(
+        changed: &BTreeMap<String, FileDigests>,
+        guard: Option<String>,
+        refused: BTreeSet<String>,
+        took: Duration,
+    ) -> Self {
+        Self {
+            changed: changed.clone(),
+            guard,
+            refused,
+            until: Instant::now() + serves_for(took),
+            quick: took < QUICK,
+        }
+    }
+
     /// Whether it found that a load takes the tenant `name` with the files `files`.
     fn takes(&self, name: &str, files: &FileDigests) -> bool {
         self.changed.get(name) == Some(files) && !self.refused.contains(name)
@@ -164,7 +181,7 @@ pub(crate) fn refused(
 ) -> BTreeSet<String> {
     let checks = &tenancy.report_checks;
     let mut last = checks.last.lock().unwrap_or_else(PoisonError::into_inner);
-    let all = || changed.keys().cloned().collect();
+    let all = || -> BTreeSet<String> { changed.keys().cloned().collect() };
     let Ok(guard) = super::guard::file_text(tenancy) else {
         return all();
     };
@@ -196,7 +213,8 @@ pub(crate) fn refused(
             guard.transpose().map(|guard| guard.map(Arc::new))
         });
         let Ok(guard) = guard else {
-            return all();
+            refused = all();
+            break;
         };
         // A check that panics refuses the tenant at a load too ([`super::reads::NoAnswer`]).
         let checked = catch_unwind(AssertUnwindSafe(|| {
@@ -215,14 +233,7 @@ pub(crate) fn refused(
             refused.insert(name.clone());
         }
     }
-    let took = began.elapsed();
-    *last = Some(Pass {
-        changed: changed.clone(),
-        guard: sha256,
-        refused: refused.clone(),
-        until: Instant::now() + serves_for(took),
-        quick: took < QUICK,
-    });
+    *last = Some(Pass::new(changed, sha256, refused.clone(), began.elapsed()));
     refused
 }
 
