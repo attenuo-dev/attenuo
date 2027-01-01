@@ -32,4 +32,5 @@ pub mod tenancy;
 pub mod tenants;
 pub mod tree;
 pub mod two_handles;
+pub mod user_connections;
 pub mod windows;

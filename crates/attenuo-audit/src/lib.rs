@@ -71,6 +71,7 @@ pub mod replay;
 pub mod scoped;
 pub mod seal;
 mod sealed_approvals;
+mod sealed_connections;
 mod sealed_console;
 pub mod sealed_log;
 mod sealed_rows;
@@ -82,6 +83,7 @@ mod store_copy;
 mod strict_json;
 mod tenant_files;
 pub mod tenant_import;
+pub mod user_connections;
 pub mod value_seal;
 pub mod window;
 
@@ -246,4 +248,11 @@ pub use store::{
 };
 pub use strict_json::strict_json;
 pub use tenant_files::TenantFileKey;
+pub use user_connections::{
+    ConnectionChange, ConnectionCredential, ConnectionOfUser, ConnectionPage, ConnectionRef,
+    ConnectionState, ConnectionUser, CredentialKind, DeletedConnection, ListedConnection,
+    ListedUser, ProviderDeletion, PutConnection, UserConnection, UserConnectionsIn,
+    MAX_CONNECTIONS_DELETED, MAX_CONNECTIONS_LISTED, MAX_CONNECTION_DATA,
+    MAX_CONNECTION_DATA_DEPTH, MAX_CONNECTION_TOKEN,
+};
 pub use window::{window_prunable, WindowPrune};

@@ -503,7 +503,7 @@ With a stored refresh token of the company's identity provider, attenuo could us
 - An agent that controls the user's browser. It can open the link and press the button, and with sign-ins of one click it needs nobody. The MCP specification leaves it to the client not to open a link by itself.
 - A provider that takes a code twice (section 8, "Where the state lives").
 - What a user can do at a tool with their own login outside attenuo.
-- A database that is put back to an older state. Connections that were ended since come back with it, with older tokens. Whether the tool still takes those is up to the tool.
+- A database that is put back to an older state. Connections that were ended since come back with it, with older tokens. Whether the tool still takes those is up to the tool. A SQLite backup that attenuo made is the exception: the first server on it deletes every connection with the rest of the old access, and the users sign in again ([backup and restore](../guides/backup-restore.md#the-mark-of-a-backup)). The tools are not asked to end these logins.
 
 ### Confirmation
 

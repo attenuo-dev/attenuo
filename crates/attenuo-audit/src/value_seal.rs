@@ -5,7 +5,7 @@
 //! **Not reachable yet.** No operator can turn this on: `[encryption]` is refused at start
 //! until plan PR 7, and only the tests give a store its sealing. The lease store and the
 //! outbox use this module (see `sealed_rows`), and so do the console's sessions (see
-//! `sealed_console`).
+//! `sealed_console`) and the connections of users (see `sealed_connections`).
 //!
 //! # Interfaces
 //!
@@ -42,6 +42,7 @@
 //! | `hop_limits` | `lease` |
 //! | `leases` | `id` |
 //! | `console_sessions` | `id_sha256`, in lowercase hex |
+//! | `user_connections` | `id` |
 //!
 //! `approvals` has another primary key on SQLite (`position`) and `notice_outbox` on both
 //! stores (`id`); the database gives both numbers at the insert, after the value is sealed.
@@ -61,6 +62,9 @@
 //!   not all sealed yet.
 //! - A tag column is clear only when its carrier is. A tag is checked against the value the
 //!   carrier opens to, made again under the index key the carrier names.
+//! - `user_connections` never held a clear row: a clear value there is refused at any time, with
+//!   a sealer or without, and one is never written. Its two carriers hold the name of the
+//!   provider too, and one that names another than the row does is refused.
 //!
 //! `approvals.arguments` is the one cell whose whole text a caller chooses, so its form says
 //! nothing. With no sealer, and with one while the tenant's values are not all sealed yet, it is
@@ -84,7 +88,7 @@ use std::sync::Arc;
 use attenuo_core::tenant::TenantId;
 use attenuo_core::{DelegationChain, UntrustedArg};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
@@ -93,6 +97,9 @@ use crate::budget::HopLimit;
 use crate::console::{claims_from_text, claims_text};
 use crate::error::{AuditError, SealingFault};
 use crate::seal::{Cell, KeyPart, SealError, TagField, ValueEnvelope, SEALED_VALUE_V1};
+use crate::user_connections::{
+    not_configured, ConnectionCredential, ConnectionUser, CredentialKind,
+};
 
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -240,6 +247,14 @@ pub struct SealedColumn {
     pub holds: Holds,
 }
 
+impl SealedColumn {
+    /// Whether the column never holds a clear value, also where clear rows are still read: its
+    /// table came after the encryption of values, and is written only sealed.
+    pub fn never_clear(&self) -> bool {
+        self.table == CONNECTIONS
+    }
+}
+
 impl fmt::Display for SealedColumn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.table, self.column)
@@ -292,6 +307,10 @@ const REVOKE_REASON: SealedColumn = value("leases", "revoke_reason");
 const DISPLAY: SealedColumn = carrier("console_sessions", "display", "subject", TagField::Subject);
 const CLAIMS: SealedColumn = value("console_sessions", "claims");
 const SESSION_SUBJECT: SealedColumn = tag_of("console_sessions", "subject");
+const CONNECTIONS: &str = "user_connections";
+const CONNECTION_USER: SealedColumn = carrier(CONNECTIONS, "user_info", "user_tag", TagField::User);
+const CONNECTION_TAG: SealedColumn = tag_of(CONNECTIONS, "user_tag");
+const CREDENTIAL: SealedColumn = value(CONNECTIONS, "credential");
 
 /// The platform's HMAC keys (`crate::hmac_keys`): sealed by the step that turns encryption on, and
 /// read when a store needs them. Not in [`SEALED_COLUMNS`], which are the columns of a tenant's
@@ -300,7 +319,7 @@ pub(crate) const HMAC_KEY: SealedColumn = value("budget_meta", "value");
 
 /// Every column whose content is sealed or tagged when its tenant is encrypted (ADR-0040
 /// section 1).
-pub const SEALED_COLUMNS: [SealedColumn; 16] = [
+pub const SEALED_COLUMNS: [SealedColumn; 19] = [
     ARGUMENTS,
     CALL_HASH,
     UNTRUSTED_ARGS,
@@ -317,6 +336,9 @@ pub const SEALED_COLUMNS: [SealedColumn; 16] = [
     DISPLAY,
     CLAIMS,
     SESSION_SUBJECT,
+    CONNECTION_USER,
+    CONNECTION_TAG,
+    CREDENTIAL,
 ];
 
 /// What the views of a revoked lease show in place of its reason while the key the reason is
@@ -410,7 +432,8 @@ fn names_a_sealed_form(value: &Value) -> bool {
 /// # Errors
 ///
 /// [`AuditError::Sealing`] of kind `Refused` for a broken envelope, for an envelope when there
-/// is no sealer, and for a clear text when there is one and every value is sealed.
+/// is no sealer, and for a clear text when there is one and every value is sealed, or when the
+/// column never holds one ([`SealedColumn::never_clear`]).
 pub fn stored_form(
     column: &SealedColumn,
     text: &[u8],
@@ -427,7 +450,7 @@ pub fn stored_form(
                 e.dek()
             ),
         )),
-        Shape::Clear if sealer && values_sealed => {
+        Shape::Clear if (sealer && values_sealed) || column.never_clear() => {
             Err(refused(column, "a clear value where every value is sealed"))
         }
         Shape::Clear => Ok(StoredForm::Clear),
@@ -554,7 +577,8 @@ redacted_debug!(
     LeaseUserCells,
     LeaseUser,
     ConsoleCells,
-    ConsoleContent
+    ConsoleContent,
+    ConnectionCells
 );
 
 /// The columns of an `approvals` row that hold content, as stored: clear or sealed. All but
@@ -642,6 +666,26 @@ pub struct ConsoleContent {
     pub claims: Map<String, Value>,
 }
 
+/// The columns of a `user_connections` row that hold content, as stored: always sealed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionCells {
+    /// `user_tag`.
+    pub user_tag: String,
+    /// `user_info`.
+    pub user_info: String,
+    /// `credential`: `NULL` once the user has to sign in again.
+    pub credential: Option<String>,
+}
+
+/// What the cells of [`ConnectionCells`] say, opened and decoded.
+#[derive(Debug, Clone)]
+pub struct ConnectionContent {
+    /// Whose connection it is.
+    pub user: ConnectionUser,
+    /// The credential, when there is one.
+    pub credential: Option<ConnectionCredential>,
+}
+
 /// The content of a sealed `approvals.arguments`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -667,6 +711,42 @@ struct DisplayCarrier {
     display: String,
     ix: String,
     subject: String,
+}
+
+/// The content of a sealed `user_connections.user_info`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserCarrier {
+    issuer: String,
+    ix: String,
+    provider: String,
+    user_key: String,
+}
+
+/// The content of a sealed `user_connections.credential`, as it is written.
+#[derive(Serialize)]
+struct CredentialOut<'a> {
+    data: &'a Map<String, Value>,
+    kind: &'static str,
+    provider: &'a str,
+    token: &'a str,
+}
+
+/// [`CredentialOut`], as it is read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialIn {
+    data: Map<String, Value>,
+    kind: String,
+    provider: String,
+    #[serde(deserialize_with = "wiped_text")]
+    token: Zeroizing<String>,
+}
+
+/// A text that is wiped from memory when it is dropped, also when a member after it is not of
+/// its form and the whole value is refused.
+fn wiped_text<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
 }
 
 /// The row key of a session: its id's digest in lowercase hex.
@@ -720,6 +800,7 @@ impl<'a> ValueWriter<'a> {
                 let sealed = ready.seal(&cell(column, self.tenant, &parts), plain)?;
                 Ok(sealed.into_bytes())
             }
+            None if column.never_clear() => Err(not_configured()),
             // A clear value the read rules would refuse is refused here, so it fails its own
             // write and not a later read of a whole list.
             None => match shape_of(plain) {
@@ -920,6 +1001,65 @@ impl<'a> ValueWriter<'a> {
         let text = Zeroizing::new(claims_text(claims)?);
         self.put_text(&CLAIMS, &session_key(id_sha256), &text)
     }
+
+    /// The cells of the new connection `id` at `provider`. Both sealed values name the provider,
+    /// so the row cannot be made one of another provider by its clear column.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] when a value cannot be sealed; of kind
+    /// [`SealingFault::NotConfigured`] with no sealer.
+    pub fn connection(
+        &self,
+        id: &str,
+        provider: &str,
+        user: &ConnectionUser,
+        credential: &ConnectionCredential,
+    ) -> Result<ConnectionCells, AuditError> {
+        let ready = self.ready.ok_or_else(not_configured)?;
+        let tag = ready.tag(TagField::User, &user.tag_value())?;
+        let carried = UserCarrier {
+            issuer: user.issuer().to_owned(),
+            ix: tag.ix,
+            provider: provider.to_owned(),
+            user_key: user.key().to_owned(),
+        };
+        Ok(ConnectionCells {
+            user_tag: tag.tag,
+            user_info: self.put_json(&CONNECTION_USER, id, &carried)?,
+            credential: Some(self.connection_credential(id, provider, credential)?),
+        })
+    }
+
+    /// `user_connections.credential` of the connection `id` at `provider`.
+    ///
+    /// # Errors
+    ///
+    /// As [`connection`](Self::connection).
+    pub fn connection_credential(
+        &self,
+        id: &str,
+        provider: &str,
+        credential: &ConnectionCredential,
+    ) -> Result<String, AuditError> {
+        // The most the JSON text takes, so that the buffer never grows: one that does leaves a
+        // copy of the token behind. A token is printable ASCII, so escapes at most double it, and a
+        // provider's name holds nothing to escape.
+        const FRAME: usize = 64;
+        let most = 2 * credential.token().len() + credential.data_len()? + provider.len() + FRAME;
+        let mut text = Zeroizing::new(Vec::with_capacity(most));
+        serde_json::to_writer(
+            &mut *text,
+            &CredentialOut {
+                data: credential.data(),
+                kind: credential.kind().as_str(),
+                provider,
+                token: credential.token(),
+            },
+        )?;
+        let sealed = self.put(&CREDENTIAL, id, &text)?;
+        String::from_utf8(sealed).map_err(|_| refused(&CREDENTIAL, "an envelope is not text"))
+    }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -960,6 +1100,19 @@ impl Opened<'_> {
 
 fn sealed_json<T: DeserializeOwned>(column: &SealedColumn, b: &[u8]) -> Result<T, AuditError> {
     serde_json::from_slice(b).map_err(|_| refused(column, "the opened value is not of its form"))
+}
+
+/// Refuse a value of `column` that was sealed for the provider `sealed` in a row that names
+/// `provider`: the row's column is clear, and whoever writes the table can change it.
+fn sealed_for(column: &SealedColumn, sealed: &str, provider: &str) -> Result<(), AuditError> {
+    if sealed == provider {
+        Ok(())
+    } else {
+        Err(refused(
+            column,
+            "sealed for another provider than the row's",
+        ))
+    }
 }
 
 /// Turns the stored cells of one tenant's rows back into content, by the read rules of the
@@ -1249,6 +1402,110 @@ impl<'a> ValueReader<'a> {
                 Ok(cells.subject.clone())
             }
         }
+    }
+
+    /// The content of the connection `id`, whose row names `provider`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] when a cell may not be read or does not open, was sealed for
+    /// another provider, or the user's tag does not match; a store or chain fault.
+    pub fn connection(
+        &self,
+        id: &str,
+        provider: &str,
+        cells: &ConnectionCells,
+    ) -> Result<ConnectionContent, AuditError> {
+        let (user, ix) = self.connection_carrier(id, provider, &cells.user_info)?;
+        self.check_tag(
+            &CONNECTION_TAG,
+            TagField::User,
+            &cells.user_tag,
+            &ix,
+            &user.tag_value(),
+        )?;
+        let credential = self.stored_credential(id, provider, cells)?;
+        Ok(ConnectionContent { user, credential })
+    }
+
+    /// The credential in `cells`, if the row holds one.
+    fn stored_credential(
+        &self,
+        id: &str,
+        provider: &str,
+        cells: &ConnectionCells,
+    ) -> Result<Option<ConnectionCredential>, AuditError> {
+        cells
+            .credential
+            .as_deref()
+            .map(|stored| self.connection_credential(id, provider, stored))
+            .transpose()
+    }
+
+    /// The content of the connection `id`, found by its id: [`connection`](Self::connection)
+    /// without a look at the tag, so with the data key only. Both values are bound to the id and
+    /// name the provider, so the credential is that of the user beside it there, whatever the tag
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// As [`connection`](Self::connection).
+    pub(crate) fn connection_by_id(
+        &self,
+        id: &str,
+        provider: &str,
+        cells: &ConnectionCells,
+    ) -> Result<ConnectionContent, AuditError> {
+        Ok(ConnectionContent {
+            user: self.connection_user(id, provider, &cells.user_info)?,
+            credential: self.stored_credential(id, provider, cells)?,
+        })
+    }
+
+    /// Whose connection `id` is, by `user_info` alone: the data key is used and no index key, so
+    /// the stored tag is not compared with it. For lists, and for a row that cannot be looked
+    /// up because an index key cannot be used.
+    ///
+    /// # Errors
+    ///
+    /// As [`connection`](Self::connection).
+    pub(crate) fn connection_user(
+        &self,
+        id: &str,
+        provider: &str,
+        stored: &str,
+    ) -> Result<ConnectionUser, AuditError> {
+        self.connection_carrier(id, provider, stored)
+            .map(|(user, _)| user)
+    }
+
+    /// The user in `user_info`, and the id of the index key the row's tag was made under.
+    fn connection_carrier(
+        &self,
+        id: &str,
+        provider: &str,
+        stored: &str,
+    ) -> Result<(ConnectionUser, String), AuditError> {
+        let opened = self.open(&CONNECTION_USER, id, stored.as_bytes())?;
+        let c: UserCarrier = sealed_json(&CONNECTION_USER, opened.bytes())?;
+        sealed_for(&CONNECTION_USER, &c.provider, provider)?;
+        let user = ConnectionUser::new(c.issuer, c.user_key)
+            .map_err(|_| refused(&CONNECTION_USER, "the opened value is not of its form"))?;
+        Ok((user, c.ix))
+    }
+
+    fn connection_credential(
+        &self,
+        id: &str,
+        provider: &str,
+        stored: &str,
+    ) -> Result<ConnectionCredential, AuditError> {
+        let opened = self.open(&CREDENTIAL, id, stored.as_bytes())?;
+        let c: CredentialIn = sealed_json(&CREDENTIAL, opened.bytes())?;
+        sealed_for(&CREDENTIAL, &c.provider, provider)?;
+        CredentialKind::parse(&c.kind)
+            .and_then(|kind| ConnectionCredential::new(kind, c.token, c.data).ok())
+            .ok_or_else(|| refused(&CREDENTIAL, "the opened value is not of its form"))
     }
 
     /// What a tag column can hold in the rows whose value is `value`: with no sealer the value

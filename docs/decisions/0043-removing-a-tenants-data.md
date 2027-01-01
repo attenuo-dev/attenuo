@@ -153,6 +153,7 @@ It holds: the removal's id; the tenant's name; the last position and hash of the
 | Audit | `tenant_audit`; `tenant_checkpoints`, all but the last one; on Postgres `audit_pending`, which holds whole records: it is emptied into the chain before the closing record, and takes no new row for this tenant after it |
 | Postgres only | `lease_prune_state`, `lease_prune_runs` |
 | Encryption | `encryption_keys` and, on Postgres, `encryption_replaced` (the wrapped keys that a rewrap replaced), by the shred |
+| Users' sign-ins at tools | `user_connections` ([ADR-0046](0046-per-user-upstream-credentials.md) section 8; nothing writes it yet). Once the shred has run, none of its values opens, unless a key bundle was given out before (`attenuo encryption export-keys`) and the KEK can still be used. The tokens stay good at the tools until they are ended there |
 
 Open notices are deleted, never sent.
 

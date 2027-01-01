@@ -222,6 +222,8 @@ impl PostgresAudit {
             )?;
             let active_export_cursors =
                 count("SELECT count(*) FROM tenant_export_cursors WHERE tenant = $1 AND active")?;
+            let user_connections =
+                count("SELECT count(*) FROM user_connections WHERE tenant = $1")?;
             Ok(NameCounts {
                 head_seq,
                 entries,
@@ -233,6 +235,7 @@ impl PostgresAudit {
                 open_notices,
                 active_export_cursors,
                 delegated_keys_until: super::delegated_keys::last_until(tx, tenant, now)?,
+                user_connections,
             })
         })
     }

@@ -25,10 +25,14 @@ fn row_of(table: &str, m: Mark) -> (&'static str, String) {
     }
 }
 
-/// Every sealed column. A table with no row or no read here fails its test ([`row_of`],
-/// [`read`]).
+/// Every sealed column of the tables that a clear value can be in too. A table with no row or no
+/// read here fails its test ([`row_of`], [`read`]). The columns that are never clear are in
+/// `connections.rs`.
 fn columns() -> Vec<SealedColumn> {
-    SEALED_COLUMNS.to_vec()
+    SEALED_COLUMNS
+        .into_iter()
+        .filter(|c| !c.never_clear())
+        .collect()
 }
 
 fn cell(bed: &Bed<'_>, c: &SealedColumn, m: Mark) -> Option<String> {

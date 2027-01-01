@@ -111,6 +111,21 @@
           "field": "call_hash",
           "tag": "t1:6b0ce3e9c347676a4f24c7224d88dde8",
           "value": ""
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:c684641936bee805bf3cfbc8a59d16fd",
+          "value": "[\"https://idp.example.test\",\"alice\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:426f531531c4692ebcd025daff2f7a8b",
+          "value": "[\"a\",\"bc\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:b82d646dbfe1d3348471202611541098",
+          "value": "[\"ab\",\"c\"]"
         }
       ],
       "tenant": "default"
@@ -159,6 +174,21 @@
           "field": "call_hash",
           "tag": "t1:c433e2866122d9602d59f2f18299903e",
           "value": ""
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:fdaf054a4497bd2ca4cfd32fffeab487",
+          "value": "[\"https://idp.example.test\",\"alice\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:e40b763fd3f5b200e0e886827bb4c83d",
+          "value": "[\"a\",\"bc\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:4da0cd02ccefe8ddf034820b788dc8c0",
+          "value": "[\"ab\",\"c\"]"
         }
       ],
       "tenant": "acme"
@@ -207,6 +237,21 @@
           "field": "call_hash",
           "tag": "t1:d468640653bcb867eff4712b571d4c04",
           "value": ""
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:4556ee746c769a67deb1669ad0b63ae1",
+          "value": "[\"https://idp.example.test\",\"alice\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:96770efdefe45e6de6d4ff39c07b2599",
+          "value": "[\"a\",\"bc\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:bfcd0feb9586d3a093b703999790b907",
+          "value": "[\"ab\",\"c\"]"
         }
       ],
       "tenant": "acme"
@@ -255,6 +300,21 @@
           "field": "call_hash",
           "tag": "t1:f4c2e8939b7aa5b9176d3eeb3a2044a3",
           "value": ""
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:277eb461c10c4dc12f1cf4891ca56364",
+          "value": "[\"https://idp.example.test\",\"alice\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:ae5f859cfc661b046d9d46e01f45a672",
+          "value": "[\"a\",\"bc\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:8ef83aa99429c8c9bfad08161e6a245c",
+          "value": "[\"ab\",\"c\"]"
         }
       ],
       "tenant": "beta"
@@ -303,6 +363,21 @@
           "field": "call_hash",
           "tag": "t1:30056df51ceb8719338f27c8acd3a808",
           "value": ""
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:3420000bdedff60b2a839afe0ce4a65b",
+          "value": "[\"https://idp.example.test\",\"alice\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:60f9e53397203a247d631b9a41a48609",
+          "value": "[\"a\",\"bc\"]"
+        },
+        {
+          "field": "user_tag",
+          "tag": "t1:4aedda148e28aa4bbaad809008a8ce71",
+          "value": "[\"ab\",\"c\"]"
         }
       ],
       "tenant": "acme"
@@ -1244,6 +1319,34 @@
         -9007199254740992
       ],
       "table": "notice_outbox",
+      "tenant": "acme"
+    },
+    {
+      "aad": "[\"attenuo-seal-value-v1\",\"acme\",\"user_connections\",\"user_info\",\"00112233445566778899aabbccddeeff\",\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\"]",
+      "column": "user_info",
+      "dek": "dek-acme",
+      "envelope": "{\"ct\":\"tscnP5pPWZCfoYiD4U9UQN_qNp7tEYt2OpcXyLC9oaVUVSbXAxMSrJWGBi9QjZDfBx5BCD6Pyv4JvtSUwPkedZnQYm4zpC3vDdXkYnodr_Wpwyx7mgeesfwlMwymSWvagiV6kHzh_mx2cuRTCcA\",\"dek\":\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\",\"nonce\":\"rC16DO5ra7dwfyYC\",\"sealed\":\"attenuo-sealed-value-v1\"}",
+      "nonce": "ac2d7a0cee6b6bb7707f2602",
+      "nonce_seed": "attenuo seal vector value 5",
+      "plaintext": "{\"issuer\":\"https://idp.example.test\",\"ix\":\"ix-2026-12\",\"provider\":\"github\",\"user_key\":\"alice\"}",
+      "row_key": [
+        "00112233445566778899aabbccddeeff"
+      ],
+      "table": "user_connections",
+      "tenant": "acme"
+    },
+    {
+      "aad": "[\"attenuo-seal-value-v1\",\"acme\",\"user_connections\",\"credential\",\"00112233445566778899aabbccddeeff\",\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\"]",
+      "column": "credential",
+      "dek": "dek-acme",
+      "envelope": "{\"ct\":\"F_3_pXCkMBnqHKoIzVRfJHi8u2yZz1yEBeH16i7Wc7eJawLasv3bjS3j6SRVO9vKlt-DR3Bbbg5axtLKogd4YaMOSksBaad1KiRR9I0R5Gb3oj6Ie7V914aybD5FKDJWzNXGrdpCw0iW7_oJJg\",\"dek\":\"6c1f0e9d-2b3a-4c5d-8e7f-a0b1c2d3e4f5\",\"nonce\":\"isE3wS8cC-0poA6I\",\"sealed\":\"attenuo-sealed-value-v1\"}",
+      "nonce": "8ac137c12f1c0bed29a00e88",
+      "nonce_seed": "attenuo seal vector value 6",
+      "plaintext": "{\"data\":{\"scope\":\"repo\"},\"kind\":\"refresh_token\",\"provider\":\"github\",\"token\":\"not a real one\"}",
+      "row_key": [
+        "00112233445566778899aabbccddeeff"
+      ],
+      "table": "user_connections",
       "tenant": "acme"
     }
   ]

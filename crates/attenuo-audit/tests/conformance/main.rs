@@ -427,6 +427,22 @@ macro_rules! with_cases {
             key_history_the_edges_of_a_prune_name_their_keys => cases::key_history::the_edges_of_a_prune_name_their_keys, [SignedLog];
             key_history_the_chains_of_the_tenants_count_as_signing_kids_counts_them => cases::key_history::the_chains_of_the_tenants_count_as_signing_kids_counts_them, [SignedLog];
             key_history_the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain => cases::key_history::the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain, [SignedLog];
+            // The connections of users at tools (ADR-0046 section 8).
+            user_connections_a_store_without_keys_keeps_none => cases::user_connections::a_store_without_keys_keeps_none, [];
+            user_connections_a_sign_in_is_kept_and_read_back => cases::user_connections::a_sign_in_is_kept_and_read_back, [Sealing];
+            user_connections_the_widest_values_are_kept => cases::user_connections::the_widest_values_are_kept, [Sealing];
+            user_connections_a_change_takes_the_version => cases::user_connections::a_change_takes_the_version, [Sealing];
+            user_connections_nothing_is_changed_once_a_sign_in_is_needed => cases::user_connections::nothing_is_changed_once_a_sign_in_is_needed, [Sealing];
+            user_connections_each_tenant_provider_and_user_is_its_own => cases::user_connections::each_tenant_provider_and_user_is_its_own, [Sealing];
+            user_connections_a_users_connections_are_deleted_at_every_provider => cases::user_connections::a_users_connections_are_deleted_at_every_provider, [Sealing];
+            user_connections_a_providers_connections_are_deleted_in_steps => cases::user_connections::a_providers_connections_are_deleted_in_steps, [Sealing];
+            user_connections_a_users_own_list_has_each_provider_once => cases::user_connections::a_users_own_list_has_each_provider_once, [Sealing];
+            user_connections_a_list_goes_page_by_page => cases::user_connections::a_list_goes_page_by_page, [Sealing];
+            user_connections_the_platform_and_unknown_forms_are_refused => cases::user_connections::the_platform_and_unknown_forms_are_refused, [Sealing];
+            user_connections_a_second_handle_sees_them => cases::user_connections::a_second_handle_sees_them, [Sealing, SecondHandle];
+            user_connections_of_two_changes_of_one_version_one_is_made => cases::user_connections::of_two_changes_of_one_version_one_is_made, [Sealing, SecondHandle];
+            user_connections_two_sign_ins_at_the_same_time_leave_one => cases::user_connections::two_sign_ins_at_the_same_time_leave_one, [Sealing, SecondHandle];
+            user_connections_a_deletion_beside_sign_ins_leaves_a_whole_one_or_none => cases::user_connections::a_deletion_beside_sign_ins_leaves_a_whole_one_or_none, [Sealing, SecondHandle];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

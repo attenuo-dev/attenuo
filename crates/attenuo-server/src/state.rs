@@ -5301,20 +5301,26 @@ mod tests {
              INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
              INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
                csrf_sha256, created_at, last_seen, expires_at) \
-               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2); \
+             INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, \
+               credential, state, version, created_at, updated_at) \
+               VALUES ('default', printf('%032x', 1), 'github', 't1:' || printf('%032x', 1), \
+               '{\"ct\":\"AA\"}', '{\"ct\":\"AB\"}', 'connected', 1, '2026-12-10T00:00:00Z', \
+               '2026-12-10T00:00:00Z');");
         let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
         // The new mark is the last write of the ending.
         sql(
             "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
              BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
         );
-        // The live leases, the spans and the sessions.
-        let left = || -> [i64; 3] {
+        // The live leases, the spans, the sessions and the sign-ins of users at tools.
+        let left = || -> [i64; 4] {
             let c = rusqlite::Connection::open(&db).unwrap();
             [
                 "leases WHERE revoked_at IS NULL",
                 "run_spans",
                 "console_sessions",
+                "user_connections",
             ]
             .map(|t| {
                 let count = format!("SELECT count(*) FROM {t}");
@@ -5326,13 +5332,13 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("ending the access"), "{text}");
         assert!(text.contains("no new mark"), "{text}");
-        assert_eq!(left(), [1, 1, 1]);
+        assert_eq!(left(), [1, 1, 1, 1]);
         let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
         assert!(mark.is_some() && mark == marked, "{mark:?}");
 
         sql("DROP TRIGGER kept");
         drop(crate::build(&cfg).unwrap());
-        assert_eq!(left(), [0, 0, 0]);
+        assert_eq!(left(), [0, 0, 0, 0]);
         assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 

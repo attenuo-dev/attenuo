@@ -38,11 +38,11 @@ EXPECTED_COUNTS = {
     "deks": 5,
     "indexes": 5,
     "records": 2,
-    "values": 5,
+    "values": 7,
     "must_not_parse": 39,
     "must_not_open": 58,
 }
-EXPECTED_CHECKS = 226
+EXPECTED_CHECKS = 251
 
 RECORD_VERSION = "attenuo-sealed-record-v1"
 VALUE_VERSION = "attenuo-sealed-value-v1"

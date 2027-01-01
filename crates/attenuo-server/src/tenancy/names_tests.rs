@@ -859,6 +859,71 @@ async fn reuse_names_needs_the_current_confirmation() {
     assert!(s.serves("acme"));
 }
 
+/// The connections of a retired name's users stay, and serving the name again would take them
+/// over: the refusal counts them, those of no other tenant, and a confirmation given before one
+/// of them went is stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_names_connections_are_counted_and_confirmed() {
+    let mut f = Fixture::new();
+    for name in ["acme", "beta"] {
+        f.tenant(name, true);
+    }
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    drop(s);
+    let path = f.config.audit.sqlite_path.clone();
+    let db = |sql: &str| {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(sql).unwrap();
+        db.query_row(
+            "SELECT count(*) FROM user_connections WHERE tenant = 'acme'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let mut rows = 0;
+    for (tenant, n) in [("acme", 1), ("acme", 2), ("beta", 3)] {
+        rows = db(&format!(
+            "INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, \
+             credential, state, version, created_at, updated_at) \
+             VALUES ('{tenant}', '{n:032x}', 'github', 't1:{n:032x}', '{{\"ct\":\"AA\"}}', \
+             '{{\"ct\":\"AB\"}}', 'connected', 1, '2026-12-10T00:00:00Z', \
+             '2026-12-10T00:00:00Z')"
+        ));
+    }
+    assert_eq!(rows, 2);
+
+    f.tenant("acme", false);
+    let s = f.start();
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    f.tenant("acme", true);
+    s.reload().await;
+    let why = s.last_error("acme").unwrap();
+    assert!(why.contains("\"user_connections\":2"), "{why}");
+    let confirm = confirm_in(&why);
+    drop(s);
+
+    let one = format!("DELETE FROM user_connections WHERE id = '{:032x}'", 1);
+    assert_eq!(db(&one), 1);
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    let why = s.last_error("acme").unwrap();
+    assert!(why.contains("not the digest of the counts now"), "{why}");
+    assert!(why.contains("\"user_connections\":1"), "{why}");
+    assert!(!s.serves("acme"));
+    let confirm = confirm_in(&why);
+    drop(s);
+
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    assert!(s.serves("acme"));
+    assert_eq!(db(""), 1);
+}
+
 /// A confirmed reuse is served with `checkpoint_every = 1`: the record of the retire is the one
 /// unsigned entry the old chain's bound takes, and the record of the reuse goes to the chain
 /// before it has its keys. Under them the signer then covers both.

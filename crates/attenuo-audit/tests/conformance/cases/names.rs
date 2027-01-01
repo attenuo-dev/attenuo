@@ -9,8 +9,9 @@ use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::Duration;
 
 use crate::cases::signed_log::{now, signed};
+use crate::common::connections::{insert_sql, MARK};
 use crate::common::{record, t0};
-use crate::factory::Factory;
+use crate::factory::{Cap, Factory};
 use crate::support::{own_record, switched_issuer};
 
 const PLAIN: ChainOptions = ChainOptions {
@@ -201,6 +202,19 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
         .leases
         .register(&LeaseId::new("name-b-lease"), None, far)
         .unwrap();
+    // Two connections of users of A and one of B, of values that open under no key.
+    let connections = u64::from(f.has(Cap::RawKeyRows));
+    if connections == 1 {
+        for (tenant, id) in [("'name-a'", 1), ("'name-a'", 2), ("'name-b'", 3)] {
+            let (id, tag) = (format!("'{id:032x}'"), format!("'t1:{id:032x}'"));
+            f.exec(
+                &db,
+                &insert_sql(&[("tenant", tenant), ("id", &id), ("user_tag", &tag)]),
+            );
+        }
+        // One of A needs a new sign-in. It is counted all the same.
+        f.exec(&db, &format!("{MARK} WHERE id = '{:032x}'", 2));
+    }
     // A SQLite store opened in memory keeps its lease tables in another database, which
     // the audit store does not see: its leases count 0 (a known limit of that store).
     let lease = u64::from(name != "sqlite-memory");
@@ -210,9 +224,10 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
             ca.head_seq,
             ca.entries,
             ca.active_export_cursors,
-            ca.live_leases
+            ca.live_leases,
+            ca.user_connections
         ),
-        (3, 3, 2, lease),
+        (3, 3, 2, lease, 2 * connections),
         "{name}"
     );
     let cb = log.tenant_name_counts(&b, now()).unwrap();
@@ -221,9 +236,10 @@ pub fn a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows(f: &dyn F
             cb.head_seq,
             cb.entries,
             cb.active_export_cursors,
-            cb.live_leases
+            cb.live_leases,
+            cb.user_connections
         ),
-        (1, 1, 1, lease),
+        (1, 1, 1, lease, connections),
         "{name}"
     );
     assert_ne!(

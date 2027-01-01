@@ -99,6 +99,7 @@ fn report_json(r: &BackupMarkReport) -> Value {
             "at": esc(&e.at),
             "leases": e.leases,
             "console_sessions": e.console_sessions,
+            "user_connections": e.user_connections,
         })),
     })
 }
@@ -123,19 +124,23 @@ fn report_lines(r: &BackupMarkReport) -> Vec<String> {
     }
     lines.push(match (&m.ended, m.access) {
         (Some(e), _) => format!(
-            "a server revoked {} lease(s) and ended {} console session(s) at {}; its audit \
-             record is not written yet, the next server writes it",
+            "a server revoked {} lease(s), ended {} console session(s) and deleted {} sign-in(s) \
+             of users at tools at {}; its audit record is not written yet, the next server writes \
+             it",
             e.leases,
             e.console_sessions,
+            e.user_connections,
             esc(&e.at)
         ),
         (None, RestoredAccess::End) => {
-            "the next server revokes every lease in it and ends every console session".to_owned()
+            "the next server revokes every lease in it, ends every console session and deletes \
+             every user's sign-in at a tool"
+                .to_owned()
         }
         (None, RestoredAccess::Keep) => {
-            "the next server keeps the leases and console sessions in it, and records that. Any \
-             lease or session that was ended after the backup was taken is live again. Run again \
-             with --end-access if anything was written after it"
+            "the next server keeps the leases, the console sessions and the users' sign-ins at \
+             tools in it, and records that. Any of them that was ended after the backup was taken \
+             is live again. Run again with --end-access if anything was written after it"
                 .to_owned()
         }
     });

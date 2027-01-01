@@ -146,6 +146,13 @@ const TABLES: &[(&str, &str)] = &[
          VALUES ('{t}', (SELECT coalesce(max(h.n), 0) + 1 FROM key_history h WHERE h.tenant = '{t}'), \
          'audit', 'ciq9EumaU2fzda65ZyqOBw', decode(repeat('00', 32), 'hex'), 'file', 0, false)",
     ),
+    (
+        "user_connections",
+        "INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, credential, \
+         state, version, created_at, updated_at) VALUES ('{t}', md5('{k}'), 'p', \
+         't1:' || md5('{k}'), '{\"ct\":\"', '{\"ct\":\"', 'connected', 1, \
+         '2030-01-01T00:00:00Z', '2030-01-01T00:00:00Z')",
+    ),
 ];
 
 /// The tables the runtime role may not delete from (no grant): a delete there is refused
@@ -175,6 +182,7 @@ const TENANT_KEPT_BY_GRANT: &[&str] = &[
     "encryption_forget",
     "delegated_keys",
     "key_history",
+    "user_connections",
 ];
 
 /// The tables whose guard trigger refuses a row moved to another tenant before the policy is
@@ -319,8 +327,8 @@ fn all_rows(schema: &Schema, table: &str) -> i64 {
 
 /// The statement every table takes to change its rows: `run_spans` has no `UPDATE` grant (a
 /// trigger refuses it too), so a delete stands in for it there; the tables of the customer-held
-/// keys and of the delegated ones have an `UPDATE` grant on some columns only, so one of those
-/// is written there.
+/// keys, of the delegated ones and of the connections of users have an `UPDATE` grant on some
+/// columns only, so one of those is written there.
 fn update_all(table: &str, filter: &str) -> String {
     let column = match table {
         "run_spans" => return format!("DELETE FROM {table} WHERE {filter}"),
@@ -332,6 +340,10 @@ fn update_all(table: &str, filter: &str) -> String {
         // A forget marker moves up by exactly one.
         "encryption_forget" => {
             return format!("UPDATE {table} SET generation = generation + 1 WHERE {filter}")
+        }
+        // Each change counts the version up by one.
+        "user_connections" => {
+            return format!("UPDATE {table} SET version = version + 1 WHERE {filter}")
         }
         _ => "tenant",
     };

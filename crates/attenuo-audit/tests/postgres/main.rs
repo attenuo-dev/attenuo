@@ -81,6 +81,7 @@ mod tenant_import;
 mod tenant_keep;
 mod tenant_reads;
 mod tenant_ship;
+mod user_connections;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

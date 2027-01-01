@@ -1,10 +1,10 @@
 //! The start of a server on a restored SQLite backup (`attenuo_audit::BackupMark`).
 //!
 //! `attenuo audit backup` marks the copy it writes. The first server on a marked file revokes
-//! every lease and ends every console session before it serves, because the file cannot say
-//! what was revoked after the backup was taken. It says so in the log and writes one record
-//! into the audit log: tool [`RESTORE_TOOL`], in the platform chain when tenancy is on, else in
-//! the default chain.
+//! every lease, ends every console session and deletes every user's sign-in at a tool before it
+//! serves, because the file cannot say what was ended after the backup was taken. It says so in
+//! the log and writes one record into the audit log: tool [`RESTORE_TOOL`], in the platform chain
+//! when tenancy is on, else in the default chain.
 
 use attenuo_audit::{
     AuditError, AuditSink, AuditStore, BackupMark, ChainOptions, RestoredAccess, RestoredStart,
@@ -14,6 +14,10 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::operators::AdminIdentity;
+
+#[cfg(test)]
+#[path = "restored_tests.rs"]
+mod restored_tests;
 
 /// The tool of the record.
 pub(crate) const RESTORE_TOOL: &str = "admin.store.restored";
@@ -63,9 +67,11 @@ pub(crate) fn record_at_start(
                 head_seq = mark.head_seq,
                 leases = ended.map(|e| e.leases),
                 console_sessions = ended.map(|e| e.console_sessions),
+                user_connections = ended.map(|e| e.user_connections),
                 "this database is a restored backup: a revocation made after it was taken is \
-                 not in it, so every lease in it is revoked and every console session is ended. \
-                 Agents and operators sign in again. What else a restore brings back is in \
+                 not in it, so every lease in it is revoked, every console session is ended and \
+                 every user's sign-in at a tool is deleted. Agents, operators and users sign in \
+                 again. What else a restore brings back is in \
                  docs/guides/backup-restore.md"
             );
             ACCESS_ENDED
@@ -76,7 +82,8 @@ pub(crate) fn record_at_start(
                 taken_at,
                 head_seq = mark.head_seq,
                 "an operator kept the access in this copy of a database, as one that lost \
-                 nothing: NO lease was revoked and no console session ended at this start. Wrong \
+                 nothing: NO lease was revoked, no console session ended and no user's sign-in at \
+                 a tool deleted at this start. Wrong \
                  for a restore: stop the server, run `attenuo audit restore-mark --db <this file> \
                  --end-access`, and start it again"
             );
