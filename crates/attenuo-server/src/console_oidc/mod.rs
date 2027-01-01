@@ -79,12 +79,15 @@
 //!
 //! # Where the cookies are read
 //!
-//! Only here, and only on the console listener: [`console_auth`] (the console's admin routes,
+//! Only here, and only on the console listener, the session cookie in one function
+//! (`sent_session`): [`console_auth`] (the console's admin routes,
 //! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie and
 //! [`BROWSER_COOKIE`]) and [`logout`]. The main and admin listeners never read a cookie.
 //!
-//! The look-up of a session takes a turn first (`lookups`); a request that gets none is
-//! `503 overloaded`.
+//! A session cookie carries an HMAC (`sign_in_cookie`). One that no server with this issuer key
+//! and these settings made, or whose time has passed, is answered as one of no session, without
+//! the store. The look-up of another takes a turn first (`lookups`); a request that gets none
+//! is `503 overloaded`.
 //!
 //! # A request with the session cookie ([`console_auth`])
 //!
@@ -146,7 +149,7 @@ use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::{ConsoleLookup, Metrics};
 use crate::oidc_client::{
-    b64, clear_cookie, cookie, cookie_bytes, idp_warn_at, random32, set_cookie, sha256, OidcClient,
+    b64, clear_cookie, cookie, idp_warn_at, random32, set_cookie, sha256, OidcClient,
     ProviderFault, Registration,
 };
 use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
@@ -162,7 +165,7 @@ use places::{Group, Held, Lane, LaneLimits, NoPlace, Place, RefusedCodes, UnderW
 pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 pub use sign_in_cookie::SignInKey;
-use sign_in_cookie::{Account, SignInCookies, SignInStart, SignInValues, StepUpOf};
+use sign_in_cookie::{Account, SessionCookie, SignInCookies, SignInStart, SignInValues, StepUpOf};
 
 /// The cookie that keeps a sign-in in progress in the browser that started it.
 pub const LOGIN_COOKIE: &str = "__Host-attenuo-login";
@@ -329,7 +332,7 @@ pub struct ConsoleOidc {
     /// `[[admin_ui.oidc.roles]]` in force: from the config at start, swapped by
     /// `POST /admin/operators/reload`.
     roles: std::sync::RwLock<Arc<Vec<ConsoleRoleMapping>>>,
-    /// Makes and opens the login cookies.
+    /// Makes and opens the cookies of sign-ins, browsers and sessions.
     sign_ins: SignInCookies,
     /// The places of the callbacks that ask the provider, in turns by client address.
     places: Arc<Lane>,
@@ -1762,6 +1765,14 @@ async fn finish_verified(
         client_id: Some(oidc.section.client_id.clone()),
     };
     let who = identity_of(&session, role);
+    let cookie = oidc.sign_ins.session(&SessionCookie {
+        id,
+        ends_at: session.expires_at,
+        account: oidc
+            .sign_ins
+            .session_account(&session.issuer, &session.subject),
+        waits_with_tenants: tenant_only,
+    });
     // With the mark of the sign-in, in one transaction: a second callback, or a revocation since
     // the start, makes no session.
     let ended = match oidc
@@ -1848,7 +1859,7 @@ async fn finish_verified(
         header::LOCATION,
         HeaderValue::from_str(&oidc.checked.ui_path).map_err(|_| Refusal::Store)?,
     );
-    h.append(header::SET_COOKIE, session_cookie(&b64(&id)));
+    h.append(header::SET_COOKIE, session_cookie(&cookie));
     h.append(
         header::SET_COOKIE,
         browser_cookie(&oidc.sign_ins.browser(account, day_of(now_s))),
@@ -2180,7 +2191,7 @@ fn request_parts(req: &Request) -> (HeaderMap, bool, bool) {
 struct Refused {
     /// What the request is answered.
     answer: Response,
-    /// The session id (the cookie's 32 bytes) when there is such a session and only its sealed
+    /// The session id (32 bytes of the cookie) when there is such a session and only its sealed
     /// values stand in the way: they cannot be opened, for now or at all. The `Origin` and JSON
     /// rules have passed then and the CSRF token was not checked. Every use of the session is
     /// answered with `answer`; [`logout`] needs nothing that is sealed.
@@ -2214,7 +2225,7 @@ fn roles_now(
     Ok(roles)
 }
 
-/// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its
+/// The session the request's cookie names, with the session id (32 bytes of the cookie) and its
 /// roles under the settings in force ([`roles_now`]), after the Origin and JSON
 /// rules for its method and, unless `csrf_later`, the CSRF rule ([`check_csrf`]); or the
 /// refusal (boxed: a `Response` is large).
@@ -2243,24 +2254,21 @@ async fn session_of(
             return Err(refuse(crate::admin_ui::not_json()));
         }
     }
-    let id = cookie(headers, SESSION_COOKIE).and_then(cookie_bytes);
-    let found = match id {
-        Some(id) => match looked_up(state, oidc.sessions.touch(sha256(&id), now).await) {
-            Ok(s) => s.map(|s| (id, s)),
-            Err(e) => {
-                let sealed = matches!(
-                    e,
-                    SessionStoreError::KeysUnavailable(_)
-                        | SessionStoreError::KeysWithdrawn(_)
-                        | SessionStoreError::Unreadable(_)
-                );
-                return Err(Box::new(Refused {
-                    answer: Refusal::from(e).into_api().into_response(),
-                    unopened: sealed.then_some(id),
-                }));
-            }
-        },
-        None => None,
+    let sent = sent_session(oidc, headers);
+    let found = match look_up(state, oidc, &sent, LookUp::Touch, now).await {
+        Ok(found) => found,
+        Err((id, e)) => {
+            let sealed = matches!(
+                e,
+                SessionStoreError::KeysUnavailable(_)
+                    | SessionStoreError::KeysWithdrawn(_)
+                    | SessionStoreError::Unreadable(_)
+            );
+            return Err(Box::new(Refused {
+                answer: Refusal::from(e).into_api().into_response(),
+                unopened: sealed.then_some(id),
+            }));
+        }
     };
     // A session of another provider or client id ends. So does one with no role anywhere, from
     // the kept claims and the mappings in force.
@@ -2387,7 +2395,8 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         req.extensions_mut().insert(ConsoleAuth::Token);
         return next.run(req).await;
     }
-    if cookie(req.headers(), SESSION_COOKIE).is_none() {
+    let sent = sent_session(&ctx.oidc, req.headers());
+    if matches!(sent, SentSession::Nothing) {
         // As the admin API answers a request with no credential.
         return match authenticate_bearer(&ctx.state, req.headers(), req.extensions(), None) {
             Err(resp) => *resp,
@@ -2401,12 +2410,14 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // else is wrong with the request (`Origin`, content type, CSRF token). Only a session that
     // reaches the tenant gets those rules' answers, and only then is the session touched. No
     // handler runs before every check below has passed.
-    if let Some(cookie_id) = other_tenant_cookie(&req) {
-        let found = match cookie_id {
-            Some(id) => looked_up(&ctx.state, ctx.oidc.sessions.peek(sha256(&id), now).await),
-            None => Ok(None),
+    if under_other_tenant(&req) {
+        let found = look_up(&ctx.state, &ctx.oidc, &sent, LookUp::Peek, now).await;
+        let found = match found {
+            Ok(found) => Ok(found.map(|(_, session)| session)),
+            Err((_, e)) => Err(e),
         };
-        // Said before anything is known of the session, so the same for every cookie.
+        // Said before anything is known of the session, so the same for every cookie that this
+        // server made.
         if found == Err(SessionStoreError::Overloaded) {
             return Refusal::Overloaded.into_api().into_response();
         }
@@ -2474,29 +2485,89 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     next.run(req).await
 }
 
-/// Under the prefix of a tenant other than the default: `Some` with the session id the cookie
-/// names (`None` when it is not a well-formed one). `None` without a prefix or under the
-/// default tenant's, which the rest of [`console_auth`] answers as before.
-fn other_tenant_cookie(req: &Request) -> Option<Option<[u8; 32]>> {
+/// Whether the request is under the prefix of a tenant other than the default. The rest of
+/// [`console_auth`] answers one without a prefix or under the default tenant's.
+fn under_other_tenant(req: &Request) -> bool {
     let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
-    if !prefixed || tenant.is_default() {
-        return None;
-    }
-    Some(cookie(req.headers(), SESSION_COOKIE).and_then(cookie_bytes))
+    prefixed && !tenant.is_default()
 }
 
-/// Count what the look-up of a cookie's session found.
-fn looked_up(
+/// The session cookie of a request ([`sent_session`]).
+enum SentSession {
+    /// The request has none.
+    Nothing,
+    /// It is none that a server with this key and these settings made.
+    Foreign,
+    /// What it says.
+    Session(SessionCookie),
+}
+
+/// The session cookie of a request with these headers. The one place that reads it.
+fn sent_session(oidc: &ConsoleOidc, headers: &HeaderMap) -> SentSession {
+    match cookie(headers, SESSION_COOKIE) {
+        None => SentSession::Nothing,
+        Some(value) => match oidc.sign_ins.open_session(value) {
+            Some(session) => SentSession::Session(session),
+            None => SentSession::Foreign,
+        },
+    }
+}
+
+/// How [`look_up`] asks the store.
+#[derive(Clone, Copy)]
+enum LookUp {
+    /// A use of the session, which moves its idle end.
+    Touch,
+    /// A read that writes nothing.
+    Peek,
+}
+
+/// The live session of a cookie, with its id, counted by what was found. The store is asked only
+/// for a cookie that a server with this key and these settings made and whose time has not
+/// passed; then the store alone says whether the session lives, and the account it has for it
+/// must be the one in the cookie. An error comes with the id that was looked up.
+async fn look_up(
     state: &AppState,
-    found: Result<Option<ConsoleSession>, SessionStoreError>,
-) -> Result<Option<ConsoleSession>, SessionStoreError> {
-    state.metrics.console_session_lookup(match &found {
-        Ok(Some(_)) => ConsoleLookup::Live,
-        Ok(None) => ConsoleLookup::None,
-        Err(SessionStoreError::Overloaded) => ConsoleLookup::Overloaded,
-        Err(_) => ConsoleLookup::Failed,
-    });
-    found
+    oidc: &ConsoleOidc,
+    sent: &SentSession,
+    how: LookUp,
+    now: i64,
+) -> Result<Option<([u8; 32], ConsoleSession)>, ([u8; 32], SessionStoreError)> {
+    let count = |found| state.metrics.console_session_lookup(found);
+    let sent = match sent {
+        SentSession::Session(sent) => sent,
+        SentSession::Foreign => {
+            count(ConsoleLookup::Foreign);
+            return Ok(None);
+        }
+        SentSession::Nothing => return Ok(None),
+    };
+    if now >= sent.ends_at {
+        count(ConsoleLookup::None);
+        return Ok(None);
+    }
+    let found = match how {
+        LookUp::Touch => oidc.sessions.touch(sha256(&sent.id), now).await,
+        LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), now).await,
+    };
+    let whose = |s: &ConsoleSession| oidc.sign_ins.session_account(&s.issuer, &s.subject);
+    match found.map(|s| s.filter(|s| whose(s) == sent.account)) {
+        Ok(Some(session)) => {
+            count(ConsoleLookup::Live);
+            Ok(Some((sent.id, session)))
+        }
+        Ok(None) => {
+            count(ConsoleLookup::None);
+            Ok(None)
+        }
+        Err(e) => {
+            count(match e {
+                SessionStoreError::Overloaded => ConsoleLookup::Overloaded,
+                _ => ConsoleLookup::Failed,
+            });
+            Err((sent.id, e))
+        }
+    }
 }
 
 /// Whether `found`, the session of `req`'s cookie read without a write

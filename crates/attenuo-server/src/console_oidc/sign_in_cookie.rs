@@ -1,6 +1,6 @@
-//! What console sign-in keeps with the browser, sealed (ADR-0050): the login cookie, which is a
-//! sign-in in progress, and the browser cookie of one that signed in here before. The server
-//! keeps nothing for either.
+//! What console sign-in keeps with the browser (ADR-0050): the login cookie, which is a sign-in
+//! in progress, and the browser cookie of one that signed in here before, both sealed, and the
+//! session cookie, which is signed. The server keeps nothing for the first two.
 //!
 //! A value is `v1.` and base64url of 32 random bytes and a sealed part, of one length for each
 //! of the two. The login cookie seals when the sign-in started, the store's counters then
@@ -19,6 +19,13 @@
 //! The version, the issuer, the client id and the `redirect_uri` are bound in as associated data:
 //! a cookie of another provider or client does not open, and a change of these settings ends the
 //! sign-ins in progress. The two kinds have labels of their own, so neither opens as the other.
+//!
+//! The session cookie hides nothing from its browser, so it is not sealed: `v1.` and base64url
+//! of the session's id, when the session ends at the latest, whose it is, a mark for the line of its
+//! look-ups that nothing reads yet ([`SessionCookie`]) and
+//! an HMAC over these and the same associated data, under a label of its own. It says that a
+//! server with this key and these settings made it, and no more: whether the session lives is
+//! for the store to say.
 
 use attenuo_audit::SignInCounters;
 use attenuo_token::Issuer;
@@ -42,6 +49,13 @@ const LOGIN: usize = 3 * 8 + 32 + ACCOUNT;
 const BROWSER: usize = 8 + ACCOUNT;
 /// The tag of AES-256-GCM.
 const TAG: usize = 16;
+/// What a session cookie signs: the 32 bytes of the id, the end, 8 bytes, big-endian, the tag of
+/// the account, and one byte for `waits_with_tenants`.
+const SESSION: usize = 32 + 8 + 16 + 1;
+/// The HMAC of a session cookie.
+const MAC: usize = 32;
+/// The characters of a session cookie.
+const SESSION_CHARS: usize = VERSION.len() + ((SESSION + MAC) * 4).div_ceil(3);
 
 /// The secret that console sign-in keeps with the browser under: only a server with the same
 /// issuer key has it.
@@ -106,6 +120,8 @@ const STATE: &[u8] = b"state\0";
 const OIDC_NONCE: &[u8] = b"nonce\0";
 const VERIFIER: &[u8] = b"code_verifier\0";
 const ACCOUNT_TAG: &[u8] = b"account\0";
+const SESSION_MAC: &[u8] = b"session cookie\0";
+const SESSION_ACCOUNT: &[u8] = b"session account\0";
 
 /// An account of the provider, as the places for known browsers count it: a tag that only this
 /// server's key gives, and what it may take of them.
@@ -134,6 +150,22 @@ impl Account {
             tenants_only: *flag != 0,
         })
     }
+}
+
+/// What the cookie of a console session says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionCookie {
+    /// The session's id. The store knows it by its SHA-256.
+    pub(crate) id: [u8; 32],
+    /// The latest end of the session, as it was made: Unix seconds. Only to refuse early; the
+    /// store has the end that counts.
+    pub(crate) ends_at: i64,
+    /// Whose session it is ([`SignInCookies::session_account`]).
+    pub(crate) account: [u8; 16],
+    /// Whether all roles of the account came from tenants' files at the sign-in: for the line in
+    /// which its look-ups wait, which does not read it yet, and for nothing else. What the account may do is worked out from the store's
+    /// row at each request.
+    pub(crate) waits_with_tenants: bool,
 }
 
 /// What a step-up is for.
@@ -234,6 +266,66 @@ impl SignInCookies {
         let mut tag = [0; 16];
         tag.copy_from_slice(&self.key.value(ACCOUNT_TAG, &parts)[..16]);
         Account { tag, tenants_only }
+    }
+
+    /// The account `subject` of `issuer` in a session cookie: another tag than the one of
+    /// [`Self::account`], so that the two cookies of a browser do not name it alike.
+    pub(crate) fn session_account(&self, issuer: &str, subject: &str) -> [u8; 16] {
+        let length = (issuer.len() as u64).to_be_bytes();
+        let parts = [&length[..], issuer.as_bytes(), subject.as_bytes()];
+        let mut tag = [0; 16];
+        tag.copy_from_slice(&self.key.value(SESSION_ACCOUNT, &parts)[..16]);
+        tag
+    }
+
+    /// The value of the cookie of `session`.
+    pub(crate) fn session(&self, session: &SessionCookie) -> String {
+        let SessionCookie {
+            id,
+            ends_at,
+            account,
+            waits_with_tenants,
+        } = session;
+        let mark = [u8::from(*waits_with_tenants)];
+        let said = [&id[..], &ends_at.to_be_bytes(), account, &mark].concat();
+        let mac = self.session_mac(&said).sign();
+        format!("{VERSION}{}", b64(&[&said, mac.as_ref()].concat()))
+    }
+
+    /// What the session cookie `value` says, when this server's key and settings made it. One of
+    /// another length is not decoded.
+    pub(crate) fn open_session(&self, value: &str) -> Option<SessionCookie> {
+        if value.len() != SESSION_CHARS {
+            return None;
+        }
+        let raw = URL_SAFE_NO_PAD.decode(value.strip_prefix(VERSION)?).ok()?;
+        let (said, mac) = raw.split_first_chunk::<SESSION>()?;
+        let ours = self.session_mac(said).sign();
+        if !crate::routes::admin::constant_time_eq(ours.as_ref(), mac) {
+            return None;
+        }
+        let (id, rest) = said.split_first_chunk::<32>()?;
+        let (ends_at, rest) = rest.split_first_chunk::<8>()?;
+        let (account, mark) = rest.split_first_chunk::<16>()?;
+        Some(SessionCookie {
+            id: *id,
+            ends_at: i64::from_be_bytes(*ends_at),
+            account: *account,
+            waits_with_tenants: match mark {
+                [0] => false,
+                [1] => true,
+                _ => return None,
+            },
+        })
+    }
+
+    /// The HMAC over what a session cookie says, which has one length, and the bound settings.
+    fn session_mac(&self, said: &[u8]) -> hmac::Context {
+        let mut mac = hmac::Context::with_key(&self.key.0);
+        mac.update(SESSION_MAC);
+        mac.update(&self.bound);
+        mac.update(said);
+        mac
     }
 
     /// The browser cookie of `account`, which signed in on `day` (days since 1970).
@@ -506,10 +598,78 @@ mod tests {
         ] {
             assert!(ours.open(&other.start(&a_start()).0).is_none());
             assert!(other.open(&ours.start(&a_start()).0).is_none());
+            let session = SessionCookie {
+                id: [7; 32],
+                ends_at: 1_800_000_000,
+                account: [9; 16],
+                waits_with_tenants: false,
+            };
+            assert!(ours.open_session(&other.session(&session)).is_none());
+            assert!(ours.open_session(&ours.session(&session)).is_some());
         }
         assert!(of(b"k", "iss", "client", "back")
             .open(&ours.start(&a_start()).0)
             .is_some());
+    }
+
+    /// The session cookie says what it was made of, in one form: the value was worked out apart
+    /// from this code. Another length, letter or alphabet is none, and so is one of another
+    /// server or of another kind.
+    #[test]
+    fn a_session_cookie_has_one_form() {
+        let c = cookies();
+        let session = SessionCookie {
+            id: std::array::from_fn(|i| u8::try_from(i).unwrap()),
+            ends_at: 1_800_000_000,
+            account: c.session_account("https://idp.example", "alice"),
+            waits_with_tenants: true,
+        };
+        let value = c.session(&session);
+        assert_eq!(value, "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8AAAAAa0nSAGPmMrcclgtsy94BbjVceS4BHDUz1T3l_yVXW4YcUDEoTXcqOm0jLKTbxgzPlzZSTfI");
+        assert_eq!(value.len(), SESSION_CHARS);
+        assert_eq!(c.open_session(&value), Some(session));
+        let of_platform = SessionCookie {
+            waits_with_tenants: false,
+            ..session
+        };
+        let other = "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8AAAAAa0nSAGPmMrcclgtsy94BbjVceS4AqbFEk59Bsq6MeVfNSIKleUPu3EfQMM52QduwKiNW6ic";
+        assert_eq!(c.session(&of_platform), other);
+        assert_eq!(c.open_session(other), Some(of_platform));
+        // No other value of the last byte, whoever signed it.
+        for mark in 0..=u8::MAX {
+            let mut said = URL_SAFE_NO_PAD.decode(&value[3..]).unwrap();
+            said.truncate(SESSION);
+            said[SESSION - 1] = mark;
+            let mac = c.session_mac(&said).sign();
+            let signed = format!("{VERSION}{}", b64(&[&said, mac.as_ref()].concat()));
+            assert_eq!(c.open_session(&signed).is_some(), mark < 2, "{mark}");
+        }
+        for at in 0..value.len() {
+            let mut other = value.clone().into_bytes();
+            other[at] = if other[at] == b'A' { b'B' } else { b'A' };
+            let other = String::from_utf8(other).unwrap();
+            // Two bits of the last letter are no part of the value: only zeros are taken.
+            assert_eq!(c.open_session(&other), None, "{at}");
+        }
+        for other in [
+            format!("{value}="),
+            format!("{value}A"),
+            value[..value.len() - 1].to_owned(),
+            value[3..].to_owned(),
+            String::new(),
+            c.start(&a_start()).0,
+            c.browser(c.account("https://idp.example", "alice", false), 20_000),
+        ] {
+            assert_eq!(c.open_session(&other), None, "{other}");
+        }
+        assert!(c.open(&value).is_none() && c.known(&value).is_none());
+        // Another tag than the one in the browser cookie, and another for each account.
+        let tag = |issuer, subject| c.session_account(issuer, subject);
+        assert_ne!(
+            session.account,
+            c.account("https://idp.example", "alice", false).tag
+        );
+        assert_ne!(tag("ab", "c"), tag("a", "bc"));
     }
 
     /// The key comes from the issuer key: the same file gives the same key, whatever secret is
