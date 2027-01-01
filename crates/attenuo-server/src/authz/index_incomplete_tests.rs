@@ -4,7 +4,7 @@
 
 use super::*;
 use attenuo_audit::{AuditSink, MemoryAudit, MemoryLeaseStore, RunLabel, SqliteLeaseStore};
-use attenuo_audit::{TenantLeaseStore, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
+use attenuo_audit::{RunState, TenantLeaseStore, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 use attenuo_core::fingerprint::{fingerprints, MAX_FINGERPRINTS_PER_VALUE, MAX_KGRAM_CHARS};
 use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser, ResultCall};
 use attenuo_core::{DelegationChain, LeaseId, OutputLabel, RecordLabels, ToolCall};
@@ -278,11 +278,24 @@ fn everything_that_leaves_text_out_of_the_index_sets_it_for_the_run() {
     b.message(&c, &small);
     assert!(b.incomplete(&c));
 
-    // Text of an output the catalog trusts is not indexed and counts for nothing.
+    // Text of an output the catalog trusts is not indexed and counts for nothing. When the tool
+    // is untrusted by the time its result is recorded, the run says that it was not indexed.
     let c = b.run("trusted");
     b.record(&c, "web", "fetch", &small);
-    b.record(&c, "banking", "get_balance", &page(&listing(20_000)));
+    let text = page(&listing(20_000));
+    b.record(&c, "banking", "get_balance", &text);
+    let none = super::authorizer::spans_of(OutputLabel::Trusted, &small);
+    assert!(none.list.is_empty());
+    let record = |server, tool| {
+        let call = ResultCall::of(&c, &ToolCall::new(server, tool, json!({})));
+        let digest = result_digest(&small).unwrap();
+        b.p.record_result(&call, Uuid::new_v4(), digest, &none, false, b.now)
+            .unwrap();
+    };
+    record("banking", "get_balance");
     assert!(!b.incomplete(&c));
+    record("web", "fetch");
+    assert!(b.incomplete(&c));
     assert!(!b.incomplete(&clean), "another run");
 }
 
@@ -376,4 +389,55 @@ fn a_refusal_without_a_record_says_it_too() {
     let d = b.p.decide(&c, &mail(copied.into()), now);
     assert_eq!(d.reason, REASON_AUDIT_ERROR);
     assert_eq!((d.untrusted_args_left_out, d.index_incomplete), (6, true));
+}
+
+/// A result recorded while a call is decided takes the oldest one out of the index before the
+/// call's arguments are looked up: the decision and its record say so.
+#[test]
+fn a_result_recorded_during_a_decision_is_not_missed() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(super::run_lock_tests::Rendezvous::plain());
+    let audit = Arc::new(MemoryAudit::new());
+    let p = pipeline(leases.clone(), audit.clone());
+    let c = chain(leases.as_ref(), "run", now);
+    let run = LeaseId::new("run");
+    let host = json!("see host-1.example now");
+    let label = RunLabel {
+        source: "web/fetch".into(),
+        decision_id: "d".into(),
+        seq: 1,
+        at: now,
+        left_out: false,
+    };
+    let n = MAX_FINGERPRINTS_PER_VALUE;
+    let fill = |from: usize| -> Vec<Value> {
+        (from..from + n)
+            .map(|i| json!(format!("leaf {:04}-{:04}", i / 10_000, i % 10_000)))
+            .collect()
+    };
+    leases.add_label(&run, &label).unwrap();
+    leases
+        .add_spans(&run, 1, &fingerprints(&host).list)
+        .unwrap();
+    for i in 0..MAX_SPANS_PER_RUN / n - 1 {
+        let taken = fingerprints(&fill(i * n).into());
+        leases.add_spans(&run, 2 + i as u64, &taken.list).unwrap();
+    }
+    let call = fetch("https://host-1.example/");
+    let d = p.decide(&c, &call, now);
+    assert!(!d.index_incomplete && !d.untrusted_args.is_empty(), "{d:?}");
+
+    let last = fingerprints(&fill(MAX_SPANS_PER_RUN).into()).list;
+    let (at, late) = (run.clone(), last);
+    *leases.before_find_spans.lock().unwrap() = Some(Box::new(move |inner| {
+        inner.add_spans(&at, 99, &late).unwrap();
+    }));
+    let d = p.decide(&c, &call, now);
+    assert!(d.untrusted_args.is_empty(), "the match is gone");
+    assert!(d.index_incomplete);
+    assert_eq!(d.policy_ids, ["ask_on_untrusted_outbound"]);
+    let entries = audit.snapshot().unwrap();
+    let entry = entries.iter().find(|e| e.record.id == d.decision_id);
+    let labels = entry.unwrap().record.labels.clone().unwrap();
+    assert!(labels.index_incomplete);
 }

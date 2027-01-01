@@ -1062,6 +1062,7 @@ pub(crate) fn render_approval(a: &Value) -> String {
             ));
         }
     }
+    out.push_str(&untrusted_text(a));
     out.push_str(&format!(
         "created    {}\nexpires    {}\n",
         s(a, "created_at"),
@@ -1078,6 +1079,33 @@ pub(crate) fn render_approval(a: &Value) -> String {
     }
     if a["consumed_by"].is_string() {
         out.push_str(&format!("used by    decision {}\n", s(a, "consumed_by")));
+    }
+    out
+}
+
+/// What the approval says of the arguments that count as untrusted, and whether the server
+/// checked all that the run has read. Nothing when there is nothing to say.
+fn untrusted_text(a: &Value) -> String {
+    let mut named = Vec::new();
+    for u in a["untrusted_args"].as_array().into_iter().flatten() {
+        let arg = s(u, "arg");
+        if !named.contains(&arg) {
+            named.push(arg);
+        }
+    }
+    let more = a["untrusted_args_left_out"].as_u64().unwrap_or(0);
+    if more > 0 {
+        named.push(format!("and {more} more, not named here"));
+    }
+    let mut out = String::new();
+    if !named.is_empty() {
+        out.push_str(&format!("untrusted  {}\n", named.join(", ")));
+    }
+    if a["index_incomplete"] == true {
+        out.push_str(
+            "unchecked  the server did not check all that this run has read: an argument may \
+             carry untrusted text that is not named here\n",
+        );
     }
     out
 }
@@ -2406,6 +2434,46 @@ would revoke 1 lease(s) if revoked now
             "expires_at": "2026-10-24T09:02:00Z", "decided_at": "2026-10-24T09:00:30Z",
             "approver": {"subject": "alice", "method": "id_token", "by": "user"},
         })
+    }
+
+    /// The arguments that count as untrusted are named once each, and what is not named or was
+    /// not checked is said.
+    #[test]
+    fn an_approval_says_what_counts_as_untrusted() {
+        let mut a = approval();
+        let object = a.as_object_mut().unwrap();
+        for member in [
+            "untrusted_args",
+            "untrusted_args_left_out",
+            "index_incomplete",
+        ] {
+            object.remove(member);
+        }
+        let plain = render_approval(&a);
+        assert!(
+            !plain.contains("untrusted") && !plain.contains("unchecked"),
+            "{plain}"
+        );
+        a["untrusted_args"] = json!([
+            {"arg": "body", "seq": 4, "kind": "kgram"},
+            {"arg": "body", "seq": 4, "kind": "leaf"},
+            {"arg": "to\u{1b}[2J", "kind": "unreadable"},
+        ]);
+        let text = render_approval(&a);
+        let line = text.lines().find(|l| l.starts_with("untrusted")).unwrap();
+        assert!(line.starts_with("untrusted  body, to"), "{line}");
+        assert!(
+            !line.contains('\u{1b}') && !text.contains("unchecked"),
+            "{line}"
+        );
+        a["untrusted_args_left_out"] = json!(3);
+        a["index_incomplete"] = json!(true);
+        let text = render_approval(&a);
+        assert!(text.contains(", and 3 more, not named here\n"), "{text}");
+        assert!(
+            text.contains("unchecked  the server did not check all"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -22,7 +22,8 @@
 //!     policy_ids: [read_public]     # optional, compared as a set
 //!     session:                      # optional: the run's output labels (ADR-0009)
 //!       tainted_by: [web/fetch]     # sources as server/tool; tainted when non-empty
-//!       tainted: true               # optional; set it alone for an unreadable taint state
+//!       tainted: true               # optional; with index_incomplete and no sources for an
+//!                                   # unreadable taint state
 //!       untrusted_args: [body]      # optional: arguments that matched an untrusted result
 //!       args_contain_untrusted: true  # optional; defaults to untrusted_args being non-empty
 //!       index_incomplete: true      # optional: some of what the run read was not indexed

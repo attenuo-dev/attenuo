@@ -184,7 +184,7 @@ export function untrustedArgs(of) {
 // was looked for in a part of what the run has read only.
 export function indexIncomplete(of) {
   if (!of || !of.index_incomplete) return undefined;
-  return h('strong', null, 'Some of what this run has read was too long to check. An argument may carry untrusted text that is not named here.');
+  return h('strong', null, 'The server did not check all that this run has read. An argument may carry untrusted text that is not named here.');
 }
 
 function chainPanel(entry, leaseStates, held) {

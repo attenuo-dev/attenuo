@@ -664,10 +664,10 @@ impl Authorizer for ServerAuthorizer {
             tracing::error!(error = %e, "result has no canonical form; withholding it");
             REASON_LABEL_ERROR.to_string()
         })?;
-        let spans = match self.pipeline.output_label_of(&call.server, &call.tool) {
-            OutputLabel::Untrusted => fingerprints(result),
-            OutputLabel::Trusted => TakenFingerprints::default(),
-        };
+        let spans = spans_of(
+            self.pipeline.output_label_of(&call.server, &call.tool),
+            result,
+        );
         let call = call.clone();
         on_blocking_pool(&self.pipeline, move |p| {
             p.record_result(&call, decision_id, digest, &spans, is_error, now)
@@ -856,6 +856,19 @@ impl Authorizer for ServerAuthorizer {
 }
 
 /// What the proxy is told of a pipeline decision.
+/// What the index takes of `result`, whose tool is labelled `label` now. Nothing of a trusted one,
+/// and it says so: the label is read again when the result is recorded, and if a reload has made
+/// the tool untrusted by then, the run has read a result that is not in its index.
+pub(super) fn spans_of(label: OutputLabel, result: &Value) -> TakenFingerprints {
+    match label {
+        OutputLabel::Untrusted => fingerprints(result),
+        OutputLabel::Trusted => TakenFingerprints {
+            list: Vec::new(),
+            cut: true,
+        },
+    }
+}
+
 fn auth_decision(d: super::PipelineDecision) -> AuthDecision {
     AuthDecision {
         decision: d.decision,

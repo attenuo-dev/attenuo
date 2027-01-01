@@ -50,6 +50,9 @@ pub struct ArgTaint {
     /// How many arguments count as untrusted and have no entry in `record`: what the record
     /// carries as `labels.untrusted_args_left_out`.
     pub left_out: u64,
+    /// The run's span index may lack something the run has read, as of the look-up: read again
+    /// after it. Callers add it to what they read of the run before.
+    pub index_incomplete: bool,
     /// Set when the span index could not be read (every unpinned argument then counts), or an
     /// argument was too large to look up ([`MAX_ARG_PROBES`]; that argument then counts).
     pub error: Option<String>,

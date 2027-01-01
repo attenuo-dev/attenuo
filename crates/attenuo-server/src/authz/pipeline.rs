@@ -732,8 +732,10 @@ impl Pipeline {
                 let mut budget = self.budget_view(engine, chain, &call);
                 self.add_user_windows(engine, &mut budget, chain, &call, now);
                 let args = self.arg_taint(engine, chain, &call, &run.session);
+                let mut session = run.session.clone();
+                session.index_incomplete |= args.index_incomplete;
                 let labels = CallLabels {
-                    session: run.session.clone(),
+                    session,
                     args: args.context,
                     approval: ApprovalContext::default(),
                     budget: budget.context,
@@ -791,10 +793,12 @@ impl Pipeline {
             Ok(()) => {
                 let (run, args) =
                     crate::telemetry::stage_span!("attenuo.run_state").in_scope(|| {
-                        let run = self.run_labels(chain);
+                        let mut run = self.run_labels(chain);
                         budget = self.budget_view(engine, chain, call);
                         self.add_user_windows(engine, &mut budget, chain, call, now);
                         let args = self.arg_taint(engine, chain, call, &run.session);
+                        run.session.index_incomplete |= args.index_incomplete;
+                        run.record.index_incomplete |= args.index_incomplete;
                         (run, args)
                     });
                 tracing::Span::current().record("attenuo.tainted", run.session.tainted);
@@ -2015,6 +2019,7 @@ impl Pipeline {
         };
         let mut found = unreadable(&too_large);
         let mut error = None;
+        let mut index_incomplete = session.index_incomplete;
         if !too_large.is_empty() {
             tracing::warn!(
                 arguments = too_large.len(),
@@ -2046,6 +2051,13 @@ impl Pipeline {
                     ));
                 }
             }
+            // Read after the index: a result recorded since `session` was read may have taken
+            // an older one out before the look-up.
+            if !index_incomplete {
+                let now = self.run_labels(chain);
+                index_incomplete = now.session.index_incomplete;
+                error = error.or(now.error);
+            }
         }
         let context = ArgLabels::from_args(found.iter().map(|u| u.arg.clone()));
         let (record, left_out) = shown_args(found);
@@ -2053,6 +2065,7 @@ impl Pipeline {
             context,
             record,
             left_out,
+            index_incomplete,
             error,
         }
     }
