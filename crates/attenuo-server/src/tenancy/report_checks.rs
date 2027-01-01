@@ -7,21 +7,29 @@
 //! that are not those in force are checked here as a tenants reload checks them, and nothing is
 //! put in force, recorded or logged.
 //!
-//! - **Files that load are checked again at each report**, so a change that no digest shows
-//!   counts at once: the owner or the mode of a secret file, the state file of a SPIFFE bundle, a
+//! - **Files that load are checked again at each pass**, so a change that no digest shows
+//!   counts at the next one: the owner or the mode of a secret file, the state file of a SPIFFE bundle, a
 //!   CRL that ran out. Their policies are not built again ([`super::policy_checks`]).
 //! - **A refusal is kept for [`KEPT`]**, for the same files and the same guard: policies that do
 //!   not build are built again at each check. So what puts a tenant right without a change of its
 //!   files counts within that time. A refusal by the part that reads the files is not kept.
-//! - **One check at a time**, so that many reports do not take the places of a takeover's builds.
+//! - **One pass at a time**, so that many reports do not take the places of a takeover's builds.
+//!   What a pass found counts for as long again as it took ([`serves_for`]), for the same files
+//!   and guard. So with many tenants, where a pass takes longer than a report waits, a later
+//!   report has its answer, and the reports that waited do not repeat it.
 //! - **With the guard that is on disk**, as a takeover reloads the guard before the tenants.
 //! - **Not known is refused.** Files that change while they are read, a guard that cannot be
 //!   read or does not parse, a check that is late: the report then names the tenant, and the
 //!   next one looks again.
 //!
-//! What it does not see: the tokens in the operators' file when it is not the one in force, and
-//! the settings of this node's own config file changed since its start.
-//! Two tenants with one key are found by the load alone.
+//! What it does not see:
+//!
+//! - a tenant whose files are those in force and that a start would refuse now (a CRL that ran
+//!   out, a secret file with another mode, another guard): a takeover without a start keeps what
+//!   the node has of it;
+//! - the tokens in the operators' file when it is not the one in force;
+//! - the settings of this node's own config file changed since its start;
+//! - two tenants with one key, which the load alone finds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -34,16 +42,31 @@ use super::digests::FileDigests;
 use super::{FilesStates, Scan, Tenancy, Tenants};
 use crate::state::AppState;
 
-/// How long a refusal is kept.
+/// How long a refusal is kept, and at most what a pass found.
 const KEPT: Duration = Duration::from_secs(60);
+
+/// How long what a pass found counts, when it took `took`. One that waited long for a file that
+/// did not answer counts no longer than a refusal.
+fn serves_for(took: Duration) -> Duration {
+    took.min(KEPT)
+}
 
 /// The refusals of the checks.
 #[derive(Debug, Default)]
 pub(crate) struct ReportChecks {
     /// By tenant, of those whose files are not the ones in force.
     refusals: Mutex<BTreeMap<String, Refusal>>,
-    /// Held by the check under way.
-    checking: Mutex<()>,
+    /// The last pass, held by the one under way.
+    last: Mutex<Option<Pass>>,
+}
+
+/// What a pass over the tenants `changed` found with the guard on disk `guard`.
+#[derive(Debug)]
+struct Pass {
+    changed: BTreeMap<String, FileDigests>,
+    guard: Option<String>,
+    refused: BTreeSet<String>,
+    until: Instant,
 }
 
 /// The files `files` of a tenant were refused with the guard on disk whose SHA-256 is `guard`.
@@ -107,15 +130,18 @@ pub(crate) fn refused(
     changed: &BTreeMap<String, FileDigests>,
 ) -> BTreeSet<String> {
     let checks = &tenancy.report_checks;
-    let _one = checks
-        .checking
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut last = checks.last.lock().unwrap_or_else(PoisonError::into_inner);
     let all = || changed.keys().cloned().collect();
     let Ok(guard) = super::guard::file_text(tenancy) else {
         return all();
     };
     let (text, sha256) = guard.unzip();
+    let began = Instant::now();
+    if let Some(last) = &*last {
+        if last.until > began && last.guard == sha256 && last.changed == *changed {
+            return last.refused.clone();
+        }
+    }
     checks.kept().retain(|name, kept| {
         kept.until > Instant::now()
             && kept.guard == sha256
@@ -152,6 +178,12 @@ pub(crate) fn refused(
             refused.insert(name.clone());
         }
     }
+    *last = Some(Pass {
+        changed: changed.clone(),
+        guard: sha256,
+        refused: refused.clone(),
+        until: Instant::now() + serves_for(began.elapsed()),
+    });
     refused
 }
 

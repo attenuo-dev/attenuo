@@ -376,15 +376,19 @@ pub(crate) fn read(
     id: &TenantId,
     cx: &LoadContext<'_>,
 ) -> Result<ReadTenant, String> {
-    read_by(parent, id, cx, &LoadMode::default())
+    read_inner(parent, id, cx, &LoadMode::default()).map_err(|e| {
+        cx.policies.forget(id.as_str());
+        format!("tenant `{id}`: {e}")
+    })
 }
 
 /// [`read`], and nothing is logged, neither here nor by [`ReadTenant::check`]: for the cluster
-/// report ([`crate::tenancy::report_checks`]), which runs every few seconds.
+/// report ([`crate::tenancy::report_checks`]), which runs every few seconds. A refusal leaves
+/// what is known of the tenant's policies: it is no load's.
 ///
 /// # Errors
 ///
-/// As [`load`].
+/// As [`load`], without the tenant's name.
 pub(crate) fn read_quietly(
     parent: &Path,
     id: &TenantId,
@@ -394,19 +398,7 @@ pub(crate) fn read_quietly(
         quiet_warnings: true,
         ..LoadMode::default()
     };
-    read_by(parent, id, cx, &mode)
-}
-
-fn read_by(
-    parent: &Path,
-    id: &TenantId,
-    cx: &LoadContext<'_>,
-    mode: &LoadMode,
-) -> Result<ReadTenant, String> {
-    read_inner(parent, id, cx, mode).map_err(|e| {
-        cx.policies.forget(id.as_str());
-        format!("tenant `{id}`: {e}")
-    })
+    read_inner(parent, id, cx, &mode)
 }
 
 /// The files of a tenant as [`read`] read them, not checked yet.
