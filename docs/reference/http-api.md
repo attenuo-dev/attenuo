@@ -1607,7 +1607,7 @@ On a node with Postgres, each report checks the tenants whose files are not the 
 - `files.unsettled` names a tenant that a load would refuse.
 - It names every tenant with changed files while the guard file cannot be read or is no valid policy, and while the checks are not done in time. If that does not clear although the files can be read, restart the node.
 - A refusal is kept for about a minute while the files and the guard stay the same. A repair that changes neither, such as another mode of a secret file, shows after that. A tenant that this node's last load or a refused takeover refused stays named until its files change, or until a tenants reload, a takeover or a restart loads them.
-- With many changed tenants one pass over them takes longer. Its result then counts for as long again as it took, at most a minute. A repair shows later by that time.
+- One pass over the changed tenants runs at a time. When it took a second or more (many changed tenants, or large policies), the next one starts after a pause of four times as long, at most 5 minutes. Until then `files.unsettled` names each tenant whose files changed after that pass, and every changed tenant when the guard file changed. So files that change again and again do not keep a core busy. A repair shows after the pause too.
 
 What it does not check:
 

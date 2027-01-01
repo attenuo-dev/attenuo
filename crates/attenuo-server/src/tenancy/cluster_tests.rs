@@ -317,6 +317,7 @@ impl Db {
     }
 
     async fn report_of(&self, node: &Node) -> Value {
+        forget_the_last_pass(node);
         crate::cluster_status::report_now(node.state())
             .await
             .unwrap();
@@ -8176,11 +8177,19 @@ async fn verified_with_vault(db: &Db, node: &Node, verified: bool) -> Value {
 }
 
 /// `GET /admin/cluster` on `node`, its body.
+/// The pause after a pass that was slow on this machine does not count.
 async fn route_of(node: &Node) -> Value {
+    forget_the_last_pass(node);
     crate::cluster_status::cluster_status(axum::extract::State(Arc::clone(node.state())))
         .await
         .unwrap()
         .0
+}
+
+fn forget_the_last_pass(node: &Node) {
+    if let Some(tenancy) = node.state().tenancy() {
+        tenancy.report_checks.forget_the_last();
+    }
 }
 
 /// The record of the digests in force at `(epoch, seq)`, read as the database's owner.

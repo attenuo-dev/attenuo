@@ -14,10 +14,13 @@
 //!   not build are built again at each check. So what puts a tenant right without a change of its
 //!   files counts within about that time. A refusal by the part that reads the files is not kept.
 //! - **One pass at a time**, so that many reports do not take the places of a takeover's builds.
-//!   What a pass found counts for as long again as it took ([`serves_for`]), for the same files
-//!   and guard. So with many tenants, where a pass takes longer than a report waits, a later
-//!   report has its answer, and the reports that waited do not repeat it. Each answer above is
-//!   then later by up to the time of a pass and the time it serves.
+//!   What a pass found counts for a while after it ([`serves_for`]), for the same files and
+//!   guard. So with many tenants, where a pass takes longer than a report waits, a later report
+//!   has its answer, and the reports that waited do not repeat it. Each answer above is then
+//!   later by up to the time of a pass and the time it serves.
+//! - **A pause after a long pass** ([`QUICK`]). Files that change again and again do not keep a
+//!   core busy: until the pause is over no pass starts, and a tenant whose files are not those of
+//!   the last pass is not known. What it found of the others counts.
 //! - **With the guard that is on disk**, as a takeover reloads the guard before the tenants.
 //! - **Not known is refused.** Files that change while they are read, a guard that cannot be
 //!   read or does not parse, a check that is late: the report then names the tenant, and the
@@ -43,13 +46,27 @@ use super::digests::FileDigests;
 use super::{FilesStates, Scan, Tenancy, Tenants};
 use crate::state::AppState;
 
-/// How long a refusal is kept, and at most what a pass found.
+/// How long a refusal is kept.
 const KEPT: Duration = Duration::from_secs(60);
 
-/// How long what a pass found counts, when it took `took`. One that waited long for a file that
-/// did not answer counts no longer than a refusal.
+/// A pass that took less is followed by the next one as soon as files changed. A node makes a
+/// report every 5 seconds, so these passes take less than a fifth of the time.
+const QUICK: Duration = Duration::from_secs(1);
+
+/// How many times as long as a pass took the pause after it is: the passes then take a fifth of
+/// the time of one core.
+const PAUSE: u32 = 4;
+
+/// The longest pause, also after a pass that waited long for a file that did not answer.
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+
+/// How long what a pass found counts, when it took `took`. From [`QUICK`] on no other pass starts
+/// before that.
 fn serves_for(took: Duration) -> Duration {
-    took.min(KEPT)
+    if took < QUICK {
+        return took;
+    }
+    took.saturating_mul(PAUSE).min(LONGEST_PAUSE)
 }
 
 /// The refusals of the checks.
@@ -68,6 +85,15 @@ struct Pass {
     guard: Option<String>,
     refused: BTreeSet<String>,
     until: Instant,
+    /// Whether it took less than [`QUICK`].
+    quick: bool,
+}
+
+impl Pass {
+    /// Whether it found that a load takes the tenant `name` with the files `files`.
+    fn takes(&self, name: &str, files: &FileDigests) -> bool {
+        self.changed.get(name) == Some(files) && !self.refused.contains(name)
+    }
 }
 
 /// The files `files` of a tenant were refused with the guard on disk whose SHA-256 is `guard`.
@@ -81,6 +107,12 @@ struct Refusal {
 impl ReportChecks {
     fn kept(&self) -> MutexGuard<'_, BTreeMap<String, Refusal>> {
         self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For the tests: the next report starts a pass, however long the last one took.
+    #[cfg(test)]
+    pub(crate) fn forget_the_last(&self) {
+        *self.last.lock().unwrap() = None;
     }
 }
 
@@ -139,8 +171,12 @@ pub(crate) fn refused(
     let (text, sha256) = guard.unzip();
     let began = Instant::now();
     if let Some(last) = &*last {
-        if last.until > began && last.guard == sha256 && last.changed == *changed {
-            return last.refused.clone();
+        let known = last.guard == sha256;
+        if last.until > began && (!last.quick || (known && last.changed == *changed)) {
+            let refused = changed
+                .iter()
+                .filter(|(name, files)| !(known && last.takes(name, files)));
+            return refused.map(|(name, _)| name.clone()).collect();
         }
     }
     checks.kept().retain(|name, kept| {
@@ -179,11 +215,13 @@ pub(crate) fn refused(
             refused.insert(name.clone());
         }
     }
+    let took = began.elapsed();
     *last = Some(Pass {
         changed: changed.clone(),
         guard: sha256,
         refused: refused.clone(),
-        until: Instant::now() + serves_for(began.elapsed()),
+        until: Instant::now() + serves_for(took),
+        quick: took < QUICK,
     });
     refused
 }
