@@ -652,10 +652,11 @@ async fn waiting(h: &Arc<PostgresLeaseStore>, wait: &str) -> String {
 /// Wait until a commit waits for the standby that `synchronous_standby_names` names.
 ///
 /// The setting of a session does not tell this. A commit waits once the checkpointer has read the
-/// setting too, and that can be later, as it does not read it while it ends a checkpoint. So this
-/// commits until one waits, and cancels that one.
+/// setting too, and that can be later, when it is busy with a checkpoint. So this commits until
+/// one waits, and cancels that one. It has 4 s: the import that waits for the test's lock
+/// meanwhile gives up after 5.
 async fn commits_wait(h: &Arc<PostgresLeaseStore>) {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
     loop {
         let own = h.clone();
         let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
@@ -666,7 +667,9 @@ async fn commits_wait(h: &Arc<PostgresLeaseStore>) {
                 Ok(())
             })
         });
-        let pid = pid_rx.await.unwrap();
+        let Ok(pid) = pid_rx.await else {
+            panic!("no commit to wait for: {:?}", commit.await);
+        };
         let waits = format!(
             "SELECT pg_cancel_backend(pid)::text FROM pg_stat_activity \
              WHERE pid = {pid} AND wait_event = 'SyncRep'"
@@ -780,6 +783,11 @@ async fn an_import_whose_commit_was_not_confirmed_exits_4() {
     ];
     assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
     let h = handle(&pg).await;
+    // A checkpoint now, so that the timed one does not begin during the test.
+    let checkpoint = h.clone();
+    tokio::task::spawn_blocking(move || checkpoint.execute_batch("CHECKPOINT").unwrap())
+        .await
+        .unwrap();
     // The copy waits on the lock, after the marker committed; then every commit waits for
     // a standby named so, and the lock goes.
     let release = hold_budget_keys(&h).await;

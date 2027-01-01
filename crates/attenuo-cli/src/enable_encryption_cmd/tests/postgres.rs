@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::postgres::lead_for_tests;
-use attenuo_audit::{PostgresAudit, PostgresLeaseStore};
+use attenuo_audit::{Fence, PostgresAudit, PostgresLeaseStore};
 use attenuo_server::encryption::offline;
 
 use super::*;
@@ -524,12 +524,13 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     };
     // A transaction that is older than the step keeps the old rows, and the statement ends as
     // usual. So the report says what to look for, and to run it again.
-    let older = admin.with_raw_tx(|tx| {
-        // It waits for the step, so the server's limits for a transaction that waits are off.
-        tx.value_text(
-            "SELECT string_agg(set_config(name, '0', true), ',') FROM pg_settings \
-             WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')",
-        )?;
+    // It waits for the step, so it has more time than a transaction of a server.
+    let mut slow = owner.admin.config.clone();
+    slow.io_timeout = Duration::from_secs(60);
+    slow.idle_in_transaction_timeout = Duration::from_secs(60);
+    slow.transaction_timeout = Duration::from_secs(60);
+    let slow = PostgresLeaseStore::open(&slow, &Fence::new()).unwrap();
+    let older = slow.with_raw_tx(|tx| {
         tx.value_text("SELECT pg_current_xact_id()::text")?;
         let real = db.run(REAL);
         assert_eq!(held(), (3, 3), "the step leaves them");
