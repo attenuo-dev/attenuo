@@ -458,7 +458,7 @@ pub fn router_with_clock(
         Some(c) => (c.client().clone(), c.client().clone()),
         None => (
             upstream_client(config.upstream_connect_timeout),
-            credential_client(config.upstream_connect_timeout),
+            direct_client(config.upstream_connect_timeout),
         ),
     };
     let response_timeout = config.upstream_response_timeout;
@@ -548,15 +548,14 @@ pub fn router_with_clock(
                 }
                 (None, None) => ConfiguredCredential::Nothing,
             };
-            // A credential bound for plain `http://` or a loopback host never goes through a
-            // proxy named in the environment (`HTTP_PROXY`, `ALL_PROXY`), which would see it.
-            let client = match &credential {
-                ConfiguredCredential::Shared(_) | ConfiguredCredential::PerUser(_)
-                    if goes_direct(&u.url) =>
-                {
-                    direct.clone()
-                }
-                _ => client.clone(),
+            // A loopback host is never reached through a proxy named in the environment
+            // (`HTTP_PROXY`, `ALL_PROXY`), and neither is a plain `http://` upstream with a
+            // credential, which that proxy would see.
+            let has_credential = !matches!(credential, ConfiguredCredential::Nothing);
+            let client = if goes_direct(&u.url, has_credential) {
+                direct.clone()
+            } else {
+                client.clone()
             };
             let mut upstream =
                 Upstream::new(u.name.clone(), u.url, credential, client, logs.clone());
@@ -667,20 +666,20 @@ fn upstream_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder 
         .connect_timeout(connect_timeout)
 }
 
-/// The client for an upstream with a credential whose URL is plain `http://` or names a
-/// loopback host ([`goes_direct`]), ADR-0030: [`upstream_client`] without the proxies of the
-/// environment (`HTTP_PROXY`, `ALL_PROXY`, ...), which would receive the credential in
-/// cleartext or relay a loopback request off the machine, and with `localhost` connected to
-/// `127.0.0.1` and `[::1]` itself rather than asking the system resolver, as the key-fetch
-/// client does (SR-107). An `https://` upstream off loopback keeps the environment's proxy:
-/// through it, `CONNECT` shows the proxy the host and port only.
-fn credential_client(connect_timeout: Duration) -> reqwest::Client {
-    credential_client_builder(connect_timeout)
+/// The client for an upstream on a loopback host (ADR-0049), and for one with a credential whose
+/// URL is plain `http://` (ADR-0030), see [`goes_direct`]: [`upstream_client`] without the
+/// proxies of the environment (`HTTP_PROXY`, `ALL_PROXY`, ...), which would relay a loopback
+/// request off the machine or receive the credential in cleartext, and with `localhost`
+/// connected to `127.0.0.1` and `[::1]` itself rather than asking the system resolver, as the
+/// key-fetch client does (SR-107). An `https://` upstream off loopback keeps the environment's
+/// proxy: through it, `CONNECT` shows the proxy the host and port only.
+fn direct_client(connect_timeout: Duration) -> reqwest::Client {
+    direct_client_builder(connect_timeout)
         .build()
         .expect("reqwest client with static configuration builds")
 }
 
-fn credential_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
+fn direct_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
     // The port is ignored: reqwest connects to the URL's port.
     let loopback = [
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -691,10 +690,10 @@ fn credential_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilde
         .resolve_to_addrs("localhost", &loopback)
 }
 
-/// Does a credential for `url` go to the upstream without the environment's proxy
-/// ([`credential_client`])? For plain `http://`, and for a loopback host (`localhost`,
-/// `127.0.0.0/8`, `[::1]`) whatever the scheme.
-fn goes_direct(url: &str) -> bool {
+/// Do the requests to the upstream at `url` go there without the environment's proxy
+/// ([`direct_client`])? For a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) whatever the
+/// scheme, and for plain `http://` when they carry a credential.
+fn goes_direct(url: &str, has_credential: bool) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         // Not a URL: no request can be sent, so no proxy can see one.
         return true;
@@ -708,7 +707,7 @@ fn goes_direct(url: &str) -> bool {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
-    parsed.scheme() != "https" || loopback
+    loopback || (has_credential && parsed.scheme() != "https")
 }
 
 /// Bind `config.listen` and serve the proxy until the task is cancelled.
@@ -4508,7 +4507,7 @@ mod tests {
         let app = Router::new().route("/mcp", axum::routing::get(|| async { "here" }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let asked = Arc::new(AtomicUsize::new(0));
-        let client = credential_client_builder(Duration::from_secs(2))
+        let client = direct_client_builder(Duration::from_secs(2))
             .dns_resolver(Arc::new(Elsewhere(asked.clone())))
             .build()
             .unwrap();
@@ -4563,19 +4562,32 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_for_http_or_loopback_goes_direct() {
+    fn loopback_goes_direct_and_so_does_a_credential_for_http() {
         for url in [
-            "http://mcp.internal/mcp",
             "http://127.0.0.1:3001/mcp",
+            "http://localhost:3001/mcp",
+            "http://127.1/mcp",
+            "http://[::1]:3001/mcp",
             "https://localhost:3001/mcp",
             "https://LOCALHOST/mcp",
             "https://127.0.0.5/mcp",
             "https://[::1]:8443/mcp",
         ] {
-            assert!(goes_direct(url), "{url}");
+            assert!(goes_direct(url, true), "{url}");
+            assert!(goes_direct(url, false), "{url}");
+        }
+        for url in [
+            "http://mcp.internal/mcp",
+            "http://10.0.0.1/mcp",
+            "http://app.localhost/mcp",
+            "http://localhost.:3001/mcp",
+        ] {
+            assert!(goes_direct(url, true), "{url}");
+            assert!(!goes_direct(url, false), "{url}");
         }
         for url in ["https://mcp.example/mcp", "https://10.0.0.1/mcp"] {
-            assert!(!goes_direct(url), "{url}");
+            assert!(!goes_direct(url, true), "{url}");
+            assert!(!goes_direct(url, false), "{url}");
         }
     }
 
