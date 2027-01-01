@@ -77,16 +77,18 @@ These steps use `psql` and the `attenuo` CLI. Replace `db.internal` with your da
 
    Leave out `[audit] sqlite_path`, `durability`, `wal_checkpoint_seconds`, `allow_network_filesystem` and `[audit.retention] archive_dir`: they are SQLite settings, refused with Postgres. Give every node the same `[issuer]` key file (`private_key_pem_path`, or the same `[issuer.vault]` or `[issuer.gcp_kms]`): a key made by a node at its first start would differ on each node. With `[issuer.pkcs11]` (in no release yet) every node needs a server built with both features (`--features pkcs11,postgres`), the module, the PIN and a way to the same key in the HSM. CI builds both features together and tests the key read of a takeover, without a database; no test runs a server with an HSM on Postgres. Each node logs in on its own, so after a change of the PIN put the new one on every node: a node with the old PIN uses up a try at its next login.
 
+   Behind a load balancer every node's `[server] public_url` names it, so every node also needs `[admin] listen` or `[admin] serve_on_main_listener = true` ([network exposure](deploying.md#network-exposure)).
+
 5. **Start the first node.** It logs that the store is experimental, checks its login, the pooler, its clock, the schema and the replication settings (any of these can refuse the start: see [Refusals at start](#refusals-at-start)), takes the lease and serves. `GET /leaderz` answers 200.
 
 6. **Start the other nodes.** Each one waits as a standby: `GET /healthz` and `GET /readyz` answer 200, `GET /leaderz` and every leader-only route answer 503.
 
 7. **Route traffic to the leader.** Point the load balancer's health check for routing at `GET /leaderz` (200 on the leader only), and keep `GET /readyz` for health. On Kubernetes, the Helm chart does this with a label ([below](#on-kubernetes)).
 
-8. **Check the cluster** on any node, with an admin credential:
+8. **Check the cluster** on any node, with an admin credential, at the address of that node that serves the admin API (`[admin] listen`, else `[server] listen`):
 
    ```sh
-   curl -s -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" https://attenuo-a.internal/admin/cluster
+   curl -s -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" http://127.0.0.1:9102/admin/cluster
    ```
 
    `node.role` is `leader` or `standby`, `lease.holder` names the leader, `drift` is empty, `replication.ok` is true. `nodes` lists every node's own report, with its files' digests and its clock gap.
