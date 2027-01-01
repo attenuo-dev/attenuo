@@ -91,7 +91,7 @@ On SQLite a start compares the audit log with the keys it read, before it signs 
 - **The key file was missing.** The start may have written a new key in its place (see `private_key_pem_path`). Put the old file back.
 - **An earlier start had no `private_key_pem_path`.** Its key was in memory only and is gone, so there is no file to list. List its `kid` in `dropped_audit_kids`.
 - **The log is not the one of these keys**, such as with a wrong `[audit] sqlite_path`. Give the server the right one.
-- **The old key must not be trusted any more.** List its `kid` in `dropped_audit_kids`. The server starts, writes one record to the log (`admin.keys.drop_audit_key`, with `{dropped_kid, newest_checkpoint_seq, setting, signing_kid}` as its arguments, kept as a digest), logs a line that names both keys, and then signs the head of the log with the new key. If it cannot write the record, it does not start. `attenuo audit verify` reports what the old key signed as signed by an unknown key.
+- **The old key must not be trusted any more.** List its `kid` in `dropped_audit_kids`. The server starts, writes one record to the log (`admin.keys.drop_audit_key`, with `{dropped_kid, newest_checkpoint_seq, setting, signing_kid}` as its arguments, kept as a digest), logs a line that names both keys, and then signs the head of the log with the new key. If it cannot write the record, it does not start. From then on `attenuo audit verify` against the server exits 2: see [what `audit verify` shows after that](#audit-verify-after-a-key-was-dropped).
 
 A checkpoint that names one of the keys read and does not verify under it is another matter: the file was changed or damaged. The start is refused, and no setting lets it pass: restore the log from a backup.
 
@@ -102,6 +102,39 @@ A checkpoint that names one of the keys read and does not verify under it is ano
 - The check finds a mistake with the files. It does not protect the log from someone who can write the store's file: that is what [`[audit.sink]`](#auditsink) is for.
 - On the experimental Postgres store a node compares the digest of its keys with the digests in force instead ([high availability](../guides/high-availability.md)).
 - The audit chain of each tenant other than `default` is held to the same rule with the tenant's own keys: see `dropped_audit_kids` under [`[tenancy]`](#tenancy).
+
+#### `audit verify` after a key was dropped
+
+The server no longer trusts a key that was dropped, by `dropped_audit_kids` or by a keys reload with `--allow-drop-audit-key`. So `attenuo audit verify` against the server exits 2 for as long as the log holds a checkpoint or a prune anchor of that key. It prints one line for each of them:
+
+```text
+audit chain OK: 23 entries verified
+checkpoints: 12 signed, last at seq 22 (1 entries after it are not yet signed)
+checkpoint at seq 14 INVALID: unknown signing key `<old kid>`
+```
+
+If the log was pruned and its newest prune anchor is of the dropped key, the first line is `audit chain BROKEN` at the first entry the log still has: no trusted key says where the log starts.
+
+This is expected, but an exit code that is always 2 hides a real fault. So check the log in two parts, each with the keys that signed it:
+
+1. Before you change the key, save `/.well-known/attenuo-audit-keys.json`. After the change the server does not publish the old key any more.
+2. Once, after the change, export and verify the part the old key signed. It ends at the last checkpoint of that key: `newest_checkpoint_seq` in the log line of the start, or after a keys reload the newest entry with the old `kid` in `attenuo audit checkpoints`. In this example that is 14. Keep the file.
+
+   ```sh
+   attenuo audit export --to 14 > old-part.jsonl
+   attenuo audit verify --file old-part.jsonl --jwks saved-audit-keys.json --checkpoints shipped.jsonl
+   ```
+
+3. From then on, verify the part after it with the keys of the server. This is the check to run regularly.
+
+   ```sh
+   attenuo audit export --from 15 > new-part.jsonl
+   attenuo audit verify --file new-part.jsonl --checkpoints shipped.jsonl
+   ```
+
+Both exit 0 when nothing is wrong. The second one needs [a checkpoint at the end of the export](cli.md#an-export-that-passes-without---allow-unsigned-tail). `shipped.jsonl` holds the checkpoints that left the host ([`[audit.sink]`](#auditsink)). If someone else may have the old key, they are the only proof for the old part: whoever has the key can sign a changed log. Without a sink, leave `--checkpoints` out.
+
+To show that the two parts are one log, give both files in one command (`--file old-part.jsonl --file new-part.jsonl`), with a JWK Set in `--jwks` that holds the saved keys and the new ones. `attenuo audit prune` needs the same file in `--jwks` while the part to prune has a checkpoint of the dropped key. Without it, it prunes nothing and exits 2.
 
 ### `[issuer.vault]`
 
