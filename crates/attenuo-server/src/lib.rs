@@ -2551,19 +2551,25 @@ pub(crate) fn test_mkfifo(path: &std::path::Path) {
 /// Ends every read that waits on the FIFO at `path`: a writer that comes and goes is the end of
 /// the file. On macOS one such writer can leave readers waiting in their `read`, so writers come
 /// until none finds a reader, which the open says (`ENXIO`). It gives up after 20 s, so that a
-/// test that failed still says why.
+/// test that failed still says why. It returns at once when `path` is no FIFO (a test has put the
+/// file back), and changes nothing there.
 ///
 /// A test whose read of a FIFO may be left behind calls this before it ends, also when it fails:
 /// its runtime waits for the thread of that read.
 #[cfg(all(test, unix))]
 pub(crate) fn test_end_fifo_reads(path: &std::path::Path) {
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
     let mut writer = std::fs::OpenOptions::new();
     writer
         .write(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while writer.open(path).is_ok() && std::time::Instant::now() < end {
+    while let Ok(file) = writer.open(path) {
+        let fifo = file.metadata().is_ok_and(|m| m.file_type().is_fifo());
+        drop(file);
+        if !fifo || std::time::Instant::now() >= end {
+            return;
+        }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

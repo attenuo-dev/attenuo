@@ -6505,6 +6505,9 @@ async fn a_new_leader_keeps_the_old_keys_for_the_audit_log_only() {
     assert!(out.is_some(), "c has a lease");
     assert_eq!(c.try_tick().await, Ok(Role::Standby));
 
+    // Any standby whose timer runs takes a lease that ran out, and looks at its files only
+    // then: `c`, whose files nobody accepted, does not take it before `b`.
+    c.state().leadership.pause_ticks(true);
     let _stalled = a.stall();
     accept_files(&b).await;
     db.run_out();
