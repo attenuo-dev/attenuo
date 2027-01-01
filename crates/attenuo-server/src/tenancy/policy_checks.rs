@@ -35,7 +35,7 @@
 //!   other files have another.
 //!   It may also remove what a newer pass wrote, and then the tenant is built once more.
 //!
-//! - The cluster report checks a tenant whose files changed once for each change
+//! - The cluster report checks the tenants whose files changed
 //!   ([`crate::tenancy::report_checks`]), and its builds and refusals count here as any other's:
 //!   the load that follows finds the policies built.
 //!

@@ -4962,9 +4962,11 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
                 let sets: Vec<String> = unsettled.into_iter().collect();
                 tracing::warn!(
                     sets = %shown(&sets),
-                    "a takeover may load these otherwise than this node's files say, since the \
-                     last load here refused the tenant's files or keys, or its signing key file \
-                     is missing: whether they would refuse the takeover is not known"
+                    "a takeover may load these otherwise than this node's files say: the last \
+                     load here refused the tenant's files or keys, or the files changed since and \
+                     a load would refuse them now (or they were not checked in time), or its \
+                     signing key file is missing. Whether they would refuse the takeover is not \
+                     known"
                 );
             }
             if config {
@@ -5055,7 +5057,7 @@ pub(crate) fn reports(state: &AppState) -> bool {
 /// From the files on disk when they give every digest a takeover compares
 /// ([`OnDisk::as_a_takeover_reads`]); with keys this node does not read between takeovers (those
 /// of an external signer), files not read in time, or a tenant's files that its last load
-/// refused, the value its last refused takeover printed over that same record; otherwise `None`.
+/// refused or a load would refuse now, the value its last refused takeover printed over that same record; otherwise `None`.
 #[cfg(feature = "postgres")]
 fn accept_value(
     files: Option<&OnDisk>,

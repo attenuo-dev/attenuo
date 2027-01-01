@@ -7,22 +7,26 @@
 //! that are not those in force are checked here as a tenants reload checks them, and nothing is
 //! put in force, recorded or logged.
 //!
-//! - **Once for each change.** The answer is kept with the digests of the files and of what they
-//!   were checked with: the guard on disk, and the tokens of the platform's credentials and of
-//!   the identity provider in force. Only a refusal by the part that reads the files is found
-//!   again at each report: a read can fail for a cause that passes.
+//! - **Files that load are checked again at each report**, so a change that no digest shows
+//!   counts at once: the owner or the mode of a secret file, the state file of a SPIFFE bundle, a
+//!   CRL that ran out. Their policies are not built again ([`super::policy_checks`]).
+//! - **A refusal is kept for [`KEPT`]**, for the same files and the same guard: policies that do
+//!   not build are built again at each check. So what puts a tenant right without a change of its
+//!   files counts within that time. A refusal by the part that reads the files is not kept.
+//! - **One check at a time**, so that many reports do not take the places of a takeover's builds.
 //! - **With the guard that is on disk**, as a takeover reloads the guard before the tenants.
 //! - **Not known is refused.** Files that change while they are read, a guard that cannot be
 //!   read or does not parse, a check that is late: the report then names the tenant, and the
 //!   next one looks again.
 //!
-//! What it does not see: a CRL that runs out after the check, the operators' file when it is not
-//! the one in force, and the settings of this node's own config file changed since its start.
+//! What it does not see: the tokens in the operators' file when it is not the one in force, and
+//! the settings of this node's own config file changed since its start.
 //! Two tenants with one key are found by the load alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use attenuo_core::TenantId;
 
@@ -30,39 +34,29 @@ use super::digests::FileDigests;
 use super::{FilesStates, Scan, Tenancy, Tenants};
 use crate::state::AppState;
 
-/// The answers of the checks, by tenant: of those whose files are not the ones in force.
-#[derive(Debug, Default)]
-pub(crate) struct ReportChecks(Mutex<BTreeMap<String, Checked>>);
+/// How long a refusal is kept.
+const KEPT: Duration = Duration::from_secs(60);
 
-/// Whether the files `files` of a tenant were refused, when checked with `with`.
-#[derive(Debug)]
-struct Checked {
-    files: FileDigests,
-    with: With,
-    refused: bool,
+/// The refusals of the checks.
+#[derive(Debug, Default)]
+pub(crate) struct ReportChecks {
+    /// By tenant, of those whose files are not the ones in force.
+    refusals: Mutex<BTreeMap<String, Refusal>>,
+    /// Held by the check under way.
+    checking: Mutex<()>,
 }
 
-/// What the files of a tenant are checked with, by digest. The rest is as it was at the start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct With {
-    /// The guard on disk, `None` without one.
+/// The files `files` of a tenant were refused with the guard on disk whose SHA-256 is `guard`.
+#[derive(Debug)]
+struct Refusal {
+    files: FileDigests,
     guard: Option<String>,
-    /// The platform's credentials in force.
-    operators: String,
-    /// The identity provider's tokens in force.
-    provider: Option<String>,
+    until: Instant,
 }
 
 impl ReportChecks {
-    fn known(&self) -> MutexGuard<'_, BTreeMap<String, Checked>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The answer for `name` with the files `files`, if they were checked with `with`.
-    fn of(&self, name: &str, files: &FileDigests, with: &With) -> Option<bool> {
-        let known = self.known();
-        let checked = known.get(name)?;
-        (checked.files == *files && checked.with == *with).then_some(checked.refused)
+    fn kept(&self) -> MutexGuard<'_, BTreeMap<String, Refusal>> {
+        self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -113,27 +107,24 @@ pub(crate) fn refused(
     changed: &BTreeMap<String, FileDigests>,
 ) -> BTreeSet<String> {
     let checks = &tenancy.report_checks;
-    checks.known().retain(|name, _| changed.contains_key(name));
+    let _one = checks
+        .checking
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let all = || changed.keys().cloned().collect();
     let Ok(guard) = super::guard::file_text(tenancy) else {
         return all();
     };
     let (text, sha256) = guard.unzip();
-    let platform = state.admin_credentials.snapshot();
-    let with = With {
-        guard: sha256,
-        operators: platform.fingerprint(),
-        provider: state
-            .console_scim()
-            .map(|scim| attenuo_core::digest::sha256_json(&scim.tokens().as_set())),
-    };
-    let mut refused = BTreeSet::new();
+    checks.kept().retain(|name, kept| {
+        kept.until > Instant::now()
+            && kept.guard == sha256
+            && changed.get(name) == Some(&kept.files)
+    });
+    let mut refused: BTreeSet<String> = checks.kept().keys().cloned().collect();
     let mut parsed = None;
     for (name, files) in changed {
-        if let Some(known) = checks.of(name, files, &with) {
-            if known {
-                refused.insert(name.clone());
-            }
+        if refused.contains(name) {
             continue;
         }
         // Parsed for the first tenant that needs it: most reports need it for none.
@@ -149,13 +140,13 @@ pub(crate) fn refused(
             check(state, tenancy, name, files, guard.clone())
         }));
         let answer = checked.unwrap_or(Some(true));
-        if let Some(refused) = answer {
-            let checked = Checked {
+        if answer == Some(true) {
+            let kept = Refusal {
                 files: files.clone(),
-                with: with.clone(),
-                refused,
+                guard: sha256.clone(),
+                until: Instant::now() + KEPT,
             };
-            checks.known().insert(name.clone(), checked);
+            checks.kept().insert(name.clone(), kept);
         }
         if answer != Some(false) {
             refused.insert(name.clone());

@@ -33,6 +33,14 @@ fn builds(state: &AppState) -> usize {
     checks.builds.load(Ordering::Relaxed)
 }
 
+/// As when [`KEPT`] is over.
+fn forget_refusals(state: &AppState) {
+    let checks = &state.tenancy().unwrap().report_checks;
+    for kept in checks.kept().values_mut() {
+        kept.until = Instant::now();
+    }
+}
+
 fn edit(path: &std::path::Path, by: impl FnOnce(&str) -> String) {
     let text = std::fs::read_to_string(path).unwrap();
     std::fs::write(path, by(&text)).unwrap();
@@ -46,8 +54,8 @@ async fn a_tenant_is_named_when_a_start_refuses_its_files() {
     let f = Fixture::new(Some(GUARD));
     let (_, state) = f.server();
     assert!(named(&state).is_empty());
-    let checks = &state.tenancy().unwrap().report_checks;
-    assert!(checks.known().is_empty(), "nothing to check");
+    let found = state.tenancy().unwrap().files_states().unwrap();
+    assert!(changed(&found, &state.tenants().others()).is_empty());
     let files = [f.tenant_file("alpha"), f.policy_file("alpha")];
     let before = files.clone().map(|p| std::fs::read_to_string(p).unwrap());
     let operator = |token: &str| {
@@ -127,7 +135,7 @@ async fn a_server_without_a_cluster_checks_nothing() {
     std::fs::write(f.policy_file("alpha"), "no policy").unwrap();
     let read = crate::cluster_status::on_disk(&state).await.unwrap();
     assert!(read.unsettled.is_empty());
-    assert!(state.tenancy().unwrap().report_checks.known().is_empty());
+    assert!(state.tenancy().unwrap().report_checks.kept().is_empty());
     assert_eq!(named(&state), ["alpha"]);
 }
 
@@ -153,11 +161,10 @@ async fn the_files_are_checked_with_the_guard_on_disk() {
     assert!(named(&state).is_empty());
 }
 
-/// The same files are checked once, whatever the answer was, and nothing of it is logged. The
-/// load that follows finds the policies built. The platform's credentials count as they are in
-/// force at the report.
+/// Policies are built once for each change, also those that do not build, and nothing of it is
+/// logged. The platform's credentials count as they are in force at the report.
 #[tokio::test]
-async fn files_are_checked_once_for_each_change_and_quietly() {
+async fn policies_are_built_once_for_each_change_and_quietly() {
     let f = Fixture::new(Some(GUARD));
     let (_, state) = f.server();
     let at_start = builds(&state);
@@ -183,10 +190,46 @@ async fn files_are_checked_once_for_each_change_and_quietly() {
     let changing = crate::cluster::Changing::for_tests();
     state.admin_credentials.swap(Arc::new(with), &changing);
     assert_eq!(named(&state), ["alpha", "beta"]);
-    // alpha's policies were known to build.
-    assert_eq!(builds(&state), at_start + 3);
+    assert_eq!(builds(&state), at_start + 2);
     state.admin_credentials.swap(platform, &changing);
+    forget_refusals(&state);
     assert_eq!(named(&state), ["beta"]);
+    assert_eq!(builds(&state), at_start + 3);
+}
+
+/// What no digest shows: the mode of a secret file. One that others may read refuses the tenant
+/// at once, and a repair counts once the refusal is not kept any more.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mode_of_a_secret_file_counts() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let secret = f.tenant_file("alpha").with_file_name("secret");
+    std::fs::write(&secret, "0123456789".repeat(4)).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o600);
+    edit(&f.tenant_file("alpha"), |text| {
+        text.replace(
+            "[approvals]\n",
+            "[approvals.notify]\nurl = \"https://mcp.example.com/hook\"\n\
+             secret_path = \"secret\"\n[approvals]\n",
+        )
+    });
+    assert!(named(&state).is_empty());
+    assert!(refused_by_a_start(&f).is_empty());
+    mode(0o644);
+    assert_eq!(named(&state), ["alpha"]);
+    assert_eq!(refused_by_a_start(&f), ["alpha"]);
+    mode(0o600);
+    assert_eq!(named(&state), ["alpha"]);
+    let checks = &state.tenancy().unwrap().report_checks;
+    let left = checks.kept()["alpha"].until - Instant::now();
+    assert!(left <= KEPT, "{left:?}");
+    forget_refusals(&state);
+    assert!(named(&state).is_empty());
 }
 
 /// Files that are not those the report read: not known, and looked at again.
@@ -201,17 +244,23 @@ async fn files_that_changed_meanwhile_are_not_known() {
     edit(&f.policy_file("alpha"), |text| format!("{text}// two\n"));
     let all = BTreeSet::from(["alpha".to_owned()]);
     assert_eq!(refused(&state, tenancy, &one), all);
-    assert!(tenancy.report_checks.known().is_empty());
+    let kept = || -> Vec<String> { tenancy.report_checks.kept().keys().cloned().collect() };
+    assert!(kept().is_empty());
     assert!(named(&state).is_empty());
-    // The answer is of the files it was given for.
-    assert_eq!(refused(&state, tenancy, &one), all);
-    // What is kept of a tenant goes when its files are those in force again, or are gone.
-    edit(&f.policy_file("beta"), |text| format!("{text}// one\n"));
-    assert!(named(&state).is_empty());
+    // A refusal is of the files it was given for, and goes when they are not there any more.
+    for name in ["alpha", "beta"] {
+        std::fs::write(f.policy_file(name), "no policy").unwrap();
+    }
+    assert_eq!(named(&state), ["alpha", "beta"]);
+    assert_eq!(kept(), ["alpha", "beta"]);
     std::fs::remove_dir_all(f.tenant_file("alpha").parent().unwrap()).unwrap();
+    assert_eq!(named(&state), ["beta"]);
+    assert_eq!(kept(), ["beta"]);
+    edit(&f.policy_file("beta"), |_| {
+        "permit (principal, action, resource);".into()
+    });
     assert!(named(&state).is_empty());
-    let kept: Vec<String> = tenancy.report_checks.known().keys().cloned().collect();
-    assert_eq!(kept, ["beta"]);
+    assert!(kept().is_empty());
 }
 
 /// A check that panics names its tenant, as a load refuses it, and the others are checked.
