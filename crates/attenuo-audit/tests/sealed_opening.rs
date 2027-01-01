@@ -26,11 +26,11 @@ use common::imported::{
     WHOLE,
 };
 use common::opening::{
-    a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
-    a_foreign_entry_latches_the_signer, a_key_service_that_hangs_holds_up_its_own_chain,
-    a_log_that_closes_waits_for_keys_for_a_while, a_sealed_chain_grows_past_its_bound,
-    a_signer_waits_for_its_sealing, beginnings, many_encrypted,
-    more_chains_wait_than_there_are_threads, other_keys, reopened,
+    a_caller_is_answered_when_its_part_is_signed, a_checkpoint_waits_for_the_keys,
+    a_clear_entry_after_encryption_began_is_found, a_foreign_entry_latches_the_signer,
+    a_key_service_that_hangs_holds_up_its_own_chain, a_log_that_closes_waits_for_keys_for_a_while,
+    a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing, beginnings,
+    many_encrypted, more_chains_wait_than_there_are_threads, other_keys, reopened,
     sealed_entries_are_opened_and_signed, Foreign,
 };
 use common::pruning::{
@@ -144,6 +144,11 @@ fn an_entry_of_another_writer_latches_the_signer() {
 #[test]
 fn a_sealed_chain_grows_past_its_bound_of_unsigned_entries() {
     on_file_every(5, |s, _, _| a_sealed_chain_grows_past_its_bound(s, 5));
+}
+
+#[test]
+fn a_caller_is_answered_when_what_it_asked_for_is_signed() {
+    on_file_every(2, |s, _, _| a_caller_is_answered_when_its_part_is_signed(s));
 }
 
 #[test]
