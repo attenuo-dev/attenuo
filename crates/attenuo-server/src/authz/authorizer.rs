@@ -855,7 +855,6 @@ impl Authorizer for ServerAuthorizer {
     }
 }
 
-/// What the proxy is told of a pipeline decision.
 /// What the index takes of `result`, whose tool is labelled `label` now. Nothing of a trusted one,
 /// and it says so: the label is read again when the result is recorded, and if a reload has made
 /// the tool untrusted by then, the run has read a result that is not in its index.
@@ -869,6 +868,7 @@ pub(super) fn spans_of(label: OutputLabel, result: &Value) -> TakenFingerprints 
     }
 }
 
+/// What the proxy is told of a pipeline decision.
 fn auth_decision(d: super::PipelineDecision) -> AuthDecision {
     AuthDecision {
         decision: d.decision,
