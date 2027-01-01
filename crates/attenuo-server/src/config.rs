@@ -59,6 +59,7 @@ pub use tenancy::{
     DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
 };
 pub(crate) use token_brokers::check_exchange_keys;
+pub(crate) use token_brokers::MAX_BROKERS as MAX_TOKEN_BROKERS;
 pub use token_brokers::{
     BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
     MAX_CACHE_SECONDS_RANGE,

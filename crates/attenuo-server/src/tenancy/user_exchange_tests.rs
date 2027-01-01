@@ -763,7 +763,11 @@ async fn a_tenants_file_has_at_most_32_brokers_and_128_upstreams() {
     // It has 2 brokers and 3 upstreams already.
     for (brokers, upstreams, refused) in [
         (30, 125, None),
-        (31, 0, Some("there are 33 entries, and the most is 32")),
+        (
+            31,
+            0,
+            Some("[[token_brokers]] has 33 entries; at most 32 are allowed"),
+        ),
         (0, 126, Some("129 entries have a credential of kind")),
     ] {
         let bed = Bed::with(|f, at| {

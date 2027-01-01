@@ -31,6 +31,9 @@
 //! refused, and so is any unknown key. `[audit.retention]` is in the ADR's list but is refused
 //! until the PR that defines it.
 //!
+//! **Bounded lists.** Each list of the file has a most number of entries
+//! (`crate::tenancy::bounds`), checked before a path it names is opened.
+//!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
 //! `[approvals.notify]` and `[leases.notify]` `secret_env` and `headers`) is refused: the
@@ -47,7 +50,7 @@
 //! upstream-credential and export checks), on a copy of the platform config with the tenant's
 //! sections in place. Nothing is started: no client, notifier or sink.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use attenuo_core::TenantId;
@@ -583,12 +586,14 @@ pub fn files_state(parent: &Path, id: &TenantId) -> Result<(FileDigests, bool), 
     let inner = || -> Result<(FileDigests, bool), String> {
         let mut dir = TenantDir::open(parent, id.clone())?;
         let (file_path, bytes, text) = read_tenant_file(&dir)?;
-        let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+        let refused = |e: toml::de::Error| {
             format!(
                 "{TENANT_FILE}: {}",
                 crate::config::toml_error_text(&text, &e)
             )
-        })?;
+        };
+        crate::tenancy::bounds::check(&text.parse().map_err(refused)?)?;
+        let mut file: TenantFile = toml::from_str(&text).map_err(refused)?;
         let marked = check_paths(&mut dir, &mut file)?;
         digest_files(&dir, &file_path, &bytes, &marked).map(|files| (files, file.enabled))
     };
@@ -675,6 +680,7 @@ fn read_inner(
         )
     })?;
     check_keys(&table)?;
+    crate::tenancy::bounds::check(&table)?;
     let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -782,9 +788,10 @@ pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> 
 /// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.
 fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
     if roles.len() > MAX_CONSOLE_ROLES {
-        return Err(format!(
-            "[[console_roles]] has {} entries; at most {MAX_CONSOLE_ROLES} are allowed",
-            roles.len()
+        return Err(crate::tenancy::bounds::refusal(
+            "[[console_roles]]",
+            roles.len(),
+            MAX_CONSOLE_ROLES,
         ));
     }
     for (i, m) in roles.iter().enumerate() {
@@ -1205,12 +1212,12 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
             Use::NotSecret => dir.file(&field, path)?,
             Use::Secret => {
                 let c = dir.file(&field, path)?;
-                marked.secret.push(c.clone());
+                marked.secret.insert(c.clone());
                 c
             }
             Use::Written => {
                 let c = dir.written_file(&field, path)?;
-                marked.written.push(c.clone());
+                marked.written.insert(c.clone());
                 c
             }
         };
@@ -1233,9 +1240,9 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
 #[derive(Default)]
 struct Marked {
     /// The files the server writes: left out of the digest.
-    written: Vec<PathBuf>,
+    written: BTreeSet<PathBuf>,
     /// The files that hold a secret. A file two fields name holds one when either says so.
-    secret: Vec<PathBuf>,
+    secret: BTreeSet<PathBuf>,
 }
 
 impl Marked {
@@ -1619,7 +1626,7 @@ fn digest_files_keeping(
     let digest = |name: String, path: &Path, sha256: ContentSha256| FileDigest {
         name,
         sha256,
-        secret: marked.secret.iter().any(|secret| secret == path),
+        secret: marked.secret.contains(path),
     };
     for (written_as, canonical) in dir.checked() {
         if marked.written.contains(canonical) {

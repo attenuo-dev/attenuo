@@ -81,7 +81,7 @@
 //! gets the same answer as an unknown client (`client_authentication_failed`, SR-110); the
 //! cause is logged at warn level (`client JWKS unavailable`) once per failed fetch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -607,6 +607,9 @@ impl AssertionPolicy {
 pub struct Clients {
     kind: ClientKind,
     list: Vec<Client>,
+    /// The id of each entry, to its index in `list`: an entry is looked up by its id at every
+    /// authentication and for every row of [`list_sha256`], so never by a walk of the list.
+    by_id: HashMap<String, usize>,
     policy: AssertionPolicy,
     /// [`DECOY_JWKS`], parsed.
     decoys: Vec<ClientKey>,
@@ -833,7 +836,7 @@ impl Clients {
             ClientKind::Agent,
             entries,
             policy,
-            &mut Vec::new(),
+            &mut HashMap::new(),
             &mut crate::client_crl::Loading::new(OffsetDateTime::now_utc()),
             &mut crate::client_spiffe::Sources::new(
                 attenuo_core::clock::system_clock(),
@@ -853,7 +856,7 @@ impl Clients {
             ClientKind::Pep,
             entries,
             policy,
-            &mut Vec::new(),
+            &mut HashMap::new(),
             &mut crate::client_crl::Loading::new(OffsetDateTime::now_utc()),
             &mut crate::client_spiffe::Sources::new(
                 attenuo_core::clock::system_clock(),
@@ -885,6 +888,7 @@ impl Clients {
         let section = kind.section();
         check_endpoint_ids(&[(section, entries)])?;
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
+        let mut by_id: HashMap<String, usize> = HashMap::with_capacity(entries.len());
         // One HTTP client for every entry with `jwks_url` and no `ca_pem_path`, made only
         // when there is one.
         let mut shared_client: Option<crate::idp::jwks::FetchClient> = None;
@@ -896,7 +900,7 @@ impl Clients {
             if a.id.is_empty() {
                 anyhow::bail!("{section}: id must not be empty");
             }
-            if list.iter().any(|b| b.id == a.id) {
+            if by_id.insert(a.id.clone(), list.len()).is_some() {
                 anyhow::bail!("{section}: id `{}` is listed twice", a.id);
             }
             let secret_sha256 = match &a.secret_sha256 {
@@ -1036,6 +1040,7 @@ impl Clients {
         Ok(Self {
             kind,
             list,
+            by_id,
             policy,
             decoys,
             pki_names,
@@ -1064,7 +1069,7 @@ impl Clients {
     }
 
     fn find(&self, id: &str) -> Option<&Client> {
-        self.list.iter().find(|c| c.id == id)
+        self.list.get(*self.by_id.get(id)?)
     }
 
     /// The CRLs of each entry that has `tls_client_crl_paths`.
@@ -2290,8 +2295,8 @@ fn client_pki_settings(
                 .into(),
         ));
     }
-    let ca = match ca_files.iter().find(|(p, _)| p == path) {
-        Some((_, ca)) => ca.clone(),
+    let ca = match ca_files.get(path) {
+        Some(ca) => ca.clone(),
         None => {
             let ca = crate::client_pki::read_ca_file(path).map_err(|e| {
                 fail(format!(
@@ -2300,7 +2305,7 @@ fn client_pki_settings(
                 ))
             })?;
             let ca = Arc::new(ca);
-            ca_files.push((path.clone(), ca.clone()));
+            ca_files.insert(path.clone(), ca.clone());
             ca
         }
     };
@@ -2346,6 +2351,13 @@ fn check_endpoint_ids(lists: &[(&str, &[AgentConfig])]) -> anyhow::Result<()> {
             .iter()
             .flat_map(|(s, l)| l.iter().map(move |a| (*s, a)))
     };
+    // The first entry with each `tls_client_auth_san_uri`.
+    let mut names: HashMap<&str, (&str, &AgentConfig)> = HashMap::new();
+    for (section, a) in entries() {
+        if let Some(uri) = a.tls_client_auth_san_uri.as_deref() {
+            names.entry(uri).or_insert((section, a));
+        }
+    }
     for (section, a) in entries() {
         if a.tls_client_spiffe_bundle_profile
             != Some(crate::config::SpiffeBundleProfile::HttpsSpiffe)
@@ -2355,9 +2367,7 @@ fn check_endpoint_ids(lists: &[(&str, &[AgentConfig])]) -> anyhow::Result<()> {
         let Some(id) = &a.tls_client_spiffe_bundle_endpoint_spiffe_id else {
             continue;
         };
-        if let Some((other_section, b)) =
-            entries().find(|(_, b)| b.tls_client_auth_san_uri.as_deref() == Some(id.as_str()))
-        {
+        if let Some((other_section, b)) = names.get(id.as_str()) {
             anyhow::bail!(
                 "{section} `{}`: tls_client_spiffe_bundle_endpoint_spiffe_id {id:?} is the \
                  tls_client_auth_san_uri of {other_section} `{}`; the SPIFFE ID of the bundle \
@@ -2754,7 +2764,8 @@ impl ClientSets {
     pub fn only_removes(&self, new: &Self) -> bool {
         let (agents, peps) = self.changes_to(new);
         let kept = |old: &[AgentConfig], new: &[AgentConfig]| {
-            new.iter().all(|n| old.iter().any(|o| o == n))
+            let old = entries_by_id(old);
+            new.iter().all(|n| old.get(n.id.as_str()) == Some(&n))
         };
         kept(&self.agent_entries, &new.agent_entries)
             && kept(&self.pep_entries, &new.pep_entries)
@@ -2777,6 +2788,12 @@ impl ClientSets {
     }
 }
 
+/// The entries of a list that was built ([`Clients::from_config`] refuses an id listed twice),
+/// by id.
+fn entries_by_id(entries: &[AgentConfig]) -> HashMap<&str, &AgentConfig> {
+    entries.iter().map(|a| (a.id.as_str(), a)).collect()
+}
+
 /// The changes from `old` to `new` (each the entries and the list built from them), each list
 /// sorted. A digest is compared without regard to case and a `jwks` as JSON, so rewriting the
 /// same value differently is not a change. The settings of a `jwks_url` are compared as
@@ -2794,9 +2811,10 @@ fn entry_changes(
             .as_deref()
             .map(|t| serde_json::from_str::<Value>(t).unwrap_or_else(|_| Value::from(t)))
     };
+    let (old_by_id, new_by_id) = (entries_by_id(old), entries_by_id(new));
     let mut out = ClientChanges::default();
     for n in new {
-        match old.iter().find(|o| o.id == n.id) {
+        match old_by_id.get(n.id.as_str()) {
             None => out.added.push(n.id.clone()),
             Some(o)
                 if digest(o) != digest(n)
@@ -2813,7 +2831,7 @@ fn entry_changes(
         }
     }
     for o in old {
-        if !new.iter().any(|n| n.id == o.id) {
+        if !new_by_id.contains_key(o.id.as_str()) {
             out.removed.push(o.id.clone());
         }
     }
@@ -2833,13 +2851,13 @@ fn entry_changes(
 pub(crate) struct ClientRules {
     policy: AssertionPolicy,
     /// `[[idps]]`: each issuer and the agent ids its `client_ids` names.
-    idps: Vec<(String, Vec<String>)>,
+    idps: Vec<(String, BTreeSet<String>)>,
     actor_auth: ActorAuth,
     require_actor_auth: bool,
     /// What agent ids each `[[actor_trust]]` entry can turn a workload's `sub` into: `None`
     /// for an entry that maps `sub` (or a SPIFFE path) itself, so any id, else the ids of its
     /// table.
-    actor_trust: Vec<Option<Vec<String>>>,
+    actor_trust: Vec<Option<BTreeSet<String>>>,
     allow_unsigned_chain: bool,
     /// `[server.tls] client_certificates = "optional"` (the listener asks for client
     /// certificates) or `[server.forwarded_client_cert]` (a proxy forwards them), so
@@ -2915,6 +2933,11 @@ impl Eq for CountInto {}
 pub(crate) fn shown(id: &str) -> String {
     id.escape_debug().to_string()
 }
+
+/// The most agents [`ClientRules::check`] names in its warnings for one `[[idps]]` entry whose
+/// `client_ids` leaves them out. The rest are counted in one more warning, so that the warnings
+/// do not grow with the agents times the identity providers.
+pub(crate) const CLIENT_ID_WARNINGS: usize = 16;
 
 impl ClientRules {
     /// The rules of `config`. `[[actor_trust]]` is read from the config, as the registry
@@ -3053,7 +3076,7 @@ impl ClientRules {
         self.check_wag(agents)?;
         let published = crate::config::check_client_secrets(agents, peps, self.exposure.as_ref())?;
         // One read of each CA file and each CRL file for both lists.
-        let mut ca_files = Vec::new();
+        let mut ca_files = HashMap::new();
         let mut crls = crate::client_crl::Loading::new(now);
         // One source per SPIFFE bundle URL for both lists.
         let mut sources = crate::client_spiffe::Sources::new(
@@ -3113,13 +3136,24 @@ impl ClientRules {
             }
         }
         for (issuer, client_ids) in &self.idps {
-            for agent in agent_list.iter().filter(|a| !client_ids.contains(&a.id)) {
+            let unnamed = agent_list
+                .list
+                .iter()
+                .filter(|a| !client_ids.contains(&a.id));
+            for agent in unnamed.clone().take(CLIENT_ID_WARNINGS) {
                 warnings.push(format!(
                     "[[idps]] `{}`: client_ids has no entry for the agent `{1}`: its ID \
                      tokens must carry aud = `{1}` (the agent id). Set client_ids.{1} = \
                      \"<client id at the IdP>\" to bind ID tokens to the agent explicitly (SR-37)",
                     shown(&crate::idp::jwks::url_for_log(issuer)),
                     shown(&agent.id)
+                ));
+            }
+            let more = unnamed.skip(CLIENT_ID_WARNINGS).count();
+            if more > 0 {
+                warnings.push(format!(
+                    "[[idps]] `{}`: client_ids has no entry for {more} other agent(s) either",
+                    shown(&crate::idp::jwks::url_for_log(issuer))
                 ));
             }
         }
@@ -5138,6 +5172,111 @@ mod tests {
                 && w.contains("actor_auth = \"actor_token\"")),
             "{warnings:?}"
         );
+    }
+
+    /// The warnings name the first agents an identity provider's `client_ids` leaves out and
+    /// count the others, so that they do not grow with both lists.
+    #[test]
+    fn the_client_id_warnings_name_some_agents_and_count_the_rest() {
+        let idp = |i: usize, ids: &str| {
+            let idp = serde_json::json!({
+                "issuer": format!("https://idp{i}.example"),
+                "jwks_url": format!("https://idp{i}.example/jwks"),
+                "client_ids": if ids.is_empty() { json!({}) } else { json!({ids: "app"}) },
+            });
+            serde_json::from_value(idp).unwrap()
+        };
+        let config = crate::config::Config {
+            idps: vec![idp(0, ""), idp(1, "a03")],
+            ..Default::default()
+        };
+        let warned = |agents: usize| {
+            let agents: Vec<_> = (0..agents)
+                .map(|i| AgentConfig::with_secret_sha256(format!("a{i:02}"), sha("c")))
+                .collect();
+            let (_, mut warnings) = ClientRules::from_config(&config)
+                .check(&agents, &[], OffsetDateTime::now_utc())
+                .unwrap();
+            warnings.retain(|w| w.contains("client_ids has no entry"));
+            warnings
+        };
+        // 16 for the first provider, all but `a03` for the second: nothing to count.
+        let few = warned(16);
+        assert_eq!(few.len(), 31, "{few:?}");
+        assert!(!few.iter().any(|w| w.contains("other agent(s)")));
+        assert!(!few
+            .iter()
+            .any(|w| w.contains("idp1") && w.contains("`a03`")));
+        let many = warned(40);
+        assert_eq!(many.len(), 34, "{many:?}");
+        let rest: Vec<_> = many
+            .iter()
+            .filter(|w| w.contains("other agent(s)"))
+            .collect();
+        assert!(
+            rest[0].contains("idp0") && rest[0].contains("for 24 other agent(s)"),
+            "{rest:?}"
+        );
+        assert!(
+            rest[1].contains("idp1") && rest[1].contains("for 23 other agent(s)"),
+            "{rest:?}"
+        );
+    }
+
+    /// A long list is checked, searched and compared with its successor in time that grows with
+    /// its length. Each step here walks the list once; one that walked it for each entry would
+    /// take far longer than the bound.
+    #[test]
+    fn a_long_list_of_clients_is_checked_and_searched_in_bounded_time() {
+        const N: usize = 60_000;
+        let id = |i: usize| format!("agent-with-a-name-{i:06}");
+        let agents: Vec<_> = (0..N)
+            .map(|i| AgentConfig::with_secret_sha256(id(i), sha("c")))
+            .collect();
+        let rules = ClientRules::from_config(&crate::config::Config::default());
+        let started = std::time::Instant::now();
+        let (clients, _) = rules
+            .check(&agents, &[], OffsetDateTime::now_utc())
+            .unwrap();
+        for i in 0..N {
+            assert_eq!(clients.agents.find(&id(i)).unwrap().id, id(i));
+        }
+        assert!(clients.agents.find("agent-with-a-name").is_none());
+
+        // The reload of the platform's list: one entry changed, one removed, one added.
+        let mut next = agents.clone();
+        next[7] = AgentConfig::with_secret_sha256(id(7), sha("d"));
+        next[8] = AgentConfig::with_secret_sha256(id(N), sha("c"));
+        let (next, _) = rules.check(&next, &[], OffsetDateTime::now_utc()).unwrap();
+        let (changes, _) = clients.changes_to(&next);
+        assert_eq!(changes.added, [id(N)]);
+        assert_eq!(changes.removed, [id(8)]);
+        assert_eq!(changes.changed.len(), 1);
+        assert!(!clients.only_removes(&next));
+
+        // Each entry names an endpoint, and no entry has its SPIFFE ID.
+        let mut endpoints = agents;
+        for (i, a) in endpoints.iter_mut().enumerate() {
+            a.tls_client_auth_san_uri = Some(format!("spiffe://t{i}.example/client"));
+            a.tls_client_spiffe_bundle_profile =
+                Some(crate::config::SpiffeBundleProfile::HttpsSpiffe);
+            a.tls_client_spiffe_bundle_endpoint_spiffe_id =
+                Some(format!("spiffe://t{i}.example/spire"));
+        }
+        check_endpoint_ids(&[("[[agents]]", &endpoints), ("[[peps]]", &[])]).unwrap();
+        // The last one names the first one's: refused, with the first entry that has it.
+        endpoints[N - 1].tls_client_spiffe_bundle_endpoint_spiffe_id =
+            Some("spiffe://t0.example/client".to_owned());
+        let e = check_endpoint_ids(&[("[[agents]]", &endpoints), ("[[peps]]", &[])]).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains(&format!("of [[agents]] `{}`", id(0))),
+            "{e}"
+        );
+
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        eprintln!("checked in {took:?}");
     }
 
     /// The warning about an agent with no client id at an identity provider names the provider's

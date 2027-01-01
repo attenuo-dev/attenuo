@@ -35,6 +35,7 @@ pub(crate) mod beneath;
 #[cfg(not(unix))]
 #[path = "beneath_elsewhere.rs"]
 pub(crate) mod beneath;
+pub(crate) mod bounds;
 mod compared;
 pub(crate) mod digests;
 pub mod egress;

@@ -2546,3 +2546,80 @@ fn a_start_warns_of_who_can_change_the_tenants_directory() {
         }
     }
 }
+
+/// `n` `[[section]]` entries, each with an id or name of its own and what `more` adds.
+fn entries(section: &str, key: &str, n: usize, more: impl Fn(usize) -> String) -> String {
+    (0..n)
+        .map(|i| format!("[[{section}]]\n{key} = \"e{i:05}\"\n{}\n", more(i)))
+        .collect()
+}
+
+/// A tenant's file with a list over its bound is refused with the list and the bound, before a
+/// path it names is opened, and for the cluster report too. The other tenants load, and the
+/// same list in the platform's own config is not bounded.
+#[test]
+fn a_tenant_file_with_too_long_a_list_is_refused_and_the_others_load() {
+    let mut f = Fixture::new();
+    full_tenant(&f, "acme");
+    let missing = |_| "ca_pem_path = \"no-such-file.pem\"".to_owned();
+    f.write("globex", &entries("agents", "id", 10_001, missing));
+    let why = f.refused("globex");
+    assert!(
+        why.contains("[[agents]] has 10001 entries; at most 10000 are allowed"),
+        "{why}"
+    );
+    let id = attenuo_core::TenantId::parse("globex").unwrap();
+    let reported = spec::files_state(&f.dir, &id).unwrap_err();
+    assert!(reported.contains("at most 10000"), "{reported}");
+    f.load("acme").unwrap();
+
+    f.config.agents = (0..10_001)
+        .map(|i| crate::config::AgentConfig::with_secret_sha256(format!("e{i}"), hex64('a')))
+        .collect();
+    crate::clientauth::ClientRules::from_config(&f.config)
+        .check(&f.config.agents, &[], time::OffsetDateTime::now_utc())
+        .unwrap();
+    f.load("acme").unwrap();
+}
+
+/// A file with the most entries of every list that is compared with another one loads in a few
+/// seconds, also in a build without optimisations. The bound is far above that, for a busy
+/// machine; a load that walks a list once for each entry of another takes longer than it.
+#[test]
+fn the_longest_lists_of_a_tenant_file_load_in_bounded_time() {
+    let f = Fixture::new();
+    f.file("acme", "policy.cedar", POLICY);
+    let sha = |i| format!("secret_sha256 = \"{i:064x}\"");
+    for i in 0..1_024 {
+        f.secret("acme", &format!("s/{i}"), "upstream-credential-value\n");
+    }
+    let mut toml = String::from("[policy]\npolicies_path = \"policy.cedar\"\n");
+    toml += &entries("agents", "id", 10_000, sha);
+    toml += &entries("peps", "id", 10_000, |i| sha(i + 10_000));
+    toml += &entries("root_grants", "agent", 10_000, |_| {
+        "issuer = \"https://idp.example.com/0\"\ncapabilities = [\"github:*\"]".to_owned()
+    });
+    for i in 0..32 {
+        toml += &format!(
+            "[[idps]]\nissuer = \"https://idp.example.com/{i}\"\n\
+             jwks_url = \"https://idp.example.com/{i}/jwks\"\n[idps.client_ids]\n"
+        );
+        // Half of the agents, the last ones, so that each look-up of the others misses.
+        for a in 5_000..10_000 {
+            toml += &format!("e{a:05} = \"c\"\n");
+        }
+    }
+    toml += &entries("upstreams", "name", 1_024, |i| {
+        format!(
+            "url = \"https://mcp.example.com/mcp\"\n[upstreams.credential]\n\
+             kind = \"bearer\"\nsecret_path = \"s/{i}\""
+        )
+    });
+    f.write("acme", &toml);
+    let started = std::time::Instant::now();
+    let spec = f.load("acme").unwrap();
+    let took = started.elapsed();
+    assert_eq!(spec.file.agents.len(), 10_000);
+    assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    eprintln!("loaded in {took:?}");
+}
