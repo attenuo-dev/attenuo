@@ -699,10 +699,12 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
         )],
         AnyStore::Postgres(pg) => vec![
             format!(
-                "end every transaction in the database that is older than this step, prepared ones \
-                 too, then run `{}` in the database as the owner of {}: until then the file of \
-                 that table and the statistics on it can hold the keys of the run limits in the \
-                 clear. A warning that the table was skipped says that the login is not the owner",
+                "run `{}` in the database as the owner of {}, and again until it says `0 dead row \
+                 versions cannot be removed yet`: until then the file of that table and the \
+                 statistics on it can hold the keys of the run limits in the clear. What keeps \
+                 old rows is an older transaction on the Postgres server, in any database, a \
+                 prepared one too, or a query on a standby. A warning that the table was skipped \
+                 says that the login is not the owner",
                 crate::render::escape_controls(&vacuum_of(&pg.schema)),
                 name(store)
             ),
@@ -719,14 +721,15 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
 ///
 /// `FULL` writes a new file: a plain `VACUUM` leaves the bytes of an old row where no other row
 /// comes to lie, as after an import that was rolled back. `ANALYZE` makes the statistics anew,
-/// which can hold the values of a table as they were.
+/// which can hold the values of a table as they were. `VERBOSE` shows whether old rows were kept:
+/// an open transaction keeps them, and the statement ends as usual.
 ///
 /// It names the table. Without a name, and for a login that is no superuser, `VACUUM` looks up
 /// the rights on every table of the database. It ends with an error when one of them is dropped
 /// in that moment, also one that is not attenuo's.
 fn vacuum_of(schema: &str) -> String {
     format!(
-        "VACUUM (FULL, ANALYZE) \"{}\".budget_meta",
+        "VACUUM (FULL, VERBOSE, ANALYZE) \"{}\".budget_meta",
         schema.replace('"', "\"\"")
     )
 }

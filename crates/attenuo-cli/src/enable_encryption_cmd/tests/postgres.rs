@@ -173,11 +173,11 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
     assert_eq!(codes(&real, "checks_passed"), CHECKS);
     let steps = real.json["next_steps"].as_array().unwrap();
     let vacuum = format!(
-        " then run `VACUUM (FULL, ANALYZE) \"{}\".budget_meta` in the database as the owner ",
+        "run `VACUUM (FULL, VERBOSE, ANALYZE) \"{}\".budget_meta` in the database as the owner ",
         db.s.config.schema
     );
     let order = [
-        "end every transaction in the database that is older than this step",
+        vacuum.as_str(),
         "the write-ahead log, its archive and ",
         "keep a copy of the key file",
         "have the [encryption] section in the config of every server",
@@ -188,7 +188,6 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
     for (step, part) in steps.iter().zip(order) {
         assert!(step.as_str().unwrap().starts_with(part), "{steps:#?}");
     }
-    assert!(steps[0].as_str().unwrap().contains(&vacuum), "{steps:#?}");
     no_code_is_told(&dry);
     no_code_is_told(&real);
     let left = "SELECT string_agg(purpose || ' ' || state, ',' ORDER BY purpose) \
@@ -460,7 +459,7 @@ fn the_vacuum_names_one_table_whatever_the_schema_is_called() {
         ));
         assert_eq!(
             vacuum_of(&schema),
-            format!("VACUUM (FULL, ANALYZE) {quoted}.budget_meta")
+            format!("VACUUM (FULL, VERBOSE, ANALYZE) {quoted}.budget_meta")
         );
         s.sql(&vacuum_of(&schema));
     }
