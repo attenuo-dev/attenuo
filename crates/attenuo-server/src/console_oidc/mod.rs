@@ -2498,6 +2498,48 @@ fn under_other_tenant(req: &Request) -> bool {
     prefixed && !tenant.is_default()
 }
 
+/// Middleware of the tenants' admin routes on the console, in front of
+/// [`crate::limits::admin_place`]: a request with a session cookie that this server made waits
+/// for its account's turn at the tenant's admin share, so one account does not fill it. Any
+/// other request, one whose cookie's time has passed, and a revoke, which takes its place
+/// later, pass at once. This layer is outside of that one, so who waits holds no place.
+///
+/// The turn is held as the place is, until the handler and its blocking work are over. Which
+/// kind of account it is plays no part here: the cookie's mark is for the look-ups alone.
+pub(crate) async fn admin_turn(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
+    let limits = &ctx.state.limits;
+    let sent = if req.headers().contains_key(header::AUTHORIZATION)
+        || crate::limits::is_tenant_revoke(&req)
+    {
+        SentSession::Nothing
+    } else {
+        sent_session(&ctx.oidc, req.headers())
+    };
+    // One whose time has passed is refused without the store, so it waits for nothing.
+    let now = ctx.state.now().unix_timestamp();
+    let sent = match sent {
+        SentSession::Session(sent) if now < sent.ends_at => sent,
+        _ => return next.run(req).await,
+    };
+    let turns = crate::tenancy::routes::split(req.uri().path()).and_then(|(segment, _)| {
+        let new = |places| ctx.oidc.sessions.lookups().at_admin_share(places);
+        Some((segment.to_owned(), limits.console_turns(segment, new)?))
+    });
+    let Some((tenant, turns)) = turns else {
+        return next.run(req).await;
+    };
+    let asks = lookups::Asks {
+        account: sent.account,
+        of_tenants: false,
+    };
+    match turns.turn(asks).await {
+        Ok(turn) => crate::place::holding(turn, next.run(req)).await,
+        Err(lookups::NoTurn) => {
+            limits.refuse_of(&tenant, "no turn at the tenant's admin share came", &req)
+        }
+    }
+}
+
 /// The session cookie of a request ([`sent_session`]).
 enum SentSession {
     /// The request has none.

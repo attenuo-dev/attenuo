@@ -7,8 +7,13 @@
 //! line is full, the newest of the account with the most waiting is refused. The account is the tag
 //! in the signed cookie, so no look-up waits without one. The lane has no rate.
 //!
-//! One that waits takes no thread and no connection of the database. A turn goes with the store
-//! call and not with the request, so a client that reads its answer slowly keeps none.
+//! One that waits takes no thread and no connection of the database. The turn of a look-up goes
+//! with the store call and not with the request, so a client that reads its answer slowly keeps
+//! none.
+//!
+//! The console's requests to a tenant's admin routes wait in lines of the same kind, one for each
+//! tenant, in front of its admin share ([`AccountTurns::at_admin_share`]). There the turn goes
+//! with the request, as the place in the share does.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -66,35 +71,53 @@ pub(crate) struct Asks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoTurn;
 
-/// The turn of one look-up. It goes with the store call, not with the request: it is given back
-/// when the call has ended, also when the client has gone by then.
+/// One turn, given back when dropped. That of a look-up goes with the store call, not with the
+/// request: it comes back when the call has ended, also when the client has gone by then.
 #[derive(Debug)]
 pub(crate) struct Turn(#[allow(dead_code)] Place);
 
-/// The turns of the console's look-ups.
+/// Turns by account: those of the console's look-ups, or those at a tenant's admin share.
 #[derive(Clone)]
-pub(crate) struct Lookups {
+pub(crate) struct AccountTurns {
     lane: Arc<Lane>,
+    places: usize,
     log: Arc<Busy>,
 }
 
-impl Lookups {
+impl AccountTurns {
     /// Turns for `at_once` look-ups at a time, at least one.
     pub(crate) fn new(at_once: usize) -> Self {
         let places = at_once.max(1);
+        Self::with(places, share(places), Arc::default())
+    }
+
+    /// Turns for the requests of console sessions at a tenant's admin share of `places`, with
+    /// the log of these. An account has a quarter of them at a time, at least two: an audit
+    /// verify can run for long, and leaves the account another for its pages.
+    pub(crate) fn at_admin_share(&self, places: usize) -> Self {
+        Self::with(places, (places / 4).max(2), self.log.clone())
+    }
+
+    fn with(places: usize, per_key: usize, log: Arc<Busy>) -> Self {
         let limits = LaneLimits {
             places,
             per_second: None,
             burst: 0,
             room: WAITING,
             wait: WAIT,
-            per_key: share(places),
+            per_key,
             tenants: places,
         };
         Self {
             lane: Lane::new(limits, None),
-            log: Arc::default(),
+            places,
+            log,
         }
+    }
+
+    /// How many turns there are at a time.
+    pub(crate) fn places(&self) -> usize {
+        self.places
     }
 
     /// A turn for a look-up of `asks`, when it is its account's and its own.
@@ -163,12 +186,12 @@ impl Busy {
                 session_account = shown,
                 more_than = MANY_WAITING,
                 accounts_not_named_before = not_named,
-                "many look-ups of the console sessions of one account are waiting; the line \
+                "many requests of one console account are waiting for a turn; the line \
                  \"console sign-in\" with this session_account says whose it is"
             ),
             Some(Line::More) => tracing::warn!(
                 named = NAMED,
-                "look-ups of the console sessions of more accounts are waiting than the log names \
+                "requests of more console accounts are waiting for a turn than the log names \
                  in a minute; the next line on an account says how many were not named"
             ),
             None => {}
@@ -218,7 +241,7 @@ mod tests {
 
     /// `n` look-ups of `asks` that have turns or wait, each started after the one before has
     /// asked.
-    async fn ask(l: &Lookups, asks: Asks, n: usize) -> Vec<Asked> {
+    async fn ask(l: &AccountTurns, asks: Asks, n: usize) -> Vec<Asked> {
         let mut asked = Vec::new();
         for _ in 0..n {
             let l = l.clone();
@@ -262,11 +285,26 @@ mod tests {
         assert_eq!(shares, [1, 1, 1, 1, 2, 4]);
     }
 
+    /// At an admin share of 4, 8 and 16 places an account has 2, 2 and 4 at a time.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_has_a_quarter_of_an_admin_share_and_at_least_two() {
+        for (places, its) in [(4, 2), (8, 2), (16, 4)] {
+            let look_ups = AccountTurns::new(1);
+            let l = look_ups.at_admin_share(places);
+            // One log, so its bounds hold for all lines together.
+            assert!(Arc::ptr_eq(&look_ups.log, &l.log));
+            let mut asked = ask(&l, of(1), places + 1).await;
+            let (turns, _) = answered(&mut asked);
+            let free = (l.places(), l.free().0);
+            assert_eq!((turns.len(), free), (its, (places, places - its)));
+        }
+    }
+
     /// One account has a quarter of the turns at a time. Its others wait, they are not refused,
     /// and another account finds the turns that are left.
     #[tokio::test(start_paused = true)]
     async fn an_account_has_a_quarter_of_the_turns_and_its_others_wait() {
-        let l = Lookups::new(AT_ONCE);
+        let l = AccountTurns::new(AT_ONCE);
         let mut page = ask(&l, of(1), 12).await;
         let (first, refused) = answered(&mut page);
         assert_eq!((first.len(), refused), (4, 0));
@@ -288,7 +326,7 @@ mod tests {
     /// take turns: what one account sends holds another back by one turn.
     #[tokio::test(start_paused = true)]
     async fn the_accounts_take_turns() {
-        let l = Lookups::new(1);
+        let l = AccountTurns::new(1);
         let mut held = vec![l.turn(of(9)).await.unwrap()];
         let mut waiting = Vec::new();
         for n in [1, 1, 1, 100, 100, 101, 2] {
@@ -314,7 +352,7 @@ mod tests {
     /// Accounts of tenants may have every turn while nobody else waits.
     #[tokio::test(start_paused = true)]
     async fn accounts_of_tenants_may_have_every_turn() {
-        let l = Lookups::new(AT_ONCE);
+        let l = AccountTurns::new(AT_ONCE);
         let mut asked = Vec::new();
         for n in 100..104 {
             asked.extend(ask(&l, of(n), 4).await);
@@ -328,7 +366,7 @@ mod tests {
     /// while they have more than half of the line, however many they are.
     #[tokio::test(start_paused = true)]
     async fn in_a_full_line_the_account_with_the_most_gives_way() {
-        let l = Lookups::new(AT_ONCE);
+        let l = AccountTurns::new(AT_ONCE);
         let mut flood = ask(&l, of(1), 4 + WAITING).await;
         let (turns, refused) = answered(&mut flood);
         assert_eq!((turns.len(), refused, l.free().1), (4, 0, 0));
@@ -345,7 +383,7 @@ mod tests {
         drop((turns, flood));
 
         // 86 accounts of tenants with 6 each fill the line; the platform's 7 stay.
-        let l = Lookups::new(4);
+        let l = AccountTurns::new(4);
         let all = l.take_all(false);
         let mut platform = ask(&l, of(1), 7).await;
         let mut tenants = Vec::new();
@@ -361,7 +399,7 @@ mod tests {
     /// went away. Neither keeps a turn.
     #[tokio::test(start_paused = true)]
     async fn one_that_leaves_the_line_takes_nothing() {
-        let l = Lookups::new(1);
+        let l = AccountTurns::new(1);
         let held = l.turn(of(1)).await.unwrap();
         for w in ask(&l, of(2), 3).await {
             w.abort();
@@ -392,7 +430,7 @@ mod tests {
     /// The lane has no rate: however many look-ups come, a free turn is given at once.
     #[tokio::test(start_paused = true)]
     async fn the_turns_have_no_rate() {
-        let l = Lookups::new(1);
+        let l = AccountTurns::new(1);
         let started = tokio::time::Instant::now();
         for n in 0..5_000u32 {
             l.turn(of((n % 200) as u8)).await.unwrap();
@@ -428,14 +466,14 @@ mod tests {
     /// that sends a few at once.
     #[tokio::test(start_paused = true)]
     async fn an_account_with_many_waiting_is_named() {
-        let l = Lookups::new(4);
+        let l = AccountTurns::new(4);
         let named = || l.log.0.lock().unwrap().named.clone();
         let _held = ask(&l, of(1), 1 + MANY_WAITING).await;
         assert!(named().is_empty());
         let _one_more = ask(&l, of(1), 1).await;
         assert_eq!(named(), HashSet::from([[1; 16]]));
         // An account with cookies of both kinds has two places in the round and one count.
-        let l = Lookups::new(4);
+        let l = AccountTurns::new(4);
         let of_both = |of_tenants| Asks {
             of_tenants,
             ..of(2)
@@ -467,6 +505,6 @@ mod tests {
             c.store.pool_size = pool;
             assert_eq!(at_once(&c), turns, "a pool of {pool}");
         }
-        assert_eq!(Lookups::new(0).free().0, 1, "never none");
+        assert_eq!(AccountTurns::new(0).free().0, 1, "never none");
     }
 }

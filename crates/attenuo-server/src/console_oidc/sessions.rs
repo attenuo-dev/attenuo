@@ -22,7 +22,7 @@ use attenuo_audit::{
 };
 use serde_json::{Map, Value};
 
-use super::lookups::{Asks, Lookups, NoTurn, Turn, AT_ONCE};
+use super::lookups::{AccountTurns, Asks, NoTurn, Turn, AT_ONCE};
 
 /// How long the counters read from the store are the ones a sign-in starts at.
 const COUNTERS_STAND: Duration = Duration::from_secs(1);
@@ -126,7 +126,7 @@ pub struct Sessions {
     /// the stored accounts. `None` without the section: no account is looked up.
     accounts: Option<UnknownAccounts>,
     /// The turns of the look-ups that a request's cookie causes.
-    lookups: Lookups,
+    lookups: AccountTurns,
     /// Tests: the call (`"finish"` or `"step_up"`) whose next success is answered as a store
     /// fault, as a commit whose outcome Postgres could not report would be.
     #[cfg(test)]
@@ -158,7 +158,7 @@ impl Sessions {
             store,
             limits,
             accounts: None,
-            lookups: Lookups::new(AT_ONCE),
+            lookups: AccountTurns::new(AT_ONCE),
             #[cfg(test)]
             fail_after_commit: Arc::default(),
             counters: Arc::default(),
@@ -176,14 +176,13 @@ impl Sessions {
     #[must_use]
     pub(crate) fn with_lookups(self, at_once: usize) -> Self {
         Self {
-            lookups: Lookups::new(at_once),
+            lookups: AccountTurns::new(at_once),
             ..self
         }
     }
 
-    /// Tests: the turns of the look-ups.
-    #[cfg(test)]
-    pub(crate) fn lookups(&self) -> &Lookups {
+    /// The turns of the look-ups.
+    pub(crate) fn lookups(&self) -> &AccountTurns {
         &self.lookups
     }
 

@@ -252,7 +252,7 @@ async fn the_log_joins_the_tag_of_an_account_with_its_sign_in() {
         drop(taken);
     });
     assert!(answers.iter().all(|a| a.0 == StatusCode::OK));
-    let warned = lines("many look-ups of the console sessions of one account");
+    let warned = lines("many requests of one console account are waiting");
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains(" WARN ") && warned[0].contains(&tag));
 }
