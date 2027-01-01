@@ -2,8 +2,11 @@
 //! `tests/store.rs`; without it each test says why and passes, unless
 //! `ATTENUO_REQUIRE_POSTGRES=1`.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
 use attenuo_audit::postgres::lead_for_tests;
-use attenuo_audit::{PostgresAudit, PostgresLeaseStore};
+use attenuo_audit::{Fence, PostgresAudit, PostgresLeaseStore};
 use attenuo_server::encryption::offline;
 
 use super::*;
@@ -169,8 +172,12 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
     report_shape(&real, "enabled", true);
     assert_eq!(codes(&real, "checks_passed"), CHECKS);
     let steps = real.json["next_steps"].as_array().unwrap();
+    let vacuum = format!(
+        "run `VACUUM (FULL, VERBOSE, ANALYZE) \"{}\".budget_meta` in the database as the owner ",
+        db.s.config.schema
+    );
     let order = [
-        "run `VACUUM` in the database as the owner of the schema ",
+        vacuum.as_str(),
         "the write-ahead log, its archive and ",
         "keep a copy of the key file",
         "have the [encryption] section in the config of every server",
@@ -196,7 +203,7 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
         let again = db.run(more);
         report_shape(&again, "enabled", false);
         assert_eq!(codes(&again, "checks_passed"), ["not_owner", "in_use"]);
-        assert!(text(&again).contains("run `VACUUM` in the database"));
+        assert!(text(&again).contains(&vacuum));
     }
     assert_eq!(db.all(), enabled);
     db.a_server_goes_on();
@@ -433,8 +440,56 @@ fn a_database_that_does_not_answer_is_an_error() {
     );
 }
 
+/// The statement names the schema as an identifier, so it is that schema's table whatever the
+/// name has in it.
+#[test]
+fn the_vacuum_names_one_table_whatever_the_schema_is_called() {
+    let Some(s) = stopped("the_vacuum_names_one_table", 0, false) else {
+        return;
+    };
+    let own = &s.config.schema;
+    for (schema, quoted) in [
+        (format!("{own}Order"), format!("\"{own}Order\"")),
+        (format!("{own}a.b"), format!("\"{own}a.b\"")),
+        (format!("{own}a\"b"), format!("\"{own}a\"\"b\"")),
+    ] {
+        let _dropped = Extra(&s, quoted.clone());
+        s.sql(&format!(
+            "CREATE SCHEMA {quoted}; CREATE TABLE {quoted}.budget_meta (a int)"
+        ));
+        assert_eq!(
+            vacuum_of(&schema),
+            format!("VACUUM (FULL, VERBOSE, ANALYZE) {quoted}.budget_meta")
+        );
+        s.sql(&vacuum_of(&schema));
+    }
+}
+
+/// A schema beside that of a test, dropped with it.
+struct Extra<'a>(&'a Schema, String);
+
+impl Drop for Extra<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = &self.0.handle {
+            let _ = h.execute_batch(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.1));
+        }
+    }
+}
+
+/// Set when it is dropped, so that a thread that waits for it ends with a test that fails too.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Right after the step the file of `budget_meta` still holds the old rows, with the keys of the
-/// run limits in the clear. The report says which statement takes them away, and it does.
+/// run limits in the clear, and so do the statistics on it once someone ran `ANALYZE`. The report
+/// says which statement takes them away. It does so for a login with no other right, while tables
+/// that are not attenuo's are dropped beside it, and with more old rows in the file than the live
+/// ones can lie on, as after an import that was rolled back.
 #[test]
 fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     let test = "the_vacuum_of_the_report_takes_the_clear_keys_away";
@@ -444,7 +499,20 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     let clear = db.text("SELECT string_agg(value, ',') FROM budget_meta");
     let clear: Vec<&str> = clear.split(',').collect();
     assert_eq!(clear.len(), 3);
-    let real = db.run(REAL);
+    for _ in 0..3 {
+        db.s.sql("BEGIN; UPDATE {schema}.budget_meta SET value = value; ROLLBACK");
+    }
+    db.s.sql("ANALYZE {schema}.budget_meta");
+    let admin = owner.admin.handle.as_ref().unwrap();
+    let in_text = |sql: &str| {
+        let text = admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+        clear.iter().filter(|key| text.contains(**key)).count()
+    };
+    let statistics = format!(
+        "SELECT coalesce(string_agg(concat(most_common_vals, histogram_bounds), ','), '') \
+         FROM pg_stats WHERE schemaname = '{}' AND tablename = 'budget_meta'",
+        db.s.config.schema
+    );
     // Only a superuser reads a table's file.
     let held = || {
         owner.admin.sql("CHECKPOINT");
@@ -452,14 +520,55 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
             "SELECT encode(pg_read_binary_file(pg_relation_filepath('{}.budget_meta')), 'escape')",
             db.s.config.schema
         );
-        let admin = owner.admin.handle.as_ref().unwrap();
-        let file = admin.with_raw_tx(|tx| tx.value_text(&file)).unwrap();
-        clear.iter().filter(|key| file.contains(**key)).count()
+        (in_text(&file), in_text(&statistics))
     };
-    assert_eq!(held(), 3, "the step leaves them");
-    let step = real.json["next_steps"][0].as_str().unwrap();
+    // A transaction that is older than the step keeps the old rows, and the statement ends as
+    // usual. So the report says what to look for, and to run it again.
+    // It waits for the step, so it has more time than a transaction of a server.
+    let mut slow = owner.admin.config.clone();
+    slow.io_timeout = Duration::from_secs(60);
+    slow.idle_in_transaction_timeout = Duration::from_secs(60);
+    slow.transaction_timeout = Duration::from_secs(60);
+    let slow = PostgresLeaseStore::open(&slow, &Fence::new()).unwrap();
+    let older = slow.with_raw_tx(|tx| {
+        tx.value_text("SELECT pg_current_xact_id()::text")?;
+        let real = db.run(REAL);
+        assert_eq!(held(), (3, 3), "the step leaves them");
+        let step = real.json["next_steps"][0].as_str().unwrap().to_owned();
+        db.s.sql(step.split('`').nth(1).unwrap());
+        assert_eq!(held(), (3, 0), "an older transaction keeps the rows");
+        Ok(step)
+    });
+    let step = older.unwrap();
+    assert!(step.contains("again until it says `0 dead row versions cannot be removed yet`"));
     let statement = step.split('`').nth(1).unwrap();
-    db.s.sql(statement);
-    assert_eq!(held(), 0, "after {statement}");
+    let until = Instant::now() + Duration::from_secs(60);
+    let (done, drops) = (AtomicBool::new(false), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        let other = format!("{}_other", owner.admin.config.schema);
+        let (admin, done, drops) = (&owner.admin, &done, &drops);
+        s.spawn(move || {
+            let _dropped = Extra(admin, other.clone());
+            while !done.load(Ordering::SeqCst) {
+                admin.sql(&format!(
+                    "CREATE SCHEMA {other}; CREATE TABLE {other}.t (a int)"
+                ));
+                admin.sql(&format!("DROP SCHEMA {other} CASCADE"));
+                drops.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let _done = Done(done);
+        while drops.load(Ordering::SeqCst) < 50 {
+            assert!(Instant::now() < until, "no drops beside it");
+            db.s.sql(statement);
+        }
+    });
+    // A transaction of another test that is older than the step keeps the old rows until it ends.
+    let until = Instant::now() + Duration::from_secs(60);
+    while held() != (0, 0) {
+        assert!(Instant::now() < until, "after {statement}");
+        std::thread::sleep(Duration::from_millis(100));
+        db.s.sql(statement);
+    }
     db.a_server_goes_on();
 }
