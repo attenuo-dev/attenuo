@@ -226,11 +226,11 @@ pub struct ProxyConfig {
     pub resource_binding: ResourceBinding,
     /// The HTTP client every request to every upstream goes through, with a credential or
     /// without, in place of the proxy's own clients. `None` (the default): the proxy's own,
-    /// which follow no redirect, and for an upstream with a credential on plain `http://` or a
-    /// loopback host use no proxy of the environment. For a caller that bounds where upstream
-    /// requests may go (the server's tenants and their `[tenancy] egress_allow`): it builds
-    /// the client so that it follows no redirect, and checks every upstream URL before it
-    /// puts the upstream in this config. Never serialized.
+    /// which follow no redirect, and use no proxy of the environment for an upstream on a
+    /// loopback host or for one with a credential on plain `http://`. For a caller that bounds
+    /// where upstream requests may go (the server's tenants and their `[tenancy]
+    /// egress_allow`): it builds the client so that it follows no redirect, and checks every
+    /// upstream URL before it puts the upstream in this config. Never serialized.
     #[serde(skip)]
     pub upstream_client: Option<UpstreamClient>,
     /// A pool the session bindings are also counted in, shared with other proxies

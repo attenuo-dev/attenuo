@@ -166,3 +166,5 @@ The follow-up for a token of the user (option D) is [ADR-0046](0046-per-user-ups
 2026-12-25: [ADR-0049](0049-loopback-hosts-without-a-proxy.md) (proposed) would replace one sentence of "No forward proxy of the environment, and `localhost` pinned", the one about upstreams without a credential.
 
 2026-12-26: ADR-0049 is accepted and replaces that sentence. The change for upstreams without a credential follows in its own pull request; until then the code does what this ADR says.
+
+2027-01-01: built. An upstream without a credential on a loopback host uses the client this ADR describes for one with a credential; on any other host it keeps the shared client. The test `upstream_credential_env_proxy.rs` now names a proxy that notes its requests, and its control is an upstream on another host.
