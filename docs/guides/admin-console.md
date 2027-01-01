@@ -123,7 +123,7 @@ With `[admin_ui.scim]`, a start with another `issuer` or `client_id` ends every 
 To remove one person at once:
 
 1. Remove them from the group at the provider. From then on a new sign-in of theirs maps to no role and is refused, and a step-up of a session they still have ends it.
-2. End every session they have, and every sign-in in progress:
+2. End every session they have, and every sign-in in progress. `ATTENUO_SERVER` is the address of the admin API here:
 
 ```sh
 curl -sS -X POST "$ATTENUO_SERVER/admin/console/sessions/revoke" \
@@ -240,7 +240,7 @@ The log, newest first, 100 entries a page: seq, local time (hover for UTC), kind
 Open from a seq (`#/entry/42`) or from the `decision_id` a denial returns (`#/record/<uuid>`). It shows:
 
 - the decision, the reason code and one line on what the code means;
-- for a decision on a tainted run, the `tool_result` entries that tainted it (`labels.tainted_by`) and, when an argument copied an untrusted result, each such argument with the match kind (`leaf`, `entity` or `kgram`) and a link to the result it matched, and each argument that was not checked (`unreadable`) (`labels.untrusted_args`);
+- for a decision on a tainted run, the `tool_result` entries that tainted it (`labels.tainted_by`) and, when an argument copied an untrusted result, each such argument with the match kind (`leaf`, `entity` or `kgram`) and a link to the result it matched, and each argument that was not checked (`unreadable`) (`labels.untrusted_args`), how many more arguments count as untrusted and are not named (`labels.untrusted_args_left_out`), and a note when the run had read more than the server indexed (`labels.index_incomplete`);
 - the delegation chain, the user first, then each hop's agent and lease, with the lease's state **now** (active, expired, or revoked with its reason and time);
 - the ids of the policies that decided, with their current text. If the policies were reloaded after the decision, a warning says so: the text shown may not be the text that decided;
 - for a call that drew on run limits, **Run limits and usage**: each limit it was charged against (hop and lease, capability index, kind, argument, what the counter held afterwards, the maximum and what was left; for `distinct` the counter is the number of values seen, and a host-derived argument shows as `url#host`), from the record's `budget.charged`; for a `budget_exhausted` denial, the limit that refused the call instead (hop and lease, capability index, kind, argument, what the counter held before the call, the maximum, and what the call asked for: 1 for a count, the amount for a `sum`, the number of new values for a `distinct`), from `budget.refused`; and for a destructive tool, the run's usage of it before the call (`usage`: calls, amount, whether the destination was seen before);
@@ -302,7 +302,7 @@ After a reload the panel shows what the server answered: the operators added, re
 
 ## Writes and `allow_write`
 
-By default the console listener is read-only: `POST /admin/leases/{id}/revoke`, `POST /admin/policies/reload`, `POST /admin/operators/reload`, `POST /admin/agents/reload`, `POST /admin/keys/reload`, `POST /admin/tls/reload`, `POST /admin/approvals/{id}` and `POST /admin/budgets/refund` are not mounted there (404), and `POST /admin/leases/revoke` answers only its `?preview=true` dry run. The console learns this at login (the console listener's `GET /admin/whoami` says `"console": {"allow_write": false, ...}`): the reloads are not offered (the Reload page and the Policy page say why), while **Revoke…**, **Grant** and **Decline** are still shown and pressing them explains that writes are disabled on this listener. Use the CLI against the main listener instead, or set:
+By default the console listener is read-only: `POST /admin/leases/{id}/revoke`, `POST /admin/policies/reload`, `POST /admin/operators/reload`, `POST /admin/agents/reload`, `POST /admin/keys/reload`, `POST /admin/tls/reload`, `POST /admin/approvals/{id}` and `POST /admin/budgets/refund` are not mounted there (404), and `POST /admin/leases/revoke` answers only its `?preview=true` dry run. The console learns this at login (the console listener's `GET /admin/whoami` says `"console": {"allow_write": false, ...}`): the reloads are not offered (the Reload page and the Policy page say why), while **Revoke…**, **Grant** and **Decline** are still shown and pressing them explains that writes are disabled on this listener. Use the CLI against the admin API instead, or set:
 
 ```toml
 [admin_ui]

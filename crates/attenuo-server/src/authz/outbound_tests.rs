@@ -236,8 +236,8 @@ fn read_page(p: &Pipeline, c: &DelegationChain, now: OffsetDateTime) -> u64 {
 }
 
 fn untrusted_outbound(p: &Pipeline, c: &DelegationChain, call: &ToolCall) -> bool {
-    let run = p.run_labels(c);
-    let taint = p.arg_taint(&p.policy_snapshot(), c, call, &run.session);
+    let mut run = p.run_labels(c);
+    let taint = p.arg_taint(&p.policy_snapshot(), c, call, &mut run.session);
     let engine = p.policy().snapshot();
     let attrs = engine.effective_attrs(&call.server, &call.tool).unwrap();
     attrs.untrusted_outbound(&taint.context.untrusted)

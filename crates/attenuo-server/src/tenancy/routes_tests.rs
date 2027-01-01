@@ -104,8 +104,10 @@ impl Fixture {
             sections("default", &default_policy.display().to_string())
         ))
         .unwrap();
-        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        // Reachable from another host by its `public_url`, so the start wants a strong token
+        // and `serve_on_main_listener`.
         config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
+        config.admin.serve_on_main_listener = true;
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),

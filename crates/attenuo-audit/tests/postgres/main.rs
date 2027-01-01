@@ -29,6 +29,8 @@
 mod common;
 #[path = "../logs/mod.rs"]
 mod logs;
+#[path = "../common/newer.rs"]
+mod newer;
 
 mod audit;
 mod audit_age;
@@ -59,6 +61,7 @@ mod locks;
 mod many_chains;
 mod migrate_tenant;
 mod names;
+mod newer_records;
 mod notify_tenant;
 mod owed_to_sink;
 mod privileges;

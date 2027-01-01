@@ -30,9 +30,6 @@ use rusqlite::Connection;
 use serde_json::json;
 use time::Duration;
 
-/// The version of the step of the sign-ins without a row.
-const SIGN_INS_SCHEMA: u32 = 29;
-
 const SESSION: &str = "5e55101100000000000000000000000000000000000000000000000000000001";
 
 fn id(s: &str) -> LeaseId {
@@ -303,11 +300,16 @@ fn dump(path: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
 /// `approvals.position` (migration 2) is each row's rowid, which
 /// `a_version_1_file_keeps_its_approvals_in_order` checks value for value;
 /// `chain_meta.base_seq` (migration 19) is 0 in every row a chain started natively;
-/// `console_scim_state.cancel_counter` (the step of the sign-ins without a row) is 0.
+/// `console_scim_state.cancel_counter` (the step of the sign-ins without a row) is 0;
+/// `run_labels.left_out` is 1, and `approvals.index_incomplete` and `approvals.args_left_out`
+/// are 0 (the step that says what a span index lacks).
 const FILLED_COLUMNS: &[(&str, &str)] = &[
     ("approvals", "position"),
     ("chain_meta", "base_seq"),
     ("console_scim_state", "cancel_counter"),
+    ("run_labels", "left_out"),
+    ("approvals", "index_incomplete"),
+    ("approvals", "args_left_out"),
 ];
 
 /// The `tenant` column migration 11 adds, as [`dump`] reads it in an old row: the text
@@ -423,6 +425,8 @@ fn approval(n: u32) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated".into(),
         chain: chain("alice", ("l1", "l2")),
         created_at: t0(),
@@ -1232,8 +1236,11 @@ fn a_version_5_file_gains_the_approval_certificate() {
         );
     }
     let cols = &after["approvals"].0;
-    assert_eq!(&cols[cols.len() - 2..], ["x5t_s256", "tenant"]);
-    let unbound = format!("|NULL|{DEFAULT_TENANT_TEXT}");
+    assert_eq!(
+        &cols[cols.len() - 4..],
+        ["x5t_s256", "tenant", "index_incomplete", "args_left_out"]
+    );
+    let unbound = format!("|NULL|{DEFAULT_TENANT_TEXT}|i:0|i:0");
     assert!(after["approvals"].1.iter().all(|r| r.ends_with(&unbound)));
     assert_eq!(head(&path), head_before);
     let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
@@ -1849,8 +1856,16 @@ fn a_lease_file_from_before_the_approval_columns_is_adopted() {
     assert_rows_kept(&rows, &after);
     let approval_cols = &after["approvals"].0;
     assert_eq!(
-        &approval_cols[approval_cols.len() - 5..],
-        ["jkt", "untrusted_args", "position", "x5t_s256", "tenant"]
+        &approval_cols[approval_cols.len() - 7..],
+        [
+            "jkt",
+            "untrusted_args",
+            "position",
+            "x5t_s256",
+            "tenant",
+            "index_incomplete",
+            "args_left_out",
+        ]
     );
     assert_eq!(objects(&path), current_objects());
     assert_eq!(
@@ -2073,6 +2088,13 @@ fn an_empty_pre_versioning_log_records_the_current_entry_hash() {
 
 // --- migration 11: the tenant column ----------------------------------------------------------
 
+/// `answers` as the step that says what a span index lacks leaves them: every label there is
+/// counts as one that left something out, and nothing else changes.
+fn after_the_left_out(answers: &str) -> String {
+    assert!(answers.contains("left_out: false"));
+    answers.replace("left_out: false", "left_out: true")
+}
+
 /// Everything of the default tenant that the stores answer about the leases of
 /// [`write_tenant_rows`], read through the store (the scoped traits answer for the default
 /// tenant in a test build).
@@ -2154,6 +2176,7 @@ fn write_tenant_rows(store: &SqliteLeaseStore) {
                 decision_id: "d-label".into(),
                 seq: 1,
                 at: t0(),
+                left_out: false,
             },
         )
         .unwrap();
@@ -2230,10 +2253,17 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
         "lease_sessions",
     ] {
         let (cols, table_rows) = &after[table];
-        assert_eq!(cols.last().map(String::as_str), Some("tenant"), "{table}");
+        // What a later step adds stands behind the tenant.
+        let (later, values) = match table {
+            "run_labels" => (1, "|i:1"),
+            "approvals" => (2, "|i:0|i:0"),
+            _ => (0, ""),
+        };
+        assert_eq!(cols[cols.len() - 1 - later], "tenant", "{table}");
         assert!(!table_rows.is_empty(), "{table} has a row to migrate");
+        let end = format!("{DEFAULT_TENANT_TEXT}{values}");
         assert!(
-            table_rows.iter().all(|r| r.ends_with(DEFAULT_TENANT_TEXT)),
+            table_rows.iter().all(|r| r.ends_with(&end)),
             "{table}: every row is the default tenant's"
         );
     }
@@ -2242,7 +2272,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
         kept_columns(&after["user_windows"], &windows_before),
         windows_before
     );
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert_eq!(head(&path), head_before);
     // A binary of version 10 refuses the file now: its version is newer than it knows.
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
@@ -2298,7 +2328,7 @@ fn a_version_11_file_gains_the_console_tables() {
     ] {
         assert!(after[table].1.is_empty(), "{table} starts empty");
     }
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert_eq!(head(&path), head_before);
     let limits = ConsoleLimits {
         idle_seconds: 900,
@@ -2400,7 +2430,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     ] {
         assert!(after[table].1.is_empty(), "{table} starts empty");
     }
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert_eq!(head(&path), head_before);
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     let log = SqliteAudit::open(&path).unwrap();
@@ -2625,7 +2655,7 @@ fn migration_16_keeps_every_row() {
     assert_rows_kept(&rows, &after);
     assert_eq!(after["used_credentials"].0, ["key", "expires_at", "tenant"]);
     assert_eq!(after.len(), rows.len() + 2 + TABLES_SINCE_21);
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     let default = attenuo_core::TenantId::default_tenant();
     let mut live = store.live_markers_of(&default, now).unwrap();
     live.sort_unstable();
@@ -3368,7 +3398,7 @@ fn migration_20_moves_only_the_version_on_sqlite() {
         (store.schema().version, store.schema().migrated_from),
         (SCHEMA_VERSION, Some(20))
     );
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert!(SqliteAudit::open(&path).unwrap().verify_chain().unwrap().ok);
 }
 
@@ -3900,7 +3930,7 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
         assert!(after[t].1.is_empty(), "{t}");
     }
     assert_eq!(head(&path), head_before);
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert!(SqliteAudit::open(&path).unwrap().verify_chain().unwrap().ok);
 
     let now = time::macros::datetime!(2026-12-23 10:00 UTC);
@@ -4007,12 +4037,11 @@ fn the_step_of_the_sign_ins_without_a_row_keeps_everything_else() {
              '{}', 'viewer', zeroblob(32), 1, 1, 9000);",
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", SIGN_INS_SCHEMA - 1)
-            .unwrap();
+        conn.pragma_update(None, "user_version", 28).unwrap();
     }
     let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
     let log = SqliteAudit::open(&path).unwrap();
-    assert_eq!(log.schema().migrated_from, Some(SIGN_INS_SCHEMA - 1));
+    assert_eq!(log.schema().migrated_from, Some(28));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
     assert!(objects_kept(&objects_before, &objects_after));
@@ -4031,7 +4060,7 @@ fn the_step_of_the_sign_ins_without_a_row_keeps_everything_else() {
 #[test]
 fn the_undo_of_the_sign_ins_step_gives_the_schema_of_the_version_before() {
     let mut before = Connection::open_in_memory().unwrap();
-    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, SIGN_INS_SCHEMA - 1).unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, 28).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("undone.sqlite");
     drop(SqliteAudit::open(&path).unwrap());
@@ -4039,6 +4068,78 @@ fn the_undo_of_the_sign_ins_step_gives_the_schema_of_the_version_before() {
     assert_ne!(shape(&undone), shape(&before));
     undone
         .execute_batch(attenuo_audit::sqlite::undo_sign_ins_sql())
+        .unwrap();
+    assert_eq!(shape(&undone), shape(&before));
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
+}
+
+/// The step that says what a span index lacks, on a file of the version before with a run that
+/// has read a result and an approval that waits: every row kept, the run counts as one whose
+/// index may lack something, since nothing is noted of it, and the approval shows
+/// nothing. A run that starts after the step is not marked.
+#[test]
+fn the_step_of_the_left_out_marks_every_run_there_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.sqlite");
+    let now = t0();
+    let label = |source: &str| attenuo_audit::RunLabel {
+        source: source.into(),
+        decision_id: "d".into(),
+        seq: 1,
+        at: now,
+        left_out: false,
+    };
+    let (old, new) = (LeaseId::new("old-run"), LeaseId::new("new-run"));
+    let pending = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_leases(&store);
+        store
+            .register(&old, None, now + Duration::hours(1))
+            .unwrap();
+        store.add_label(&old, &label("mail/read")).unwrap();
+        assert!(!store.labels(&old).unwrap()[0].left_out);
+        approval(1)
+    };
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_left_out_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 29).unwrap();
+    }
+    let (rows, objects_before) = (dump(&path), objects(&path));
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().migrated_from, Some(29));
+    let added: Vec<String> = objects(&path)
+        .into_iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    assert_eq!(added, KEY_HISTORY_OBJECTS, "the step after it ran too");
+    assert_rows_kept(&rows, &dump(&path));
+    assert!(store.labels(&old).unwrap()[0].left_out);
+    let read = store.approval(&pending.id).unwrap().unwrap();
+    assert_eq!(
+        (read.index_incomplete, read.untrusted_args_left_out),
+        (false, 0)
+    );
+    store
+        .register(&new, None, now + Duration::hours(1))
+        .unwrap();
+    store.add_label(&new, &label("mail/read")).unwrap();
+    assert!(!store.labels(&new).unwrap()[0].left_out);
+}
+
+/// The undo of that step gives the schema of a file migrated to the version before.
+#[test]
+fn the_undo_of_the_left_out_step_gives_the_schema_of_the_version_before() {
+    let mut before = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, 29).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    assert_ne!(shape(&undone), shape(&before));
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_left_out_sql())
         .unwrap();
     assert_eq!(shape(&undone), shape(&before));
     assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));

@@ -1091,6 +1091,8 @@ fn approval() -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: vec![],
         untrusted_args: vec![],
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated-1".into(),
         chain: chain("alice", ("l1", "l2")),
         created_at: now(),
@@ -1197,6 +1199,7 @@ fn call(
         decision_id: "d-l".into(),
         seq: 1,
         at: t,
+        left_out: false,
     };
     let hop = HopLimit {
         cap: 0,

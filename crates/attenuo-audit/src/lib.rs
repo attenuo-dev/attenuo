@@ -54,9 +54,11 @@ pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod newer;
 pub mod open_check;
 mod opened_export;
 mod opening;
+mod pass_answers;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -174,6 +176,7 @@ pub use names::{
     TENANT_NAME_KEYS_IN_FORCE, TENANT_NOT_RETIRED, TENANT_RETIRED_UNSIGNED,
     TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
+pub use newer::NewerRecords;
 pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,

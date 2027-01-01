@@ -136,6 +136,8 @@ impl Mark {
                 seq: Some(4),
                 kind: UntrustedKind::Leaf,
             }],
+            untrusted_args_left_out: 2,
+            index_incomplete: true,
             decision_id: format!("d-{}", self.0),
             chain: chain(&self.of("chain"), ("l1", "l2")),
             created_at: t0(),

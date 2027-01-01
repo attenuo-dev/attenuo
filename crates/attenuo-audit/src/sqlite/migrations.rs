@@ -316,6 +316,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         apply: |conn| Ok(conn.execute_batch(super::console::SIGN_INS_STEP)?),
     },
     Migration {
+        version: crate::spans::LEFT_OUT_SCHEMA,
+        description: "`run_labels.left_out`: whether the span index of the run may lack some of \
+                      what its results held, 1 on every row there is; `approvals.index_incomplete` and `approvals.args_left_out` \
+                      (0): what an approval shows of it; no row is rewritten",
+        apply: |conn| Ok(conn.execute_batch(LEFT_OUT_STEP)?),
+    },
+    Migration {
         version: crate::key_history::KEY_HISTORY_SCHEMA,
         description: "the key history: `key_history`, empty: from when on a key signed the \
                       audit chain or the tokens of a tenant; triggers let a row only be added, \
@@ -324,6 +331,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         apply: key_history_table,
     },
 ];
+
+/// The step of [`LEFT_OUT_SCHEMA`](crate::spans::LEFT_OUT_SCHEMA).
+const LEFT_OUT_STEP: &str = "ALTER TABLE run_labels
+    ADD COLUMN left_out INTEGER NOT NULL DEFAULT 1 CHECK (left_out IN (0, 1));
+ALTER TABLE approvals
+    ADD COLUMN index_incomplete INTEGER NOT NULL DEFAULT 0 CHECK (index_incomplete IN (0, 1));
+ALTER TABLE approvals
+    ADD COLUMN args_left_out INTEGER NOT NULL DEFAULT 0 CHECK (args_left_out >= 0);";
 
 const _: () = assert!(
     MIGRATIONS[MIGRATIONS.len() - 1].version == SCHEMA_VERSION,
@@ -1562,12 +1577,25 @@ macro_rules! undo_key_history {
     };
 }
 
-/// The SQL of [`undo_sign_ins_sql`]; the key history, a later step, goes first.
+/// The SQL of [`undo_left_out_sql`]; the key history, a later step, goes first.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_left_out {
+    () => {
+        concat!(
+            undo_key_history!(),
+            "ALTER TABLE approvals DROP COLUMN args_left_out; \
+         ALTER TABLE approvals DROP COLUMN index_incomplete; \
+         ALTER TABLE run_labels DROP COLUMN left_out; "
+        )
+    };
+}
+
+/// The SQL of [`undo_sign_ins_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_sign_ins {
     () => {
         concat!(
-            undo_key_history!(),
+            undo_left_out!(),
             "DROP TABLE console_used_sign_ins; \
          ALTER TABLE console_scim_state DROP COLUMN cancel_counter; \
          CREATE TABLE console_logins ( \
@@ -1619,6 +1647,14 @@ macro_rules! undo_console_accounts {
 #[doc(hidden)]
 pub fn undo_key_history_sql() -> &'static str {
     undo_key_history!()
+}
+
+/// step that says what a span index lacks: its three columns dropped. The other `undo_` SQL of
+/// this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_left_out_sql() -> &'static str {
+    undo_left_out!()
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to the tables of the
@@ -2069,13 +2105,24 @@ pub fn undo_tenant_column_sql() -> String {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
-    let has = |table: &str| -> rusqlite::Result<bool> {
+    let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> {
         conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",
-            [table],
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |r| r.get(0),
         )
     };
+    let has = |table: &str| has_column(table, "tenant");
+    // The columns of the step that says what a span index lacks, where the copy has them.
+    for (table, column) in [
+        ("run_labels", "left_out"),
+        ("approvals", "index_incomplete"),
+        ("approvals", "args_left_out"),
+    ] {
+        if has_column(table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};"))?;
+        }
+    }
     // The tables of the key history, of the notes of deliveries and of the delegated token keys,
     // where the copy has them.
     conn.execute_batch(

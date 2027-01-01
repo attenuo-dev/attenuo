@@ -27,14 +27,14 @@ const PUBLIC: &str = "https://attenuo.example";
 
 /// The guard most tests use: `push` is never allowed, and `delete_repo` (which every tenant
 /// puts behind an approval) neither.
-const GUARD: &str = "@id(\"no-push\")\n\
+pub(crate) const GUARD: &str = "@id(\"no-push\")\n\
      forbid (principal, action, resource) when { resource.name == \"push\" };\n\
      @id(\"no-delete\")\n\
      forbid (principal, action, resource) when { resource.name == \"delete_repo\" };\n";
 
 /// A guard that names an action: it validates only against a tenant whose catalog declares
 /// `github/delete_repo`.
-const GUARD_NAMES_ACTION: &str =
+pub(crate) const GUARD_NAMES_ACTION: &str =
     "@id(\"no-delete\")\nforbid (principal, action == Action::\"github/delete_repo\", resource);\n";
 
 /// The policy of `tenant`: a permit for its own calls, and an approval in front of
@@ -49,7 +49,7 @@ fn policy(tenant: &str) -> String {
     )
 }
 
-fn sha256_hex(s: &str) -> String {
+pub(crate) fn sha256_hex(s: &str) -> String {
     use sha2::Digest as _;
     hex::encode(sha2::Sha256::digest(s.as_bytes()))
 }
@@ -71,13 +71,13 @@ fn sections(tenant: &str, policy_path: &str, declare: bool) -> String {
 }
 
 /// The `[admin] token` of the fixture, made at run time.
-fn admin_token() -> String {
+pub(crate) fn admin_token() -> String {
     format!("guard-admin-{}", "0123456789".repeat(4))
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,
-    config: Config,
+    pub(crate) config: Config,
     root: std::path::PathBuf,
 }
 
@@ -85,7 +85,7 @@ impl Fixture {
     /// The default tenant and the tenants `alpha` and `beta`, each with its own permit;
     /// `delete_repo` declared everywhere but in beta's catalog. With `guard`, it is
     /// `[tenancy] guard_policies`.
-    fn new(guard: Option<&str>) -> Self {
+    pub(crate) fn new(guard: Option<&str>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let (tenants, keys) = (root.join("tenants"), root.join("keys"));
@@ -96,7 +96,7 @@ impl Fixture {
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
              [issuer]\nissuer = \"{PUBLIC}\"\n\
-             [admin]\ntoken = \"{}\"\n{}",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n{}",
             admin_token(),
             sections("default", &default_policy.display().to_string(), true)
         ))
@@ -132,14 +132,14 @@ impl Fixture {
     }
 
     /// The tenant `name` too, as alpha is.
-    fn add_tenant(&self, name: &str) {
+    pub(crate) fn add_tenant(&self, name: &str) {
         std::fs::create_dir(self.root.join("tenants").join(name)).unwrap();
         std::fs::write(self.policy_file(name), policy(name)).unwrap();
         let text = sections(name, "policies.cedar", true);
         std::fs::write(self.tenant_file(name), text).unwrap();
     }
 
-    fn server(&self) -> (axum::Router, Arc<AppState>) {
+    pub(crate) fn server(&self) -> (axum::Router, Arc<AppState>) {
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&self.config).unwrap());
         let mut plain = self.config.clone();
         plain.tenancy = None;
@@ -147,11 +147,11 @@ impl Fixture {
         (app, state)
     }
 
-    fn guard_file(&self) -> std::path::PathBuf {
+    pub(crate) fn guard_file(&self) -> std::path::PathBuf {
         self.root.join("guard.cedar")
     }
 
-    fn policy_file(&self, tenant: &str) -> std::path::PathBuf {
+    pub(crate) fn policy_file(&self, tenant: &str) -> std::path::PathBuf {
         if tenant == "default" {
             return self.root.join("default.cedar");
         }
@@ -161,7 +161,7 @@ impl Fixture {
             .join("policies.cedar")
     }
 
-    fn tenant_file(&self, tenant: &str) -> std::path::PathBuf {
+    pub(crate) fn tenant_file(&self, tenant: &str) -> std::path::PathBuf {
         self.root
             .join("tenants")
             .join(tenant)
@@ -1218,6 +1218,7 @@ async fn a_tenant_that_asks_for_approvals_names_the_client_that_decides() {
     let mut f = Fixture::new(None);
     f.config.server.public_url = Some("https://localhost:8443".into());
     f.config.admin.listen = Some("0.0.0.0:0".parse().unwrap());
+    f.config.admin.serve_on_main_listener = false;
     edit(&f, SET, "");
     let before = end();
     let (_, state) = f.server();

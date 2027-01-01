@@ -219,6 +219,54 @@ fn tainted_by_names_the_sources() {
     );
 }
 
+/// `context.session.index_incomplete` is there for every call: true for a run with an index that
+/// may lack something and for one whose state could not be read, false for any other.
+#[test]
+fn an_incomplete_index_reaches_the_policies() {
+    let e = engine(
+        r#"@id("whole")
+           permit (principal, action, resource)
+           when { !context.session.index_incomplete };"#,
+        AnnotationImport::Never,
+    );
+    let c = all_caps();
+    let call = ToolCall::new("fs", "read", json!({}));
+    let reason = |session: SessionLabels| {
+        let labels = CallLabels {
+            session,
+            ..Default::default()
+        };
+        e.authorize_labelled(&c, &call, &labels, now()).reason
+    };
+    let tainted = || SessionLabels::from_sources(["web/fetch"]);
+    for whole in [SessionLabels::default(), tainted()] {
+        assert_eq!(reason(whole), REASON_POLICY_ALLOW);
+    }
+    let cut = SessionLabels {
+        index_incomplete: true,
+        ..tainted()
+    };
+    for not_whole in [cut, SessionLabels::unknown()] {
+        assert_eq!(reason(not_whole), REASON_POLICY_DENY);
+    }
+}
+
+/// What someone states for a dry run or a policy test: a run with a source, or whose index lacks
+/// something, is tainted whatever is said of it.
+#[test]
+fn stated_labels_keep_what_follows_from_the_rest() {
+    let none: [&str; 0] = [];
+    let s = |sources: &[&str], tainted, index_incomplete| {
+        let s = SessionLabels::stated(sources.iter().copied(), tainted, index_incomplete);
+        (s.tainted, s.index_incomplete)
+    };
+    assert_eq!(s(&none, None, None), (false, false));
+    assert_eq!(s(&none, Some(true), None), (true, false));
+    assert_eq!(s(&["web/fetch"], Some(false), Some(false)), (true, false));
+    assert_eq!(s(&none, None, Some(true)), (true, true));
+    assert_eq!(s(&none, Some(false), Some(true)), (true, true));
+}
+
 /// Option (b) of the design (phase 2): a policy that asks only when an argument matched. The
 /// run's taint alone does not ask; `untrusted_args` reaches Cedar as a set of names.
 #[test]

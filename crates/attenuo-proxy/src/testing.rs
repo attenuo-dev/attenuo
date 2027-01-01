@@ -1428,6 +1428,8 @@ impl Authorizer for StaticAuthorizer {
                 approval: None,
                 limit: None,
                 untrusted_args: None,
+                untrusted_args_left_out: 0,
+                index_incomplete: false,
                 usage: None,
                 declined: None,
             });
@@ -1488,6 +1490,8 @@ impl Authorizer for StaticAuthorizer {
             approval,
             limit: None,
             untrusted_args: None,
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
             declined: None,
         }

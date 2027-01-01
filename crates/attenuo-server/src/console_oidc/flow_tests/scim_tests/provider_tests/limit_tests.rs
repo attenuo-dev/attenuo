@@ -370,6 +370,8 @@ async fn the_listener_has_a_number_of_places_and_a_body_has_a_time() {
 async fn a_request_comes_over_tls_and_names_no_client_certificate() {
     let (h, p) = start_with(|c| {
         c.server.public_url = Some("https://attenuo.example".to_owned());
+        c.admin.serve_on_main_listener = true;
+        c.dev.allow_root_mint_off_loopback = true;
         c.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
             listen: "127.0.0.1:9199".parse().unwrap(),
             trusted_peers: vec!["127.0.0.1".to_owned()],

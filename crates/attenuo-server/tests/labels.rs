@@ -583,6 +583,168 @@ async fn an_argument_copied_from_a_result_asks_and_names_the_result() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// As [`ARGS_POLICY`], also in a run that has read more than the server indexed.
+const ARGS_OR_INCOMPLETE_POLICY: &str = r#"
+@id("allow")
+permit(principal, action, resource);
+
+@id("confirm_destructive_with_untrusted_args")
+@obligation("approval")
+forbid(principal, action, resource)
+when {
+  resource.destructive &&
+  (context.args_contain_untrusted || context.session.index_incomplete) &&
+  !context.approval.present
+};
+
+@id("no_secrets")
+forbid(principal, action == Action::"github/read_secret", resource);
+"#;
+
+/// After a result that is longer than the server indexes, every answer about the run says so: the
+/// error data of both refusals, AuthZEN, the approval, the record and the dry run. Before it none
+/// has the member. The same answers count the arguments there is no room to name.
+#[tokio::test]
+async fn a_run_that_read_a_long_page_says_so_everywhere() {
+    let h = Harness::default(ARGS_OR_INCOMPLETE_POLICY).await;
+    let token = h.root().await;
+    let call = |tool: &'static str, arguments: Value| {
+        let (h, token) = (&h, &token);
+        async move { h.rpc(token, call_with(tool, arguments)).await }
+    };
+    let authzen = |tool: &'static str, input: Value| {
+        let (h, token) = (&h, &token);
+        async move {
+            let resp = h
+                .client
+                .post(h.server.url("/access/v1/evaluation"))
+                .bearer_auth(token)
+                .json(&json!({
+                    "subject": {"type": "agent", "id": ""},
+                    "action": {"name": tool},
+                    "resource": {"type": "tool", "id": format!("github/{tool}"),
+                                 "properties": {"server": "github"}},
+                    "context": {"input": input},
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+    let dry_run = |session: Option<Value>| {
+        let mut b = json!({
+            "token": token,
+            "subject": {"type": "agent", "id": ""},
+            "action": {"name": "delete_repo"},
+            "resource": {"type": "tool", "id": "github/delete_repo",
+                         "properties": {"server": "github"}},
+            "context": {"input": {"repo": "team/repo-01"}},
+        });
+        if let Some(s) = session {
+            b["session"] = s;
+        }
+        h.evaluate(b)
+    };
+    // The fake upstream echoes the call, so the answer is as long as the argument, and a name is
+    // used once.
+    let read = call("read_web", json!({"repo": "a short page"})).await;
+    assert!(allowed(&read), "{read}");
+    let v = call("delete_repo", json!({"repo": "team/repo-02"})).await;
+    assert!(allowed(&v), "{v}");
+    let v = call("read_secret", json!({"repo": "team/repo-03"})).await;
+    assert!(v["error"]["data"].get("index_incomplete").is_none(), "{v}");
+    let v = authzen("delete_repo", json!({"repo": "team/repo-04"})).await;
+    assert_eq!(v["decision"], true, "{v}");
+    assert!(v["context"].get("index_incomplete").is_none(), "{v}");
+    let (_, v) = dry_run(None).await;
+    assert_eq!(v["decision"], "allow", "{v}");
+    assert_eq!(v["session"]["index_incomplete"], false);
+
+    let page: String = (0..400)
+        .map(|i| {
+            format!(
+                "Room {i} sleeps {} and has a view of garden {}. ",
+                i % 7,
+                i * 3
+            )
+        })
+        .collect();
+    let read = call("read_web", json!({"repo": page})).await;
+    assert!(allowed(&read), "{read}");
+
+    let asked = call("delete_repo", json!({"repo": "team/repo-05"})).await;
+    let data = &asked["error"]["data"];
+    assert_eq!(asked["error"]["code"], -32008, "{asked}");
+    assert_eq!(data["index_incomplete"], true);
+    assert!(data.get("untrusted_args").is_none(), "{data}");
+    assert!(data.get("untrusted_args_left_out").is_none(), "{data}");
+    let v = call("read_secret", json!({"repo": "team/repo-06"})).await;
+    assert_eq!(v["error"]["code"], -32003, "{v}");
+    assert_eq!(v["error"]["data"]["index_incomplete"], true);
+    let v = authzen("delete_repo", json!({"repo": "team/repo-07"})).await;
+    assert_eq!(v["context"]["reason"], "approval_required", "{v}");
+    assert_eq!(v["context"]["index_incomplete"], true);
+    let v = authzen("read_web", json!({"repo": "team/repo-08"})).await;
+    assert_eq!(
+        (&v["decision"], &v["context"]["index_incomplete"]),
+        (&json!(true), &json!(true))
+    );
+    assert!(v["context"].get("untrusted_args_left_out").is_none(), "{v}");
+    let id = data["approval_id"].as_str().unwrap();
+    let a = h.admin_get(&format!("/admin/approvals/{id}")).await;
+    assert_eq!(a["index_incomplete"], true, "{a}");
+    assert!(a.get("untrusted_args_left_out").is_none(), "{a}");
+    let records = h.records().await;
+    let of = |id: &Value| records.iter().find(|r| r["id"] == *id).unwrap();
+    assert_eq!(of(&data["decision_id"])["labels"]["index_incomplete"], true);
+    let first = records.iter().find(|r| r["tool"] == "delete_repo").unwrap();
+    assert!(first["labels"].get("index_incomplete").is_none());
+    assert!(
+        metric(
+            &h,
+            "attenuo_index_incomplete_decisions_total{decision=\"allow\"}"
+        ) >= 1
+    );
+    assert!(
+        metric(
+            &h,
+            "attenuo_index_incomplete_decisions_total{decision=\"deny\"}"
+        ) >= 2
+    );
+
+    // The dry run reads it from the store and takes it as input.
+    let (_, v) = dry_run(None).await;
+    assert_eq!(v["reason"], "approval_required", "{v}");
+    assert_eq!(v["session"]["index_incomplete"], true);
+    let (_, v) = dry_run(Some(json!({"tainted_by": ["web/fetch"]}))).await;
+    assert_eq!(v["decision"], "allow", "{v}");
+    assert_eq!(v["session"]["index_incomplete"], false);
+    let (_, v) = dry_run(Some(json!({"index_incomplete": true}))).await;
+    assert_eq!(v["reason"], "approval_required", "{v}");
+    assert_eq!(v["session"]["tainted"], true);
+    let (status, _) = dry_run(Some(json!({"index_incomplete": "yes"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 70 arguments copy the page: 64 are named, and the answers say that 6 are not.
+    let copied: serde_json::Map<String, Value> = (0..70)
+        .map(|i| (format!("a{i:02}"), json!("a short page")))
+        .collect();
+    let v = call("delete_repo", json!(copied)).await;
+    let data = &v["error"]["data"];
+    assert_eq!(data["untrusted_args"].as_array().unwrap().len(), 64, "{v}");
+    assert_eq!(data["untrusted_args_left_out"], 6);
+    let id = data["approval_id"].as_str().unwrap();
+    let a = h.admin_get(&format!("/admin/approvals/{id}")).await;
+    assert_eq!(a["untrusted_args_left_out"], 6, "{a}");
+    let records = h.records().await;
+    let record = records.iter().find(|r| r["id"] == data["decision_id"]);
+    assert_eq!(record.unwrap()["labels"]["untrusted_args_left_out"], 6);
+    let v = authzen("delete_repo", json!(copied)).await;
+    assert_eq!(v["context"]["untrusted_args_left_out"], 6, "{v}");
+}
+
 /// Ask for any call, read or not, whose argument carries a span of an untrusted result.
 const ANY_ARGS_POLICY: &str = r#"
 @id("allow")

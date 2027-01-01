@@ -236,6 +236,7 @@ fn fill(state: &AppState, root: &str, child: &str) {
             decision_id: "d-label".into(),
             seq: 5,
             at: now,
+            left_out: false,
         },
     )
     .unwrap();
@@ -289,6 +290,8 @@ fn fill(state: &AppState, root: &str, child: &str) {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated-1".into(),
         chain: audit_common::chain("alice", (root, child)),
         created_at: now,

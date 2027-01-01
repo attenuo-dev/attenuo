@@ -4,7 +4,7 @@
 //! the store they open.
 
 use attenuo_audit::{
-    AuditError, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM,
+    AuditError, RunLabel, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
@@ -251,5 +251,92 @@ pub fn message_spans_evict_nothing_and_keep_to_their_room(f: &dyn Factory) {
             "{name}"
         );
         assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// The index of a run says when it does not hold all: every label of the run gets `left_out`
+/// with the write that takes an older result out, keeps only the first of a result's
+/// fingerprints, or has no room for all of a message. Nothing else sets it: not a run filled to
+/// the cap, not a result written again at its own `seq`, not another run's full index.
+pub fn a_run_says_when_its_index_does_not_hold_all(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        let fps = |p: &str, n: usize| -> Vec<Fingerprint> {
+            (0..n).map(|i| fp(&format!("{p}-{i}"))).collect()
+        };
+        let start = |id: &str| {
+            let r = run(store.as_ref(), id);
+            for (i, source) in ["web/read", "mail/read"].into_iter().enumerate() {
+                let label = RunLabel {
+                    source: source.into(),
+                    decision_id: format!("d-{i}"),
+                    seq: i as u64 + 1,
+                    at: t0(),
+                    left_out: false,
+                };
+                store.add_label(&r, &label).unwrap();
+            }
+            r
+        };
+        let marks = |r: &LeaseId| -> Vec<bool> {
+            let labels = store.labels(r).unwrap();
+            labels.iter().map(|l| l.left_out).collect()
+        };
+        let (none, all) = (vec![false, false], vec![true, true]);
+        let quiet = start("quiet");
+
+        // Full to the last fingerprint, duplicates counted once: all of it is held.
+        let evicted = start("evicted");
+        let mut first = fps("a", MAX_SPANS_PER_RUN - 5);
+        first.extend(fps("a", 7));
+        store.add_spans(&evicted, 1, &first).unwrap();
+        store.add_spans(&evicted, 2, &fps("b", 5)).unwrap();
+        assert_eq!(marks(&evicted), none, "{name}: at the cap");
+        // One more: the oldest result goes.
+        store.add_spans(&evicted, 3, &fps("c", 1)).unwrap();
+        assert_eq!(marks(&evicted), all, "{name}: one over");
+        store.add_spans(&evicted, 4, &fps("d", 1)).unwrap();
+        assert_eq!(marks(&evicted), all, "{name}: stays");
+
+        // The only result that goes is the one written again.
+        let again = start("again");
+        store
+            .add_spans(&again, 1, &fps("e", MAX_SPANS_PER_RUN))
+            .unwrap();
+        store
+            .add_spans(&again, 1, &fps("f", MAX_SPANS_PER_RUN))
+            .unwrap();
+        assert_eq!(marks(&again), none, "{name}: written again");
+
+        // One result over the cap by itself.
+        let wide = start("wide");
+        store
+            .add_spans(&wide, 1, &fps("g", MAX_SPANS_PER_RUN + 1))
+            .unwrap();
+        assert_eq!(marks(&wide), all, "{name}: a result over the cap");
+
+        // A message with room for all, then one with room for some, and one with none.
+        for (id, extra) in [("some", 1), ("no-room", 0)] {
+            let r = start(id);
+            let fill = MESSAGE_SPAN_ROOM - extra;
+            assert_eq!(
+                store.add_message_spans(&r, 1, &fps("h", fill)).unwrap(),
+                fill,
+                "{name}"
+            );
+            assert_eq!(marks(&r), none, "{name} {id}: a message that fits");
+            assert_eq!(store.add_message_spans(&r, 2, &[]).unwrap(), 0, "{name}");
+            assert_eq!(
+                marks(&r),
+                none,
+                "{name} {id}: a message with nothing to keep"
+            );
+            assert_eq!(
+                store.add_message_spans(&r, 2, &fps("i", 2)).unwrap(),
+                extra,
+                "{name}"
+            );
+            assert_eq!(marks(&r), all, "{name} {id}: a message without room");
+        }
+        assert_eq!(marks(&quiet), none, "{name}: another run");
     }
 }

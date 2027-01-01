@@ -1711,6 +1711,14 @@ fn answer(
     if !d.untrusted_args.is_empty() {
         context["untrusted_args"] = crate::authz::untrusted_args_json(&d.untrusted_args);
     }
+    if d.untrusted_args_left_out > 0 {
+        context["untrusted_args_left_out"] = json!(d.untrusted_args_left_out);
+    }
+    // Only when true. Its absence does not say that the index is complete: this server may not
+    // have seen a result of the run at all.
+    if d.index_incomplete {
+        context["index_incomplete"] = json!(true);
+    }
     EvaluationResponse {
         decision: allow,
         context: Some(context),

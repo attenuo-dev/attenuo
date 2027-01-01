@@ -175,7 +175,8 @@ fn remove_path(v: &mut Value, path: &str) {
 ///   `requested`, `max`), from which an argument can be read, or worked out by difference;
 /// - `usage` whole: the run usage the policy saw (amounts, destinations seen, distinct
 ///   counts), the same;
-/// - `labels.untrusted_args` whole: which arguments carried untrusted content, and where.
+/// - `labels.untrusted_args` whole: which arguments carried untrusted content, and where; and
+///   `labels.untrusted_args_left_out`, how many more did.
 ///
 /// Blinded (HMAC-SHA256 of the hex text under `blind`, as the line's own hashes; removed when
 /// there is no key): every other member that holds a hash of the chain or a digest a guess
@@ -272,11 +273,16 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
     if let Some(RecordLabels {
         tainted_by: _,
         untrusted_args,
+        untrusted_args_left_out,
+        index_incomplete: _,
     }) = labels
     {
         if !untrusted_args.is_empty() {
             untrusted_args.clear();
             o.removed.push("labels.untrusted_args");
+        }
+        if std::mem::take(untrusted_args_left_out) > 0 {
+            o.removed.push("labels.untrusted_args_left_out");
         }
     }
     if let Some(ResultInfo {
@@ -591,7 +597,7 @@ mod tests {
     }
 
     /// A `budget_exhausted` deny with `budget.refused`, `usage` (with a user window) and
-    /// `labels.untrusted_args`, and an allowed call with `budget.charged`: with
+    /// both members of `labels` on the arguments, and an allowed call with `budget.charged`: with
     /// `omit_arguments` none of the amounts, counts, digests or argument names is left, the
     /// line lists each removed part, and the decision, reason and `tainted_by` stay.
     #[test]
@@ -608,7 +614,8 @@ mod tests {
         v["usage"] = json!({"calls": 3, "amount": 9001, "destination_seen": true,
                             "user_window": {"hour": {"start": 1, "calls": 2, "amount": 8765}}});
         v["labels"] = json!({"tainted_by": [12],
-                             "untrusted_args": [{"arg": "to", "seq": 12, "kind": "leaf"}]});
+                             "untrusted_args": [{"arg": "to", "seq": 12, "kind": "leaf"}],
+                             "untrusted_args_left_out": 3, "index_incomplete": true});
         let r: DecisionRecord = serde_json::from_value(v).unwrap();
         let e = AuditEntry::next(None, r);
         let blind = Blind::new([7; 32]);
@@ -629,6 +636,7 @@ mod tests {
                 "arguments_digest",
                 "budget",
                 "labels.untrusted_args",
+                "labels.untrusted_args_left_out",
                 "usage"
             ])
         );
@@ -638,7 +646,11 @@ mod tests {
         }
         assert!(rec["approval"].get("call_hash").is_none(), "{line}");
         assert!(rec["labels"].get("untrusted_args").is_none(), "{line}");
-        assert_eq!(rec["labels"]["tainted_by"], json!([12]));
+        // What the run has read stays: nothing of it is computed from the arguments.
+        assert_eq!(
+            rec["labels"],
+            json!({"tainted_by": [12], "index_incomplete": true})
+        );
         assert_eq!(
             (&rec["decision"], &rec["reason"]),
             (&json!("deny"), &json!("budget_exhausted"))

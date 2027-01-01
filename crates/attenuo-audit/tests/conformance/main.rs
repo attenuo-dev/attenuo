@@ -165,6 +165,8 @@ macro_rules! with_cases {
             run_state_sessions_are_write_once_per_server => cases::leases::session_bindings_are_write_once_per_server, [];
             run_state_labels_keep_the_first_per_source => cases::labels::labels_keep_the_first_per_source, [];
             run_state_a_label_without_a_decision_is_kept => cases::labels::a_label_without_a_decision_is_kept_as_written, [];
+            run_state_a_label_keeps_saying_what_was_left_out => cases::labels::a_label_that_says_something_was_left_out_keeps_saying_it, [];
+            run_state_a_run_says_when_its_index_does_not_hold_all => cases::spans::a_run_says_when_its_index_does_not_hold_all, [];
             run_state_spans_are_found_by_run => cases::spans::spans_are_found_by_run_and_name_their_result, [];
             run_state_a_probe_returns_at_most_the_lowest_seqs => cases::spans::a_probe_returns_at_most_the_lowest_seqs_sr91, [];
             run_state_spans_of_an_unknown_run_are_refused => cases::spans::unknown_run_is_refused, [];

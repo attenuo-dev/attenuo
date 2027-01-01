@@ -115,6 +115,7 @@ fn hammer(audit: Arc<dyn AuditSink>, leases: Arc<dyn TestStore>) {
                             decision_id: id,
                             seq: entry.seq,
                             at: t0(),
+                            left_out: false,
                         };
                         leases.add_label(&LeaseId::new("l1"), &label).unwrap();
                     }

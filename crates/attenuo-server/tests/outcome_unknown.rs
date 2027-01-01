@@ -254,6 +254,8 @@ async fn a_grant_whose_record_may_be_in_the_log_removes_the_approval() {
         arguments: json!({}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: uuid::Uuid::new_v4().to_string(),
         chain,
         created_at: now,

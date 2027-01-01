@@ -86,6 +86,7 @@ fn label(seq: u64) -> RunLabel {
         decision_id: "d-1".into(),
         seq,
         at: t0(),
+        left_out: false,
     }
 }
 

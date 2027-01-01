@@ -63,6 +63,8 @@ fn approval(n: u32) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: vec![],
         untrusted_args: vec![],
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{n}"),
         chain: chain("alice", ("l1", "l2")),
         created_at: t0(),
@@ -274,6 +276,7 @@ pub fn commit_with_their_records(f: &dyn Factory) {
         decision_id: "d-label".into(),
         seq,
         at: t0(),
+        left_out: false,
     };
     unit.add_label(&id("l1"), &label).unwrap();
     let span = Fingerprint::of(FingerprintKind::Leaf, "untrusted text");

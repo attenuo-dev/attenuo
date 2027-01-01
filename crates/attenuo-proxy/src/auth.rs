@@ -37,6 +37,13 @@ pub struct AuthDecision {
     /// `[{arg, seq, kind}]` (ADR-0009 phase 2), which the `-32008` and `-32003` error data carry
     /// as `untrusted_args`. `None` when there are none.
     pub untrusted_args: Option<serde_json::Value>,
+    /// How many more arguments count as untrusted and are not in `untrusted_args`, which the same
+    /// error data carry as `untrusted_args_left_out` when it is not 0.
+    pub untrusted_args_left_out: u64,
+    /// The run has read more than the server indexed, so an argument that is not in
+    /// `untrusted_args` may still copy an untrusted result. The same error data carry it as
+    /// `index_incomplete` when it is true.
+    pub index_incomplete: bool,
     /// For a call to a destructive tool: the run's usage of it before the call,
     /// `{calls, amount, destination_seen}` (run-limits design section 3.5), which the `-32008`
     /// and `-32003` error data carry as `usage`. `None` for any other tool.
@@ -104,6 +111,8 @@ impl AuthDecision {
             approval: None,
             limit: None,
             untrusted_args: None,
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
             declined: None,
         }
@@ -118,6 +127,8 @@ impl AuthDecision {
             approval: None,
             limit: None,
             untrusted_args: None,
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
             declined: None,
         }
@@ -563,6 +574,8 @@ pub trait Authorizer: Send + Sync {
                 approval: None,
                 limit: None,
                 untrusted_args: None,
+                untrusted_args_left_out: 0,
+                index_incomplete: false,
                 usage: None,
                 declined: None,
             })

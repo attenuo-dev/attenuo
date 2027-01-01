@@ -27,6 +27,7 @@ use super::{get, Tx};
 use crate::console::SIGN_INS_SCHEMA;
 use crate::error::AuditError;
 use crate::key_rows::REPLACED_KEYS_SCHEMA;
+use crate::spans::LEFT_OUT_SCHEMA;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
@@ -1913,6 +1914,15 @@ CREATE INDEX console_used_sign_ins_until_idx ON console_used_sign_ins (keep_unti
 ALTER TABLE console_scim_state
     ADD COLUMN cancel_counter BIGINT NOT NULL DEFAULT 0 CHECK (cancel_counter >= 0);";
 
+/// The step of [`LEFT_OUT_SCHEMA`], as SQLite's: whether the span index of a run may lack some of
+/// what its results held, true on every row there is, and what an approval shows of it. A
+/// constant default, so no row is rewritten.
+const V_LEFT_OUT: &str = "ALTER TABLE run_labels
+    ADD COLUMN left_out BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE approvals
+    ADD COLUMN index_incomplete BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN args_left_out BIGINT NOT NULL DEFAULT 0 CHECK (args_left_out >= 0);";
+
 /// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
 /// table, empty, which no server writes yet.
 ///
@@ -2468,6 +2478,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // A build of the version before reads and writes the table that goes.
         compatible_from: SIGN_INS_SCHEMA,
         sql: V_SIGN_INS,
+    },
+    Migration {
+        version: LEFT_OUT_SCHEMA,
+        description: "`run_labels.left_out`: whether the span index of the run may lack some of \
+                      what its results held, true on every row there is; `approvals.index_incomplete` (false) and \
+                      `approvals.args_left_out` (0): what an approval shows of it; no row is \
+                      rewritten",
+        // A build of the version before does not know the column and would not set it.
+        compatible_from: LEFT_OUT_SCHEMA,
+        sql: V_LEFT_OUT,
     },
     Migration {
         version: crate::key_history::KEY_HISTORY_SCHEMA,

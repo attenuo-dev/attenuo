@@ -248,7 +248,7 @@ pub(crate) fn generate(
         "type ChainContext = { depth: Long, agents: Set<String>, root_agent: String, leases: Set<String> };\n",
     );
     // Output labelling (ADR-0009). Always present in the context, so policies need no `has`.
-    s.push_str("type SessionContext = { tainted: Bool, tainted_by: Set<String> };\n");
+    s.push_str("type SessionContext = { tainted: Bool, tainted_by: Set<String>, index_incomplete: Bool };\n");
     s.push_str("type ApprovalContext = { present: Bool, by: String };\n");
     // Run limits (ADR-0010). Always present too.
     s.push_str(
@@ -455,7 +455,7 @@ mod tests {
             "untrusted_outbound: Bool",
             "    outbound: Bool,",
             "approval: ApprovalContext",
-            "type SessionContext = { tainted: Bool, tainted_by: Set<String> }",
+            "type SessionContext = { tainted: Bool, tainted_by: Set<String>, index_incomplete: Bool }",
             "type ApprovalContext = { present: Bool, by: String }",
             "budget: BudgetContext",
             "type BudgetContext = { limited: Bool, calls_remaining: Long, amount_remaining: Long, destination_new: Bool }",
