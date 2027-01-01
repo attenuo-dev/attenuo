@@ -126,6 +126,25 @@ fn any_other_fault_wins() {
     assert_eq!(r.report.first_bad_seq, Some(4));
     assert!(!r.only_newer());
     assert_eq!(r.report.newer_records, None);
+    // With no checkpoint to come after the break, the record is known to be uncovered, and it is
+    // the first break. A checkpoint before it, or one that does not verify, changes nothing.
+    let bad_signature = {
+        let mut cp = log.checkpoints[1].clone();
+        cp["signature"] = log.checkpoints[0]["signature"].clone();
+        cp
+    };
+    let early = {
+        let mut signed = before.clone();
+        signed.sign(&[2], &i);
+        signed.checkpoints.remove(0)
+    };
+    for left in [vec![], vec![early], vec![bad_signature]] {
+        let mut uncovered = before.clone();
+        uncovered.checkpoints = left;
+        let r = verify(&uncovered, &i);
+        assert_eq!(r.report.first_bad_seq, Some(3));
+        assert_eq!(r.report.newer_records.unwrap().unsigned_seq, Some(3));
+    }
     // A bad checkpoint beside a good one.
     let mut bad = log.clone();
     bad.checkpoints[0]["head_hash"] = json!("0".repeat(64));

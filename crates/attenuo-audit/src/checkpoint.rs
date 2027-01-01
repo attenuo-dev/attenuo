@@ -1292,9 +1292,11 @@ where
             None => {}
         }
     }
-    // No checkpoint vouches for these, so nothing says that they were written and not changed.
-    // After a break nothing is said of them: the walk did not come to what may cover them.
-    if let Some(w) = waiting.filter(|_| walked.ok) {
+    // No checkpoint vouches for these, so nothing says that they were written and not changed:
+    // the first is the break, also when the walk ended at a later one. Only when the walk ended
+    // before a checkpoint that may cover them is nothing said of them.
+    let to_come = !walked.ok && signed.iter().any(|(seq, _)| Some(*seq) > last_seq);
+    if let Some(w) = waiting.filter(|_| !to_come) {
         let n = newer.get_or_insert_default();
         n.unsigned_seq = w.first_seq;
         n.note(&w.members);

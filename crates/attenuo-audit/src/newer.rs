@@ -35,9 +35,9 @@ pub struct NewerRecords {
     pub entries: u64,
     /// The seq of the first of them; `null` when there is none.
     pub first_seq: Option<u64>,
-    /// The seq of the first such record that no valid checkpoint covers, in a log with no other
-    /// break. Nobody vouches for it, so it is the break that `first_bad_seq` names. Left out of
-    /// the JSON when there is none.
+    /// The seq of the first such record that no valid checkpoint covers. Nobody vouches for it,
+    /// so it is the break that `first_bad_seq` names. Left out of the JSON when there is none,
+    /// and when a break after the record comes before a checkpoint that may cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsigned_seq: Option<u64>,
     /// The names of the unknown members, as paths (`labels.example`, `budget.charged[].example`):
