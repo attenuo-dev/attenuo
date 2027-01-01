@@ -1084,7 +1084,7 @@ impl SqliteAudit {
                     n += 1;
                     let seq: i64 = row.get(0)?;
                     next = seq.saturating_add(1);
-                    page.push_back(entry_from_row(row));
+                    page.push_back(super::log::entry_to_verify(row));
                 }
                 if n < PAGE || next > upper {
                     done = true;

@@ -109,7 +109,8 @@ impl Bed {
     fn write(&self, issuer: &str) {
         let text = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{}\"\n[audit]\nsqlite_path = \"{}\"\n{issuer}",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n\
+             [audit]\nsqlite_path = \"{}\"\n{issuer}",
             self.admin,
             self.root.join("audit.sqlite").display(),
         );

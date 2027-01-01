@@ -162,7 +162,7 @@ impl Db {
             "[issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo-test\"\n\
              private_key_pem_path = {key:?}\n\n\
              [token]\ndpop = \"off\"\n\n\
-             [admin]\ntoken = \"{admin}\"\n",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{admin}\"\n",
             key = dir.path().join("k1.pem").display().to_string(),
             admin = admin_token,
         );
@@ -276,6 +276,7 @@ impl Db {
             with.issuer.vault = vault;
         }
         with.server.public_url = Some("https://attenuo.example".into());
+        with.admin.serve_on_main_listener = true;
         with.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(keys.directory.clone().unwrap_or_else(|| self.tenants())),
@@ -1835,6 +1836,7 @@ impl Db {
         std::fs::write(&path, format!("{text}\n{sink}")).unwrap();
         let mut cfg = Config::load(&path).unwrap();
         cfg.server.public_url = Some("https://attenuo.example".into());
+        cfg.admin.serve_on_main_listener = true;
         cfg.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(self.tenants()),
@@ -3516,10 +3518,11 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     // The sink comes to hold a checkpoint of the platform chain past its head while a
     // standby waits: its takeover judges the platform chain and finds a rollback.
     let d = db.start("d", &url).await.expect("d starts");
-    let e = db.start("e", &url).await.expect("e starts");
     db.run_out();
     assert_eq!(d.tick().await, Role::Leader { epoch: 4 });
     assert!(d.eventually_serving().await.is_some());
+    // Started once `d` leads: its timer would else take the lease that ran out.
+    let e = db.start("e", &url).await.expect("e starts");
     assert_eq!(e.tick().await, Role::Standby);
     reference.plant(attenuo_core::tenant::PLATFORM, &key, 13);
     drop(d);

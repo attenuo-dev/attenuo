@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::chain::ChainRef;
 use crate::error::AuditError;
+use crate::newer::NewerRecord;
 use crate::seal::{entry_hash_sealed, RecordEnvelope, SealError};
 use crate::sealed_log::{clear_after_sealed, header_record, AfterSealed};
 
@@ -178,9 +179,13 @@ pub struct AuditEntry {
 enum Form {
     /// In the clear: `record` is what the chain hashes.
     Clear,
-    /// Read from JSON that is not the canonical JSON of `record` (a member no record has, a
-    /// time in another spelling): no store writes it, so its hash never matches.
+    /// Read from JSON that is not the canonical JSON of `record` (a time in another spelling, a
+    /// member written out that is left out): no store writes it, so its hash never matches.
     NotAsWritten,
+    /// Read from JSON that is the canonical JSON of `record` but for members this version does
+    /// not know. [`AuditEntry::hash_matches`] is false for it, so that nothing is built on
+    /// it; the signed verify asks [`AuditEntry::newer_members`] too.
+    Newer(Box<NewerRecord>),
     /// Sealed: the envelope is what the chain hashes.
     Sealed(Box<RecordEnvelope>),
 }
@@ -200,6 +205,7 @@ impl Serialize for AuditEntry {
         #[serde(untagged)]
         enum Stored<'a> {
             Clear(&'a DecisionRecord),
+            Newer(serde_json::Value),
             Sealed(&'a RecordEnvelope),
         }
         EntryJson {
@@ -207,6 +213,9 @@ impl Serialize for AuditEntry {
             prev_hash: self.prev_hash.clone(),
             record: match &self.form {
                 Form::Sealed(e) => Stored::Sealed(e),
+                Form::Newer(n) => {
+                    Stored::Newer(serde_json::from_str(&n.text).map_err(serde::ser::Error::custom)?)
+                }
                 Form::Clear | Form::NotAsWritten => Stored::Clear(&self.record),
             },
             entry_hash: self.entry_hash.clone(),
@@ -230,7 +239,8 @@ impl<'de> Deserialize<'de> for AuditEntry {
             let form = if canonical_record_json(&record) == text {
                 Form::Clear
             } else {
-                Form::NotAsWritten
+                NewerRecord::read(&text, &record)
+                    .map_or(Form::NotAsWritten, |n| Form::Newer(Box::new(n)))
             };
             (record, form)
         };
@@ -335,7 +345,7 @@ impl AuditEntry {
     pub(crate) fn into_parts(self) -> (DecisionRecord, Option<Box<RecordEnvelope>>) {
         match self.form {
             Form::Sealed(e) => (self.record, Some(e)),
-            Form::Clear | Form::NotAsWritten => (self.record, None),
+            Form::Clear | Form::NotAsWritten | Form::Newer(_) => (self.record, None),
         }
     }
 
@@ -343,7 +353,7 @@ impl AuditEntry {
     pub fn envelope(&self) -> Option<&RecordEnvelope> {
         match &self.form {
             Form::Sealed(e) => Some(e),
-            Form::Clear | Form::NotAsWritten => None,
+            Form::Clear | Form::NotAsWritten | Form::Newer(_) => None,
         }
     }
 
@@ -381,24 +391,45 @@ impl AuditEntry {
 
     /// The canonical JSON the store keeps for the record: what the chain hashes.
     pub fn stored_json(&self) -> String {
-        match self.envelope() {
-            Some(e) => e.to_json(),
-            None => canonical_record_json(&self.record),
+        match &self.form {
+            Form::Sealed(e) => e.to_json(),
+            Form::Newer(n) => n.text.clone(),
+            Form::Clear | Form::NotAsWritten => canonical_record_json(&self.record),
         }
     }
 
     /// Recompute the hash from the stored fields and compare. For a sealed entry `record` must
-    /// also be what the envelope's header says.
+    /// also be what the envelope's header says. False for a record with a member this version
+    /// does not know, whatever its hash.
     pub fn hash_matches(&self) -> bool {
         match &self.form {
             Form::Clear => {
                 compute_entry_hash(self.seq, &self.prev_hash, &self.record) == self.entry_hash
             }
-            Form::NotAsWritten => false,
+            Form::NotAsWritten | Form::Newer(_) => false,
             Form::Sealed(e) => {
                 header_record(e.header()).is_ok_and(|r| r == self.record)
                     && entry_hash_sealed(self.seq, &self.prev_hash, e) == self.entry_hash
             }
+        }
+    }
+
+    /// Whether the record has members this version does not know.
+    pub(crate) fn has_unknown_members(&self) -> bool {
+        matches!(self.form, Form::Newer(_))
+    }
+
+    /// The members this version does not know, for a record that has some, is as this version
+    /// writes it in everything else, and whose text as read hashes to `entry_hash`. `None` for
+    /// any other entry.
+    pub(crate) fn newer_members(&self) -> Option<&[String]> {
+        match &self.form {
+            Form::Newer(n)
+                if entry_hash_from_json(self.seq, &self.prev_hash, &n.text) == self.entry_hash =>
+            {
+                Some(&n.members)
+            }
+            _ => None,
         }
     }
 }
@@ -482,6 +513,21 @@ pub(crate) struct EntryColumns {
 /// the canonical encoding of its record or envelope, or a column that disagrees with it;
 /// [`AuditError::Serde`] when a list cannot be encoded for the comparison.
 pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditError> {
+    read_columns(c, false)
+}
+
+/// [`entry_from_columns`] for the walks of a verify only: a record with members this version
+/// does not know comes back as an entry that says so ([`AuditEntry::newer_members`]), not as
+/// [`AuditError::Corrupt`]. Its columns are checked as any other's.
+///
+/// # Errors
+///
+/// As [`entry_from_columns`].
+pub(crate) fn entry_to_verify(c: EntryColumns) -> Result<AuditEntry, AuditError> {
+    read_columns(c, true)
+}
+
+fn read_columns(c: EntryColumns, to_verify: bool) -> Result<AuditEntry, AuditError> {
     let seq = u64::try_from(c.seq).map_err(|_| AuditError::Corrupt {
         seq: 0,
         detail: format!("negative seq {}", c.seq),
@@ -496,15 +542,27 @@ pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditErr
     // date/time separator, for instance), so a byte-level edit could decode to the same value.
     // Rows are written in canonical (RFC 8785) form; anything that no longer round-trips was
     // edited.
-    if canonical_record_json(&record) != c.record_json {
-        return Err(corrupt(
-            "record_json is not the canonical encoding of its record".into(),
-        ));
-    }
+    let newer = if canonical_record_json(&record) == c.record_json {
+        None
+    } else {
+        let newer = to_verify
+            .then(|| NewerRecord::read(&c.record_json, &record))
+            .flatten();
+        if newer.is_none() {
+            return Err(corrupt(
+                "record_json is not the canonical encoding of its record".into(),
+            ));
+        }
+        newer
+    };
 
     let policy_ids = serde_json::to_string(&record.policy_ids)?;
     check_columns(seq, &c, &record, &policy_ids)?;
-    Ok(AuditEntry::clear(seq, c.prev_hash, record, c.entry_hash))
+    let mut entry = AuditEntry::clear(seq, c.prev_hash, record, c.entry_hash);
+    if let Some(n) = newer {
+        entry.form = Form::Newer(Box::new(n));
+    }
+    Ok(entry)
 }
 
 /// [`entry_from_columns`] for a row whose record is sealed: the envelope is parsed strictly
@@ -651,6 +709,29 @@ where
     walk_page(chain, entries, first, &mut AfterSealed::default(), on_ok)
 }
 
+/// [`walk_entries`] for a walk that holds the entries to signed checkpoints: it goes on past a
+/// record with members this version does not know whose text hashes to its `entry_hash`
+/// ([`AuditEntry::newer_members`]). `on_ok` sees it too, and the caller must not let it pass.
+pub(crate) fn walk_signed<I>(
+    chain: &ChainRef,
+    entries: I,
+    first: Option<(u64, String)>,
+    on_ok: impl FnMut(&AuditEntry),
+) -> Result<VerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    let whole = |e: &AuditEntry| e.hash_matches() || e.newer_members().is_some();
+    walk(
+        chain,
+        entries,
+        first,
+        &mut AfterSealed::default(),
+        whole,
+        on_ok,
+    )
+}
+
 /// [`walk_entries`] for one page of a longer walk. `after_sealed` says whether the chain
 /// is sealed before the page, and is moved on for the next page.
 pub(crate) fn walk_page<I>(
@@ -658,6 +739,29 @@ pub(crate) fn walk_page<I>(
     entries: I,
     first: Option<(u64, String)>,
     after_sealed: &mut AfterSealed,
+    on_ok: impl FnMut(&AuditEntry),
+) -> Result<VerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    walk(
+        chain,
+        entries,
+        first,
+        after_sealed,
+        AuditEntry::hash_matches,
+        on_ok,
+    )
+}
+
+/// The walk of [`walk_page`] and [`walk_signed`]. `whole` says whether an entry's own hash is
+/// right.
+fn walk<I>(
+    chain: &ChainRef,
+    entries: I,
+    first: Option<(u64, String)>,
+    after_sealed: &mut AfterSealed,
+    whole: impl Fn(&AuditEntry) -> bool,
     mut on_ok: impl FnMut(&AuditEntry),
 ) -> Result<VerifyReport, AuditError>
 where
@@ -694,7 +798,7 @@ where
             && entry.prev_hash == expected_prev
             && chain.check_record_at(entry.seq, &entry.record).is_ok()
             && after_sealed.allows(chain, &entry)
-            && entry.hash_matches();
+            && whole(&entry);
         let Some(next_seq) = next_seq.filter(|_| good) else {
             return Ok(VerifyReport {
                 entries: count,

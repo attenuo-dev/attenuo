@@ -276,11 +276,11 @@ A key file has one version, so this section is not for it. To put another key fi
 
 1. **Take a backup of the database**, and one of Vault.
 2. **Make the new version:** `vault write -f transit/keys/attenuo-kek/rotate`. Nothing has to be restarted.
-3. **Wrap the keys again.** On a running server, as an operator with role `admin`:
+3. **Wrap the keys again.** On a running server, as an operator with role `admin`, at the address that serves the admin API (`[admin] listen`, else `[server] listen`):
 
    ```sh
    curl -sS -X POST -H "Authorization: Bearer $ATTENUO_ADMIN_TOKEN" \
-     https://attenuo.internal/admin/encryption/rewrap
+     http://127.0.0.1:9102/admin/encryption/rewrap
    ```
 
    One call begins no key after 20 seconds. While `state` is `more_to_do`, call again with `{"after": "<next>"}` as the body ([the answer](../reference/http-api.md#wrapping-the-keys-again)). On Postgres, ask the node that leads (`GET /leaderz` answers 200 there). On a stopped store, `attenuo store rewrap-keys` does the same ([reference](../reference/cli.md#store-rewrap-keys)).

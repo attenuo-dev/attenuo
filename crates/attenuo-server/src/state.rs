@@ -640,11 +640,8 @@ impl AppState {
             )?)),
             _ => None,
         };
-        config.admin.check_listen(config.server.listen)?;
+        config.check_admin_api()?;
         let forwarded = crate::forwarded::Settings::from_config(config)?;
-        config
-            .dev
-            .check(config.admin.api_listen(config.server.listen))?;
         config.check_admin_token()?;
         config.check_admin_operators()?;
         let admin_credentials = crate::operators::AdminCredentials::from_config(&config.admin)?;

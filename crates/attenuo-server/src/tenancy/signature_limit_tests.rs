@@ -127,7 +127,8 @@ impl Fixture {
             .collect();
         let text = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{}\"\n[tenancy]\nenabled = true\ndirectory = \"{}\"\n\
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n\
+             [tenancy]\nenabled = true\ndirectory = \"{}\"\n\
              egress_allow = [\"mcp.example.com\"]\n[tenancy.vault]\nkey_prefix = \"tenant-\"\n\
              [tenancy.vault.platform]\nkey_version = 1\nexpected_kids = [\"{}\"]\n{pins}{issuer}",
             self.admin,
