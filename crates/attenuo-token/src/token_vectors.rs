@@ -659,8 +659,8 @@ fn vectors() -> Vectors {
                 |_| String::new(),
             );
             let message = unsigned.trim_end_matches('.');
-            let secret = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret);
-            let tag = ring::hmac::sign(&secret, message.as_bytes());
+            let secret = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &secret);
+            let tag = aws_lc_rs::hmac::sign(&secret, message.as_bytes());
             v.case(
                 name(&format!("HS256 with {rest} as the secret")),
                 "ed25519, p256",

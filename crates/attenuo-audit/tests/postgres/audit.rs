@@ -1230,7 +1230,7 @@ fn registering_export_sinks_waits_for_a_cursor_writer() {
 /// An external signer that can be switched off: the signer of a checkpointing handle that
 /// goes down on demand.
 pub(crate) struct Switch {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     down: std::sync::Mutex<bool>,
 }
 
@@ -1246,7 +1246,7 @@ impl attenuo_token::ExternalSigner for Switch {
     }
 
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
 
@@ -1264,10 +1264,10 @@ impl attenuo_token::ExternalSigner for Switch {
 
 /// An issuer whose signer can be switched off.
 pub(crate) fn switched_issuer() -> (Arc<Switch>, Issuer) {
-    let rng = ring::rand::SystemRandom::new();
-    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let switch = Arc::new(Switch {
-        key: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
         down: std::sync::Mutex::new(false),
     });
     let issuer = Issuer::with_external_signer(

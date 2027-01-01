@@ -9,9 +9,9 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -73,7 +73,7 @@ impl TestVault {
     pub(crate) fn kid(&self, name: &str) -> String {
         let mut held = self.held.lock().unwrap();
         let key = held.keys.entry(name.to_owned()).or_insert_with(|| {
-            let rng = ring::rand::SystemRandom::new();
+            let rng = aws_lc_rs::rand::SystemRandom::new();
             let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
             Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
         });

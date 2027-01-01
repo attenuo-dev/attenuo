@@ -31,7 +31,7 @@
 //!
 //! Three deliverers: [`WebhookDeliver`] (`POST`, any 2xx), [`FileDeliver`] (append one JSON
 //! line, `fsync`), and [`S3Deliver`] (`PUT` with AWS Signature Version 4, implemented here on
-//! `ring` HMAC and `sha2`). The webhook and S3 clients check the receiver's certificate against
+//! `aws-lc-rs` HMAC and `sha2`). The webhook and S3 clients check the receiver's certificate against
 //! the built-in web PKI roots plus the CA certificates of `ca_pem_path`, read once at start;
 //! the S3 credentials are read once at start too, and nothing refreshes them.
 //!

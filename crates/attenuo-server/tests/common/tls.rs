@@ -359,7 +359,7 @@ impl ClientCert {
 
     /// Made with `edit` applied over [`ClientCert::new`]'s parameters.
     pub fn made(name: &str, edit: impl FnOnce(&mut rcgen::CertificateParams)) -> Self {
-        // Named, not rcgen's default: `jwk` and `ring_key` below are written for this curve.
+        // Named, not rcgen's default: `jwk` and `key_pair` below are written for this curve.
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
@@ -418,10 +418,10 @@ impl ClientCert {
 
     /// The public JWK of the certificate's key with `kid`, without `x5c`.
     pub fn public_jwk(&self, kid: &str) -> Value {
+        use aws_lc_rs::signature::KeyPair as _;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
-        use ring::signature::KeyPair as _;
-        let point = self.ring_key().public_key().as_ref().to_vec();
+        let point = self.key_pair().public_key().as_ref().to_vec();
         assert_eq!(point.len(), 65, "a P-256 key");
         serde_json::json!({"kty": "EC", "crv": "P-256", "kid": kid, "alg": "ES256",
                            "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
@@ -438,17 +438,16 @@ impl ClientCert {
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
         let sig = self
-            .ring_key()
-            .sign(&ring::rand::SystemRandom::new(), input.as_bytes())
+            .key_pair()
+            .sign(&aws_lc_rs::rand::SystemRandom::new(), input.as_bytes())
             .unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
     }
 
-    fn ring_key(&self) -> ring::signature::EcdsaKeyPair {
-        ring::signature::EcdsaKeyPair::from_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+    fn key_pair(&self) -> aws_lc_rs::signature::EcdsaKeyPair {
+        aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             &self.key_der,
-            &ring::rand::SystemRandom::new(),
         )
         .unwrap()
     }

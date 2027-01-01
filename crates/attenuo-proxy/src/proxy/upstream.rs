@@ -372,7 +372,9 @@ mod tests {
     const URL: &str = "https://u.example/mcp";
 
     fn upstream(name: &str, url: &str, credential: ConfiguredCredential) -> Arc<Upstream> {
-        let client = reqwest::Client::new();
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let logs = Arc::new(LogWindow::new(attenuo_core::clock::system_clock()));
         let upstream = Upstream::new(name.into(), url.into(), credential, client, logs);
         Arc::new(upstream)

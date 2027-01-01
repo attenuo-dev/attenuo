@@ -282,6 +282,9 @@ pub fn key_exchange_label(group: Option<NamedGroup>) -> &'static str {
 /// groups and without the counts, for attenuo's HTTP clients too ([`set_outgoing`] refuses to
 /// require a post-quantum exchange over such a one). The listeners and the Postgres client are
 /// given their provider directly and never read the default.
+///
+/// The workspace builds `reqwest` without a provider, so `reqwest::Client::new()` panics in a
+/// process where this has not been called yet. A test starts its clients here too.
 #[cfg(feature = "http")]
 pub fn http_client_builder(peer: Peer) -> reqwest::ClientBuilder {
     outgoing::install_default();
