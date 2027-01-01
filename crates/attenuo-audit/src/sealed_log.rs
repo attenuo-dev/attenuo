@@ -370,7 +370,12 @@ pub(crate) struct AfterSealed(bool);
 impl AfterSealed {
     /// Whether `e` may come next in `chain`.
     pub(crate) fn allows(self, chain: &ChainRef, e: &AuditEntry) -> bool {
-        !self.0 || e.is_sealed() || clear_after_sealed(&e.record) || starts_own_section(chain, e)
+        // The clear records that may come here have a fixed form, and one with a member this
+        // version does not know is not of it.
+        !self.0
+            || e.is_sealed()
+            || (!e.has_unknown_members() && clear_after_sealed(&e.record))
+            || starts_own_section(chain, e)
     }
 
     /// The chain is sealed before the walk begins.

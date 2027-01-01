@@ -99,7 +99,16 @@ const VERIFY_PAGE: i64 = 1000;
 
 /// The entry of a row read with [`entry_columns`], cross-checked against its `record_json`.
 pub(super) fn entry_of(row: &Row) -> Result<AuditEntry, AuditError> {
-    entry_from_columns(EntryColumns {
+    entry_from_columns(columns_of(row)?)
+}
+
+/// [`entry_of`] for the walks of a verify ([`crate::log::entry_to_verify`]).
+pub(super) fn entry_to_verify(row: &Row) -> Result<AuditEntry, AuditError> {
+    crate::log::entry_to_verify(columns_of(row)?)
+}
+
+fn columns_of(row: &Row) -> Result<EntryColumns, AuditError> {
+    Ok(EntryColumns {
         seq: get(row, 0)?,
         prev_hash: get(row, 1)?,
         entry_hash: get(row, 2)?,
@@ -881,7 +890,7 @@ impl PostgresAudit {
                                 break;
                             }
                         }
-                        page.push_back(entry_of(row));
+                        page.push_back(entry_to_verify(row));
                     }
                     if i64::try_from(n).unwrap_or(i64::MAX) < VERIFY_PAGE || next > upper {
                         done = true;

@@ -1685,7 +1685,8 @@ pub(crate) enum AuditCmd {
         limit: Option<u64>,
     },
     /// Walk the whole hash chain and verify the signed checkpoints. Exits 2 if the chain is
-    /// broken or a checkpoint is invalid. With `--file`, verify an exported file offline
+    /// broken or a checkpoint is invalid, and 3 if nothing is wrong but that the log holds
+    /// records with members this version does not know. With `--file`, verify an exported file offline
     /// instead (it needs only the public keys of the audit log, no admin token); that check is
     /// strict: it also fails if the file holds entries outside the range its header declares,
     /// entries after its last valid checkpoint (unless `--allow-unsigned-tail`), or no entry at
