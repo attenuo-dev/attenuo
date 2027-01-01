@@ -12,7 +12,7 @@
 //! - **Leaves** ([`FingerprintKind::Leaf`]): every JSON string in the value of at least
 //!   [`MIN_LEAF_CHARS`] characters after normalisation. A string that itself parses as a JSON
 //!   object or array (MCP text content that carries JSON, for example) is replaced by its own
-//!   strings, one level deep.
+//!   strings, one level deep, those of a member that is written twice too.
 //! - **Entities** ([`FingerprintKind::Entity`]): tokens found by fixed patterns in every
 //!   string, whatever their length: URLs and their host, host names without a scheme
 //!   (`www.example.com`), email addresses, IBAN-shaped tokens, runs of at least
@@ -23,9 +23,12 @@
 //!   of at least `KGRAM_K + KGRAM_WINDOW - 1` characters that two strings share gives both at
 //!   least one common k-gram.
 //!
+//! The name of a member of an object is a string of the value like the others, but a name as a
+//! schema has them (`created_at`) is no leaf (`is_field_name`).
+//!
 //! Normalisation drops the characters a reader does not see (zero width space, soft hyphen and
-//! the like) and takes those that show as a gap for a space, then is Unicode NFKC, lower case, and runs of whitespace collapsed to one space
-//! with none at either end ([`normalise`]).
+//! the like) and takes those that show as a gap for a space, then is Unicode NFKC, lower case, and
+//! runs of whitespace collapsed to one space with none at either end ([`normalise`]).
 //!
 //! A [`Fingerprint`] is an unkeyed SHA-256 of its kind and its normalised text. This crate
 //! does no I/O and holds no key: the lease store hashes each fingerprint again under a key of
@@ -34,7 +37,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -185,8 +189,8 @@ fn is_ignorable(c: char) -> bool {
 /// [`IGNORABLE`] too) and the empty Braille pattern.
 const GAPS: [char; 5] = ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{2800}'];
 
-/// [`GAPS`] as a space, and without the other characters a reader does not see
-/// ([`IGNORABLE`]); NFKC, lower case, whitespace runs collapsed to one space, none at either
+/// `GAPS` as a space, and without the other characters a reader does not see
+/// (`IGNORABLE`); NFKC, lower case, whitespace runs collapsed to one space, none at either
 /// end.
 pub fn normalise(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -209,12 +213,13 @@ pub fn normalise(s: &str) -> String {
 
 /// The distinct fingerprints of a result, at most [`MAX_FINGERPRINTS_PER_VALUE`]: entities of
 /// every string first, then leaves, then k-grams (see the module docs), the k-grams of its
-/// first [`MAX_KGRAM_CHARS`] characters. Numbers, booleans and object keys are not
-/// fingerprinted.
+/// first [`MAX_KGRAM_CHARS`] characters. The names of the members of its objects are strings of
+/// it too, each once; their entities and leaves come after those of the values, and a short one as
+/// a schema has them (`created_at`) is no leaf. Numbers and booleans are not fingerprinted.
 ///
 /// `cut` says that the result may hold a fingerprint that `list` does not: it has more than
 /// [`MAX_FINGERPRINTS_PER_VALUE`], or text past [`MAX_KGRAM_CHARS`] or [`MAX_TEXT_BYTES`]. What is
-/// never fingerprinted (a number, an object key) does not count as cut.
+/// never fingerprinted (a number) does not count as cut.
 pub fn fingerprints(value: &Value) -> TakenFingerprints {
     let bounds = Bounds {
         max: MAX_FINGERPRINTS_PER_VALUE,
@@ -275,12 +280,18 @@ fn take(value: &Value, bounds: Bounds) -> TakenFingerprints {
     let mut texts = Texts {
         budget: text_bytes,
         list: Vec::new(),
+        name_bytes: text_bytes,
+        names: Vec::new(),
+        seen: HashSet::new(),
         cut: false,
     };
-    texts.collect(value, MAX_JSON_EXPANSION);
+    texts.collect(value);
+    texts.take_names();
     let Texts { list, cut, .. } = texts;
-    let texts: Vec<String> = list.iter().map(|s| normalise(s)).collect();
-    drop(list);
+    let texts: Vec<(String, bool)> = list
+        .into_iter()
+        .map(|t| (normalise(&t.text), t.is_name))
+        .collect();
 
     let mut out = Fingerprints {
         max,
@@ -290,21 +301,23 @@ fn take(value: &Value, bounds: Bounds) -> TakenFingerprints {
             cut,
         },
     };
-    for t in &texts {
-        for e in entities(t) {
+    for names in [false, true] {
+        let texts = || texts.iter().filter(|t| t.1 == names).map(|t| &t.0);
+        for e in texts().flat_map(|t| entities(t)) {
             if !out.push(Fingerprint::of(FingerprintKind::Entity, &e)) {
                 return out.taken;
             }
         }
-    }
-    for t in &texts {
-        if t.chars().count() >= MIN_LEAF_CHARS
-            && !out.push(Fingerprint::of(FingerprintKind::Leaf, t))
-        {
-            return out.taken;
+        for t in texts() {
+            if t.chars().count() >= MIN_LEAF_CHARS
+                && !(names && is_field_name(t))
+                && !out.push(Fingerprint::of(FingerprintKind::Leaf, t))
+            {
+                return out.taken;
+            }
         }
     }
-    for t in &texts {
+    for (t, _) in &texts {
         let end = t
             .char_indices()
             .nth(kgram_chars)
@@ -347,58 +360,200 @@ impl Fingerprints {
     }
 }
 
-/// The strings of a value, in document order, up to `budget` bytes of them.
+/// A name as a schema has them (`repository`, `created_at`, `x-request-id`), normalised: short,
+/// and of ASCII letters, digits, `_`, `-` and `$` alone. It is no leaf: an argument with a member
+/// `repository` would match every result with one. Its entities and, from
+/// [`LONG_TEXT_MIN_CHARS`] on, its k-grams are taken.
+fn is_field_name(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$');
+    name.len() < LONG_TEXT_MIN_CHARS && name.bytes().all(plain)
+}
+
+/// A string of a value.
+struct Text {
+    text: String,
+    /// The name of a member.
+    is_name: bool,
+}
+
+/// The strings of a value, in document order, and after them the names of its members, each
+/// once, up to `budget` bytes of them all.
 struct Texts {
     /// Bytes that may still be taken.
     budget: usize,
-    list: Vec<String>,
+    list: Vec<Text>,
+    /// Bytes of names that may still be kept: no more than could be taken.
+    name_bytes: usize,
+    /// The names of members so far, in the order of the first of each.
+    names: Vec<String>,
+    /// What `names` holds.
+    seen: HashSet<String>,
     /// Some text of the value was left out.
     cut: bool,
 }
 
 impl Texts {
-    /// Every string in `value`, until the budget has been taken (the string that crosses it is
-    /// cut at a character boundary). A string that parses as a JSON object or array is replaced
-    /// by its own strings while `expand` allows.
-    fn collect(&mut self, value: &Value, expand: usize) {
+    /// Every string in `value` and the names of its members. A string that parses as a JSON
+    /// object or array is replaced by its own strings and names, once
+    /// ([`MAX_JSON_EXPANSION`]).
+    fn collect(&mut self, value: &Value) {
         match value {
-            Value::String(s) if self.budget == 0 => self.cut |= !s.is_empty(),
-            Value::String(s) => {
-                let trimmed = s.trim_start();
-                if expand > 0 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
-                    if let Ok(inner @ (Value::Object(_) | Value::Array(_))) =
-                        serde_json::from_str::<Value>(s)
-                    {
-                        self.collect(&inner, expand - 1);
-                        return;
-                    }
-                }
-                let mut end = s.len().min(self.budget);
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end < s.len() {
-                    // Nothing after a cut string is taken, also when the cut is before a wide
-                    // character and leaves a few bytes of the budget.
-                    self.cut = true;
-                    self.budget = 0;
-                } else {
-                    self.budget -= end;
-                }
-                self.list.push(s[..end].to_owned());
-            }
+            Value::String(s) => self.string(s, MAX_JSON_EXPANSION),
             Value::Array(items) => {
                 for v in items {
-                    self.collect(v, expand);
+                    self.collect(v);
                 }
             }
             Value::Object(map) => {
-                for v in map.values() {
-                    self.collect(v, expand);
+                for (name, v) in map {
+                    self.name(name);
+                    self.collect(v);
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
+    }
+
+    /// [`Self::collect`] for what a string holds.
+    fn collect_inner(&mut self, inner: &Inner, expand: usize) {
+        match inner {
+            Inner::Text(s) => self.string(s, expand),
+            Inner::List(items) => {
+                for v in items {
+                    self.collect_inner(v, expand);
+                }
+            }
+            Inner::Members(members) => {
+                for (name, v) in members {
+                    self.name(name);
+                    self.collect_inner(v, expand);
+                }
+            }
+            Inner::Other => {}
+        }
+    }
+
+    fn string(&mut self, s: &str, expand: usize) {
+        let trimmed = s.trim_start();
+        if self.budget > 0 && expand > 0 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+            if let Ok(inner) = serde_json::from_str::<Inner>(s) {
+                self.collect_inner(&inner, expand - 1);
+                return;
+            }
+        }
+        self.take(s, false);
+    }
+
+    fn name(&mut self, name: &str) {
+        if self.seen.contains(name) {
+            return;
+        }
+        if name.len() > self.name_bytes {
+            self.name_bytes = 0;
+            self.cut = true;
+            return;
+        }
+        self.name_bytes -= name.len();
+        self.seen.insert(name.to_owned());
+        self.names.push(name.to_owned());
+    }
+
+    /// The names come after the values, which leave what they do not need.
+    fn take_names(&mut self) {
+        for name in std::mem::take(&mut self.names) {
+            self.take(&name, true);
+        }
+    }
+
+    /// Take `s`, until the budget has been taken: the string that crosses it is cut at a
+    /// character boundary.
+    fn take(&mut self, s: &str, is_name: bool) {
+        if self.budget == 0 {
+            self.cut |= !s.is_empty();
+            return;
+        }
+        let mut end = s.len().min(self.budget);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < s.len() {
+            // Nothing after a cut string is taken, also when the cut is before a wide
+            // character and leaves a few bytes of the budget.
+            self.cut = true;
+            self.budget = 0;
+        } else {
+            self.budget -= end;
+        }
+        self.list.push(Text {
+            text: s[..end].to_owned(),
+            is_name,
+        });
+    }
+}
+
+/// The JSON that a string holds, with every member of an object, also when two have one name
+/// ([`Value`] keeps the last). An agent reads the text, so it reads them all.
+enum Inner {
+    Text(String),
+    List(Vec<Inner>),
+    Members(Vec<(String, Inner)>),
+    /// A number, a boolean or `null`.
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Inner {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        json.deserialize_any(InnerVisitor)
+    }
+}
+
+struct InnerVisitor;
+
+impl<'de> Visitor<'de> for InnerVisitor {
+    type Value = Inner;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Inner, E> {
+        Ok(Inner::Other)
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Inner, E> {
+        Ok(Inner::Text(s.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Inner, A::Error> {
+        let mut list = Vec::new();
+        while let Some(v) = items.next_element()? {
+            list.push(v);
+        }
+        Ok(Inner::List(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Inner, A::Error> {
+        let mut list = Vec::new();
+        while let Some(member) = members.next_entry()? {
+            list.push(member);
+        }
+        Ok(Inner::Members(list))
     }
 }
 
@@ -427,7 +582,7 @@ impl Texts {
 ///   path (`example.com/a/b`); a match on either names the same result.
 ///
 /// An email, IBAN, host or path is also found inside a token, beside characters that are no part
-/// of it: `**bob@example.com**`, `to:bob@example.com`, `path=/etc/app/key` ([`inner`]).
+/// of it: `**bob@example.com**`, `to:bob@example.com`, `path=/etc/app/key` (`inner`).
 pub fn entities(normalised: &str) -> Vec<String> {
     let mut out = Vec::new();
     let tokens = normalised
@@ -1248,6 +1403,159 @@ mod tests {
         );
     }
 
+    fn hits(result: &Value, arg: &Value) -> Vec<FingerprintKind> {
+        let index: HashSet<Fingerprint> = fingerprints(result).into_iter().collect();
+        let taken = fingerprints_up_to(arg, 1_000);
+        assert!(!taken.cut);
+        let hits = taken.list.iter().filter(|f| index.contains(f));
+        hits.map(|f| f.kind).collect()
+    }
+
+    /// The name of a member is text: a copy of it is found as a value and as a name, from a
+    /// result and from JSON in a text of one.
+    #[test]
+    fn names_of_members_are_text() {
+        use FingerprintKind::{Entity, Kgram, Leaf};
+        let long = "send the report to the new address before the end of the week";
+        for (name, kind) in [
+            ("blue heron", Leaf),
+            ("wörterbuch", Leaf),
+            ("bob@example.com", Entity),
+            ("account-4711234", Entity),
+            ("DE89370400440532013000", Entity),
+            (long, Kgram),
+            ("a_name_of_the_schema_that_goes_on_and_on", Leaf),
+        ] {
+            let plain = json!({ name: 1 });
+            let inner = json!({"content": [{"type": "text", "text": plain.to_string()}]});
+            let deep = json!({"a": [{"b": [{ name: null }]}]});
+            for result in [&plain, &inner, &deep] {
+                for arg in [&json!(name), &plain, &json!(plain.to_string())] {
+                    assert!(
+                        hits(result, arg).contains(&kind),
+                        "{name}: {result} / {arg}"
+                    );
+                }
+                let said = json!(format!("As asked, {name} it is."));
+                let found = hits(result, &said).contains(&kind);
+                assert_eq!(found, kind != Leaf, "{name}: {result}");
+            }
+        }
+    }
+
+    /// Two values that only have a field of the same name do not match.
+    #[test]
+    fn a_short_field_name_is_no_leaf() {
+        for name in [
+            "repository",
+            "created_at",
+            "Content-Type",
+            "$defaults",
+            "structuredContent",
+            "abcdefghij_abcdefghij_abcdefgh",
+        ] {
+            assert!(fingerprints(&json!({ name: 1 })).is_empty(), "{name}");
+            let inner = json!(format!("{{\"{name}\": 1}}"));
+            assert!(fingerprints(&inner).is_empty(), "{name}");
+            assert_eq!(fingerprints(&json!(name)).len(), 1, "{name}");
+        }
+        // One character more, and it has k-grams and is a leaf.
+        let name = "abcdefghij_abcdefghij_abcdefghi";
+        assert_eq!(name.len(), LONG_TEXT_MIN_CHARS);
+        assert!(fingerprints(&json!({ name: 1 })).len() > 1);
+    }
+
+    /// JSON in a text may have two members of one name. The agent reads both, so both are
+    /// taken, and what the value holds stays whole.
+    #[test]
+    fn a_repeated_member_of_json_in_a_text_is_kept() {
+        let (one, two) = ("the first blue heron", "the second grey heron");
+        for text in [
+            format!(r#"{{"note": "{one}", "note": "{two}"}}"#),
+            format!(r#"[{{"a": {{"note": "{one}"}}, "a": "{two}"}}]"#),
+            format!(r#"{{"note": ["{one}"], "note": "{two}", "note": 1, "note": null}}"#),
+        ] {
+            let result = json!({"content": [{"type": "text", "text": text}]});
+            let taken = super::fingerprints(&result);
+            assert!(!taken.cut);
+            assert_eq!(taken.list.len(), 2, "{text}");
+            for v in [one, two] {
+                assert!(hits(&result, &json!(v)).contains(&FingerprintKind::Leaf));
+                let arg = json!({"body": text});
+                assert!(hits(&json!(v), &arg).contains(&FingerprintKind::Leaf));
+            }
+        }
+        // JSON in the JSON of a text is one string.
+        let twice = json!(json!({"a": json!({"note": one}).to_string()}).to_string());
+        assert!(hits(&twice, &json!(one)).is_empty());
+        // Text that only begins like JSON is one string.
+        let text = format!(r#"{{"note": "{one}", "note": "{two}""#);
+        assert_eq!(hits(&json!(text), &json!(text))[0], FingerprintKind::Leaf);
+    }
+
+    /// Every kind of JSON value in a text reads as it does outside of one.
+    #[test]
+    fn json_in_a_text_reads_as_the_value() {
+        let value = json!({
+            "numbers": [1, -2, 3.5, u64::MAX, i64::MIN, 1e300],
+            "others": [true, false, null, [], {}],
+            "texts": ["blue heron", "a\u{e9}\n\"quoted\" \\ text", "", "x"],
+            "deep er": [[{"k": {"bob@example.com": "grey heron"}}]],
+        });
+        assert_eq!(
+            super::fingerprints(&value),
+            super::fingerprints(&json!(value.to_string()))
+        );
+    }
+
+    /// A name counts once towards the text that is read, and the names come after the values.
+    #[test]
+    fn names_take_what_the_values_leave() {
+        let bounds = |text_bytes| Bounds {
+            text_bytes,
+            ..Bounds::of_argument(1_000)
+        };
+        let heron = Fingerprint::of(FingerprintKind::Leaf, "blue heron");
+        let value = json!([{"a b c defg": 1}, {"a b c defg": "blue heron"}, {"a b c defg": 2}]);
+        let name = Fingerprint::of(FingerprintKind::Leaf, "a b c defg");
+        for (bytes, list, cut) in [
+            (20, vec![heron, name], false),
+            (
+                19,
+                vec![heron, Fingerprint::of(FingerprintKind::Leaf, "a b c def")],
+                true,
+            ),
+            (10, vec![heron], true),
+        ] {
+            assert_eq!(take(&value, bounds(bytes)), TakenFingerprints { list, cut });
+        }
+        // Distinct names of more bytes than are read: the rest is not kept.
+        let many: serde_json::Map<String, Value> = (0..1_000)
+            .map(|i| (format!("name {i:04}"), json!(1)))
+            .collect();
+        let taken = take(&Value::Object(many.clone()), bounds(90));
+        assert_eq!((taken.list.len(), taken.cut), (10, true));
+        let mut texts = Texts {
+            budget: 90,
+            list: Vec::new(),
+            name_bytes: 90,
+            names: Vec::new(),
+            seen: HashSet::new(),
+            cut: false,
+        };
+        texts.collect(&Value::Object(many));
+        assert_eq!(
+            (texts.names.len(), texts.seen.len(), texts.cut),
+            (10, 10, true)
+        );
+        // The entities of names come after the leaves of values.
+        let value = json!({"471123400001": "blue heron", "471123400002": "grey heron"});
+        let first = take(&value, Bounds::of_argument(2));
+        let leaf = |t: &str| Fingerprint::of(FingerprintKind::Leaf, t);
+        assert_eq!(first.list, [heron, leaf("grey heron")]);
+        assert!(first.cut);
+    }
+
     #[test]
     fn fingerprints_are_capped_and_distinct() {
         let long: String = (0..20_000).map(|i| format!("word{i} ")).collect();
@@ -1371,10 +1679,7 @@ mod tests {
         assert_eq!(cut(&json!([spaces(MAX_TEXT_BYTES)])), (0, false));
         assert_eq!(cut(&json!([spaces(MAX_TEXT_BYTES), "x"])), (0, true));
         // What is never fingerprinted is not cut.
-        assert_eq!(
-            cut(&json!({"a key longer than that": 1_234_567_890})),
-            (0, false)
-        );
+        assert_eq!(cut(&json!({"a_field_name": 1_234_567_890})), (0, false));
         assert_eq!(cut(&json!(["short", null, true])), (0, false));
     }
 
@@ -1426,7 +1731,8 @@ mod tests {
         let cut = |v: Value| take(&v, bounds).cut;
         let full = "x".repeat(BYTES);
         assert!(!cut(json!(full)));
-        assert!(!cut(json!([full, "", 7, true, null, {"k": 1}, []])));
+        assert!(!cut(json!([full, "", 7, true, null, [], {}])));
+        assert!(cut(json!([full, {"k": 1}])));
         assert!(cut(json!(format!("{full}y"))));
         assert!(cut(json!([full, "y"])));
         assert!(cut(json!({"a": full, "b": {"c": ["y"]}})));
