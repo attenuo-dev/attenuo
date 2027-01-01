@@ -2110,6 +2110,9 @@ Mutations (each made, a test seen to fail, then put back):
 | a tenant with another `tenant.toml` is shown as moved | `another_tenant_file_is_refused_before_its_files_are_read` |
 | a tenant with a name that leads to no file is shown as moved; a disabled tenant is not told (two mutations) | `the_status_of_a_disabled_tenant_and_of_a_missing_file` |
 | the report has an empty list when no tenant moved | `a_state_is_built_from_files_at_another_place` |
+| the list: a `tenant.toml` is read whatever its size; its size is bounded for a load or the report too | `a_large_tenant_file_keeps_no_other_tenant_from_the_status` |
+| the list: paths are followed without an end, those the server writes too; a file that grew is taken | `the_look_at_one_tenant_is_bounded` |
+| the list: nothing is kept at the deadline; the looks go on when nobody waits | `the_tenants_looked_at_in_time_are_told` |
 | the report names a retired tenant as moved | `the_directory_of_a_retired_tenant_is_no_difference` |
 | a node's row names every tenant whose files are elsewhere | `a_nodes_row_has_room_for_any_number_of_tenants` |
 | `.` stays in a name; a file goes by its last name (two mutations) | `a_file_has_the_name_that_is_written` |
