@@ -490,6 +490,25 @@ fn a_repair_beside_a_writer_does_not_begin() {
     assert_eq!(state(&path), before);
 }
 
+/// A file that has lost the trigger against a delete has it again after each script. The backup
+/// beside it, which has a trigger of the same name, stays as it was.
+#[test]
+fn a_lost_trigger_comes_back_and_the_backup_keeps_its_own() {
+    for repair in Repair::ALL {
+        let (_dir, path) = damaged_file();
+        let backup = path.with_file_name("backup.sqlite");
+        let (whole, kept) = (state(&path).1, state(&backup));
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER key_history_no_delete")
+            .unwrap();
+        let (_, error) = run(&path, &repair.script(false, "acme"), true);
+        assert_eq!(error, None, "{repair:?}");
+        assert_eq!(state(&path).1, whole, "{repair:?}");
+        assert_eq!(state(&backup), kept, "{repair:?}");
+    }
+}
+
 /// Each script with each of its statements broken in turn, and with a row that the table does
 /// not take. A client that stops at the first error, as the text has it, leaves everything as it
 /// was. One that goes on does too, or it makes the whole repair: where the statement was not

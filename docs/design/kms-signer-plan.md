@@ -716,6 +716,9 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | Each script: the check for a wrong name is gone | `a_tenant_name_written_wrong_is_an_error` |
       | Each script: there is no transaction, or (SQLite) the check before the end does not look for the trigger or does not roll back | `a_repair_that_fails_half_way_changes_nothing` |
       | Each script, SQLite: `BEGIN` without `IMMEDIATE` | `a_repair_beside_a_writer_does_not_begin` |
+      | Each script, Postgres: it does not take the lock of the table first | `a_repair_beside_a_writer_waits_and_keeps_its_row` |
+      | Backup, SQLite: the trigger is dropped by its name alone, so the one of the backup can go | `a_lost_trigger_comes_back_and_the_backup_keeps_its_own` |
+      | Each script: the rows come in the order of `at` (8 places) | the test of that script |
       | The commands: no `-X`, no `ON_ERROR_STOP`, no scope for the copy out of the backup, no `-bail` (4) | `a_repair_that_fails_half_way_changes_nothing`, `the_owner_takes_a_history_from_a_backup` |
 
       The guard asks for the number after the highest, so it refuses an `n` outside its bounds first: the tests of the bounds take it away. The fence is not code of this step, and neither is `synchronous_commit`: every write transaction of the store starts with them.

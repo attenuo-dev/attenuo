@@ -30,8 +30,8 @@ use rusqlite::Connection;
 use serde_json::json;
 use time::Duration;
 
-/// The version of the step of the sign-ins without a row, the one before the key history.
-const SIGN_INS_SCHEMA: u32 = KEY_HISTORY_SCHEMA - 1;
+/// The version of the step of the sign-ins without a row.
+const SIGN_INS_SCHEMA: u32 = 29;
 
 const SESSION: &str = "5e55101100000000000000000000000000000000000000000000000000000001";
 

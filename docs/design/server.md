@@ -557,7 +557,11 @@ A read of `key_history` that fails names the tenant and the row, and a full hist
 
 5. Read the last lines. They show the number of rows of every tenant and its highest `n`. The two are equal in a history without a gap. On SQLite the three triggers of the table follow: `key_history_next`, `key_history_no_delete` and `key_history_no_update`.
 
-After an error everything is as it was. A name that has no rows is an error too: `the key history of tenant acne has no rows` on Postgres, `CHECK constraint failed: rows_and_trigger_are_there` on SQLite. The rows go in through the same guards as any other, so a row that is not of the stored form is refused. On SQLite the guards do not compare a `kid` with its key; only a read by attenuo does. Servers read the table from the step on that also writes it ([plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4d). Such a server shows after a repair whether the history is whole, so start one and look at its log before you start the others. A server from before that step says nothing about the table.
+After an error everything is as it was. After a run that did something else than you meant, put the whole backup of step 2 back before any server starts.
+
+A server that was forgotten in step 1 loses no row. On Postgres a script waits for a transaction that is still writing the table and keeps its rows, and while the script runs a new one waits. On SQLite a script stops at its first line with `database is locked` while another program writes. Stop that server all the same.
+
+A name that has no rows is an error too: `the key history of tenant acne has no rows` on Postgres, `CHECK constraint failed: rows_and_trigger_are_there` on SQLite. The rows go in through the same guards as any other, so a row that is not of the stored form is refused. On SQLite the guards do not compare a `kid` with its key; only a read by attenuo does. Servers read the table from the step on that also writes it ([plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4d). Such a server shows after a repair whether the history is whole, so start one and look at its log before you start the others. A server from before that step says nothing about the table.
 
 **Every script numbers the rows from 1 again.** A script that names a row by its number (`n = 3`) is therefore run once: after the first run another row, a good one, has that number. Read the number anew before each run. The other scripts change nothing when they run again.
 
@@ -568,6 +572,7 @@ This keeps the newest 1,000 rows, counted as rows and not by their numbers. Of t
 ```sql
 -- Shorten a full key history, Postgres.
 BEGIN;
+LOCK TABLE key_history IN SHARE ROW EXCLUSIVE MODE;
 SET LOCAL attenuo.tenant = 'acme';
 SET LOCAL attenuo.scope = 'platform';
 CREATE TABLE key_history_kept AS
@@ -640,6 +645,7 @@ PGOPTIONS='-c search_path=attenuo -c attenuo.scope=platform' psql -X -v ON_ERROR
 ```sql
 -- Take a key history from a backup, Postgres.
 BEGIN;
+LOCK TABLE key_history IN SHARE ROW EXCLUSIVE MODE;
 SET LOCAL attenuo.tenant = 'acme';
 SET LOCAL attenuo.scope = 'platform';
 CREATE TABLE key_history_backup (LIKE key_history);
@@ -682,7 +688,7 @@ CREATE TEMP TABLE key_history_kept AS
     SELECT h.tenant, e.n + row_number() OVER (ORDER BY h.n), h.event, h.kid, h.public_key, h.source,
            h.at, h.longest, h.first_known, h.epoch
     FROM main.key_history h JOIN old_end e ON h.tenant = e.tenant AND h.n > e.n;
-DROP TRIGGER IF EXISTS key_history_no_delete;
+DROP TRIGGER IF EXISTS main.key_history_no_delete;
 DELETE FROM key_history WHERE tenant IN (SELECT tenant FROM key_history_kept);
 CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
     SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
@@ -707,6 +713,7 @@ COMMIT;
 ```sql
 -- Take one row out of a key history or correct it, Postgres. Run this once.
 BEGIN;
+LOCK TABLE key_history IN SHARE ROW EXCLUSIVE MODE;
 SET LOCAL attenuo.tenant = 'acme';
 SET LOCAL attenuo.scope = 'platform';
 CREATE TABLE key_history_kept AS

@@ -636,6 +636,49 @@ fn a_tenant_name_written_wrong_is_an_error() {
     }
 }
 
+/// Each script beside a writer that was forgotten and has added a row it did not commit yet: the
+/// script waits for it. A row that is committed stays, as the newest one, and one that is taken
+/// back is not there.
+#[test]
+fn a_repair_beside_a_writer_waits_and_keeps_its_row() {
+    let test = "a_repair_beside_a_writer_waits_and_keeps_its_row";
+    let Some((schema, dir)) = damaged_schema(test) else {
+        return;
+    };
+    let gate = schema.open(|_| {});
+    let insert = insert_sql(true, &[("n", "1103"), ("at", "777000777")]);
+    let correct = correcting(&Repair::OneRow.script(true, "acme"));
+    let scripts = Repair::ALL.map(|r| r.script(true, "acme"));
+    for script in scripts.iter().chain([&correct]) {
+        for commits in [true, false] {
+            past_the_guards(
+                &schema,
+                &format!(
+                    "DELETE FROM key_history WHERE tenant = 'acme'; {}",
+                    history("acme", 1..=1_102)
+                ),
+            );
+            let ran = std::thread::scope(|scope| {
+                let held = hold(scope, &gate, insert.clone(), commits);
+                let repair = scope.spawn(|| run(&schema, dir.path(), script, true, As::Owner));
+                let waited = wait_blocked(&gate, held.pid, 1, || repair.is_finished());
+                held.finish();
+                let ran = repair.join().unwrap();
+                assert!(waited, "{ran:?}");
+                ran
+            });
+            ran.unwrap();
+            let rows = state(&schema).0;
+            let mine: Vec<&Stored> = rows.iter().filter(|r| r.0 == "acme").collect();
+            let marked = |r: &&Stored| r.2.contains("777000777");
+            let found = mine.iter().filter(|r| marked(r)).count();
+            assert_eq!(found, usize::from(commits), "{script}");
+            assert_eq!(mine.last().is_some_and(marked), commits, "{script}");
+            assert_eq!(mine.last().unwrap().1, mine.len() as u64);
+        }
+    }
+}
+
 /// Each script with each of its statements broken in turn, and with a row that the guard does
 /// not take: everything is as it was, whether `psql` stops at the first error or goes on.
 #[test]

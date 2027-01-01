@@ -322,8 +322,9 @@ pub fn printed(rows: &[Stored]) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// The insert of the rows `numbers` of `tenant`, each with its number for its time. All are rows
-/// of the audit key 1 but those of [`OLD_ROWS`].
+/// The insert of the rows `numbers` of `tenant`. The time of every second row is before that of
+/// the row in front of it, as after a clock was set back: the order is that of the numbers. All
+/// are rows of the audit key 1 but those of [`OLD_ROWS`].
 pub fn history_sql(postgres: bool, tenant: &str, numbers: impl Iterator<Item = u64>) -> String {
     use std::fmt::Write as _;
     let mut kids = std::collections::BTreeMap::new();
@@ -345,10 +346,11 @@ pub fn history_sql(postgres: bool, tenant: &str, numbers: impl Iterator<Item = u
             };
             let kid = kids.entry(key).or_insert_with(|| kid_sql(key));
             let key = bytes_sql(postgres, key, 32);
+            let at = n ^ 1;
             let comma = if i == 0 { "" } else { ", " };
             write!(
                 sql,
-                "{comma}('{tenant}', {n}, '{event}', {kid}, {key}, 'vault', {n}, {longest}, \
+                "{comma}('{tenant}', {n}, '{event}', {kid}, {key}, 'vault', {at}, {longest}, \
                  {first}, 3)"
             )
             .unwrap();
