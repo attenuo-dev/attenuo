@@ -8513,9 +8513,10 @@ async fn no_accept_value_is_shown_for_files_the_last_load_refused() {
     lead(&b).await;
 }
 
-/// Files that changed since the start, and that a takeover refuses, are as other files until a
-/// takeover read them. From its refusal on the value shown is the one it printed, though it put
-/// back what was in memory before.
+/// Files that changed since the start, and that a takeover would refuse: `files.unsettled` names
+/// them before the takeover, and no value is shown. From its refusal on the value shown is the
+/// one it printed, though it put back what was in memory before. Files that it takes give a
+/// value, and the takeover takes that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed() {
     let Some(db) =
@@ -8537,14 +8538,18 @@ async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed()
     db.write_tenant("acme", WITH_POLICIES);
     db.write_tenant("beta", "display_name = \"Other\"\n");
     let body = ends(route_of(&b)).await;
-    assert!(body["files"].get("unsettled").is_none(), "{body}");
-    let of_files = body["in_force"]["accept_value"].clone();
-    assert!(of_files.is_string(), "{body}");
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+    assert_eq!(body["drift"], json!(["tenant:acme", "tenant:beta"]));
     drop(a);
     db.run_out();
     let printed = refused_takeover(&b).await;
-    assert_ne!(json!(printed), of_files);
     assert!(last_error_on(&b, "acme").is_none(), "put back");
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
+    // Changed again and no better: still named, and the value is still the one printed.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "nor this").unwrap();
     let body = ends(route_of(&b)).await;
     assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
     assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
@@ -8567,6 +8572,88 @@ async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed()
     let body = ends(route_of(&b)).await;
     assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
     assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+}
+
+/// What the report names of files changed since the start, on a standby and on the leader: a new
+/// tenant that a load refuses with its keys, one that the guard on disk refuses, and every
+/// changed tenant while the check is not done in time. The value shown once they are right is the
+/// one the takeover compares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_files_that_a_load_refuses_are_unsettled() {
+    use crate::read_limits_tests::hold;
+    let Some(db) = Db::new("changed_files_that_a_load_refuses_are_unsettled").await else {
+        return;
+    };
+    let guard = db.dir.path().join("guard.cedar");
+    let any = "@id(\"g\")\nforbid (principal, action, resource) when { resource.name == \"x\" };";
+    std::fs::write(&guard, any).unwrap();
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    // acme's share leaves the tenants with a default share one place.
+    let share = crate::config::TenantOverride {
+        max_sessions: Some(87_499),
+        ..Default::default()
+    };
+    let section = || TenancySection {
+        keys_directory: Some(db.keys()),
+        guard_policies: Some(guard.clone()),
+        overrides: [("acme".to_owned(), share.clone())].into(),
+        ..TenancySection::default()
+    };
+    let a = db.node_in("a", section()).await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.node_in("b", section()).await;
+    assert_eq!(b.tick().await, Role::Standby);
+    let value = |body: &Value| body["in_force"]["accept_value"].clone();
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"], json!([]), "{body}");
+
+    db.write_tenant("beta", "display_name = \"\"\n");
+    db.write_key("beta", &new_key());
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    let unsettled = json!(["tenant-keys:beta", "tenant:beta"]);
+    for node in [&a, &b] {
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["files"]["unsettled"], unsettled, "{body}");
+        assert_eq!(value(&body), Value::Null, "{body}");
+    }
+    let row = ends(db.report_of(&b)).await;
+    assert_eq!(row["files"]["unsettled"], unsettled, "{row}");
+
+    db.write_tenant("beta", "");
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    assert!(value(&body).is_string(), "{body}");
+    // One directory more than the shares have places for.
+    db.write_tenant("gamma", "");
+    db.write_key("gamma", &new_key());
+    let body = ends(route_of(&b)).await;
+    let unfit = json!(["tenant-keys:gamma", "tenant:gamma"]);
+    assert_eq!(body["files"]["unsettled"], unfit, "{body}");
+    std::fs::remove_dir_all(db.tenants().join("gamma")).unwrap();
+    let names = "@id(\"g\")\nforbid (principal, action == Action::\"s/t\", resource);";
+    std::fs::write(&guard, names).unwrap();
+    let body = ends(route_of(&b)).await;
+    let all = json!(["tenant-keys:beta", "tenant:acme", "tenant:beta"]);
+    assert_eq!(body["files"]["unsettled"], all, "{body}");
+    std::fs::write(&guard, any).unwrap();
+
+    let held = hold(b.state(), "cluster report: changed tenants");
+    let limit = [("cluster report: changed tenants", Duration::from_millis(50))];
+    b.state().reload_reads.set_limits(&limit);
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], all, "{body}");
+    assert!(body["files"].get("unread").is_none(), "{body}");
+    drop(held);
+    b.state().reload_reads.set_limits(&[]);
+
+    let body = ends(route_of(&b)).await;
+    let shown = value(&body);
+    assert!(shown.is_string(), "{body}");
+    drop(a);
+    db.run_out();
+    assert_eq!(json!(refused_takeover(&b).await), shown);
 }
 
 /// The keys of a tenant that a takeover does not have as its files give them: refused as another

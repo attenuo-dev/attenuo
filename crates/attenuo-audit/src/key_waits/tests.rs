@@ -369,16 +369,6 @@ fn a_chain_that_has_its_keys_waits_for_none() {
     assert!(!rig.waits.any());
 }
 
-/// What a pass found owed is answered when it is signed, but for a later answer.
-#[test]
-fn a_part_that_is_signed_takes_no_later_answer_back() {
-    let (mut answered, mut last) = (3, Some(Err("down")));
-    answered_in_part(&mut answered, &mut last, 2);
-    assert_eq!((answered, last), (3, Some(Err("down"))));
-    answered_in_part(&mut answered, &mut last, 4);
-    assert_eq!((answered, last), (4, Some(Ok(()))));
-}
-
 /// What was pruned since a thread opened it is not signed again.
 #[test]
 fn a_target_that_was_pruned_meanwhile_is_left_out() {

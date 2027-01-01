@@ -15,10 +15,11 @@
 //!   ([`crate::tenancy::runtime`]).
 //! - A refusal is not kept, and it removes what was known. A tenant whose policies do not build
 //!   is built, and refused with the reason, at every pass; one refused for another cause is
-//!   built again when that is mended. Only two leave what is known, since neither has looked at
+//!   built again when that is mended. Only these leave what is known, since none has looked at
 //!   the policies: a guard reload that finds other files than those in force
-//!   ([`crate::tenancy::guard`]), and a tenants reload or a guard reload that did not get the
-//!   tenant's files in time ([`crate::tenancy::reads::NoAnswer::Late`]).
+//!   ([`crate::tenancy::guard`]), a tenants reload or a guard reload that did not get the
+//!   tenant's files in time ([`crate::tenancy::reads::NoAnswer::Late`]), and the cluster report
+//!   when the files cannot be read as a tenant's (below).
 //!   Each refusal removes it where it is decided, so also in work that nobody waits for any
 //!   more. A tenant's own policy reload forgets it whatever it answers but a success, a late
 //!   read among them, and when it is cut off. A retire of the tenant's name forgets it too.
@@ -34,6 +35,12 @@
 //!   is gone or that a newer pass refused. That key is still one of inputs that did build, and
 //!   other files have another.
 //!   It may also remove what a newer pass wrote, and then the tenant is built once more.
+//!
+//! - The cluster report checks the tenants whose files changed
+//!   ([`crate::tenancy::report_checks`]), and its builds count here as any other's: the load
+//!   that follows finds the policies built. A refusal by the checks of a tenant's sections
+//!   counts too. One by the part that reads its files does not, nor one for a token that is
+//!   another's: its policies did build.
 //!
 //! **Several tenants at a time.** At a start [`in_order`] spreads the tenants over a few threads
 //! of its own and gives the answers in the order of the names. A reload reads the files within
@@ -74,7 +81,8 @@ pub(crate) struct PolicyChecks {
 #[derive(Debug, Default)]
 struct Known {
     /// What is kept of each tenant's last build that passed: one at most for each tenant directory,
-    /// since [`PolicyChecks::keep_only`] drops those of the names that are gone.
+    /// since [`PolicyChecks::keep_only`] drops those of the names that are gone. On a standby,
+    /// which does not reload, those the cluster report checked stay.
     passed: BTreeMap<String, Passed>,
     /// The tenants whose policies are being built now, by any pass.
     building: BTreeSet<String>,

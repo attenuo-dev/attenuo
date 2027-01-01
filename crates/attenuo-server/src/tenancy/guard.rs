@@ -207,11 +207,22 @@ fn guard_path(tenancy: &Tenancy) -> Option<std::path::PathBuf> {
 ///
 /// When the file cannot be read as a guard reload would read it.
 pub(crate) fn file_digest(tenancy: &Tenancy) -> Result<String, String> {
+    let read = file_text(tenancy)?;
+    Ok(read.map_or_else(|| crate::cluster_status::NONE.to_owned(), |(_, sha)| sha))
+}
+
+/// The text of this node's guard file as it is on disk now and its SHA-256, read as a guard
+/// reload reads it, nothing parsed; `None` without `guard_policies`. Blocking.
+///
+/// # Errors
+///
+/// As [`file_digest`].
+pub(crate) fn file_text(tenancy: &Tenancy) -> Result<Option<(String, String)>, String> {
     let Some(path) = guard_path(tenancy) else {
-        return Ok(crate::cluster_status::NONE.to_owned());
+        return Ok(None);
     };
     read_guard_file(&path, tenancy.directory(), tenancy.caps().max_policy_bytes)
-        .map(|(_, sha)| sha)
+        .map(Some)
         .map_err(|e| e.to_string())
 }
 

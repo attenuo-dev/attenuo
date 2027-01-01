@@ -57,6 +57,7 @@ mod newer;
 pub mod open_check;
 mod opened_export;
 mod opening;
+mod pass_answers;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
