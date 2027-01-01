@@ -1606,9 +1606,10 @@ A withdrawal does not wait for a delegated key that is being certified. It does 
 On a node with Postgres, each report checks the tenants whose files are not the ones in force. It checks them as a tenants reload does, with the guard file that is on disk. Nothing is put in force and nothing is recorded.
 
 - `files.unsettled` names a tenant that a load would refuse.
-- It names every tenant with changed files while the guard file cannot be read or is no valid policy, and while the checks are not done in time. If that does not clear although the files can be read, restart the node.
+- It names every tenant with changed files while the guard file cannot be read or is no valid policy, and while the checks are not done in time. If that does not clear although the files can be read and a pause (below) is over, restart the node.
 - A refusal is kept for about a minute while the files and the guard stay the same. A repair that changes neither, such as another mode of a secret file, shows after that. A tenant that this node's last load or a refused takeover refused stays named until its files change, or until a tenants reload, a takeover or a restart loads them.
-- With many changed tenants one pass over them takes longer. Its result then counts for as long again as it took, at most a minute. A repair shows later by that time.
+- One pass over the changed tenants runs at a time. When it took a second or more (many changed tenants, large policies, or files that answer slowly), the next one starts after a pause of four times as long, at most 5 minutes. So files that change again and again do not keep a core busy. After a quicker pass there is no pause, and each `GET /admin/cluster` can make one more pass.
+- During a pause `files.unsettled` names each tenant whose files changed, or could not be read, during that pass, or changed after it. It names every changed tenant when the guard file changed. What the pass found of the others counts until the pause is over. So a change outside the tenant's files and the guard, such as another mode of a secret file or a new token of the platform, shows after the pause. A repair of that kind shows when both the pause and the minute above are over.
 
 What it does not check:
 

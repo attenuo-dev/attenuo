@@ -12,8 +12,7 @@ use crate::tenancy::platform::platform_tests::logged;
 /// The tenants the next report names, of the files as they are now.
 fn named(state: &AppState) -> Vec<String> {
     let tenancy = state.tenancy().unwrap();
-    // As when the last pass took no time.
-    *tenancy.report_checks.last.lock().unwrap() = None;
+    tenancy.report_checks.forget_the_last();
     named_by_the_next(state)
 }
 
@@ -43,7 +42,7 @@ fn builds(state: &AppState) -> usize {
 /// As when [`KEPT`] is over.
 fn forget_refusals(state: &AppState) {
     let checks = &state.tenancy().unwrap().report_checks;
-    *checks.last.lock().unwrap() = None;
+    checks.forget_the_last();
     for kept in checks.kept().values_mut() {
         kept.until = Instant::now();
     }
@@ -165,8 +164,14 @@ async fn the_files_are_checked_with_the_guard_on_disk() {
     assert_eq!(named(&state), ["alpha", "beta"]);
     std::fs::remove_file(f.guard_file()).unwrap();
     assert_eq!(named(&state), ["alpha", "beta"]);
+    // A pass that ends at the guard is one too, so a long one has a pause after it.
+    std::fs::write(f.guard_file(), "no guard").unwrap();
+    assert_eq!(named(&state), ["alpha", "beta"]);
+    last_took(&state, QUICK);
     std::fs::write(f.guard_file(), GUARD).unwrap();
-    assert!(named(&state).is_empty());
+    assert_eq!(named_by_the_next(&state), ["alpha", "beta"]);
+    last_is_over(&state);
+    assert!(named_by_the_next(&state).is_empty());
 }
 
 /// Policies are built once for each change, also those that do not build, and nothing of it is
@@ -271,21 +276,52 @@ async fn files_that_changed_meanwhile_are_not_known() {
     assert!(kept().is_empty());
 }
 
-/// One pass runs at a time, and what it found serves those that waited and, for as long again as
-/// it took, those that come later. Not for other files or another guard, and not after that.
+/// As if the last pass had taken `took` and ended now.
+fn last_took(state: &AppState, took: Duration) {
+    let mut last = state.tenancy().unwrap().report_checks.last.lock().unwrap();
+    let last = last.as_mut().unwrap();
+    *last = Pass::new(
+        &last.changed,
+        last.guard.clone(),
+        last.refused.clone(),
+        took,
+    );
+    // The test does not depend on how fast this machine is.
+    last.until += Duration::from_secs(600);
+}
+
+/// As when what the last pass found does not count any more.
+fn last_is_over(state: &AppState) {
+    let mut last = state.tenancy().unwrap().report_checks.last.lock().unwrap();
+    last.as_mut().unwrap().until = Instant::now();
+}
+
+/// The passes take a fifth of a core, as long as the pause is not the longest one.
+#[test]
+fn a_pause_grows_with_the_pass_before_it() {
+    let ms = Duration::from_millis;
+    assert_eq!(serves_for(ms(0)), ms(0));
+    assert_eq!(serves_for(ms(999)), ms(999));
+    assert_eq!(serves_for(ms(1_000)), ms(4_000));
+    assert_eq!(serves_for(ms(20_000)), ms(80_000));
+    assert_eq!(serves_for(ms(75_000)), ms(300_000));
+    assert_eq!(serves_for(ms(75_001)), ms(300_000));
+    assert_eq!(serves_for(Duration::MAX), ms(300_000));
+}
+
+/// One pass runs at a time, and what it found serves those that waited.
 #[tokio::test]
-async fn a_long_pass_serves_the_reports_after_it() {
+async fn a_long_pass_serves_the_reports_that_waited() {
     let f = Fixture::new(Some(GUARD));
     let (_, state) = f.server();
     let checks = &state.tenancy().unwrap().policy_checks;
-    let took = Duration::from_secs(1);
     let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let all_wait = Arc::clone(&waiting);
     checks.on_build.set(move |_| {
         while all_wait.load(Ordering::SeqCst) < 3 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(took);
+        std::thread::sleep(QUICK);
     });
     edit(&f.policy_file("alpha"), |text| {
         format!("{text}// changed\n")
@@ -301,33 +337,78 @@ async fn a_long_pass_serves_the_reports_after_it() {
         }
     });
     assert_eq!(builds(&state), before + 1);
-    let until = {
-        let mut last = state.tenancy().unwrap().report_checks.last.lock().unwrap();
-        let last = last.as_mut().unwrap();
-        let until = last.until;
-        // The rest does not depend on how fast this machine is.
-        last.until += Duration::from_secs(600);
-        until
-    };
-    assert!(
-        until <= Instant::now() + took * 20,
-        "about as long as it took"
-    );
-    assert_eq!(serves_for(took), took);
-    assert_eq!(serves_for(KEPT * 2), KEPT);
-    assert!(named_by_the_next(&state).is_empty());
-    assert_eq!(builds(&state), before + 1);
-    std::fs::write(f.guard_file(), format!("{GUARD}// more\n")).unwrap();
-    assert!(named_by_the_next(&state).is_empty());
-    assert_eq!(builds(&state), before + 2, "another guard");
-    std::fs::write(f.policy_file("beta"), "no policy").unwrap();
-    assert_eq!(named_by_the_next(&state), ["beta"], "other files");
+    let last = state.tenancy().unwrap().report_checks.last.lock().unwrap();
+    let last = last.as_ref().unwrap();
+    assert!(!last.quick);
+    let left = last.until - Instant::now();
+    assert!(left <= LONGEST_PAUSE && left > Duration::ZERO, "{left:?}");
+}
+
+/// After a quick pass what it found counts for the same files and guard, and others start the
+/// next pass.
+#[tokio::test]
+async fn a_quick_pass_is_followed_by_the_next_one_when_files_change() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let checks = &state.tenancy().unwrap().policy_checks;
+    edit(&f.policy_file("alpha"), |text| {
+        format!("{text}// changed\n")
+    });
+    assert!(named(&state).is_empty());
+    let quick = || last_took(&state, QUICK - Duration::from_millis(1));
+    quick();
     checks.keep_only(|_| false);
     let before = builds(&state);
-    let last = &state.tenancy().unwrap().report_checks.last;
-    last.lock().unwrap().as_mut().unwrap().until = Instant::now();
+    assert!(named_by_the_next(&state).is_empty());
+    assert_eq!(builds(&state), before);
+    std::fs::write(f.guard_file(), format!("{GUARD}// more\n")).unwrap();
+    assert!(named_by_the_next(&state).is_empty());
+    assert_eq!(builds(&state), before + 1, "another guard");
+    quick();
+    std::fs::write(f.policy_file("beta"), "no policy").unwrap();
+    assert_eq!(named_by_the_next(&state), ["beta"], "other files");
+    quick();
+    assert_eq!(named_by_the_next(&state), ["beta"]);
+    checks.keep_only(|_| false);
+    let before = builds(&state);
+    last_is_over(&state);
     assert_eq!(named_by_the_next(&state), ["beta"]);
     assert_eq!(builds(&state), before + 1, "its time is over");
+}
+
+/// After a long pass no other starts until the pause is over. Until then a tenant with other
+/// files than those it checked is not known, and so is every tenant with another guard. What it
+/// found of the others counts.
+#[tokio::test]
+async fn files_that_change_again_start_no_pass_in_the_pause() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let change = |name: &str| edit(&f.policy_file(name), |text| format!("{text}// changed\n"));
+    change("alpha");
+    change("beta");
+    assert!(named(&state).is_empty());
+    last_took(&state, QUICK);
+    let before = builds(&state);
+    assert!(named_by_the_next(&state).is_empty());
+    for _ in 0..3 {
+        change("alpha");
+        assert_eq!(named_by_the_next(&state), ["alpha"]);
+    }
+    std::fs::write(f.guard_file(), format!("{GUARD}// more\n")).unwrap();
+    assert_eq!(named_by_the_next(&state), ["alpha", "beta"], "its guard");
+    std::fs::write(f.guard_file(), GUARD).unwrap();
+    assert_eq!(named_by_the_next(&state), ["alpha"]);
+    assert_eq!(builds(&state), before);
+    last_is_over(&state);
+    assert!(named_by_the_next(&state).is_empty());
+    assert_eq!(builds(&state), before + 1, "alpha's last change alone");
+    // One it refused stays named, also beside another change.
+    std::fs::write(f.policy_file("beta"), "no policy").unwrap();
+    assert_eq!(named(&state), ["beta"]);
+    last_took(&state, QUICK);
+    assert_eq!(named_by_the_next(&state), ["beta"]);
+    change("alpha");
+    assert_eq!(named_by_the_next(&state), ["alpha", "beta"]);
 }
 
 /// A check that panics names its tenant, as a load refuses it, and the others are checked.

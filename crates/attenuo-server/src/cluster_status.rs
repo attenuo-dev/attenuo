@@ -1929,9 +1929,9 @@ async fn tenancy_on_disk(state: &Arc<AppState>) -> Result<Option<TenancyFound>, 
 }
 
 /// The tenants of `found` whose files are not those in memory and that a tenants reload would
-/// refuse, with the guard on disk, or of which that is not known: their check was late, or the
-/// files changed meanwhile ([`crate::tenancy::report_checks`]). `retired` are the other tenants
-/// with a directory. None without a cluster: no other node takes over.
+/// refuse, with the guard on disk, or of which that is not known: their check was late or has not
+/// begun, or the files changed meanwhile ([`crate::tenancy::report_checks`]).
+/// `retired` are the other tenants with a directory. None without a cluster: no other node takes over.
 async fn refused_by_a_load(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
@@ -4964,7 +4964,7 @@ async fn report_after(state: &Arc<AppState>, left_out: &mut LeftOut) -> Result<(
                     sets = %shown(&sets),
                     "a takeover may load these otherwise than this node's files say: the last \
                      load here refused the tenant's files or keys, or the files changed since and \
-                     a load would refuse them now (or they were not checked in time), or its \
+                     a load would refuse them now (or they are not checked yet), or its \
                      signing key file is missing. Whether they would refuse the takeover is not \
                      known"
                 );
