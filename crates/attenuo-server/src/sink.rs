@@ -31,20 +31,28 @@
 //!
 //! Three deliverers: [`WebhookDeliver`] (`POST`, any 2xx), [`FileDeliver`] (append one JSON
 //! line, `fsync`), and [`S3Deliver`] (`PUT` with AWS Signature Version 4, implemented here on
-//! `ring` HMAC and `sha2`). The webhook and S3 clients check the receiver's certificate against
+//! `aws-lc-rs` HMAC and `sha2`). The webhook and S3 clients check the receiver's certificate against
 //! the built-in web PKI roots plus the CA certificates of `ca_pem_path`, read once at start;
 //! the S3 credentials are read once at start too, and nothing refreshes them.
 //!
 //! A prune of the log (`[audit.retention]`, ADR-0015) ships its signed anchor through the same
-//! queue, between the checkpoint before the prune record and the one after it, as a
-//! [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`, file line or S3
-//! object (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
+//! queue, as a [`ShippedAnchor`] envelope ([`Shipped::Anchor`]): one more webhook `POST`,
+//! file line or S3 object
+//! (`<prefix>anchor-<through_seq, 20 digits>-<first 16 hex of anchor_sha256>.json`).
 //! [`SinkHandle::delivered_through`] is the highest checkpoint seq known to be delivered (since
 //! start, or noted before it), which the prune's "sink caught up" guard reads. An anchor is
 //! never dropped from a full queue ([`QueueItem::keep`]) and, like a checkpoint, never given up: a receiver that refuses
 //! it holds every later checkpoint behind it, and the sink goes degraded. Each delivery is
 //! told to [`CheckpointSink::on_anchor_delivered`] (the server records the anchor's
 //! `shipped_at`), and the server queues again at start-up any anchor not delivered yet.
+//!
+//! On one node the log calls the anchor hook of a prune whose commit was confirmed before
+//! the checkpoint hook for any checkpoint at or past its record, and after the anchor hook of
+//! an earlier prune of the chain whose commit was confirmed. A checkpoint that the prune
+//! itself signs before its record goes before the anchor. A checkpoint of the head that the
+//! signer stored just before the prune can still come after the anchor, and nothing orders
+//! what two nodes or two handles on the log queue. An anchor that is queued from the log and
+//! not by its prune's hook (at start-up, or because it is owed) is not ordered by the hooks.
 //!
 //! The queues are in memory only. What the log signed and no delivery is known of, of any
 //! chain, is read from the log and queued again by a job of its own (`sink/owed.rs`).
@@ -1384,14 +1392,17 @@ impl Drop for LanesRuntime {
 
 /// The HTTP client the lanes share, made at the first delivery of a lane.
 struct LanesClient {
+    /// Where every lane delivers: the sink's URL or S3 endpoint.
+    url: String,
     timeout: Duration,
     roots: Vec<reqwest::Certificate>,
     built: Mutex<Option<reqwest::Client>>,
 }
 
 impl LanesClient {
-    fn new(timeout: Duration, roots: &[reqwest::Certificate]) -> Self {
+    fn new(url: &str, timeout: Duration, roots: &[reqwest::Certificate]) -> Self {
         Self {
+            url: url.to_owned(),
             timeout,
             roots: roots.to_vec(),
             built: Mutex::new(None),
@@ -1406,7 +1417,7 @@ impl LanesClient {
         if let Some(c) = slot.as_ref() {
             return Ok(c.clone());
         }
-        let c = client_builder(self.timeout, &self.roots)
+        let c = client_builder(&self.url, self.timeout, &self.roots)
             .pool_max_idle_per_host(LANE_CONNECTS)
             .connector_layer(tower::limit::ConcurrencyLimitLayer::new(LANE_CONNECTS))
             // A connect whose request went on without it has no other end.
@@ -2180,12 +2191,31 @@ impl CheckpointSink {
         metrics: Arc<Metrics>,
     ) -> anyhow::Result<Self> {
         cfg.validate()?;
+        // `validate` accepts such a URL only with the key.
+        let (keys, urls): (Vec<_>, Vec<_>) = cfg.cleartext_urls().unzip();
+        if !keys.is_empty() {
+            let user_info = urls
+                .iter()
+                .any(|u| !u.username().is_empty() || u.password().is_some());
+            tracing::warn!(
+                "[audit.sink] allow_insecure_http = true: {} is plain http:// off loopback, so \
+                 the checkpoints, and the bearer token or session token when one is set, cross \
+                 the network in cleartext{}",
+                keys.join(", "),
+                if user_info {
+                    ", and so do the user name and password in the URL"
+                } else {
+                    ""
+                }
+            );
+        }
         let timeout = Duration::from_secs(cfg.timeout_seconds);
         let roots = sink_roots(cfg)?;
         // The default chain's deliverer is made now. The lanes' are made later, with one HTTP
         // client for all of them, from what was read once here: the token, the credentials and
         // the CA certificates are not read again.
-        let client = LanesClient::new(timeout, &roots);
+        let to = cfg.url.as_deref().or(cfg.endpoint.as_deref());
+        let client = LanesClient::new(to.unwrap_or_default(), timeout, &roots);
         let (first, make): (Box<dyn Deliver>, MakeDeliver) = match cfg.kind {
             SinkKind::Webhook => {
                 let url = cfg.url.clone().unwrap_or_default();
@@ -2882,13 +2912,14 @@ fn sink_roots(cfg: &SinkSection) -> anyhow::Result<Vec<reqwest::Certificate>> {
     let roots = crate::idp::jwks::read_ca_pem(path).map_err(fail)?;
     // Build once here so a certificate that is not a usable trust anchor fails at start,
     // naming the file, and not as a client-build error without it.
-    sink_client(Duration::from_secs(1), &roots).map_err(|e| {
+    let endpoint = cfg.url.as_deref().or(cfg.endpoint.as_deref());
+    let to = endpoint.unwrap_or_default();
+    sink_client(to, Duration::from_secs(1), &roots).map_err(|e| {
         fail(format!(
             "a certificate cannot be used as a trust anchor ({})",
             crate::idp::jwks::error_chain(&e)
         ))
     })?;
-    let endpoint = cfg.url.as_deref().or(cfg.endpoint.as_deref());
     if endpoint.is_some_and(|u| u.starts_with("http://")) {
         tracing::warn!(
             "[audit.sink] ca_pem_path is set but the sink's URL is http://: the CA is not used \
@@ -2898,26 +2929,31 @@ fn sink_roots(cfg: &SinkSection) -> anyhow::Result<Vec<reqwest::Certificate>> {
     Ok(roots)
 }
 
-/// The HTTP client of a webhook or S3 sink: `timeout` per request, no redirects followed, and
-/// the built-in web PKI roots plus `extra_roots` (`ca_pem_path`) trusted.
+/// The HTTP client of a webhook or S3 sink for requests to the host of `url`: `timeout` per
+/// request, no redirects followed, the built-in web PKI roots plus `extra_roots`
+/// (`ca_pem_path`) trusted, and no proxy when that host is loopback.
 fn sink_client(
+    url: &str,
     timeout: Duration,
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::Result<reqwest::Client> {
-    client_builder(timeout, extra_roots).build()
+    client_builder(url, timeout, extra_roots).build()
 }
 
 /// [`sink_client`], before it is built.
 fn client_builder(
+    url: &str,
     timeout: Duration,
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
-    extra_roots.iter().fold(
-        attenuo_tls::http_client_builder(attenuo_tls::Peer::AuditSink)
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none()),
-        |b, c| b.add_root_certificate(c.clone()),
-    )
+    let builder = attenuo_tls::http_client_builder(attenuo_tls::Peer::AuditSink)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    extra_roots
+        .iter()
+        .fold(crate::config::direct_to_loopback(builder, url), |b, c| {
+            b.add_root_certificate(c.clone())
+        })
 }
 
 /// A failed request as the sink logs it: reqwest's error without the URL (its query may hold
@@ -2952,7 +2988,7 @@ impl WebhookDeliver {
         timeout: Duration,
         extra_roots: &[reqwest::Certificate],
     ) -> anyhow::Result<Self> {
-        let client = sink_client(timeout, extra_roots)?;
+        let client = sink_client(&url, timeout, extra_roots)?;
         Ok(Self {
             client,
             url,
@@ -3141,7 +3177,7 @@ impl S3Deliver {
         extra_roots: &[reqwest::Certificate],
     ) -> anyhow::Result<Self> {
         check_s3_endpoint(&endpoint).map_err(|e| anyhow::anyhow!("S3 endpoint {e}"))?;
-        let client = sink_client(timeout, extra_roots)?;
+        let client = sink_client(&endpoint, timeout, extra_roots)?;
         Ok(Self {
             client,
             endpoint: endpoint.trim_end_matches('/').to_string(),
@@ -3296,10 +3332,10 @@ fn s3_put_headers(
 }
 
 /// Is `endpoint` an S3 base URL as the HTTP client reads it (SR-119)? It must parse, have a
-/// host, and have no path (`/` at most), query or fragment. Without a host, the request URL
-/// `<endpoint>/<bucket>/<key>` is `http:///<bucket>/<key>`, which the URL parser reads with
-/// the bucket as its host. A backslash, whitespace or a control character is refused: the
-/// parser reads `\` as `/` and drops tabs and line breaks.
+/// host, and have no user name, password, path (`/` at most), query or fragment. Without a
+/// host, the request URL `<endpoint>/<bucket>/<key>` is `http:///<bucket>/<key>`, which the URL
+/// parser reads with the bucket as its host. A backslash, whitespace or a control character is
+/// refused: the parser reads `\` as `/` and drops tabs and line breaks.
 ///
 /// # Errors
 ///
@@ -3316,6 +3352,14 @@ pub(crate) fn check_s3_endpoint(endpoint: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(endpoint).map_err(|e| format!("is not a URL ({e})"))?;
     if url.host_str().is_none_or(str::is_empty) {
         return Err("has no host".into());
+    }
+    // The client would send them as an `Authorization` of its own beside the signature.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "has a user name or a password; the store's credentials are access_key_id and \
+             secret_access_key"
+                .into(),
+        );
     }
     if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
         return Err(format!(
@@ -4653,6 +4697,143 @@ mod tests {
         assert_eq!(sink.lanes.retired(), 1);
         assert_eq!(sink.lanes.running(), ["acme"]);
         sink.shutdown(Duration::from_secs(1));
+    }
+
+    /// A URL that is plain `http://` to anything but a literal loopback address refuses the start,
+    /// naming its key and not the URL. With `allow_insecure_http` the sink starts and a warning
+    /// names the key; without such a URL that key is refused.
+    #[test]
+    fn a_cleartext_url_off_loopback_needs_allow_insecure_http() {
+        let webhook = |url: &str, reference: Option<&str>| SinkSection {
+            url: Some(url.into()),
+            reference_url: reference.map(Into::into),
+            ..SinkSection::new(SinkKind::Webhook)
+        };
+        let s3 = |endpoint: &str| SinkSection {
+            endpoint: Some(endpoint.into()),
+            bucket: Some("b".into()),
+            access_key_id: Some("id".into()),
+            secret_access_key: Some("key".into()),
+            ..SinkSection::new(SinkKind::S3)
+        };
+        // Whether it starts, and the warning about cleartext it logs.
+        let start = |cfg: &SinkSection| {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || Lines(writer.clone()))
+                .finish();
+            let started = tracing::subscriber::with_default(subscriber, || {
+                CheckpointSink::start(cfg, None, Metrics::new())
+                    .map(|sink| sink.shutdown(Duration::from_secs(1)))
+                    .map_err(|e| e.to_string())
+            });
+            let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(!log.contains("in-the-query"), "{log}");
+            let warned = log
+                .lines()
+                .find(|l| l.contains("in cleartext"))
+                .map(|l| l[l.find("[audit.sink]").unwrap()..].to_owned());
+            (started, warned)
+        };
+        let far = "http://collector.example/c?k=in-the-query";
+        for (mut cfg, keys) in [
+            (webhook(far, None), "url"),
+            (webhook("http://localhost:9000/c", None), "url"),
+            (
+                webhook("http://10.0.0.5/c", Some(far)),
+                "url, reference_url",
+            ),
+            (webhook("https://a.example/c", Some(far)), "reference_url"),
+            (s3("http://minio:9000"), "endpoint"),
+        ] {
+            let (started, warned) = start(&cfg);
+            let refused = started.unwrap_err();
+            assert!(
+                refused.starts_with(&format!("[audit.sink] {keys}: plain http://"))
+                    && refused.contains("allow_insecure_http = true"),
+                "{refused}"
+            );
+            assert!(!refused.contains("in-the-query"), "{refused}");
+            assert_eq!(warned, None);
+            cfg.allow_insecure_http = true;
+            let (started, warned) = start(&cfg);
+            started.unwrap();
+            let warned = warned.unwrap_or_else(|| panic!("{keys}: no warning"));
+            assert!(
+                warned.starts_with(&format!(
+                    "[audit.sink] allow_insecure_http = true: {keys} is plain http://"
+                )),
+                "{warned}"
+            );
+        }
+        for mut cfg in [
+            webhook("https://a.example/c", Some("https://a.example/r")),
+            webhook("http://127.0.0.1:9/c", Some("http://[::1]:9/r")),
+            s3("https://s3.example"),
+            s3("http://127.0.0.1:9000"),
+        ] {
+            assert_eq!(start(&cfg), (Ok(()), None), "{cfg:?}");
+            cfg.allow_insecure_http = true;
+            let refused = start(&cfg).0.unwrap_err();
+            assert!(refused.contains("remove it"), "{refused}");
+        }
+        // A user name and password in the URL are named as sent in cleartext too, never shown.
+        for (user_info, told) in [("", false), ("ops:hidden-word@", true), ("ops@", true)] {
+            let mut cfg = webhook(&format!("http://{user_info}10.0.0.5/c"), None);
+            let refused = start(&cfg).0.unwrap_err();
+            assert!(!refused.contains("ops"), "{refused}");
+            cfg.allow_insecure_http = true;
+            let (started, warned) = start(&cfg);
+            started.unwrap();
+            let warned = warned.unwrap();
+            assert_eq!(
+                warned.contains("the user name and password in the URL"),
+                told,
+                "{warned}"
+            );
+            assert!(!warned.contains("hidden-word"), "{warned}");
+        }
+        // Nor does any other refusal of a URL show it.
+        for cfg in [
+            webhook("ftp://ops:hidden-word@a.example/c", None),
+            webhook("https://a.example/c", Some("ops:hidden-word@a.example")),
+            s3("ftp://ops:hidden-word@s3.example"),
+            s3("https://ops:hidden-word@s3.example/path"),
+            s3("https://ops:hidden-word@s3.example\\path"),
+            s3("https://ops:hidden-word@s3.example"),
+            s3("https://:hidden-word@s3.example"),
+            // Read as the host `ops` with a port that is no number.
+            webhook("https://ops:hidden-word/x@a.example/c", None),
+            webhook(
+                "https://a.example/c",
+                Some("https://ops:hidden-word/x@a.example"),
+            ),
+        ] {
+            let refused = start(&cfg).0.unwrap_err();
+            assert!(
+                refused.starts_with("[audit.sink] ") && !refused.contains("hidden-word"),
+                "{refused}"
+            );
+        }
+        // Of a URL that does not parse, that is what is said, not that a key is to be removed.
+        let mut cfg = webhook("http://ops:hidden-word/x@10.0.0.5/c", None);
+        cfg.allow_insecure_http = true;
+        let refused = start(&cfg).0.unwrap_err();
+        assert!(
+            refused.starts_with("[audit.sink] url is not a URL"),
+            "{refused}"
+        );
+        let mut file = SinkSection::new(SinkKind::File);
+        file.path = Some("/tmp/never-opened.jsonl".into());
+        file.allow_insecure_http = true;
+        let refused = file.validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("kind = \"file\" does not use allow_insecure_http"),
+            "{refused}"
+        );
     }
 
     /// The line that says what a retired lane dropped names its tenant and the number, also

@@ -1,9 +1,9 @@
 //! One-time use of the credentials `POST /token` and `POST /approvals/{id}` consume.
 //!
 //! - **IdP intake.** An OIDC ID token or ID-JAG mints at most one root token. The key is the
-//!   credential's (`iss`, `jti`), or the SHA-256 of the whole credential when it carries no
-//!   `jti`. The entry lives until the credential's `exp` plus the IdP's clock skew, the last
-//!   instant it could be accepted.
+//!   credential's (`iss`, `jti`), or the SHA-256 of its signing input when it carries no
+//!   `jti`; which keys it has with tenancy on is said below. The entry lives until the
+//!   credential's `exp` plus the IdP's clock skew, the last instant it could be accepted.
 //! - **Exchange.** A parent token delegates to a given actor at most once. The key is the
 //!   parent's `jti` and the actor, and the entry lives until the parent's `exp`. A parent can
 //!   still delegate to any number of different agents; re-delegating to the same agent needs a
@@ -29,25 +29,50 @@
 //! be replayed. Filling it takes [`DEFAULT_REPLAY_CAPACITY`] live credentials from
 //! authenticated agents.
 //!
-//! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). The key of a
-//! marker is global: a credential is used once anywhere. A client assertion is valid at one
-//! tenant only, and its key names that tenant when it is not the default
-//! (`clientauth::UsedAssertion::replay_key`). With tenancy on, each tenant other
-//! than the default also has a share of the capacity (`[tenancy] replay_capacity`): the live
-//! markers it recorded are counted here, in memory, and one more that would take it past its
-//! share (by default an even part of the tenants' total, `TenantCaps::in_force`), or take
-//! the tenants together past what they may use together
+//! **Which tenant a marker is of** (ADR-0039 section 7). The keys are of the whole store, and
+//! those of a tenant other than the default name it, so what one tenant's issuers write into a
+//! `jti` never uses up a credential of another tenant. The default tenant's keys are those from
+//! before there were tenants.
+//!
+//! - A client assertion (`clientauth::UsedAssertion::replay_key`), an ID-JAG and a workload
+//!   authorization grant are valid at one tenant only, whose issuer URL is their audience: one
+//!   marker, with the tenant in its key. (Only the default tenant takes grants yet.)
+//! - An ID token and an actor token can be valid at two tenants that trust the same issuer.
+//!   With tenancy on, one leaves two markers: the tenant's own, and one of the key that verified
+//!   it and its signing input, which is the same at every tenant that trusts the same key. So
+//!   the same token is used once in the whole store. The key is part of it because each tenant
+//!   says itself where the keys of an issuer are: what a tenant's own key signed never uses up a
+//!   token that another key signed, whatever the text. Both are written in one transaction, once
+//!   the credential was verified at this tenant; when either is there already, neither is
+//!   written and the request is a replay. Both count against the share of the tenant whose
+//!   request it is.
+//!
+//! A token that a server without tenancy accepted left its first marker only. When tenancy is
+//! turned on while the token is still valid, it is a replay at the default tenant, and another
+//! tenant that accepts it can take it once more.
+//!
+//! The marker that is the same at every tenant is kept until the token's `exp` plus
+//! [`MAX_SKEW_SECONDS`], because the entry of another tenant may allow more skew than the one that
+//! took it. No entry of `[[idps]]` may allow more with tenancy on
+//! ([`crate::config::check_idp_skews`]). An `[[actor_trust]]` entry may, but an actor
+//! token is used at `POST /token` only, which issues nothing for a token past its `exp`.
+//!
+//! **Each tenant's share** (ADR-0039 section 8, "Replay markers"; plan PR 11). With tenancy on,
+//! each tenant other than the default also has a share of the capacity (`[tenancy]
+//! replay_capacity`): the live markers it recorded are counted here, in memory, and one more that
+//! would take it past its share (by default an even part of the tenants' total,
+//! `TenantCaps::in_force`), or take the tenants together past what they may use together
 //! ([`crate::config::tenants_total`]: the capacity less a reserve of one eighth), is refused
-//! `replay_cache_full` before the store is written, so the reserve stays for the default
-//! tenant however many tenants are at their shares. Before that refusal the store is asked,
-//! read only, whether the credential is already recorded: a replay at a full share is still
-//! answered as a replay. A place is taken before the store's write and given back by a guard
-//! when the write does not record it (a replay, a full store, a fault, a panic), so the count
-//! never stays held and never goes below zero. It falls as the markers expire. A tenant
-//! removed or disabled keeps its count until its markers have expired, so a tenant served
-//! again within that time cannot record a second share; then its count is dropped. A request
-//! still in flight for a tenant no longer served adds nothing to that count. The default
-//! tenant has no share: it draws on the whole capacity as before.
+//! `replay_cache_full` before the store is written, so the reserve stays for the default tenant
+//! however many tenants are at their shares. Before that refusal the store is asked, read only,
+//! whether the credential is already recorded: a replay at a full share is still answered as a
+//! replay. A place is taken before the store's write and given back by a guard when the write does
+//! not record it (a replay, a full store, a fault, a panic), so the count never stays held and
+//! never goes below zero. It falls as the markers expire. A tenant removed or disabled keeps its
+//! count until its markers have expired, so a tenant served again within that time cannot record a
+//! second share; then its count is dropped. A request still in flight for a tenant no longer served
+//! adds nothing to that count. The default tenant has no share: it draws on the whole capacity as
+//! before.
 //!
 //! The count is per process, and is read again from the store when the process starts and
 //! when it takes over as leader, before it serves a request of the tenant
@@ -70,6 +95,149 @@ use axum::http::StatusCode;
 use time::OffsetDateTime;
 
 use crate::error::ApiError;
+
+/// Where a credential is used up: at `tenant`, on a server with tenancy on or not.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsedAt<'a> {
+    /// The tenant whose route the request came to.
+    pub(crate) tenant: &'a TenantId,
+    /// Whether the server serves other tenants than the default (`[tenancy]`).
+    pub(crate) tenancy: bool,
+}
+
+/// The SHA-256 of a public key, which tells it from every other key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyDigest([u8; 32]);
+
+impl KeyDigest {
+    /// Of the numbers of the key and not of how a JWKS writes them: an RSA modulus or exponent
+    /// with zero bytes in front is the same number.
+    pub(crate) fn of(key: &jsonwebtoken::DecodingKey) -> Self {
+        use jsonwebtoken::DecodingKeyKind;
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::new();
+        let hash = match key.kind() {
+            DecodingKeyKind::RsaModulusExponent { n, e } => {
+                let number =
+                    |b: &[u8]| -> Vec<u8> { b.iter().copied().skip_while(|b| *b == 0).collect() };
+                let (n, e) = (number(n), number(e));
+                hash.chain_update(b"rsa\n")
+                    .chain_update((n.len() as u64).to_be_bytes())
+                    .chain_update(n)
+                    .chain_update(e)
+            }
+            // The point of an EC key, or the 32 bytes of an Ed25519 key.
+            DecodingKeyKind::SecretOrDer(bytes) => {
+                hash.chain_update(b"point\n").chain_update(bytes)
+            }
+        };
+        Self(hash.finalize().into())
+    }
+}
+
+/// What tells one credential of an issuer from another, for its single-use markers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Credential<'a> {
+    /// The namespace of its keys: `idp` or `actor`.
+    pub(crate) kind: &'static str,
+    /// Who vouched for it, as the entry that accepted it names them.
+    pub(crate) issuer: &'a str,
+    /// Its `jti`, when it has one that is not empty.
+    pub(crate) jti: Option<&'a str>,
+    /// The credential as it was sent.
+    pub(crate) jws: &'a str,
+    /// The key that verified it.
+    pub(crate) key: KeyDigest,
+    /// Its `exp`, unix seconds.
+    pub(crate) expires_at: i64,
+    /// The `clock_skew_seconds` of the entry that accepted it.
+    pub(crate) clock_skew_seconds: u64,
+}
+
+/// A marker to be written: its key, and until when it is kept.
+pub(crate) type Marker = (String, i64);
+
+/// The longest `clock_skew_seconds` of an `[[idps]]` entry with tenancy on, and how long after a
+/// credential's `exp` the marker that every tenant looks at is kept: the entry of another tenant
+/// may accept the credential for longer than the one that took it. As much as the longest skew a
+/// client assertion can have.
+pub(crate) const MAX_SKEW_SECONDS: u64 = 600;
+
+impl Credential<'_> {
+    /// The key of a credential that is valid at one tenant only: its audience is that tenant's
+    /// issuer URL. The issuer and the `jti`, or without a `jti` the SHA-256 of the signing
+    /// input; and the tenant's name when it is not the default.
+    fn key_at(&self, tenant: &TenantId) -> String {
+        let (kind, issuer) = (self.kind, self.issuer);
+        match self.jti {
+            // As before there were tenants, so that markers stored then keep counting.
+            Some(jti) if tenant.is_default() => format!("{kind}\n{issuer}\n{jti}"),
+            None if tenant.is_default() => format!("{kind}-sha256\n{}", self.digest(&[])),
+            Some(jti) => {
+                let of_tenant = serde_json::json!([tenant.as_str(), issuer, jti]);
+                format!("tenant-{kind}\n{of_tenant}")
+            }
+            None => {
+                let of_tenant = serde_json::json!([tenant.as_str(), self.digest(&[])]);
+                format!("tenant-{kind}-sha256\n{of_tenant}")
+            }
+        }
+    }
+
+    /// The keys of a credential that more than one tenant may accept: its audience is a client
+    /// id, or whatever an entry says, and two tenants may trust its issuer. With tenancy on it
+    /// has two: [`Credential::key_at`], so that a `jti` is one tenant's own, and the SHA-256 of
+    /// the key that verified it and its signing input, the same at every tenant that trusts this
+    /// key, so that this very credential is used once in the whole store. Without tenancy the
+    /// first says it all.
+    pub(crate) fn markers_at(&self, at: UsedAt<'_>) -> Vec<Marker> {
+        let own = (self.key_at(at.tenant), self.until(self.clock_skew_seconds));
+        if !at.tenancy {
+            return vec![own];
+        }
+        let signed = format!("{}-signed\n{}", self.kind, self.digest(&self.key.0));
+        vec![own, (signed, self.until(MAX_SKEW_SECONDS))]
+    }
+
+    /// The marker of a credential that is valid at one tenant only ([`Credential::key_at`]).
+    pub(crate) fn marker_at(&self, tenant: &TenantId) -> Marker {
+        (self.key_at(tenant), self.until(self.clock_skew_seconds))
+    }
+
+    /// `exp` plus `skew` seconds: with the entry's own skew, the last instant the entry could
+    /// accept the credential.
+    fn until(&self, skew: u64) -> i64 {
+        let skew = i64::try_from(skew).unwrap_or(i64::MAX);
+        self.expires_at.saturating_add(skew)
+    }
+
+    /// The SHA-256, in hex, of `before` and the credential's JWS signing input, the text
+    /// `header.payload` as it was received.
+    ///
+    /// Not of the whole credential: ECDSA signatures are malleable (`(r, s)` and `(r, n - s)`
+    /// both verify), so a hash over the signature would let one ES256/ES384 credential be
+    /// re-encoded into a "new" one and redeemed twice (SR-29). The signing input is exactly
+    /// what the signature covers, so it cannot change without failing verification.
+    fn digest(&self, before: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let jws = self.jws.trim();
+        let signing_input = jws
+            .rsplit_once('.')
+            .map_or(jws, |(input, _signature)| input);
+        let digest = Sha256::new()
+            .chain_update(before)
+            .chain_update(signing_input.as_bytes());
+        hex::encode(digest.finalize())
+    }
+}
+
+/// `markers` as [`ReplayCache::use_all_once`] takes them.
+pub(crate) fn as_keys(markers: &[Marker]) -> Vec<(&str, i64)> {
+    markers
+        .iter()
+        .map(|(k, until)| (k.as_str(), *until))
+        .collect()
+}
 
 /// The bound on this module's warn and error lines: each comes once per credential while a
 /// store or a share is full or failing, at the callers' pace, so a line a minute per kind (and
@@ -745,6 +913,33 @@ mod tests {
                 capacity,
             ),
         ]
+    }
+
+    /// The digest is of the key itself: the same for another way to write it in a JWKS, another
+    /// for every other key.
+    #[test]
+    fn a_key_digest_is_of_the_key_and_not_of_how_it_is_written() {
+        use jsonwebtoken::DecodingKey;
+        let rsa = |n: &[u8], e: &[u8]| KeyDigest::of(&DecodingKey::from_rsa_raw_components(n, e));
+        let key = rsa(&[200, 7, 0, 9], &[1, 0, 1]);
+        assert_eq!(rsa(&[0, 200, 7, 0, 9], &[1, 0, 1]), key);
+        assert_eq!(rsa(&[200, 7, 0, 9], &[0, 0, 1, 0, 1]), key);
+        let others = [
+            key,
+            rsa(&[200, 7, 0], &[9, 1, 0, 1]),
+            rsa(&[200, 7, 9], &[1, 0, 1]),
+            rsa(&[200, 7, 0, 9], &[3]),
+            rsa(&[200, 7, 0, 9, 1], &[1]),
+            KeyDigest::of(&DecodingKey::from_ed_der(&[1; 32])),
+            KeyDigest::of(&DecodingKey::from_ed_der(&[2; 32])),
+            KeyDigest::of(&DecodingKey::from_ec_der(&[1; 65])),
+            KeyDigest::of(&DecodingKey::from_ec_der(&[1; 97])),
+        ];
+        for (i, one) in others.iter().enumerate() {
+            for (j, other) in others.iter().enumerate() {
+                assert_eq!(one == other, i == j, "{i} and {j}");
+            }
+        }
     }
 
     #[test]

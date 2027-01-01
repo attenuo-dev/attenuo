@@ -30,6 +30,9 @@ use rusqlite::Connection;
 use serde_json::json;
 use time::Duration;
 
+/// The version of the step of the sign-ins without a row, the one before the key history.
+const SIGN_INS_SCHEMA: u32 = KEY_HISTORY_SCHEMA - 1;
+
 const SESSION: &str = "5e55101100000000000000000000000000000000000000000000000000000001";
 
 fn id(s: &str) -> LeaseId {
@@ -195,8 +198,30 @@ const SINK_NOTES_OBJECTS: &[&str] = &["table sink_notes"];
 /// The number of tables that migration 21 (`encryption_keys`, `encryption_state`,
 /// `encryption_forget`), migration 22 ([`ACCOUNT_TABLES`]), the one after it
 /// (`delegated_keys`), that of the notes of deliveries (`sink_notes`) and that of the key history
-/// (`key_history`) add, new and empty in every migrated file.
+/// (`key_history`) add, new and empty in every migrated file. The step of the sign-ins without a
+/// row changes the number of tables by none: `console_logins` goes and `console_used_sign_ins`
+/// comes.
 const TABLES_SINCE_21: usize = 3 + ACCOUNT_TABLES.len() + 3;
+
+/// What the step of the sign-ins without a row adds to the schema, as [`objects`] names it.
+const SIGN_INS_OBJECTS: &[&str] = &[
+    "index console_used_sign_ins_until_idx",
+    "table console_used_sign_ins",
+];
+
+/// What that step takes away.
+const SIGN_INS_GONE: &[&str] = &[
+    "index console_logins_client_idx",
+    "index console_logins_expiry_idx",
+    "table console_logins",
+];
+
+/// Whether every object of `before` is in `after`, but those of [`SIGN_INS_GONE`], which are not.
+fn objects_kept(before: &[String], after: &[String]) -> bool {
+    before
+        .iter()
+        .all(|o| after.contains(o) != SIGN_INS_GONE.contains(&o.as_str()))
+}
 
 /// What migrations 18, 21, 22 and those after them add, sorted as [`objects`] sorts them.
 fn objects_since_18() -> Vec<&'static str> {
@@ -207,6 +232,7 @@ fn objects_since_18() -> Vec<&'static str> {
         .chain(DELEGATED_KEYS_OBJECTS)
         .chain(MIGRATION_24_OBJECTS)
         .chain(SINK_NOTES_OBJECTS)
+        .chain(SIGN_INS_OBJECTS)
         .chain(KEY_HISTORY_OBJECTS)
         .copied()
         .collect();
@@ -277,11 +303,11 @@ fn dump(path: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
 /// `approvals.position` (migration 2) is each row's rowid, which
 /// `a_version_1_file_keeps_its_approvals_in_order` checks value for value;
 /// `chain_meta.base_seq` (migration 19) is 0 in every row a chain started natively;
-/// `console_logins.started_at_change` (migration 22) is 0 in a sign-in in progress.
+/// `console_scim_state.cancel_counter` (the step of the sign-ins without a row) is 0.
 const FILLED_COLUMNS: &[(&str, &str)] = &[
     ("approvals", "position"),
     ("chain_meta", "base_seq"),
-    ("console_logins", "started_at_change"),
+    ("console_scim_state", "cancel_counter"),
 ];
 
 /// The `tenant` column migration 11 adds, as [`dump`] reads it in an old row: the text
@@ -290,12 +316,17 @@ const DEFAULT_TENANT_TEXT: &str = "t:64656661756c74";
 
 /// Every row of `before` is still in `after`, value for value: every table of `before` is
 /// still there, its columns first and in order, any added column NULL in the old rows (set,
-/// for the columns of [`FILLED_COLUMNS`]). Rows written after the open may be added.
+/// for the columns of [`FILLED_COLUMNS`]). Rows written after the open may be added. The one
+/// table that goes is `console_logins` (ADR-0050).
 fn assert_rows_kept(
     before: &BTreeMap<String, (Vec<String>, Vec<String>)>,
     after: &BTreeMap<String, (Vec<String>, Vec<String>)>,
 ) {
     for (table, (cols, rows)) in before {
+        if table == "console_logins" {
+            assert!(!after.contains_key(table), "sign-ins have no rows any more");
+            continue;
+        }
         let (now_cols, now_rows) = after
             .get(table)
             .unwrap_or_else(|| panic!("table {table} is gone"));
@@ -2222,7 +2253,9 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 /// takes sign-ins and sessions at once. A binary of version 11 refuses the file then.
 #[test]
 fn a_version_11_file_gains_the_console_tables() {
-    use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSessionStore};
+    use attenuo_audit::{
+        ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, SessionPut,
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v11.sqlite");
     let issuer = issuer();
@@ -2256,7 +2289,7 @@ fn a_version_11_file_gains_the_console_tables() {
          notes of deliveries and that of the key history are new"
     );
     for table in [
-        "console_logins",
+        "console_used_sign_ins",
         "console_sessions",
         "chain_meta",
         "tenant_audit",
@@ -2273,24 +2306,35 @@ fn a_version_11_file_gains_the_console_tables() {
         clock_step_seconds: 60,
         max_sessions: 4,
         max_sessions_per_subject: 2,
-        max_pending_logins: 4,
-        max_pending_logins_per_client: 2,
     };
-    let login = ConsoleLogin {
-        state_sha256: [1; 32],
-        binding_sha256: [2; 32],
-        client: "192.0.2.1".into(),
+    let session = ConsoleSession {
+        id_sha256: [3; 32],
+        issuer: "https://idp.example".into(),
+        subject: "s".into(),
+        display: "S".into(),
+        claims: serde_json::Map::new(),
+        role: "viewer".into(),
+        csrf_sha256: [4; 32],
+        auth_time: None,
+        acr: None,
         created_at: 1_000,
-        expires_at: 1_600,
+        last_seen: 1_000,
+        expires_at: 9_000,
+        external_id: None,
+        client_id: None,
     };
-    assert_eq!(
-        store.console_put_login(&login, &limits, 1_000).unwrap(),
-        attenuo_audit::LoginPut::Kept { displaced: 0 }
-    );
-    assert_eq!(
-        store.console_take_login(&[1; 32], &limits, 1_001).unwrap(),
-        Some(login)
-    );
+    let sign_in = ConsoleSignIn {
+        state_sha256: [1; 32],
+        started_at: 1_000,
+        counters: store.console_sign_in_counters().unwrap(),
+    };
+    let finish = || {
+        store
+            .console_finish_sign_in(&sign_in, &session, None, &limits, 1_001)
+            .unwrap()
+    };
+    assert_eq!(finish(), SessionPut::Created { ended: 0 });
+    assert_eq!(finish(), SessionPut::SignInUsed);
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
 }
 
@@ -2338,10 +2382,11 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
             || MIGRATION_22_OBJECTS.contains(&o.as_str())
             || DELEGATED_KEYS_OBJECTS.contains(&o.as_str())
             || SINK_NOTES_OBJECTS.contains(&o.as_str())
+            || SIGN_INS_OBJECTS.contains(&o.as_str())
             || KEY_HISTORY_OBJECTS.contains(&o.as_str())),
         "{added:?}"
     );
-    assert!(objects_before.iter().all(|o| objects_after.contains(o)));
+    assert!(objects_kept(&objects_before, &objects_after));
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     assert_eq!(after.len(), rows.len() + 6 + TABLES_SINCE_21);
@@ -2433,9 +2478,9 @@ fn a_version_14_file_gains_only_the_prune_guards_of_the_tenant_chains() {
         .chain(objects_before.iter().filter(|o| !objects_after.contains(o)))
         .collect();
     assert!(
-        changed
-            .iter()
-            .all(|o| o.contains("tenant_") || objects_since_18().contains(&o.as_str())),
+        changed.iter().all(|o| o.contains("tenant_")
+            || objects_since_18().contains(&o.as_str())
+            || SIGN_INS_GONE.contains(&o.as_str())),
         "{changed:?}"
     );
     let after = dump(&path);
@@ -2574,7 +2619,7 @@ fn migration_16_keeps_every_row() {
         .iter()
         .all(|o| added.contains(&(*o).to_owned())));
     assert_eq!(added.len(), 6 + objects_since_18().len(), "{added:?}");
-    assert!(objects_before.iter().all(|o| objects_after.contains(o)));
+    assert!(objects_kept(&objects_before, &objects_after));
     let after = dump(&path);
     // Every old row kept; the added `tenant` of a marker is the text `default`.
     assert_rows_kept(&rows, &after);
@@ -2791,7 +2836,7 @@ fn migration_17_keeps_every_notice_as_the_default_tenants() {
     want.push("table tenant_export_cursors");
     want.sort_unstable();
     assert_eq!(added, want);
-    assert!(objects_before.iter().all(|o| objects_after.contains(o)));
+    assert!(objects_kept(&objects_before, &objects_after));
     let after = dump(&path);
     // Every old row kept, the added `tenant` of each notice the text `default`.
     assert_rows_kept(&rows, &after);
@@ -3073,6 +3118,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
     assert_eq!(objects(&path), current_objects());
     let mut and_newer: Vec<String> = objects_before
         .iter()
+        .filter(|o| !SIGN_INS_GONE.contains(&o.as_str()))
         .cloned()
         .chain(
             MIGRATION_21_OBJECTS
@@ -3081,6 +3127,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
                 .chain(DELEGATED_KEYS_OBJECTS)
                 .chain(MIGRATION_24_OBJECTS)
                 .chain(SINK_NOTES_OBJECTS)
+                .chain(SIGN_INS_OBJECTS)
                 .chain(KEY_HISTORY_OBJECTS)
                 .map(|o| (*o).to_owned()),
         )
@@ -3089,7 +3136,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
     assert_eq!(
         objects(&path),
         and_newer,
-        "the same objects by name, and those of the migrations since 21"
+        "the same objects by name, but for what the migrations since 21 add and drop"
     );
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
@@ -3560,19 +3607,17 @@ fn console_limits() -> attenuo_audit::ConsoleLimits {
         clock_step_seconds: 60,
         max_sessions: 10,
         max_sessions_per_subject: 5,
-        max_pending_logins: 10,
-        max_pending_logins_per_client: 5,
     }
 }
 
-/// Migration 22 on a version 21 file with a sign-in in progress and a session: both stay, a
-/// session made before belongs to no account and names no client id, the new tables are empty,
-/// and a person blocked after the migration cannot finish the sign-in that was started before.
+/// Migration 22 on a version 21 file with a session: it stays, belongs to no account and names
+/// no client id, the new tables are empty, and a person blocked after the migration cannot
+/// finish a sign-in that was started before the block.
 #[test]
-fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
+fn migration_22_keeps_sessions_and_adds_empty_account_tables() {
     use attenuo_audit::{
-        AccountBounds, AccountCreate, AccountRule, ConsoleAccountStore, ConsoleLogin,
-        ConsoleSession, ConsoleSessionStore, NewAccount, SessionPut, UnknownAccounts,
+        AccountBounds, AccountCreate, AccountRule, ConsoleAccountStore, ConsoleSession,
+        ConsoleSessionStore, ConsoleSignIn, NewAccount, SessionPut, UnknownAccounts,
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v21.sqlite");
@@ -3597,16 +3642,6 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     };
     {
         let store = SqliteLeaseStore::open(&path).unwrap();
-        for state in [1, 2] {
-            let login = ConsoleLogin {
-                state_sha256: [state; 32],
-                binding_sha256: [2; 32],
-                client: "192.0.2.1".into(),
-                created_at: 1_000,
-                expires_at: 1_600,
-            };
-            store.console_put_login(&login, &limits, 1_000).unwrap();
-        }
         store
             .console_create_session(&session, &limits, 1_000)
             .unwrap();
@@ -3617,7 +3652,6 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     }
     let rows = dump(&path);
     let (objects_before, head_before) = (objects(&path), head(&path));
-    assert_eq!(rows["console_logins"].1.len(), 2);
     assert!(!rows.contains_key("console_accounts"));
 
     let store = SqliteLeaseStore::open(&path).unwrap();
@@ -3636,6 +3670,7 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
         DELEGATED_KEYS_OBJECTS,
         MIGRATION_24_OBJECTS,
         SINK_NOTES_OBJECTS,
+        SIGN_INS_OBJECTS,
         KEY_HISTORY_OBJECTS,
     ]
     .concat();
@@ -3650,9 +3685,6 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     {
         assert!(after[t].1.is_empty(), "{t} starts empty");
     }
-    for row in &after["console_logins"].1 {
-        assert!(row.ends_with("|i:0"), "{row}");
-    }
     assert_eq!(head(&path), head_before);
     assert_eq!(
         store
@@ -3661,8 +3693,13 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
         Some(session.clone())
     );
 
-    // The two sign-ins from before the migration: one finishes, and one is too old after a
-    // block of the person.
+    // Two sign-ins in progress: one finishes, and one is too old after a block of the person.
+    let started = |state: u8| ConsoleSignIn {
+        state_sha256: [state; 32],
+        started_at: 1_000,
+        counters: store.console_sign_in_counters().unwrap(),
+    };
+    let (first, second) = (started(1), started(2));
     let bounds = AccountBounds {
         sessions: limits,
         max_accounts: 5,
@@ -3673,18 +3710,13 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
         external_id: "e",
         unknown: UnknownAccounts::Refuse,
     };
-    let finish = |state: u8, id: u8| {
-        let state = [state; 32];
-        assert!(store
-            .console_take_login(&state, &limits, 1_000)
-            .unwrap()
-            .is_some());
+    let finish = |sign_in: &ConsoleSignIn, id: u8| {
         let session = ConsoleSession {
             id_sha256: [id; 32],
             ..session.clone()
         };
         store
-            .console_finish_sign_in(&state, &session, Some(&rule), &limits, 1_000)
+            .console_finish_sign_in(sign_in, &session, Some(&rule), &limits, 1_000)
             .unwrap()
     };
     let new = NewAccount {
@@ -3700,7 +3732,7 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     let AccountCreate::Created { account, .. } = made else {
         panic!("{made:?}");
     };
-    assert_eq!(finish(1, 5), SessionPut::Created { ended: 0 });
+    assert_eq!(finish(&first, 5), SessionPut::Created { ended: 0 });
     for active in [false, true] {
         let update = attenuo_audit::AccountUpdate {
             active: vec![active],
@@ -3711,7 +3743,7 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(finish(2, 6), SessionPut::SignInAgain);
+    assert_eq!(finish(&second, 6), SessionPut::SignInAgain);
 }
 
 /// The undo of migration 22 gives the schema of a file migrated to 21 and no further.
@@ -3855,6 +3887,7 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
         DELEGATED_KEYS_OBJECTS,
         MIGRATION_24_OBJECTS,
         SINK_NOTES_OBJECTS,
+        SIGN_INS_OBJECTS,
         KEY_HISTORY_OBJECTS,
     ]
     .concat();
@@ -3917,7 +3950,7 @@ fn the_step_of_the_sink_notes_adds_an_empty_table() {
     write_log(&path, &issuer, 8);
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(attenuo_audit::sqlite::undo_key_history_sql())
+        conn.execute_batch(attenuo_audit::sqlite::undo_sign_ins_sql())
             .unwrap();
         conn.execute_batch("DROP TABLE sink_notes").unwrap();
         conn.pragma_update(None, "user_version", 26).unwrap();
@@ -3932,9 +3965,9 @@ fn the_step_of_the_sink_notes_adds_an_empty_table() {
         .into_iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    let mut want = [KEY_HISTORY_OBJECTS, SINK_NOTES_OBJECTS].concat();
+    let mut want = [SINK_NOTES_OBJECTS, SIGN_INS_OBJECTS, KEY_HISTORY_OBJECTS].concat();
     want.sort_unstable();
-    assert_eq!(added, want, "the step after it ran too");
+    assert_eq!(added, want, "the steps after it ran too");
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     assert_eq!(after.len(), rows.len() + 2);
@@ -3950,6 +3983,65 @@ fn the_step_of_the_sink_notes_adds_an_empty_table() {
     log.chain_note_delivered(&tenant, newest.seq, &newest.head_hash, now)
         .unwrap();
     assert!(owed().is_none());
+}
+
+/// The step of the sign-ins without a row (ADR-0050) on a file of the version before with a
+/// session, an account, a sign-in in progress and the counters of a store in use: the row of the
+/// sign-in goes with its table, everything else stays, the marks start empty and the cancel
+/// counter at 0.
+#[test]
+fn the_step_of_the_sign_ins_without_a_row_keeps_everything_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.sqlite");
+    write_log(&path, &issuer(), 8);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_sign_ins_sql())
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
+             expires_at) VALUES (zeroblob(32), zeroblob(32), '192.0.2.1', 1, 601);
+             INSERT INTO console_scim_state (id, change_counter, unknown_change) VALUES (1, 7, 3);
+             INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
+             csrf_sha256, created_at, last_seen, expires_at) VALUES (zeroblob(32), 'i', 's', 'S', \
+             '{}', 'viewer', zeroblob(32), 1, 1, 9000);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", SIGN_INS_SCHEMA - 1)
+            .unwrap();
+    }
+    let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
+    let log = SqliteAudit::open(&path).unwrap();
+    assert_eq!(log.schema().migrated_from, Some(SIGN_INS_SCHEMA - 1));
+    let objects_after = objects(&path);
+    assert_eq!(objects_after, current_objects());
+    assert!(objects_kept(&objects_before, &objects_after));
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert!(after["console_used_sign_ins"].1.is_empty());
+    assert_eq!(after["console_sessions"].1.len(), 1);
+    assert_eq!(after["console_scim_state"].1.len(), 1);
+    assert_eq!(head(&path), head_before);
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    let counters = attenuo_audit::ConsoleSessionStore::console_sign_in_counters(&store).unwrap();
+    assert_eq!((counters.cancelled, counters.changes), (0, 7));
+}
+
+/// The undo of that step gives the schema of a file migrated to the version before.
+#[test]
+fn the_undo_of_the_sign_ins_step_gives_the_schema_of_the_version_before() {
+    let mut before = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, SIGN_INS_SCHEMA - 1).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    assert_ne!(shape(&undone), shape(&before));
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_sign_ins_sql())
+        .unwrap();
+    assert_eq!(shape(&undone), shape(&before));
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
 }
 
 /// The migration of the key history on a file of the version before: every row kept, those of

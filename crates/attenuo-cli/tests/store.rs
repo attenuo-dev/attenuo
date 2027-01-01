@@ -145,8 +145,9 @@ fn fill_key_history(db: &Path) {
 /// writes accounts yet.
 fn fill_accounts(db: &Path) {
     use attenuo_audit::{
-        AccountBounds, AccountCreate, ConsoleAccountStore, ConsoleLimits, GroupCreate, NewAccount,
-        NewGroup, SqliteLeaseStore,
+        AccountBounds, AccountCreate, ConsoleAccountStore, ConsoleLimits, ConsoleSession,
+        ConsoleSessionStore, ConsoleSignIn, GroupCreate, NewAccount, NewGroup, SessionPut,
+        SqliteLeaseStore,
     };
     let bounds = AccountBounds {
         sessions: ConsoleLimits {
@@ -155,8 +156,6 @@ fn fill_accounts(db: &Path) {
             clock_step_seconds: 60,
             max_sessions: 4,
             max_sessions_per_subject: 2,
-            max_pending_logins: 4,
-            max_pending_logins_per_client: 2,
         },
         max_accounts: 4,
         max_groups: 4,
@@ -188,6 +187,33 @@ fn fill_accounts(db: &Path) {
         .console_create_group("https://idp.example", &group, &bounds, now)
         .unwrap();
     assert!(matches!(made, GroupCreate::Created { .. }), "{made:?}");
+
+    // A finished sign-in leaves its mark, which is copied, and a session, which is not.
+    let sign_in = ConsoleSignIn {
+        state_sha256: [7; 32],
+        started_at: now,
+        counters: s.console_sign_in_counters().unwrap(),
+    };
+    let session = ConsoleSession {
+        id_sha256: [8; 32],
+        issuer: "https://idp.example".into(),
+        subject: "u-1".into(),
+        display: "alice".into(),
+        claims: serde_json::Map::new(),
+        role: "viewer".into(),
+        csrf_sha256: [9; 32],
+        auth_time: None,
+        acr: None,
+        created_at: now,
+        last_seen: now,
+        expires_at: now + 3600,
+        external_id: None,
+        client_id: None,
+    };
+    let put = s
+        .console_finish_sign_in(&sign_in, &session, None, &bounds.sessions, now)
+        .unwrap();
+    assert_eq!(put, SessionPut::Created { ended: 0 });
 }
 
 /// Rows in the tables no CLI command writes, through the running server's stores.
@@ -330,9 +356,9 @@ fn postgres(test: &str) -> Option<PostgresConfig> {
 }
 
 fn uuid_like() -> String {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 16];
-    ring::rand::SystemRandom::new().fill(&mut b).unwrap();
+    aws_lc_rs::rand::SystemRandom::new().fill(&mut b).unwrap();
     hex::encode(b)
 }
 
@@ -415,7 +441,11 @@ async fn a_real_servers_store_is_imported() {
     })
     .await;
     export_cursor(&state);
-    let jwks = reqwest::get(format!("{url}/.well-known/jwks.json"))
+    let jwks = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
+        .get(format!("{url}/.well-known/jwks.json"))
+        .send()
         .await
         .unwrap()
         .text()
@@ -449,12 +479,25 @@ async fn a_real_servers_store_is_imported() {
     fill_accounts(&db);
     let was = bytes(&db);
 
+    // A backup is for a rehearsal: a dry run takes it and says so, a real import refuses it.
+    let copy = dir.path().join("rehearsal.sqlite");
+    attenuo_audit::backup(&db, &copy).unwrap();
+    let mut rehearsal = args;
+    rehearsal[1] = copy.to_str().unwrap();
+    let dry = [&rehearsal[..], &["--dry-run"]].concat();
+    let warning = "warning: a real import refuses this file (`restored`)";
+    let t = assert_exit(&store(&pg, false, "import", &dry).await, 0);
+    assert!(t.contains(warning), "{t}");
+    let t = assert_exit(&store(&pg, false, "import", &rehearsal).await, 2);
+    assert!(t.contains("import refused: restored: "), "{t}");
+
     // A dry run, then the import.
     let t = assert_exit(
         &store(&pg, false, "import", &[&args[..], &["--dry-run"]].concat()).await,
         0,
     );
     assert!(t.contains("dry run: every step and check passed"), "{t}");
+    assert!(!t.contains(warning), "{t}");
     let out = store(&pg, true, "import", &args).await;
     assert_exit(&out, 0);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -462,7 +505,7 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 28);
+    assert_eq!(tables.len(), 29);
     for t in tables {
         assert!(
             t["rows"].as_u64().unwrap() > 0,
@@ -807,11 +850,31 @@ async fn a_keys_directory_with_a_private_key_is_refused() {
         "--jwks-dir",
         dir_arg.as_str(),
     ];
+    // The keys twice in the `--jwks` file: a reader that takes the last ones finds nothing wrong.
+    let twice = std::fs::read_to_string(&jwks).unwrap();
+    let twice = twice.replacen('{', r#"{"keys":[],"#, 1);
+    let twice_path = dir.path().join("twice.json");
+    std::fs::write(&twice_path, twice).unwrap();
+    let mut twice_args = args;
+    twice_args[3] = twice_path.to_str().unwrap();
+    let out = store(&pg, false, "import", &twice_args).await;
+    let t = assert_exit(&out, 1);
+    assert!(t.contains("duplicate member"), "{t}");
     let out = store(&pg, true, "import", &args).await;
     let t = assert_exit(&out, 2);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["refused"]["code"], "jwks_private", "{t}");
     assert!(!t.contains(&"x".repeat(43)), "{t}");
+    // The keys twice, a private one first: a reader that takes the last ones finds nothing wrong.
+    let first = format!(r#"{{"keys":{},"#, private["keys"]);
+    let public = std::fs::read_to_string(&jwks).unwrap();
+    let twice = public.replacen('{', &first, 1);
+    std::fs::write(keys_dir.join("acme.json"), twice).unwrap();
+    let out = store(&pg, true, "import", &args).await;
+    let t = assert_exit(&out, 2);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["refused"]["code"], "jwks_invalid", "{t}");
+    assert!(t.contains("a member twice"), "{t}");
     // A key file's name is printed in the refusal escaped, in text and with `--json`: an
     // escape sequence and a bidirectional override reach no terminal.
     std::fs::remove_file(keys_dir.join("acme.json")).unwrap();

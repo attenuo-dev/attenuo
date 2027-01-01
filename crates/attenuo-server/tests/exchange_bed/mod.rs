@@ -139,7 +139,9 @@ impl Broker {
         Arc::new(Self {
             attenuo: OnceLock::new(),
             clock,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             // With characters that form encoding changes.
             secrets: ["corp", "second"]
                 .map(|realm| {
@@ -650,6 +652,7 @@ impl Bed {
              [proxy]\nstream_recheck_seconds = 1\n{}\n\
              [audit]\nsqlite_path = {:?}\n\
              [admin]\ntoken = {:?}\n\
+             [approvals]\nclient_id = \"approval-page\"\n\
              [policy]\npolicies_path = {policy:?}\n{catalog}\n{idps}\n{agents}\n\
              [[token_brokers]]\nname = \"corp\"\ntoken_url = {corp_url:?}\n\
              grant = \"jwt_bearer\"\nassertion_audience = {:?}\nidp = \"https://idp.test\"\n\
@@ -693,7 +696,9 @@ impl Bed {
             clock,
             server,
             state,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
             dir,
             config,
             idp,

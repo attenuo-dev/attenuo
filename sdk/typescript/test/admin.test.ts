@@ -581,6 +581,12 @@ describe("AdminClient", () => {
     expect(ok.calls[2]!.body).toEqual({ allow_mismatch: true });
   });
 
+  it.each([[["old"]], [[]]])("names the keys for the audit log only: %j", async (kids) => {
+    const ok = mockFetch(() => jsonResponse({ ...keysReloadAnswer, audit_only_kids: kids }));
+    const rep = await new AdminClient(URL_, "adm", { fetch: ok.fetch }).keysReload();
+    expect(rep.auditOnlyKids).toEqual(kids);
+  });
+
   // A server sends both limits when the reload changed them, null for no limit, and neither when
   // it did not or is an older one.
   it.each([

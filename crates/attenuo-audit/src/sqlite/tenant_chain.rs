@@ -1568,6 +1568,28 @@ impl AuditChainsIn for SqliteAudit {
             .collect())
     }
 
+    fn chain_newest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        keys: &CheckpointKeys,
+    ) -> Result<Option<crate::NewestCheckpoint>, AuditError> {
+        let (chain, page) = if tenant.is_default() {
+            (
+                ChainRef::default_chain(),
+                crate::AuditLog::checkpoints_before(self, u64::MAX, 1)?,
+            )
+        } else {
+            // The read of the checkpoint takes the connection again.
+            let chain = stored_chain(&*self.read_conn()?, tenant)?;
+            (chain, self.chain_checkpoints_before(tenant, u64::MAX, 1)?)
+        };
+        Ok(page.into_iter().next().map(|cp| crate::NewestCheckpoint {
+            refused: keys.verify_in(&chain, &cp).err(),
+            seq: cp.seq,
+            kid: cp.kid,
+        }))
+    }
+
     fn chain_note_delivered(
         &self,
         tenant: &TenantId,

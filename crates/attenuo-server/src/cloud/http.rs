@@ -7,7 +7,7 @@
 //! - plain `http://` is taken only to a loopback address, or to an address the caller lists,
 //!   written as an address. A name is refused, `localhost` included: what it resolves to is up
 //!   to the host's resolver;
-//! - over plain `http://`, and to a loopback address, no proxy from the environment is used (a
+//! - over plain `http://`, and to a loopback host, no proxy from the environment is used (a
 //!   proxy would read the request);
 //! - each request has a deadline and each answer a size limit;
 //! - no error, log line or `Debug` holds a body, a header, or more of a URL than its scheme,
@@ -204,12 +204,12 @@ impl Client {
         timeout: Duration,
         ca_pem_path: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut builder = attenuo_tls::http_client_builder(attenuo_tls::Peer::KeyService)
+        let builder = attenuo_tls::http_client_builder(attenuo_tls::Peer::KeyService)
             .timeout(timeout)
             .connect_timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
-        if endpoint.is_plain() || literal_address(&endpoint.url).is_some_and(|ip| ip.is_loopback())
-        {
+        let mut builder = crate::config::direct_to_loopback(builder, endpoint.url.as_str());
+        if endpoint.is_plain() {
             builder = builder.no_proxy();
         }
         if let Some(path) = ca_pem_path {

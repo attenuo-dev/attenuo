@@ -3254,6 +3254,7 @@ async fn export_streams_a_range_that_verifies_offline_with_only_the_jwks() {
     );
     let allow = attenuo_audit::VerifyOptions {
         allow_unsigned_tail: true,
+        ..Default::default()
     };
     let report = attenuo_audit::verify_export_with(&export, &keys, allow).unwrap();
     assert!(report.report.ok, "{report:?}");

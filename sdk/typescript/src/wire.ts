@@ -15,6 +15,7 @@ import {
 } from "./errors.js";
 import type { DpopKeyLike } from "./dpop.js";
 import { b64urlDecode } from "./b64.js";
+import { parseJson } from "./jcs.js";
 import { bearer, checkResources, decodeToken, parseTime, type Token } from "./token.js";
 
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -448,6 +449,24 @@ export async function jsonBody(res: Response): Promise<unknown> {
     return JSON.parse(text);
   } catch {
     throw new AttenuoError(`server sent non-JSON (${res.status}): ${text.slice(0, 200)}`);
+  }
+}
+
+/**
+ * The JSON body of a public key document: the status must be 200, and an object with a member
+ * twice is refused, since another reader may take the other one.
+ */
+export async function keysBody(res: Response, what: string): Promise<unknown> {
+  const text = await res.text();
+  if (!res.ok) throw errorFromResponse(res.status, text, res.headers);
+  if (res.status !== 200) {
+    throw new AttenuoError(`server sent no ${what}: it answered ${res.status}, not 200`);
+  }
+  try {
+    return parseJson(text);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    throw new AttenuoError(`server sent no ${what}: its answer cannot be read (${why})`);
   }
 }
 

@@ -476,3 +476,34 @@ async fn the_per_lease_revoke_is_unchanged() {
         sorted(vec![&f.root1.lease, &f.root2.lease])
     );
 }
+
+/// The reason has the rules of a revocation by id: a refused one revokes nothing and writes no
+/// record. A preview does not read it.
+#[tokio::test]
+async fn a_refused_reason_revokes_nothing() {
+    let h = Harness::start().await;
+    let alice = h.mint_root("alice", "coder").await;
+    let head = || h.state.unscoped_audit().head().unwrap().map(|e| e.seq);
+    let before = head();
+    for reason in ["x".repeat(501), String::new(), "a\u{200b}b".into()] {
+        let resp = h
+            .post("", &json!({"user": "alice", "reason": reason}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["code"], "invalid_request", "{v}");
+        assert!(v.to_string().contains("nothing was revoked"), "{v}");
+    }
+    assert_eq!(head(), before, "a refused reason wrote a record");
+    let preview = json!({"user": "alice", "reason": "x".repeat(501)});
+    let v = h.revoke("?preview=true", preview).await;
+    assert_eq!(
+        (&v["revoked"], &v["reason"]),
+        (&json!([alice.lease]), &Value::Null),
+        "the lease is still there to revoke"
+    );
+    let v = h
+        .revoke("", json!({"user": "alice", "reason": "x".repeat(500)}))
+        .await;
+    assert_eq!(v["revoked_count"], 1);
+}

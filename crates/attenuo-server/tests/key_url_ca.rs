@@ -21,12 +21,12 @@ use attenuo_server::config::{
     ActorTrustConfig, AgentConfig, CapSpec, IdpConfig, RootGrant, SubjectToAgent,
 };
 use attenuo_server::Config;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
@@ -60,8 +60,8 @@ impl Key {
     fn es256(kid: &str, usage: &str) -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let point = pair.public_key().as_ref().to_vec();
         Self {
             kid: kid.into(),
@@ -406,6 +406,7 @@ async fn idp_discovery_and_jwks_use_the_entrys_ca() {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: ca_path,
             client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         cfg.root_grants = vec![RootGrant {
@@ -457,6 +458,7 @@ async fn each_issuer_whose_keys_cannot_be_fetched_writes_its_own_line() {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         });
         cfg.root_grants.push(RootGrant {
@@ -604,6 +606,7 @@ fn a_bad_ca_file_refuses_to_start() {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: Some(path.clone()),
             client_ids: BTreeMap::new(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         let err = attenuo_server::build(&cfg).err().expect("must not start");

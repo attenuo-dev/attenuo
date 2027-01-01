@@ -485,8 +485,6 @@ const CONSOLE_LIMITS: attenuo_audit::ConsoleLimits = attenuo_audit::ConsoleLimit
     clock_step_seconds: 60,
     max_sessions: 4,
     max_sessions_per_subject: 2,
-    max_pending_logins: 4,
-    max_pending_logins_per_client: 2,
 };
 
 /// The bounds of the accounts and groups in [`console_rows`].
@@ -510,14 +508,15 @@ fn console_join_settings() -> attenuo_audit::JoinSettings {
     }
 }
 
-/// A sign-in in progress, with `n` in its digests.
-fn console_login(n: u8) -> attenuo_audit::ConsoleLogin {
-    attenuo_audit::ConsoleLogin {
+/// A sign-in in progress, with `n` in its digest.
+fn console_sign_in(
+    store: &dyn attenuo_audit::ConsoleSessionStore,
+    n: u8,
+) -> attenuo_audit::ConsoleSignIn {
+    attenuo_audit::ConsoleSignIn {
         state_sha256: [n; 32],
-        binding_sha256: [2; 32],
-        client: "192.0.2.1".into(),
-        created_at: 1_000,
-        expires_at: 1_600,
+        started_at: 1_000,
+        counters: store.console_sign_in_counters().unwrap(),
     }
 }
 
@@ -606,10 +605,13 @@ fn console_rows(path: &Path) {
         .unwrap()
         .expect("the account is there");
     store
-        .console_put_login(&console_login(1), &CONSOLE_LIMITS, 1_000)
-        .unwrap();
-    store
-        .console_create_session(&console_session(3, "ext-Ann"), &CONSOLE_LIMITS, 1_000)
+        .console_finish_sign_in(
+            &console_sign_in(&store, 1),
+            &console_session(3, "ext-Ann"),
+            None,
+            &CONSOLE_LIMITS,
+            1_000,
+        )
         .unwrap();
 }
 
@@ -683,6 +685,54 @@ fn note_newest_delivered(path: &Path) {
     .unwrap();
 }
 
+/// A real import refuses an unchanged backup before it writes anything, and says both ways on.
+/// A dry run takes it, for the rehearsal. Once an operator had the access kept it is imported:
+/// the mark stays behind, and the report says that the leases came over as they were.
+#[test]
+fn a_backup_is_imported_only_when_its_access_is_kept() {
+    let name = "a_backup_is_imported_only_when_its_access_is_kept";
+    let Some((config, issuer, dir)) = setup(name) else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, ENTRIES, THROUGH);
+    let copy = dir.path().join("copy.db");
+    attenuo_audit::backup(&path, &copy).expect("backup");
+    let target = Target::new(&config);
+    let import = |dry: bool| {
+        let options = ImportOptions::default().dry_run(dry);
+        import_sqlite(&copy, &target.config, &keys(&issuer), options)
+    };
+    let note = |r: &ImportReport| {
+        let mut notes = r.not_copied.iter();
+        let note = notes.find(|n| n.starts_with("the mark of a backup"));
+        note.expect("a line about the mark").to_string()
+    };
+    let refused = import(false).expect_err("an unchanged backup");
+    assert_eq!(refused.code(), Some("restored"), "{refused}");
+    let why = refused.to_string();
+    assert!(
+        why.contains("Start a SQLite server") && why.contains("--keep-access"),
+        "{why}"
+    );
+    assert_eq!(target.int("SELECT count(*) FROM leases"), 0);
+    let pending = "SELECT count(*) FROM audit_meta WHERE key = 'import_from_sqlite'";
+    assert_eq!(target.int(pending), 0);
+    let rehearsal = import(true).expect("a dry run");
+    assert!(note(&rehearsal).contains("only a dry run"), "{rehearsal:?}");
+    assert!(rehearsal.real_import_is_refused());
+
+    attenuo_audit::backup_mark(&copy, attenuo_audit::BackupMarkAsk::KeepAccess).expect("keep");
+    let rehearsal = import(true).expect("a dry run of a kept file");
+    assert!(!rehearsal.real_import_is_refused());
+    let report = import(false).expect("import");
+    assert!(note(&report).contains("copied as they are"), "{report:?}");
+    assert!(!report.real_import_is_refused());
+    assert!(target.int("SELECT count(*) FROM leases") > 0);
+    let mark = attenuo_audit::BACKUP_MARK_KEY;
+    let kept = format!("SELECT count(*) FROM audit_meta WHERE key = '{mark}'");
+    assert_eq!(target.int(&kept), 0);
+}
+
 /// The plan's round trip: a pruned store with approvals, counters and markers is copied,
 /// verifies on Postgres with the same report, every table's digest matches, and the copy is
 /// a working store: a node leads it, its log verifies and takes the next entry, a new
@@ -717,7 +767,7 @@ fn a_pruned_store_round_trips() {
     assert_eq!(report.dpop_max_iat.as_deref(), Some("4000000000"));
     let head = report.head.clone().expect("a head");
     // Every table the import copies holds rows.
-    assert_eq!(report.tables.len(), 28, "{:?}", report.tables);
+    assert_eq!(report.tables.len(), 29, "{:?}", report.tables);
     for t in &report.tables {
         assert!(t.rows > 0, "table {} is empty in the test store", t.table);
     }
@@ -733,11 +783,10 @@ fn a_pruned_store_round_trips() {
         head.1
     );
     target.assert_anchor_rule_holds();
-    // The console's sign-ins and sessions are not copied: operators sign in again.
-    for t in ["console_logins", "console_sessions"] {
-        assert_eq!(target.int(&format!("SELECT count(*) FROM {t}")), 0, "{t}");
-        assert!(!report.tables.iter().any(|d| d.table == t), "{t}");
-    }
+    // The console's sessions are not copied: operators sign in again.
+    let t = "console_sessions";
+    assert_eq!(target.int(&format!("SELECT count(*) FROM {t}")), 0);
+    assert!(!report.tables.iter().any(|d| d.table == t));
     assert!(
         report
             .not_copied
@@ -876,20 +925,13 @@ fn console_accounts_came_over(store: &PostgresLeaseStore, source: &SqliteLeaseSt
         (13, "ext-Cat", false),
         (14, "ext-Dan", false),
     ] {
-        store
-            .console_put_login(&console_login(n), &CONSOLE_LIMITS, 1_002)
-            .unwrap();
-        store
-            .console_take_login(&[n; 32], &CONSOLE_LIMITS, 1_002)
-            .unwrap()
-            .expect("the sign-in is there");
         let rule = AccountRule {
             external_id: person,
             unknown: UnknownAccounts::Allow,
         };
         let put = store
             .console_finish_sign_in(
-                &[n; 32],
+                &console_sign_in(store, n),
                 &console_session(n, person),
                 Some(&rule),
                 &CONSOLE_LIMITS,
@@ -1714,6 +1756,11 @@ fn a_source_this_build_cannot_read_is_refused() {
         "latched.db",
         Some("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{}')"),
         "latched",
+    );
+    try_copy(
+        "restored.db",
+        Some("INSERT INTO audit_meta (key, value) VALUES ('backup_copy', '{\"access\":\"end\",\"by_operator\":true}')"),
+        "restored",
     );
     try_copy(
         "real.db",

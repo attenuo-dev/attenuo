@@ -10,7 +10,7 @@
 //!   chain beside the claims.
 //! - `ou_sig_message/{hops}`: building the bytes `ou_sig` signs (RFC 8785 canonical JSON of
 //!   the user block and the root hop), done once per verification.
-//! - `ed25519_verify`: one bare Ed25519 verification (`ring`) of a 1 KiB message; `verify`
+//! - `ed25519_verify`: one bare Ed25519 verification (`aws-lc-rs`) of a 1 KiB message; `verify`
 //!   does two, the outer JWT signature and `ou_sig`.
 //!
 //! ```text
@@ -23,8 +23,8 @@ use std::hint::black_box;
 use attenuo_core::{AgentId, ArgConstraint, Capability, CapabilitySet, OriginatingUser};
 use attenuo_token::claims::ou_sig_message;
 use attenuo_token::{Issuer, IssuerConfig};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::json;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -122,7 +122,7 @@ fn bench_verify(c: &mut Criterion) {
             b.iter(|| ou_sig_message(black_box(ISS), &chain.originating_user, &chain.hops[0]))
         });
     }
-    let rng = ring::rand::SystemRandom::new();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
     let msg = vec![7u8; 1024];

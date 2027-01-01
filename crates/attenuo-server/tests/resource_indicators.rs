@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use common::Running;
 
-const ADMIN: &str = "resource-test-admin";
+const ADMIN: &str = "resource-test-admin-0123456789abcdef";
 const BASE: &str = "https://attenuo.example";
 const GITHUB: &str = "https://attenuo.example/mcp/github";
 const FILES: &str = "https://attenuo.example/mcp/files";
@@ -696,6 +696,7 @@ async fn required_without_discovery_does_not_start_adr0032() {
 fn an_audience_that_is_an_endpoint_url_does_not_start_adr0032() {
     let build = |audience: &str| {
         let mut cfg = Config::from_toml(&ON.replace("attenuo-test", audience)).unwrap();
+        cfg.admin.token = Some(ADMIN.into());
         cfg.audit.sqlite_path = ":memory:".into();
         cfg.upstreams = vec![
             UpstreamConfig::new("files", "http://127.0.0.1:9/mcp"),

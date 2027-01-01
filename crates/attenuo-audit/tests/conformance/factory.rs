@@ -1589,7 +1589,7 @@ mod pg {
                 "hop_limits",
                 "leases",
                 "lease_bindings",
-                "console_logins",
+                "console_used_sign_ins",
                 "console_sessions",
             ]
             .iter()

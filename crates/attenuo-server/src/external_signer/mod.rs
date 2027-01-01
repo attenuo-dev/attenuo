@@ -26,6 +26,7 @@ use attenuo_token::{Issuer, IssuerConfig, SignerErrorKind, TokenError};
 
 pub(crate) use self::core::{Backend, Signer};
 use self::limiter::Limiter;
+pub(crate) use self::limits::{check_kids, MAX_KIDS, MAX_KIDS_OF_TENANTS};
 pub(crate) use self::self_test::SelfTest;
 use crate::config::{GcpKmsSignerSection, IssuerSection, Pkcs11SignerSection, VaultSignerSection};
 use crate::metrics::Metrics;

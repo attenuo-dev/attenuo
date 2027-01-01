@@ -402,6 +402,32 @@ test('lease page of the run: user windows match `attenuo lease tree`', async () 
   await bothThemes('lease-user-windows');
 });
 
+test('keyboard: open a lease revocation and cancel it without changing the lease', async () => {
+  await c.go(`#/lease/${data.rootLease}`);
+  await c.page.locator('ul.leases').waitFor();
+  const trigger = c.page.getByRole('button', { name: 'Revoke…', exact: true });
+  const focused = (locator) => locator.evaluate((el) => el === document.activeElement);
+  const keyboard = c.page.keyboard;
+  assert.equal((await leaseRow(data.rootLease)).active, true);
+
+  // Walk the tab order, including the navigation. A direct focus() would hide a skipped button.
+  for (let i = 0; i < 50 && !await focused(trigger); i++) await keyboard.press('Tab');
+  assert.ok(await focused(trigger), 'Tab did not reach Revoke');
+  await keyboard.press('Enter');
+  const dialog = c.page.getByRole('dialog', { name: 'Revoke lease' });
+  await dialog.waitFor();
+  assert.ok(await focused(dialog.getByLabel(/Reason/)), 'the reason should have initial focus');
+  await keyboard.type('keyboard smoke test');
+  await keyboard.press('Tab');
+  assert.ok(await focused(dialog.getByLabel(/Type the last/)), 'Tab should reach confirmation');
+  await keyboard.type(data.rootLease.slice(-6));
+  assert.ok(await dialog.getByRole('button', { name: 'Revoke', exact: true }).isEnabled());
+  await keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.ok(await focused(trigger), 'Escape did not return focus to Revoke');
+  assert.equal((await leaseRow(data.rootLease)).active, true, 'Escape revoked the lease');
+});
+
 test('leaving the page closes an open revoke dialog', async () => {
   await c.go(`#/lease/${data.rootLease}`);
   await c.page.locator('ul.leases').waitFor();
@@ -1602,8 +1628,28 @@ test('reload page: issuer keys, a refused rotation, then a rotation with an over
       assert.equal(await resultValue(p, 'keys', 'Added'), k2);
       assert.equal(await resultValue(p, 'keys', 'Removed'), 'none');
       assert.equal(await resultValue(p, 'keys', 'Audit signing key'), k2);
+      assert.equal(await p.page.locator('#reload-keys-result dt', { hasText: 'For the audit log only' }).count(), 0);
       await bothThemes('reload-keys-result', p);
     });
+
+    // The old key kept for the audit log only: it leaves the JWKS, and the answer says which
+    // keys verify no token. Then back, and they verify again.
+    const k1File = nodePath.join(E.autoDir, 'k1.pem');
+    const kids = async () => resultValue(p, 'keys', 'For the audit log only');
+    const logOnly = `private_key_pem_path = "${k2File}"\nprevious_audit_key_paths = ["${k1File}"]`;
+    const overlap = `private_key_pem_path = "${k2File}"\nprevious_key_paths = ["${k1File}"]`;
+    for (const [lines, only, warning, listed] of [
+      [logOnly, k1, `tokens signed by the retired kid \`${k1}\``, 1],
+      [overlap, 'none', `kid \`${k1}\` was for the audit log only and verifies tokens from now on`, 2],
+    ]) {
+      await withConfig((t) => t.replace(k1Line, lines), async () => {
+        await runReload(p, 'keys', 'Reload issuer keys…');
+        await p.page.waitForFunction((w) => (document.querySelector('#reload-keys-result')?.innerText ?? '').includes(w), warning);
+        assert.equal(await kids(), only);
+        assert.match(await resultValue(p, 'keys', 'Verifying keys'), new RegExp(k1));
+        assert.equal((await jwks()).length, listed);
+      });
+    }
     assert.deepEqual(await problemsBut(p, [422]), []);
   } finally {
     await p.close();

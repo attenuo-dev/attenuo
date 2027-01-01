@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use common::Running;
 
-const ADMIN: &str = "discovery-test-admin";
+const ADMIN: &str = "discovery-test-admin-0123456789abcdef";
 const BASE: &str = "https://attenuo.example";
 const PRM: &str = "/.well-known/oauth-protected-resource";
 const ASM: &str = "/.well-known/oauth-authorization-server";

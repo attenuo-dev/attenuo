@@ -43,7 +43,7 @@ Hop 0 today (`crates/attenuo-server/src/idp/`, [identity providers guide](../gui
 
 | Part | Reuse | Difference for a WAG |
 | --- | --- | --- |
-| Key cache (`idp::jwks::JwksCache`): https, no redirects, size and time bounds, `ca_pem_path`, refetch on unknown `kid` at most once per 30 s, tenant egress rule | As is | No discovery in the first version: `jwks_url`, or an inline `jwks` read with the rules of `[[agents]] jwks` (no private key members) |
+| Key cache (`idp::jwks::JwksCache`): https, no user info in the URL, no redirects, status 200 only, size and time bounds, `ca_pem_path`, refetch on unknown `kid` at most once per 30 s, tenant egress rule | As is | No discovery in the first version: `jwks_url`, or an inline `jwks` read with the rules of `[[agents]] jwks` (no private key members) |
 | Claim checks (`idp::check_claims`): signature, `iss`, `aud`, `exp`, `iat`, `nbf`, `sub`, clock skew | As is | Plus `jti` required, lifetime bound, `sub` text rules |
 | `typ` compare (`attenuo_token::jose::typ_is`) | As is | New value `oauth-wag+jwt` |
 | One-element `aud` array rule (ID-JAG) | Not reused | A WAG's `aud` is a single value (§5.1): a string, never an array |

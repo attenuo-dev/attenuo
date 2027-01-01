@@ -889,15 +889,15 @@ struct Idp {
 
 impl Idp {
     async fn start() -> Self {
+        use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
         use axum::routing::get;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
-        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let point = pair.public_key().as_ref().to_vec();
         let jwk = json!({
             "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "ec1",
@@ -1639,7 +1639,7 @@ async fn on_loopback_a_reload_takes_a_published_client_secret_with_a_warning() {
         json!([
             "[[agents]] `coder`, [[peps]] `gw2`: secret_sha256 is the digest of a published \
              example secret; accepted because the server only listens on loopback. Give each \
-             agent a random secret before binding another address."
+             agent a random secret before the server is reached from another host."
         ]),
         "{v}"
     );

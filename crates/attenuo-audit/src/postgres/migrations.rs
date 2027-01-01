@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use super::pool::{Deadline, PgConn};
 use super::{get, Tx};
+use crate::console::SIGN_INS_SCHEMA;
 use crate::error::AuditError;
 use crate::key_rows::REPLACED_KEYS_SCHEMA;
 
@@ -1899,6 +1900,19 @@ CREATE TABLE console_scim_state (
         AND (issuer IS NULL) = (unknown_accounts IS NULL))
 );";
 
+/// The step of [`SIGN_INS_SCHEMA`] (ADR-0050), as SQLite's: the rows of console sign-ins in
+/// progress go, and with them the sign-ins; the marks of used ones and the cancel counter come.
+/// The runtime role gets `SELECT, INSERT, UPDATE, DELETE` on the marks ([`RUNTIME_TABLES`]); the
+/// prune role nothing.
+const V_SIGN_INS: &str = "DROP TABLE console_logins;
+CREATE TABLE console_used_sign_ins (
+    state_sha256 BYTEA  PRIMARY KEY CHECK (length(state_sha256) = 32),
+    keep_until   BIGINT NOT NULL
+);
+CREATE INDEX console_used_sign_ins_until_idx ON console_used_sign_ins (keep_until);
+ALTER TABLE console_scim_state
+    ADD COLUMN cancel_counter BIGINT NOT NULL DEFAULT 0 CHECK (cancel_counter >= 0);";
+
 /// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
 /// table, empty, which no server writes yet.
 ///
@@ -2445,6 +2459,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         sql: V_REPLACED,
     },
     Migration {
+        version: SIGN_INS_SCHEMA,
+        description: "console sign-ins without a row (ADR-0050): `console_logins` is dropped with \
+                      its rows, so a sign-in in progress has to be started again; \
+                      `console_used_sign_ins`, empty, holds the marks of used sign-ins; \
+                      `console_scim_state` gets `cancel_counter` (0); no session is read or \
+                      written",
+        // A build of the version before reads and writes the table that goes.
+        compatible_from: SIGN_INS_SCHEMA,
+        sql: V_SIGN_INS,
+    },
+    Migration {
         version: crate::key_history::KEY_HISTORY_SCHEMA,
         description: "the key history: `key_history`, empty, with row-level security: from when \
                       on a key signed the audit chain or the tokens of a tenant; a row is only \
@@ -2485,7 +2510,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "notice_outbox",
     "lease_prune_state",
     "lease_prune_runs",
-    "console_logins",
+    "console_used_sign_ins",
     "console_sessions",
     "console_accounts",
     "console_groups",
@@ -2495,9 +2520,9 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 32];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
         .map_err(|_| AuditError::Storage("could not generate a key".into()))?;
     Ok(hex::encode(b))
@@ -3796,8 +3821,8 @@ mod tests {
 
     /// A build of the version before does not run on version 22, where it would let a person
     /// sign in whose account is blocked, nor on a later one, which holds a table or an index it
-    /// does not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This
-    /// build runs on each.
+    /// does not know or misses one it uses: it refuses the schema (`SchemaTooNew`), at open and
+    /// at a takeover. This build runs on each.
     #[test]
     fn a_build_of_the_version_before_does_not_run_on_version_22_or_a_later_one() {
         for version in 22..=POSTGRES_SCHEMA_VERSION {

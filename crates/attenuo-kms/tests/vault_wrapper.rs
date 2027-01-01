@@ -62,11 +62,11 @@ use attenuo_kms::{
     CacheConfig, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper, WrapContext, WrapError,
     WrapErrorKind as Kind, Wrapped, KEY_LEN, RETRY_PAUSE,
 };
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use fake_vault::wrap::{Fault, Ignores, Op};
 use fake_vault::{random_token, FakeVault, Mode};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use zeroize::Zeroizing;
 

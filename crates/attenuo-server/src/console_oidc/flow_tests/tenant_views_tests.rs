@@ -32,7 +32,7 @@ fn tenant_files(name: &str, console_roles: &str) -> String {
 /// `admin`; the platform lets tenants map `team` and `groups`. `alpha` also has an operator
 /// token. `off` (disabled) and `nokey` (no signing key) map `groups` = `staff` to `admin`, which
 /// gives nobody a role: they serve no route.
-async fn start(alpha_token: &str) -> H {
+pub(super) async fn start(alpha_token: &str) -> H {
     start_with(alpha_token, None).await
 }
 
@@ -605,6 +605,56 @@ async fn whoami_takes_its_role_and_scope_from_one_place() {
     );
 }
 
+/// A session made with another issuer or client id than the configured one reaches no tenant,
+/// whatever its claims map to there. One with no client id stored does.
+#[tokio::test]
+async fn a_session_of_another_issuer_or_client_id_reaches_no_tenant() {
+    let h = start(&format!(
+        "alpha-op-{}",
+        hex::encode(super::super::random32())
+    ))
+    .await;
+    h.idp.claims(|c| {
+        c.insert("team".into(), json!(["alpha-ops"]));
+    });
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    let audit = || async {
+        let r = h
+            .session_req(reqwest::Method::GET, "/t/alpha/admin/audit", &session)
+            .header(super::super::CSRF_HEADER, &csrf)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let (st, v) = audit().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let set = |issuer: &str, client: Option<&str>| {
+        rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+            .unwrap()
+            .execute(
+                "UPDATE console_sessions SET issuer = ?1, client_id = ?2",
+                rusqlite::params![issuer, client],
+            )
+            .unwrap();
+    };
+    let oidc = h.cfg.admin_ui.oidc.as_ref().unwrap();
+    for (issuer, client) in [
+        (oidc.issuer.as_str(), Some("another")),
+        ("https://other.example", Some(oidc.client_id.as_str())),
+        ("https://other.example", None),
+    ] {
+        set(issuer, client);
+        let (st, v) = audit().await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{issuer} {client:?}: {v}");
+        assert_eq!(v["code"], "tenant_unknown", "{issuer} {client:?}: {v}");
+    }
+    set(&oidc.issuer, None);
+    let (st, v) = audit().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
 /// Under the prefix of a tenant other than the default, a cookie of no session, or a session
 /// with no role there, answers exactly as a tenant that does not exist, for a read and for a
 /// write, whatever else is wrong with the request (no `Origin`, another content type, no CSRF
@@ -954,32 +1004,17 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
         let n = u32::try_from(n).unwrap();
         let mut state = [0u8; 32];
         state[..4].copy_from_slice(&n.to_be_bytes());
-        h.oidc
-            .sessions
-            .put_login(
-                attenuo_audit::ConsoleLogin {
-                    state_sha256: state,
-                    binding_sha256: state,
-                    client: "127.0.0.2".into(),
-                    created_at: now,
-                    expires_at: now + 600,
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        h.oidc
-            .sessions
-            .take_login(state, now)
-            .await
-            .unwrap()
-            .unwrap();
+        let sign_in = attenuo_audit::ConsoleSignIn {
+            state_sha256: state,
+            started_at: now,
+            counters: attenuo_audit::SignInCounters::default(),
+        };
         let mut id = state;
         id[31] = 1;
         h.oidc
             .sessions
             .finish(
-                state,
+                sign_in,
                 attenuo_audit::ConsoleSession {
                     id_sha256: id,
                     issuer: h.idp.issuer.clone(),
@@ -1379,4 +1414,43 @@ async fn the_providers_token_is_no_tenant_operators_token() {
         tries += 1;
         assert!(tries < 100, "the address is never held back");
     }
+}
+
+/// The browser cookie and the login cookie of a step-up say that an account has all its roles
+/// from tenants, which bounds their kept places; one with a role on the platform is not among
+/// them.
+#[tokio::test]
+async fn the_cookies_say_whose_roles_are_all_from_tenants() {
+    let h = start(&"c".repeat(64)).await;
+    let told = |claim: &'static str, value: &'static str| {
+        h.idp.claims(move |c| {
+            c.remove("groups");
+            c.remove("team");
+            c.insert(claim.into(), json!([value]));
+        });
+        let h = &h;
+        async move {
+            let s = h.start_login().await;
+            let code = h.idp.authorize(&s.location);
+            let r = h
+                .callback(
+                    &[("code", &code), ("state", &s.state)],
+                    Some(&s.login_cookie),
+                )
+                .await;
+            let set = set_cookies(r.headers());
+            let browser = cookie_value(&set, super::super::BROWSER_COOKIE).unwrap();
+            let (account, _) = h.oidc.sign_ins.known(&browser).unwrap();
+            let session = cookie_value(&set, super::super::SESSION_COOKIE).unwrap();
+            let up = h.start_step_up(&session).await;
+            let (start, _) = h.oidc.sign_ins.open(&up.login_cookie).unwrap();
+            let of_step_up = start.step_up.unwrap().account;
+            assert_eq!(of_step_up.tag, account.tag);
+            (account.tenants_only, of_step_up.tenants_only)
+        }
+    };
+    assert_eq!(told("team", "alpha-ops").await, (true, true));
+    // Its role is in the default tenant, from the platform's file.
+    assert_eq!(told("groups", "staff").await, (false, false));
+    assert_eq!(told("groups", "platform-viewers").await, (false, false));
 }

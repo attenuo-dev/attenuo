@@ -36,7 +36,7 @@ use crate::error::AuditError;
 use crate::key_rows::valid_key_id;
 
 /// The schema version that adds the table, in SQLite and in Postgres.
-pub const KEY_HISTORY_SCHEMA: u32 = 29;
+pub const KEY_HISTORY_SCHEMA: u32 = 30;
 
 /// The most rows a tenant's history holds, which the schema of both stores says too. One or two
 /// are added per change of a key or of the way tokens are signed: at two a day it takes 13 years,

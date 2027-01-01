@@ -186,6 +186,11 @@ fn the_issuer_is_an_https_url_without_query_or_fragment() {
     let mut e = entry(&wip);
     e.issuer = "http://127.0.0.1:9000".into();
     WagRegistry::from_config(&config(vec![e])).unwrap();
+    refused_with(
+        &wip,
+        |e| e.issuer = "https://u:p@agents.example.com".into(),
+        "[[wag_issuers]] `https://***@agents.example.com/`: issuer: carries user info",
+    );
 }
 
 #[test]
@@ -540,9 +545,16 @@ async fn a_good_wag_verifies_to_the_prefixed_principal() {
     assert_eq!(v.sub, "agent-7");
     assert_eq!(v.expires_at, 1_000_200);
     assert_eq!(v.replay_until, 1_000_260);
+    let default = attenuo_core::TenantId::default_tenant();
+    let jti = c["jti"].as_str().unwrap();
     assert_eq!(
-        v.replay_key,
-        format!("wag\n{WIP}\n\n{}", c["jti"].as_str().unwrap())
+        replay_key(&reg.entries[0].config, &v.jti, &default),
+        format!("wag\n{WIP}\n\n{jti}")
+    );
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    assert_eq!(
+        replay_key(&reg.entries[0].config, &v.jti, &acme),
+        format!("tenant-wag\n[\"acme\",\"{WIP}\",\"\",\"{jti}\"]")
     );
     let user = originating_user(&reg.entries[0], &v).unwrap();
     assert_eq!(user.subject, v.principal);
@@ -817,7 +829,11 @@ async fn entry_match_is_exact_r6_r8() {
     c["org"] = "acme".into();
     let w = verify(&reg, &wip.sign(&c)).await.unwrap();
     assert_eq!(w.principal, "a/x");
-    assert_ne!(v.replay_key, w.replay_key);
+    let default = attenuo_core::TenantId::default_tenant();
+    let key =
+        |v: &VerifiedWag, entry: usize| replay_key(&reg.entries[entry].config, &v.jti, &default);
+    assert_eq!(v.jti, w.jti);
+    assert_ne!(key(&v, 0), key(&w, 1));
     let member = audit_member(reg.find(&wip.sign(&c)).unwrap(), &w, None);
     assert_eq!(member["tenant"], "acme");
 }
@@ -1249,6 +1265,22 @@ async fn redeem(router: &axum::Router, wag: &str) -> (u16, Value) {
     )
 }
 
+/// A WAG's token is issued only when the state it was judged by is still in force, as for every
+/// step that commits: if not, the grant is refused and not used up. (A tenant's file holds no
+/// `[[wag_issuers]]` yet and the default tenant's state is never replaced, so the test says when
+/// it counts as replaced.)
+#[tokio::test]
+async fn a_wag_is_checked_against_the_state_in_force_before_it_commits() {
+    let (router, state, wip) = wag_server(|_, _| {});
+    let wag = live_wag(&wip, "w1");
+    *state.tenants().replaced_at.lock().unwrap() = Some("wag");
+    let (status, body) = redeem(&router, &wag).await;
+    assert_eq!((status, &body["code"]), (503, &"tenant_changed".into()));
+    *state.tenants().replaced_at.lock().unwrap() = None;
+    let (status, body) = redeem(&router, &wag).await;
+    assert_eq!(status, 200, "{body}");
+}
+
 /// One entry's grants cannot fill the replay store: at its share it is refused `503
 /// replay_cache_full`, a WAG used before is still answered as a replay, and once a grant is
 /// refused for the share nothing of it is used (the same WAG works when room comes back).
@@ -1370,7 +1402,8 @@ async fn a_full_share_answers_a_grant_used_meanwhile_as_a_replay() {
     c["exp"] = (t + 200).into();
     c["jti"] = jti.clone().into();
     let wag = wip.sign(&c);
-    let key = replay_key(&entry.config, &jti);
+    let default = attenuo_core::TenantId::default_tenant();
+    let key = replay_key(&entry.config, &jti, &default);
     let weak = Arc::downgrade(&state);
     share.set_hook(move || {
         if let Some(state) = weak.upgrade() {
@@ -1413,7 +1446,7 @@ async fn a_grant_refused_by_the_entry_rate_is_not_used_up() {
         got.1
     );
     let tenant = state.tenants().default_tenant();
-    let key = replay_key(&tenant.wags.entries[0].config, &jti);
+    let key = replay_key(&tenant.wags.entries[0].config, &jti, tenant.id());
     assert!(!state
         .replay
         .is_used(

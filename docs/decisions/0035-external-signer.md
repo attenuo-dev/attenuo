@@ -280,6 +280,10 @@ Made for [ADR-0041](0041-cloud-kms-and-hsm-signers.md) in PR 2b of the [KMS sign
 5. `/readyz` has `checks.signer_audit` and `checks.signer_token`; `checks.signer` is failing while either is.
 6. The self-test compares its two signatures only for a backend that says it is deterministic, as Vault does. One that says it is not gives no secret material: the secret behind the DPoP nonces and subject digests must then come from a file.
 
+### The audit log's keys at a start with a key file
+
+- 26 December 2026: a start with a key file on SQLite is held to a part of what "The audit log's keys at start" says for an external signer: the key of the log's newest checkpoint must be among the verifying keys, or the start is refused. Keys of older checkpoints and anchors are named in a warning. `[issuer] dropped_audit_kids` names keys that must not be trusted any more, and both checks and the keys reload leave them out ([config](../reference/config.md#a-start-with-another-signing-key)). The chain of each tenant is held to the same rule: its tenant has no keys until the key is back or is listed.
+
 ### Vault API facts used from memory
 
 The vendor documentation could not be fetched while this was written, and the backend has not been run against a real Vault: the tests use a fake written from these facts, so they do not show the facts are right. `scripts/live-vault-smoke.sh` (not part of CI) runs the backend against `vault server -dev`: the key listing, the `vault:v1:` signatures, the 403 for a key the policy does not cover, the pins, a mint and an exchange verified with `openssl`, an audit checkpoint and `audit verify`, and a rotation with pins and reloads. A Vault binary was downloaded once for this change, but running it was not permitted in the environment it was written in, so the script has not been run; until it has, everything below is from memory and should be checked against the Vault documentation for the Transit secrets engine and its HTTP API before this ADR is accepted. Where a fact is doubtful, the code is written to fail closed and say what to check:

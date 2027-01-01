@@ -1,0 +1,45 @@
+groups:
+  - name: attenuo
+    rules:
+      - alert: AttenuoAuditAppendFailed
+        expr: increase(attenuo_audit_append_errors_total[5m]) > 0
+        annotations:
+          runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuoauditappendfailed
+          summary: Audit append failed. Check storage errors and available disk space.
+      - alert: AttenuoAuditSinkDropped
+        expr: increase(attenuo_audit_sink_dropped_total[5m]) > 0
+        annotations:
+          runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuoauditsinkdropped
+          summary: Audit delivery dropped records. Check the sink and its backlog.
+
+      # Match decisions from the same scrape target, including any cluster labels.
+      - alert: AttenuoCheckpointStale
+        expr: |
+          time() - attenuo_audit_checkpoint_last_timestamp_seconds > 900
+            and ignoring (decision, reason) rate(attenuo_decisions_total[15m]) > 0
+        for: 5m
+        annotations:
+          runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuocheckpointstale
+          summary: Decisions continue without a recent signed checkpoint. Check the signer.
+      - alert: AttenuoWalCheckpointStale
+        expr: time() - attenuo_audit_wal_last_complete_timestamp_seconds > 300
+        for: 5m
+        annotations:
+          runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuowalcheckpointstale
+          summary: No recent complete SQLite WAL checkpoint. Check disk latency and long reads.
+
+      # Keep scrape labels when combining the kinds of budget refusal.
+      - alert: AttenuoBudgetExhaustedSpike
+        expr: |
+          sum without (kind, at) (rate(attenuo_budget_exhausted_total[5m]))
+            > 5 * sum without (kind, at) (rate(attenuo_budget_exhausted_total[1h] offset 1h)) + 0.1
+        for: 10m
+        annotations:
+          runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuobudgetexhaustedspike
+          summary: Budget refusals spiked. Check for repeated calls or low limits.
+      - alert: AttenuoRunLockWaitHigh
+        expr: histogram_quantile(0.99, rate(attenuo_run_lock_wait_seconds_bucket[5m])) > 0.05
+        for: 10m
+        annotations:
+          runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuorunlockwaithigh
+          summary: Run lock wait p99 exceeds 50 ms. Check concurrent calls in the same run.

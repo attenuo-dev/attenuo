@@ -34,7 +34,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-const ADMIN: &str = "strict-credentials-admin";
+const ADMIN: &str = "strict-credentials-admin-0123456789abcdef";
 const BASE: &str = "https://attenuo.example";
 const IDP: &str = "https://idp.example";
 const WIP: &str = "https://wip.example";
@@ -144,6 +144,7 @@ impl Harness {
             credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::new(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }];
         cfg.root_grants = ["planner", "signer"]

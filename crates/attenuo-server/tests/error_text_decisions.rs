@@ -158,6 +158,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
      of the table that misses a key",
     ),
     (
+        "attenuo-server/src/oidc_client/mod.rs",
+        "error",
+        "the `error` member of a token endpoint's answer, a code with fixed values (RFC 6749 \
+     section 5.2), not words: `invalid_client` is about the console's own client, not the code",
+    ),
+    (
         "attenuo-server/src/scim/accounts.rs",
         "e.stable_code()",
         "the stable error code of an `ApiError` (`audit_outcome_unknown`, set where the store's \

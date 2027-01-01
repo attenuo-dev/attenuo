@@ -28,7 +28,9 @@ Have these ready:
 
 - **A maintenance window.** The store serves nothing from step 2 to step 6. `store enable-tenancy` reads the whole audit log since its last prune, once for the dry run and once for the real run. The dry run shows how long that takes on your store.
 - **`[server] public_url`.** Each tenant's issuer URL is `<public_url>/t/<tenant>`. Choose a URL that stays: tokens carry it. `[issuer] issuer` must not be `<public_url>/t` or lie under it; the start is refused then. If you have to change it for that, the `iss` of the default tenant's tokens changes with it, and so does the `aud` its clients put in their assertions.
+- **A clock skew of 600 seconds at most.** `clock_skew_seconds` of every `[[idps]]` entry; a longer one refuses the start.
 - **Two directories**, neither inside the other: one for the tenants' files and one for their keys. Or, in place of the second, keys in Vault ([below](#keys-in-vault)).
+- **On Linux, `fs.protected_hardlinks` at 1.** `sysctl fs.protected_hardlinks`, run as root on each host, shows it; in a container it is the host's. `sysctl -w fs.protected_hardlinks=1` sets it, and a file in `/etc/sysctl.d` keeps it. With another value the server does not start with tenancy on. Before Linux 5.19 (`uname -r`) only root can read it, so there a server under another account does not start either: when the value is 1, set `allow_unprotected_hardlinks = true` in `[tenancy]` ([reference](../reference/config.md#the-tenant-file-tenanttoml)). Trying the config in step 4 shows both for the host it is tried on, before the store is marked; on Postgres look at the other hosts yourself.
 - **A scope for each operator.** Every `[[admin.operators]]` entry needs `scope = "platform"` or `tenant = "default"` ([reference](../reference/config.md#with-tenancy-on)).
 - **An issuer key that works with tenancy.** A key in files or in Vault does. With `[issuer.gcp_kms]` (Google Cloud KMS) or `[issuer.pkcs11]` (an HSM) the server does not start with tenancy on. Move the issuer key first, or do not turn tenancy on.
 - **Your number of tenants.** Above 896 a start needs a higher limit, and on Postgres the time of a takeover grows with them ([Known limits](#known-limits)).
@@ -105,6 +107,7 @@ egress_allow = ["idp.example.com", "*.mcp.example.com", "10.20.0.0/16"]
 - **Operators:** give every `[[admin.operators]]` entry a `scope` or a `tenant`. An entry with neither stops the start.
 - **The guard, if you want one:** `guard_policies` names one file of `forbid` policies that holds for every tenant, `default` included ([the platform guard](writing-policies.md#the-platform-guard-tenancy)). It must be outside `directory`.
 - **Console sign-in, if you use it:** give every `[[admin_ui.oidc.roles]]` entry a `scope = "platform"` or a `tenant = "default"`. An entry with neither gives nobody a role.
+- **A public address asks for real credentials.** With the `public_url` above the server refuses to start with a weak `[admin] token`, with a published example secret, or with policies that ask for approvals and neither `[approvals] client_id` nor `allow_unset_client_id = true` ([the rule](../reference/config.md#what-counts-as-reachable-from-another-host)). A tenant whose own policies ask for approvals needs one of the two in its `tenant.toml`, or it is refused.
 - On Postgres, `[store] pool_size` must be at least 2. Take 17 or more, so that background work keeps a connection of its own.
 
 No key of `[tenancy]` can be set from an environment variable. All keys are in the [config reference](../reference/config.md#tenancy).
@@ -238,7 +241,7 @@ Check on each of them that `drift` in `GET /admin/cluster` is empty. It does not
 
    `attenuo admin operator new` prints an entry for the server's own config. Take only its `token_sha256`, and keep the token.
 
-   Paths are relative to the tenant's directory. What the file may hold is in the [reference](../reference/config.md#the-tenant-file-tenanttoml).
+   Paths are relative to the tenant's directory, and lead to files inside it. What the file may hold is in the [reference](../reference/config.md#the-tenant-file-tenanttoml).
 
 2. **The key.** On SQLite the server makes the tenant's key when it first loads the tenant. On Postgres every node must have the same key. With a shared keys directory the leader makes it. Without one, make it yourself and copy it to every node before you go on:
 
@@ -329,7 +332,7 @@ Two things about tenants do stop the start: a `[tenancy.imports.<tenant>]` secti
 Restoring the backup of step 3 gives you the store from before tenancy, for a server without `[tenancy]`. Everything written since is gone: records, revocations, spent budgets, every tenant's data ([what a restore means](backup-restore.md#what-a-restore-of-an-older-backup-means)).
 
 - **Postgres with a sink that can be read back:** the start is refused, because the sink holds checkpoints that the database no longer has. Follow [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected).
-- **SQLite:** a server on SQLite does not ask the sink at its start, with tenancy on or off. **It does not tell you that the file is older than what the sink holds.** With tenancy still on in the config, the start is refused, because the older file is not marked (`tenancy_store_not_enabled`). Without tenancy it starts, and says nothing. So after every restore of a SQLite file compare it with the shipped checkpoints yourself ([Checking a restore](backup-restore.md#checking-a-restore)).
+- **SQLite:** a server on SQLite does not ask the sink at its start, with tenancy on or off. **It does not tell you that the file is older than what the sink holds.** With tenancy still on in the config, the start is refused, because the older file is not enabled for tenancy (`tenancy_store_not_enabled`). Without tenancy it starts. A copy made with `attenuo audit backup` has [a mark](backup-restore.md#the-mark-of-a-backup): the server says that it is a restored backup and revokes every lease in it, unless somebody ran `attenuo audit restore-mark --keep-access` on the copy. For any other copy it says nothing. So after every restore of a SQLite file compare it with the shipped checkpoints yourself ([Checking a restore](backup-restore.md#checking-a-restore)).
 
 ## How long a start takes
 

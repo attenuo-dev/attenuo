@@ -1304,7 +1304,7 @@ pub(super) fn tenant_entry_at(
     .transpose()
 }
 
-/// The entry hash of each row [`tenant_entry_at`] reads, for many chains in one statement: the
+/// The entry of each row [`tenant_entry_at`] reads, for many chains in one statement: the
 /// row of each tenant of `asked` at the seq beside it, by the tenant it names. A chain with no
 /// such row is not in the answer; a row that does not decode is that chain's own error.
 ///
@@ -1314,7 +1314,7 @@ pub(super) fn tenant_entry_at(
 pub(super) fn tenant_entries_at(
     tx: &mut Tx<'_>,
     asked: &[(&TenantId, i64)],
-) -> Result<BTreeMap<String, Result<String, AuditError>>, AuditError> {
+) -> Result<BTreeMap<String, Result<AuditEntry, AuditError>>, AuditError> {
     let (tenants, seqs): (Vec<&str>, Vec<i64>) =
         asked.iter().map(|(t, seq)| (t.as_str(), *seq)).unzip();
     tx.query(
@@ -1327,7 +1327,7 @@ pub(super) fn tenant_entries_at(
         &[&tenants, &seqs],
     )?
     .iter()
-    .map(|r| Ok((get(r, 18)?, entry_of(r).map(|e| e.entry_hash))))
+    .map(|r| Ok((get(r, 18)?, entry_of(r))))
     .collect()
 }
 

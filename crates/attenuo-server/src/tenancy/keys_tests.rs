@@ -43,6 +43,8 @@ impl Fixture {
              [audit]\ncheckpoint_every = 4\n"
         ))
         .unwrap();
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),
@@ -1304,7 +1306,7 @@ async fn a_keys_reload_puts_a_changed_lifetime_in_force_with_the_same_keys() {
 
 /// An external signer that counts what it was asked to sign.
 struct Counting {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     asked: std::sync::atomic::AtomicUsize,
 }
 
@@ -1314,7 +1316,7 @@ impl attenuo_token::ExternalSigner for Counting {
     }
 
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
 
@@ -1343,7 +1345,7 @@ async fn a_keys_reload_with_the_same_key_gives_the_chain_the_new_signer() {
         )
         .unwrap();
     let old = Arc::new(Counting {
-        key: ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).unwrap(),
         asked: std::sync::atomic::AtomicUsize::new(0),
     });
     let asked = || old.asked.load(std::sync::atomic::Ordering::SeqCst);
@@ -1809,11 +1811,9 @@ struct EndsReads(PathBuf);
 #[cfg(unix)]
 impl Drop for EndsReads {
     fn drop(&mut self) {
-        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::FileTypeExt as _;
         if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_fifo()) {
-            let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
-            let mut writer = std::fs::OpenOptions::new();
-            let _ = writer.write(true).custom_flags(flags).open(&self.0);
+            crate::test_end_fifo_reads(&self.0);
         }
     }
 }
@@ -2174,13 +2174,13 @@ impl Drop for Abort {
 
 impl FakeIdp {
     async fn start() -> Self {
+        use aws_lc_rs::signature::KeyPair as _;
         use base64::Engine as _;
-        use ring::signature::KeyPair as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
         let jwks = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
                                     "use": "sig", "kid": "k1", "x": x}]});
@@ -2224,6 +2224,7 @@ impl FakeIdp {
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: Default::default(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }
     }

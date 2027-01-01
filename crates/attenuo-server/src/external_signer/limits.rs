@@ -9,14 +9,22 @@ use super::limiter::MIN_RATE;
 
 /// Most `max_attempts`.
 const MAX_ATTEMPTS: u32 = 5;
-/// Most `expected_kids`.
-const MAX_EXPECTED_KIDS: usize = 64;
+/// Most kids in one list of the issuer's keys.
+pub(crate) const MAX_KIDS: usize = 64;
+/// Most kids in one list for the keys of every tenant.
+pub(crate) const MAX_KIDS_OF_TENANTS: usize = 4096;
 
-/// Whether each of `kids` is a `kid`, none is there twice, and there are not too many. An empty
-/// list passes: the refusal of one needs the key's own `kid`, which is read later.
+/// [`check_kids`] of the `expected_kids` of the section `at`.
 pub(super) fn check_expected_kids(at: &str, kids: &[String]) -> anyhow::Result<()> {
-    if kids.len() > MAX_EXPECTED_KIDS {
-        anyhow::bail!("{at} expected_kids lists more than {MAX_EXPECTED_KIDS} kids");
+    check_kids(&format!("{at} expected_kids"), kids, MAX_KIDS)
+}
+
+/// Whether each of `kids`, the setting `list`, is a `kid`, none is there twice, and there are at
+/// most `max`. An empty list passes: the refusal of an empty `expected_kids` needs the key's own
+/// `kid`, which is read later.
+pub(crate) fn check_kids(list: &str, kids: &[String], max: usize) -> anyhow::Result<()> {
+    if kids.len() > max {
+        anyhow::bail!("{list} lists more than {max} kids");
     }
     for (i, kid) in kids.iter().enumerate() {
         let kid_ok = kid.len() == 22
@@ -25,12 +33,12 @@ pub(super) fn check_expected_kids(at: &str, kids: &[String]) -> anyhow::Result<(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
         if !kid_ok {
             anyhow::bail!(
-                "{at} expected_kids[{i}] is not a kid: 22 characters of base64url, as the JWKS \
-                 and the startup log show it"
+                "{list}[{i}] is not a kid: 22 characters of base64url, as the JWKS and the \
+                 startup log show it"
             );
         }
         if kids[..i].contains(kid) {
-            anyhow::bail!("{at} expected_kids lists `{kid}` twice");
+            anyhow::bail!("{list} lists `{kid}` twice");
         }
     }
     Ok(())

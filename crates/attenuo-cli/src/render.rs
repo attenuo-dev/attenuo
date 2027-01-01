@@ -1107,6 +1107,17 @@ pub(crate) fn render_policies(v: &Value) -> String {
     out
 }
 
+/// The line of `policy lint` and `policy check` on the policy whose cost grows fastest with the
+/// size of an argument.
+pub(crate) fn heaviest_policy(path: &str, id: &str, units_per_byte: u64) -> String {
+    format!(
+        "{path}: heaviest policy {}: {units_per_byte} units for each byte of an argument (the \
+         policies of a call may cost {})\n",
+        escape_controls(id),
+        attenuo_policy::MAX_POLICY_COST
+    )
+}
+
 /// `policy check`: the lint issues as `path:line:col: severity[stage] (id): message`, as
 /// `policy lint` prints them, then whether a reload would succeed.
 pub(crate) fn render_policy_check(v: &Value) -> String {
@@ -1135,6 +1146,11 @@ pub(crate) fn render_policy_check(v: &Value) -> String {
         json_text(&v["error_count"]),
         json_text(&v["warning_count"])
     ));
+    let heaviest = &v["heaviest_policy"];
+    let id = heaviest["policy_id"].as_str();
+    if let (Some(id), Some(units)) = (id, heaviest["units_per_byte"].as_u64()) {
+        out.push_str(&heaviest_policy(&path, id, units));
+    }
     let differs = if v["differs_from_loaded"] == true {
         "differs from the loaded policy set"
     } else {
@@ -1279,6 +1295,18 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
             out.push_str(&format!("  {verb:<8} {kid}\n"));
         }
     }
+    // Sent only when a key was or is for the audit log only. Those are among the keys counted
+    // above and verify no token.
+    if v.get("audit_only_kids").is_some() {
+        let kids = strs("audit_only_kids");
+        out.push_str(&format!(
+            "for the audit log only, verifying no token: {}\n",
+            kids.len()
+        ));
+        for kid in kids {
+            out.push_str(&format!("  log only {kid}\n"));
+        }
+    }
     out.push_str(&format!(
         "audit checkpoints signed by: {}\n",
         one("audit_signing_kid")
@@ -1418,6 +1446,22 @@ pub(crate) fn agents_reload_warnings(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `policy check` names the heaviest policy when the answer has one.
+    #[test]
+    fn policy_check_names_the_heaviest_policy() {
+        let mut answer = serde_json::json!({
+            "path": "p.cedar", "sha256": "ab", "differs_from_loaded": false, "ok": true,
+            "error_count": 0, "warning_count": 0, "issues": [], "policy_ids": ["scan"],
+            "heaviest_policy": {"policy_id": "scan\u{1b}", "units_per_byte": 7},
+        });
+        let line = "p.cedar: heaviest policy scan\\u{1b}: 7 units for each byte of an argument \
+                    (the policies of a call may cost 1000000000)\n";
+        let text = render_policy_check(&answer);
+        assert!(text.contains(line), "{text}");
+        answer["heaviest_policy"] = Value::Null;
+        assert!(!render_policy_check(&answer).contains("heaviest"));
+    }
+
     /// An entry as `GET /admin/audit` returns it, with `extra` merged into the record.
     fn entry(seq: u64, kind: &str, extra: Value) -> Value {
         let mut record = json!({
@@ -2640,6 +2684,35 @@ would revoke 1 lease(s) if revoked now
         assert_eq!(
             super::keys_reload_warnings(&json!({"kept_until_restart": []})),
             ""
+        );
+    }
+
+    #[test]
+    fn keys_reload_names_the_keys_for_the_audit_log_only() {
+        let mut answer = json!({
+            "signing_kid": "new", "previous_signing_kid": "new", "changed": true,
+            "verifying_kids": ["new", "old"], "added": [], "removed": [],
+            "audit_only_kids": ["old\u{1b}"], "audit_signing_kid": "new",
+            "warnings": ["tokens signed by kid `old` no longer verify\u{7}"],
+        });
+        assert_eq!(
+            super::render_keys_reload(&answer),
+            "signing key: new (kept)\n\
+             verifying keys: 2 in force, 0 added, 0 removed\n\
+             for the audit log only, verifying no token: 1\n\
+             \x20 log only old\\u{1b}\n\
+             audit checkpoints signed by: new\n"
+        );
+        assert_eq!(
+            super::keys_reload_warnings(&answer),
+            "warning: tokens signed by kid `old` no longer verify\\u{7}\n"
+        );
+        // A key that moved back: the member is there and empty.
+        answer["audit_only_kids"] = json!([]);
+        let out = super::render_keys_reload(&answer);
+        assert!(
+            out.contains("verifying no token: 0\naudit checkpoints"),
+            "{out}"
         );
     }
 

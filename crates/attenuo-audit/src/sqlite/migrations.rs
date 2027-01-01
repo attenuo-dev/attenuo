@@ -307,6 +307,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         apply: |_| Ok(()),
     },
     Migration {
+        version: crate::console::SIGN_INS_SCHEMA,
+        description: "console sign-ins without a row (ADR-0050): `console_logins` is dropped with \
+                      its rows, so a sign-in in progress has to be started again; \
+                      `console_used_sign_ins`, empty, holds the marks of used sign-ins; \
+                      `console_scim_state` gets `cancel_counter` (0); no session is read or \
+                      written",
+        apply: |conn| Ok(conn.execute_batch(super::console::SIGN_INS_STEP)?),
+    },
+    Migration {
         version: crate::key_history::KEY_HISTORY_SCHEMA,
         description: "the key history: `key_history`, empty: from when on a key signed the \
                       audit chain or the tokens of a tenant; triggers let a row only be added, \
@@ -397,6 +406,9 @@ fn run(conn: &mut Connection, migrations: &[Migration]) -> Result<SchemaState, A
         migrated_from,
     })
 }
+
+/// The migration that gave `audit_meta` its `min_reader_version` ([`v18_tenancy_gate`]).
+pub(super) const READER_GATE_VERSION: u32 = 18;
 
 /// The file's `PRAGMA user_version`.
 pub(super) fn user_version(conn: &Connection) -> Result<u32, AuditError> {
@@ -1550,13 +1562,35 @@ macro_rules! undo_key_history {
     };
 }
 
+/// The SQL of [`undo_sign_ins_sql`]; the key history, a later step, goes first.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_sign_ins {
+    () => {
+        concat!(
+            undo_key_history!(),
+            "DROP TABLE console_used_sign_ins; \
+         ALTER TABLE console_scim_state DROP COLUMN cancel_counter; \
+         CREATE TABLE console_logins ( \
+             state_sha256   BLOB    PRIMARY KEY CHECK (length(state_sha256) = 32), \
+             binding_sha256 BLOB    NOT NULL CHECK (length(binding_sha256) = 32), \
+             client         TEXT    NOT NULL, \
+             created_at     INTEGER NOT NULL, \
+             expires_at     INTEGER NOT NULL \
+         ) WITHOUT ROWID; \
+         ALTER TABLE console_logins ADD COLUMN started_at_change INTEGER NOT NULL DEFAULT 0; \
+         CREATE INDEX console_logins_client_idx ON console_logins(client, created_at); \
+         CREATE INDEX console_logins_expiry_idx ON console_logins(expires_at); "
+        )
+    };
+}
+
 /// The SQL of [`undo_delegated_keys_sql`]; those of the notes of deliveries and the index
 /// of migration 24 go first.
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_delegated_keys {
     () => {
         concat!(
-            undo_key_history!(),
+            undo_sign_ins!(),
             "DROP TABLE sink_notes; DROP INDEX tenant_audit_admin_idx; DROP TABLE delegated_keys; "
         )
     };
@@ -1585,6 +1619,15 @@ macro_rules! undo_console_accounts {
 #[doc(hidden)]
 pub fn undo_key_history_sql() -> &'static str {
     undo_key_history!()
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the tables of the
+/// version before the step of console sign-ins without a row: `console_logins`, empty, is back.
+/// The other `undo_` SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_sign_ins_sql() -> &'static str {
+    undo_sign_ins!()
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 22, before
@@ -2089,7 +2132,8 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
          DROP TABLE IF EXISTS tenant_checkpoints; DROP TABLE IF EXISTS tenant_audit_anchors; ",
         "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions; \
          DROP TABLE IF EXISTS console_accounts; DROP TABLE IF EXISTS console_groups; \
-         DROP TABLE IF EXISTS console_group_members; DROP TABLE IF EXISTS console_scim_state;"
+         DROP TABLE IF EXISTS console_group_members; DROP TABLE IF EXISTS console_scim_state; \
+         DROP TABLE IF EXISTS console_used_sign_ins;"
     ))?;
     // The index of migration 11 holds the column, so it goes first and comes back after.
     conn.execute_batch("DROP INDEX IF EXISTS run_spans_seq_idx;")?;

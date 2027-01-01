@@ -692,6 +692,13 @@ pub(crate) fn lint_with_schema(
             report.error_count(),
             report.warning_count()
         );
+        if let Some(heaviest) = &report.heaviest_policy {
+            run.stdout.push_str(&crate::render::heaviest_policy(
+                &policy.display().to_string(),
+                &heaviest.policy_id,
+                heaviest.units_per_byte,
+            ));
+        }
     }
     if report.has_errors() {
         run.status = Status::Failed;

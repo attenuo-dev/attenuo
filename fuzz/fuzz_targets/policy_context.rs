@@ -6,7 +6,8 @@
 //! (`PolicyEngine::evaluate`) on arbitrary JSON.
 //!
 //! `github/create_issue` declares every input type, `decimal` and `set<decimal>` included, and
-//! its outcome is predicted by an oracle written here: a control character other than tab, line
+//! its outcome is predicted by an oracle written here: a name of more than 1,024 bytes gives
+//! `argument_name_too_long`, then a control character other than tab, line
 //! feed and carriage return in an argument's name or in any string or member name under it gives
 //! `argument_control_character`, then a top-level argument name that differs only in case from
 //! one the decision reads gives `argument_case_mismatch`, then a wrong user attribute gives
@@ -402,6 +403,17 @@ fn control_in(v: &Value) -> bool {
     }
 }
 
+/// Does `v` hold a member name of more than 1,024 bytes at any depth?
+fn long_name_in(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(long_name_in),
+        Value::Object(members) => members
+            .iter()
+            .any(|(k, v)| k.len() > 1_024 || long_name_in(v)),
+        _ => false,
+    }
+}
+
 fn sorted(mut o: attenuo_policy::Outcome) -> attenuo_policy::Outcome {
     o.policy_ids.sort_unstable();
     o.diagnostics.sort_unstable();
@@ -465,6 +477,18 @@ fuzz_target!(|input: Input| {
 /// The `create_issue` outcome against the oracle: the stage that denies, and which `dec_`
 /// policies decided.
 fn check_create_issue(chain: &DelegationChain, call: &ToolCall, out: &attenuo_policy::Outcome) {
+    if call
+        .arguments
+        .iter()
+        .any(|(k, v)| k.len() > 1_024 || long_name_in(v))
+    {
+        assert_eq!(
+            out.reason,
+            attenuo_policy::REASON_ARGUMENT_NAME_TOO_LONG,
+            "{out:?}"
+        );
+        return;
+    }
     if call
         .arguments
         .iter()

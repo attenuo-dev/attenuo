@@ -41,7 +41,7 @@ enum Mode {
 /// SHA-256 of what it is asked to sign and which budget (deadline) it was asked under, by
 /// order of first use.
 struct GoldenSigner {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     mode: Mutex<Mode>,
     deadlines: Mutex<Vec<Instant>>,
     events: Events,
@@ -52,7 +52,7 @@ impl attenuo_token::ExternalSigner for GoldenSigner {
         "golden"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
@@ -209,7 +209,7 @@ fn rows(log: &SqliteAudit) -> String {
 fn golden_run() -> (String, String) {
     let events: Events = Arc::new(Mutex::new(Vec::new()));
     let signer = Arc::new(GoldenSigner {
-        key: ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
         mode: Mutex::new(Mode::Good),
         deadlines: Mutex::new(Vec::new()),
         events: events.clone(),

@@ -19,7 +19,53 @@ Open an issue for anything bigger than a small fix so the approach can be agreed
 
 ## Running the checks locally
 
-CI runs exactly these. Run them before pushing.
+On Linux, run `cat /proc/sys/fs/protected_hardlinks` as the user who will run the tests, inside the same container if you use one. Expect `1`. If the value is different or unreadable, tests that start a server with tenancy enabled can fail during setup. The server checks this setting to protect files across tenant directories. Use a host or VM where the test user can read `1`, or check the Linux CI results for those tests. See the [tenancy prerequisites](docs/guides/turning-tenancy-on.md).
+
+### Start with the part you changed
+
+Run one of these from the repository root while you work. The SDK examples use
+a POSIX shell and leave the real-server integration suites to CI.
+
+**Markdown** (Python 3, Git, no Rust build). Stage any new pages first so the
+checks that read Git's list of tracked files include them.
+
+```sh
+python3 scripts/check-links.py
+python3 scripts/check-public-hygiene.py
+python3 scripts/check-upgrading.py
+```
+
+**One Rust library** (the toolchain in `rust-toolchain.toml`). Replace
+`attenuo-core` with your library's package name. Drop `--lib` to include the
+package's integration tests and doctests.
+
+```sh
+cargo test --locked -p attenuo-core --lib
+```
+
+**Python SDK** (Python 3.10 or later with venv, tested here with 3.13). The first three commands set
+up the environment. Repeat the last command as you edit.
+
+```sh
+cd sdk/python
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/python -m pytest -q -m 'not integration'
+```
+
+**TypeScript SDK** (Node.js 22.12 or later and npm). Install once per lockfile
+change. Rebuild and test after editing.
+
+```sh
+cd sdk/typescript
+npm ci
+npm run build
+npm test
+```
+
+### Full workspace
+
+Run these workspace checks before pushing. CI also runs checks for specific changes.
 
 ```sh
 cargo fmt --all -- --check
@@ -29,13 +75,21 @@ cargo deny check          # cargo install cargo-deny
 cargo audit               # cargo install cargo-audit (optional locally; CI runs it)
 ```
 
-`scripts/dev.sh` runs fmt, clippy, the tests and the three scripted demos (the GitHub leak demo, the multi-hop delegation demo and the IdP exchange demo) in one go (`scripts/dev.sh policy docs links deny` runs the other CI steps). The `justfile` has the same targets if you use [just](https://github.com/casey/just): `just dev`, `just ci`, `just demo`, `just policy`. `scripts/gen-admin-token.sh` prints a random admin token for a local server config.
+`scripts/dev.sh` runs fmt, clippy, the workspace tests and the [scripted demos](examples/README.md). Run `scripts/dev.sh demo` for just the demos, or run one directly, for example `bash examples/wag-demo/run.sh`. Each demo starts its own local servers and exits nonzero if a step fails.
+
+If you use [just](https://github.com/casey/just), `just dev` and `just demo` call the same script. `just ci` includes the demos and additional checks such as `just policy`. Without just, run `scripts/dev.sh policy docs links deny` for the policy, rustdoc, link and dependency checks. `scripts/gen-admin-token.sh` prints a random admin token for a local server config.
 
 `scripts/check-getting-started.sh` (`scripts/dev.sh guide`, `just guide`, and the `getting-started` CI job) runs every `sh` block of [the getting-started guide](docs/guides/getting-started.md) in order, in one shell with a scratch `HOME` and free ports, and fails when a command fails or its output differs from the `text` or `json` block that follows it (times, UUIDs and key ids are masked). It reads the commands from the guide, so when you change a command or an output there, run it. A few blocks carry an HTML comment on the line before the fence (`<!-- check: build -->`, `<!-- check: background -->`, `<!-- check: exit 2 -->`, `<!-- check: skip REASON -->` for a block that needs Docker, the network or a long build) that says how to run them; the header of `scripts/check-doc-commands.sh`, which does the work, explains each. It takes a few seconds after the build. The same check runs [the walkthrough](docs/guides/walkthrough.md): `scripts/check-doc-commands.sh docs/guides/walkthrough.md` (`scripts/dev.sh walkthrough`, `just walkthrough`, the same CI job), which prints every skipped block with its reason. When you change a command or an output there, run it.
 
 `scripts/kms-probe.sh` checks what AWS KMS and Google Cloud KMS do with Ed25519 keys (ADR-0041). Run it by hand against your own account: it creates billable keys, only with `--yes-create-billable-resources`, and is not part of CI. `scripts/test-kms-probe.sh` tests it with stand-ins and no account.
 
 The issuer key in an HSM (`[issuer.pkcs11]`) is behind the cargo feature `pkcs11` of `attenuo-server`, so `cargo test --workspace` leaves most of it out. When you change it, run `just test-pkcs11` (the `test-pkcs11` CI job runs the same). It needs Linux with `softhsm2` and `opensc` installed: without them the tests that need a module print a line and pass, unless `ATTENUO_REQUIRE_SOFTHSM=1`. `scripts/live-pkcs11-smoke.sh` runs a server against an HSM of your own, creates nothing in it, and is not part of CI.
+
+Keys, signatures and encryption go through `aws-lc-rs` ([ADR-0048](docs/decisions/0048-post-quantum-cryptography.md)). Three rules follow from that:
+
+- Nothing depends on `ring`; `cargo deny check` refuses it.
+- An Ed25519 signature is checked with `attenuo_token::verify_ed25519`, which takes the raw 32 bytes of the key and no other form. The code that gives the library a public key to check a signature with, or a key file, is in `crates/attenuo-token/src/primitives.rs`. A test in `crates/attenuo-tls/tests/one_provider.rs` fails when other shipped code does it.
+- An HTTP client starts from `attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)`, in a test too (shipped code names the peer it connects to). `reqwest::Client::new()` and `reqwest::get` panic with "No provider set" in a process where nothing has called that function yet, so such a test can pass or fail by the order in which the tests run.
 
 The SDK READMEs' snippets are tested as code: `sdk/python/tests/test_readme_snippets.py` compiles and type-checks (mypy) every `python` block of `sdk/python/README.md` and of the README's Python SDK section, and `sdk/typescript/test/readme.test.ts` type-checks every `ts` block of `sdk/typescript/README.md` and of the README's TypeScript SDK section against the built SDK types (`npm run build` first). Both run with the SDK's unit tests (`pytest`, `npm test`); with `ATTENUO_INTEGRATION=1` they also run the self-contained snippets, the quick starts among them, against a server on `config/example.toml` with the dev root mint on. `scripts/dev.sh snippets` (`just snippets`) runs both type checks.
 
@@ -129,7 +183,27 @@ We use the [DCO](https://developercertificate.org/) instead of a CLA. By signing
 git commit -s
 ```
 
-This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine. If a commit in your PR has no sign-off, you will be asked to add it with `git rebase --signoff`. No CI check enforces this yet.
+This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine.
+
+Before opening a PR, fetch its base branch and check your commits locally.
+For a fork with the project's repository named `upstream`, run the following
+from the root of a full clone. Substitute `origin` if that is your remote.
+
+```sh
+git fetch upstream main
+python3 scripts/check-signoff.py upstream/main
+```
+
+This read-only helper checks every commit in the range against its author's
+name and email. It reports short commit IDs and cannot tell who is a
+maintainer. The maintainer exception still applies. This is a local aid,
+not a CI requirement or a check of legal rights.
+
+If the only missing sign-off is on your own last unpublished commit and you
+can certify it, run `git commit --amend --no-edit -s` with a clean index and
+check again. For older or already published commits, coordinate with the
+maintainer before rewriting history. Never certify someone else's work on
+their behalf.
 
 ## Pull requests
 
@@ -169,6 +243,8 @@ Maintainers only. Versions follow [SemVer 2.0](https://semver.org/). Pre-1.0, a 
 4. Crate publishing to crates.io is manual until the public API settles; the plan is to adopt release-plz once it does.
 
 ### Release tooling
+
+Three images that build the release image are pinned by version and digest, and Dependabot does not update them: the Dockerfile frontend (`# syntax=` in `Dockerfile`), and the QEMU and BuildKit images in `.github/workflows/release.yml`. Look up the newest of each before a release; the comments beside them say how.
 
 The Python package that PyPI receives is built only with the tools in `sdk/python/release-requirements.txt`: `build`, `twine` and the build backend `hatchling` with their dependencies, each pinned to a version and its sha256 hashes. `.github/workflows/release-packages.yml` installs the file with `pip install --require-hashes --only-binary :all:` into a fresh venv and runs `python -m build --no-isolation`, so nothing is resolved from the index at release time (SR-83). The file is compiled from `sdk/python/release-requirements.in` for Python 3.12 on Linux, the workflow's interpreter and runner. The hashes cover every wheel and sdist PyPI has for each pinned version; the set of packages is the one Linux needs (Windows-only dependencies of `twine` are left out).
 

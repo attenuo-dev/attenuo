@@ -33,9 +33,9 @@ pub struct AuthDecision {
     /// For a `budget_exhausted` decision: the run limit that was hit, `{hop, kind, arg, max,
     /// used}` (ADR-0010), which the `-32003` error data carries as `limit`. `None` otherwise.
     pub limit: Option<serde_json::Value>,
-    /// The arguments that matched an untrusted result of the run, `[{arg, seq, kind}]`
-    /// (ADR-0009 phase 2), which the `-32008` and `-32003` error data carry as
-    /// `untrusted_args`. `None` when none matched.
+    /// The arguments that matched an untrusted result of the run, or were not looked up,
+    /// `[{arg, seq, kind}]` (ADR-0009 phase 2), which the `-32008` and `-32003` error data carry
+    /// as `untrusted_args`. `None` when there are none.
     pub untrusted_args: Option<serde_json::Value>,
     /// For a call to a destructive tool: the run's usage of it before the call,
     /// `{calls, amount, destination_seen}` (run-limits design section 3.5), which the `-32008`
@@ -182,8 +182,8 @@ pub enum AuthError {
     #[error("lease inactive: {0}")]
     LeaseInactive(String),
     /// The token is sender-constrained (`cnf.jkt`, or the server requires DPoP for every
-    /// token) and the request carries no DPoP proof (SR-24).
-    #[error("a DPoP proof is required with this token")]
+    /// token) and the request carries no DPoP proof (SR-24), or it was sent as `Bearer`.
+    #[error("this token must be sent as `Authorization: DPoP` with a DPoP proof")]
     DpopRequired,
     /// The request's DPoP proof is malformed, signed by the wrong key, made for another
     /// method, URL or token, outside the accepted time window, or replayed.
@@ -680,9 +680,9 @@ pub trait Authorizer: Send + Sync {
 
     /// Record a message upstream `message.server` sent to the client on its own (a JSON-RPC
     /// request or notification: `sampling/createMessage`, `elicitation/create`,
-    /// `notifications/message`, any method), or an error it sent with a null or missing id,
-    /// before the proxy relays it, on a `POST` answer or the `GET` listen stream (output
-    /// labelling, ADR-0009). `message` names the chain of the request whose body carries it
+    /// `notifications/message`, any method), or an error it sent with a null or missing id or in
+    /// answer to a request that got no decision, before the proxy relays it, on a `POST` answer
+    /// or the `GET` listen stream (output labelling, ADR-0009). `message` names the chain of the request whose body carries it
     /// and, as its tool, the method ([`ResultCall::upstream_message`]), or
     /// [`attenuo_core::OTHER_METHOD`] for such an error, whose `value` is the whole of it.
     /// Else `value` is the message's `params` (`null` when it has none), or the whole message

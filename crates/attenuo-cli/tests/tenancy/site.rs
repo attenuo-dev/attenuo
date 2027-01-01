@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::process::Output;
 
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 
 use crate::common::{attenuo, sha256_hex};
@@ -153,7 +153,8 @@ impl Site {
     /// The sections that the default tenant's config and a tenant's file share.
     fn sections(&self, tenant: &str, policy: &str) -> String {
         format!(
-            "[policy]\npolicies_path = {policy:?}\n\
+            "[approvals]\nclient_id = \"approval-page\"\n\
+             [policy]\npolicies_path = {policy:?}\n\
              [policy.catalog.github.read_file]\nreadonly = true\n\
              [policy.catalog.github.delete_repo]\ndestructive = true\n\
              [[idps]]\nissuer = {issuer:?}\njwks_url = \"{issuer}/jwks\"\n\

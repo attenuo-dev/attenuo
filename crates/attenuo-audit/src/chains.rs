@@ -44,6 +44,18 @@ pub struct ChainOwed {
     pub delivered: Option<u64>,
 }
 
+/// The newest checkpoint stored for one chain, and whether it verifies
+/// ([`AuditChainsIn::chain_newest_checkpoint`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewestCheckpoint {
+    /// The entry whose hash it signs.
+    pub seq: u64,
+    /// The key it names as its signer. Nothing proves the name when it does not verify.
+    pub kid: String,
+    /// Why it does not verify under the keys asked about; `None` when it does.
+    pub refused: Option<String>,
+}
+
 /// The schema step that adds the notes of what the checkpoint sink delivered on SQLite
 /// (`sink_notes`); on Postgres it does nothing.
 pub(crate) const SINK_NOTES_STEP: u32 = 27;
@@ -286,6 +298,24 @@ pub trait AuditChainsIn: Send + Sync {
         tenants: &[TenantId],
         store_keys: &CheckpointKeys,
     ) -> Result<Vec<Result<ChainOwed, AuditError>>, AuditError>;
+
+    /// The newest checkpoint the store holds for the chain of `tenant`, the default tenant's
+    /// chain among them, and whether it verifies under `keys` as a checkpoint of that chain: the
+    /// keys of an imported chain's source count for its imported section only. `None` for a chain
+    /// with no checkpoint, and on a store that compares the keys in another way before it serves
+    /// (Postgres, by the digests in force) or keeps no checkpoint (the memory store).
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn chain_newest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        keys: &CheckpointKeys,
+    ) -> Result<Option<NewestCheckpoint>, AuditError> {
+        let _ = (tenant, keys);
+        Ok(None)
+    }
 
     /// Note that the store's checkpoint sink delivered the checkpoint at `seq`, which signs
     /// `head_hash`, of the chain of `tenant`, the default tenant's chain among them. On SQLite

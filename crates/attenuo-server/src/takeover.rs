@@ -103,6 +103,7 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // encryption rules (ADR-0040) and its tenancy rules again, with the end of turning
             // tenancy on (ADR-0039 section 6), then the DPoP fence (section 2, step 5).
             crate::cluster_status::check_versions(&state).await?;
+            let keyless = crate::cluster_status::KeylessToTell::new(&state);
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
             check_encryption_again(&state).await?;
             // The platform key is read and held to the rules here, and put on the platform
@@ -116,7 +117,9 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // promotion record, which lists them, with the record of the digests in force
             // (`crate::cluster_status`).
             crate::cluster_status::begin_holding(&state);
-            if let Err(e) = reload_files(&state).await {
+            let reloaded = reload_files(&state).await;
+            drop(keyless);
+            if let Err(e) = reloaded {
                 crate::cluster_status::reload_failed(&state, pair, &e).await;
                 return Err(e);
             }
@@ -571,8 +574,9 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     )?;
     // The tenants other than the default, with `[tenancy]` on: a tenant whose files are
     // refused keeps what it had, as in `POST /admin/tenants/reload`, so this step fails only
-    // when the directory cannot be read or the record cannot be written. The digest check
-    // after the reload compares each tenant's digest.
+    // when the kernel's setting on hard links is not as it must be
+    // (`crate::tenancy::hardlinks`), the directory cannot be read or the record cannot be
+    // written. The digest check after the reload compares each tenant's digest.
     if state.tenancy().is_some() {
         // The platform guard first, so that the tenants reload checks every tenant with the
         // guard on this node's disk (`reload_unavailable` without `guard_policies`, skipped).

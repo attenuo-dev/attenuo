@@ -40,8 +40,8 @@
 //! client's token, request body and answer) are zeroed when dropped. Other copies are not: the
 //! buffers of the HTTP and TLS libraries and the pieces an answer arrives in are not zeroed, a
 //! key returned by value (the `Zeroizing` array `unwrap` returns) is zeroed where it ends up
-//! but may leave copies where it was moved from, `ring`'s key objects and its HKDF intermediate
-//! key are not zeroed, and the base64 decoding of the key file does not run in constant time.
+//! but may leave copies where it was moved from, and the base64 decoding of the key file does not
+//! run in constant time. The key objects of `aws-lc-rs` are overwritten when dropped.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

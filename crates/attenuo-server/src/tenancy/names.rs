@@ -286,6 +286,9 @@ pub(crate) struct Verdict {
     /// Every name whose row is retired, with a directory or not, but for those served again
     /// in this pass.
     pub(crate) retired: BTreeSet<String>,
+    /// Every name that had a row as this pass began, or whose directory it refused: retired
+    /// when it is so after the pass, else served.
+    pub(crate) names: BTreeMap<String, NameState>,
 }
 
 /// A name's last act ([module docs](self)).
@@ -421,6 +424,10 @@ impl Guard<'_> {
                 .map_err(|e| format!("the tenant names cannot be written: {e}"))?;
         }
         self.warn_stale_entries(&rows, &verdict);
+        verdict.names = rows.into_keys().map(|n| (n, NameState::Served)).collect();
+        for name in verdict.retired.iter().chain(verdict.refused.keys()) {
+            verdict.names.insert(name.clone(), NameState::Retired);
+        }
         for (name, reason) in &verdict.refused {
             tracing::warn!(tenant = %name, reason = %reason, "tenant directory refused: its name is retired");
         }
@@ -968,6 +975,7 @@ pub(crate) fn at_start(
             e.last_error = Some(reason.clone());
         }
     }
+    tenants.names = std::sync::Arc::new(verdict.names.clone());
     Ok(verdict)
 }
 
@@ -1327,16 +1335,7 @@ pub(crate) async fn retire(
     let parsed: RetireBody = crate::routes::parse_json(&body)?;
     let accept_unsigned = parsed.accept_unsigned.is_some();
     let reason = parsed.reason;
-    if let Some(problem) = crate::tenancy::access::reason_problem(&reason) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!(
-                "the reason {problem}: it must be 1 to {} characters with no control or \
-                 invisible formatting character; nothing was retired",
-                crate::tenancy::access::MAX_REASON
-            ),
-        ));
-    }
+    crate::tenancy::access::check_reason(&reason, "nothing was retired")?;
     let reloading = tenancy.reload.whole().await;
     let now = state.now();
     let t = tenant.clone();
@@ -1875,6 +1874,7 @@ pub(super) fn drop_retired(
         )
     } else {
         open_retires(tenancy).remove(tenant);
+        std::sync::Arc::make_mut(&mut next.names).insert(name.to_owned(), NameState::Retired);
         format!("{NAME_RETIRED}: the name was retired and is not served")
     };
     let Some(e) = next.entries.get_mut(name) else {

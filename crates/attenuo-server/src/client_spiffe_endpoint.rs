@@ -64,6 +64,11 @@
 //! the start (or the reload): the message says to remove it, which makes the bootstrap bundle
 //! the one held again. A good file written with another bootstrap file, or for another URL,
 //! trust domain or endpoint SPIFFE ID than the entry's, is not used ([`StateRead::Stale`]).
+//!
+//! The team of a tenant may change its directory while the server runs. A tenant's state file is
+//! therefore reached beneath the tenant's directory at each read, write and rename, with no link
+//! followed at any component ([`StatePlace::Tenant`]). When a directory on its path became a link
+//! or is gone since the load, nothing is written and the log says so.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,8 +82,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client_spiffe::{Parsed, Roots, MAX_BUNDLE_BYTES};
+use crate::tenancy::beneath::Placed;
 use crate::tenancy::files::{DirState, WrittenFile};
-use crate::tenancy::paths::ReadFile;
+use crate::tenancy::paths::{its_own, NotOwn, ReadFile, TenantDir, WrittenPlace};
 
 /// The `attenuo_spiffe_bundle_state` version [`state_document`] writes, and the only one read.
 /// Version 2 added `bootstrap_sha256`; a file of version 1 (never released) is refused with
@@ -142,6 +148,8 @@ pub(crate) struct Endpoint {
     /// `tls_client_spiffe_bundle_state_path` as written, and as [`canonical`] makes it.
     pub(crate) state_path: PathBuf,
     pub(crate) state_key: PathBuf,
+    /// Where the state file is read and written after the load.
+    pub(crate) state_place: StatePlace,
     pub(crate) trust: Arc<Trust>,
     /// The roots digest and sequence the state file holds, as far as this source knows; read
     /// and set under `write_lock`.
@@ -154,6 +162,74 @@ pub(crate) struct Endpoint {
     /// Set when the state file was [`StateRead::Stale`] at load: it is set aside when the
     /// source goes in force ([`Endpoint::set_aside_stale_state`]).
     stale: AtomicBool,
+}
+
+/// Where a source's state file is.
+#[derive(Debug, Clone)]
+pub(crate) enum StatePlace {
+    /// The platform's, at its path, links in it followed.
+    Path(PathBuf),
+    /// A tenant's: reached beneath the tenant's directory each time, no link followed.
+    Tenant(WrittenPlace),
+}
+
+impl StatePlace {
+    /// The place of the state file `path`: beneath the tenant's directory while a tenant's files
+    /// are checked or its state is built on this thread ([`crate::tenancy::files::written`]).
+    ///
+    /// # Errors
+    ///
+    /// For a tenant's source whose state file was not read with the tenant's files: it is never
+    /// taken for the platform's.
+    pub(crate) fn of(path: &Path) -> Result<Self, String> {
+        match crate::tenancy::files::written(path) {
+            Some(read) => Ok(Self::Tenant(read?.place.clone())),
+            None if crate::idp::jwks::build_egress().is_some() => {
+                Err("not among the tenant's checked files".into())
+            }
+            None => Ok(Self::Path(path.to_path_buf())),
+        }
+    }
+
+    /// The state file as it is on disk now, `None` when there is none.
+    pub(crate) fn read(&self) -> Result<Option<ReadFile>, String> {
+        match self {
+            Self::Path(path) => state_on_disk(path),
+            Self::Tenant(place) => {
+                let dir = place
+                    .open_dir()
+                    .map_err(|e| format!("its directory cannot be read ({e})"))?;
+                state_in(&dir, place)
+            }
+        }
+    }
+
+    /// Put `bytes` in the place of the state file atomically: a new file of mode 0600 (on Unix)
+    /// next to it, flushed, renamed over it, and the directory flushed. The temporary file is
+    /// removed on failure. A directory that cannot be flushed is told apart: the file is in its
+    /// place then. In a tenant's directory all of it is done in the open directory.
+    pub(crate) fn write(&self, bytes: &[u8]) -> std::io::Result<Placed> {
+        match self {
+            Self::Path(path) => write_state(path, bytes),
+            Self::Tenant(place) => {
+                let tmp = temporary_name(&place.name().to_string_lossy());
+                place.open_dir()?.replace(place.name(), tmp.as_ref(), bytes)
+            }
+        }
+    }
+
+    /// Rename the state file to `<name>.stale` in its directory, replacing an older one.
+    pub(crate) fn set_aside(&self) -> std::io::Result<()> {
+        let stale = |name: &std::ffi::OsStr| {
+            let mut aside = name.to_owned();
+            aside.push(".stale");
+            aside
+        };
+        match self {
+            Self::Path(path) => std::fs::rename(path, stale(path.as_os_str())),
+            Self::Tenant(place) => place.open_dir()?.rename(place.name(), &stale(place.name())),
+        }
+    }
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -230,6 +306,12 @@ impl Endpoint {
         if !quiet {
             log_held(settings, trust_domain, &roots, from, now);
         }
+        let state_place = StatePlace::of(settings.state_path).map_err(|e| {
+            format!(
+                "tls_client_spiffe_bundle_state_path {:?}: {e}",
+                settings.state_path.display().to_string()
+            )
+        })?;
         let state_key = canonical(settings.state_path);
         Ok(Self {
             id: settings.id.to_owned(),
@@ -238,6 +320,7 @@ impl Endpoint {
             state_path: settings.state_path.to_path_buf(),
             write_lock: state_lock(&state_key),
             state_key,
+            state_place,
             trust: Arc::new(Trust::new(roots, from)),
             persisted: Mutex::new(persisted),
             retired: AtomicBool::new(false),
@@ -256,14 +339,15 @@ impl Endpoint {
         if !self.stale.swap(false, Ordering::SeqCst) {
             return;
         }
-        let (path, key, td, id, boot) = (
+        let (place, path, key, td, id, boot) = (
+            self.state_place.clone(),
             self.state_path.clone(),
             key.to_owned(),
             trust_domain.to_owned(),
             self.id.clone(),
             self.bootstrap_sha256.clone(),
         );
-        let run = move || set_aside(&path, &key, &td, &id, &boot);
+        let run = move || set_aside(&place, &path, &key, &td, &id, &boot);
         match self.write_lock.clone().try_lock_owned() {
             Ok(guard) => {
                 run();
@@ -302,9 +386,10 @@ impl Endpoint {
     }
 }
 
-/// Rename the state file `path` to `<name>.stale` when it is still stale for the source of
-/// `key`, `trust_domain`, `endpoint_id` and `bootstrap_sha256`.
+/// Rename the state file at `place` (`path` names it in the log) to `<name>.stale` when it is
+/// still stale for the source of `key`, `trust_domain`, `endpoint_id` and `bootstrap_sha256`.
 fn set_aside(
+    place: &StatePlace,
     path: &Path,
     key: &str,
     trust_domain: &str,
@@ -312,7 +397,7 @@ fn set_aside(
     bootstrap_sha256: &str,
 ) {
     // The file on disk now, never one read before: it is about to be renamed.
-    let now = state_on_disk(path).and_then(|read| {
+    let now = place.read().and_then(|read| {
         judge_state(
             read.as_ref(),
             key,
@@ -324,14 +409,11 @@ fn set_aside(
     if !matches!(now, Ok(StateRead::Stale(_))) {
         return;
     }
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(".stale");
-    let aside = PathBuf::from(aside);
-    match std::fs::rename(path, &aside) {
+    match place.set_aside() {
         Ok(()) => tracing::info!(
             trust_domain,
             state_path = %path.display(),
-            set_aside_as = %aside.display(),
+            set_aside_as = %format_args!("{}.stale", path.display()),
             "SPIFFE state file not used, set aside: it can no longer be the bundle held"
         ),
         Err(e) => tracing::warn!(
@@ -538,9 +620,18 @@ fn read_small(
     max: usize,
     follow: bool,
 ) -> Result<Option<(Vec<u8>, std::fs::File)>, String> {
+    read_opened(open(path, follow), max, follow)
+}
+
+/// [`read_small`] of a file opened as `file`.
+fn read_opened(
+    file: std::io::Result<std::fs::File>,
+    max: usize,
+    follow: bool,
+) -> Result<Option<(Vec<u8>, std::fs::File)>, String> {
     use std::io::Read;
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
-    let file = match open(path, follow) {
+    let file = match file {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if !follow && is_symlink_refusal(&e) => {
@@ -588,8 +679,12 @@ pub(crate) fn read_bootstrap(path: &Path) -> Result<(Arc<Roots>, String), String
                 .0
         }
     };
-    let doc: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "not a JSON document (a SPIFFE bundle, as `spire-server bundle show -format spiffe` prints it)".to_owned())?;
+    let doc = crate::idp::jwks::key_document(&bytes).map_err(|e| {
+        format!(
+            "not a JSON document in which each member stands once (a SPIFFE bundle, as \
+             `spire-server bundle show -format spiffe` prints it): {e}"
+        )
+    })?;
     let (_, roots) = bundle_roots(&doc)?;
     Ok((roots, hex::encode(Sha256::digest(&bytes))))
 }
@@ -649,33 +744,92 @@ fn state_on_disk(path: &Path) -> Result<Option<ReadFile>, String> {
     let Some((bytes, file)) = read_small(path, MAX_STATE_BYTES, false)? else {
         return Ok(None);
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read the file ({e})"))?;
+    Ok(Some(with_owner(bytes, &meta)))
+}
+
+/// A tenant's state file at `place` in its open directory `dir`, `None` when there is none. As
+/// any file of a tenant, it must be the tenant's own before and after the read
+/// ([`crate::tenancy::paths::its_own`]). The server itself may replace it meanwhile, with a
+/// bundle just fetched, so a file that was replaced is opened and read again, twice at most.
+fn state_in(
+    dir: &crate::tenancy::beneath::Dir,
+    place: &WrittenPlace,
+) -> Result<Option<ReadFile>, String> {
+    let mut left = 2;
+    loop {
+        match state_once(dir, place)? {
+            Err(NotOwn::Replaced) if left > 0 => left -= 1,
+            Err(why) => return Err(format!("the file {why}")),
+            Ok(read) => return Ok(read),
+        }
+    }
+}
+
+/// One read of [`state_in`]: the inner error is what the looks at the name say.
+fn state_once(
+    dir: &crate::tenancy::beneath::Dir,
+    place: &WrittenPlace,
+) -> Result<Result<Option<ReadFile>, NotOwn>, String> {
+    let own = |file: &std::fs::File| its_own(dir, place.name(), file);
+    let opened = dir.open_file(place.name());
+    if let Ok(Err(why)) = opened.as_ref().map(own) {
+        return Ok(Err(why));
+    }
+    let Some((bytes, file)) = read_opened(opened, MAX_STATE_BYTES, false)? else {
+        return Ok(Ok(None));
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read the file ({e})"))?;
+    Ok(own(&file).map(|()| Some(with_owner(bytes, &meta))))
+}
+
+/// `bytes`, with the owner and mode of the file they were read from.
+fn with_owner(bytes: Vec<u8>, meta: &std::fs::Metadata) -> ReadFile {
     #[cfg(unix)]
     let (uid, mode) = {
         use std::os::unix::fs::MetadataExt;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot read the file ({e})"))?;
         (meta.uid(), meta.mode())
     };
     #[cfg(not(unix))]
     let (uid, mode) = {
-        drop(file);
+        let _ = meta;
         (0, 0)
     };
-    Ok(Some(ReadFile {
+    ReadFile {
         bytes: bytes.into(),
         uid,
         mode,
-    }))
+    }
 }
 
-/// The state file at `path` and its directory as they are on disk now, for a tenant's checked
-/// files ([`crate::tenancy::files`]).
-pub(crate) fn read_written(path: &Path) -> WrittenFile {
-    WrittenFile {
-        file: state_on_disk(path),
-        dir: dir_on_disk(path),
-    }
+/// The state file at `canonical` in the tenant's directory `tenant`, and its own directory, both
+/// through one open handle, for the tenant's checked files ([`crate::tenancy::files`]).
+///
+/// # Errors
+///
+/// When `canonical` is no place of that directory.
+pub(crate) fn read_written(tenant: &TenantDir, canonical: &Path) -> Result<WrittenFile, String> {
+    let place = tenant.written_place(canonical)?;
+    let unreadable = |e: std::io::Error| format!("its directory cannot be read ({e})");
+    let (file, dir) = match tenant.dir_of(&place) {
+        Ok(dir) => {
+            let state = dir.owner_and_mode().map(|(uid, mode)| DirState {
+                is_dir: true,
+                uid,
+                mode,
+            });
+            (state_in(&dir, &place), state.map_err(unreadable))
+        }
+        Err(e) => {
+            let why = unreadable(e);
+            (Err(why.clone()), Err(why))
+        }
+    };
+    Ok(WrittenFile { place, file, dir })
 }
 
 /// The directory of the state file `path` as it is now.
@@ -718,8 +872,8 @@ fn judge_state(
     };
     #[cfg(unix)]
     owner_and_mode(read.uid, rustix::process::geteuid().as_raw(), read.mode)?;
-    let doc: Value =
-        serde_json::from_slice(&read.bytes).map_err(|_| "not a JSON document".to_owned())?;
+    let doc = crate::idp::jwks::key_document(&read.bytes)
+        .map_err(|e| format!("not a JSON document in which each member stands once: {e}"))?;
     let Some(obj) = doc.as_object() else {
         return Err("not a JSON object".into());
     };
@@ -806,21 +960,22 @@ pub(crate) fn state_document(
     out
 }
 
-/// Write `bytes` to `path` atomically: a new file of mode 0600 (on Unix) next to it, flushed,
-/// renamed over `path`, and the directory flushed. The temporary file is removed on failure.
-pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// A name for the file that is renamed over `name` once it is written, new at each call.
+fn temporary_name(name: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.{}.{n}.tmp", std::process::id())
+}
+
+/// [`StatePlace::write`] for the platform's state file at `path`.
+pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<Placed> {
+    use std::io::Write;
     let dir = parent_dir(path);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = dir.join(temporary_name(&name));
     let written = (|| {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
@@ -835,13 +990,15 @@ pub(crate) fn write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if written.is_err() {
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return written;
+        return Err(e);
     }
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+        return Ok(Placed::NotFlushed(e));
+    }
+    Ok(Placed::Flushed)
 }
 
 /// Whether the state file's directory exists: checked at start, since the file is written
@@ -1061,7 +1218,7 @@ pub(crate) fn client(
     id: &str,
     trust: Arc<Trust>,
     clock: Arc<dyn attenuo_core::Clock>,
-) -> Result<reqwest::Client, String> {
+) -> Result<crate::idp::jwks::FetchClient, String> {
     let verifier = Arc::new(SvidVerifier {
         id: id.to_owned(),
         trust,
@@ -1965,7 +2122,7 @@ mod tests {
         ] {
             let other = state_document(k, td, id, &boot, 1, &[r1.cert.der().clone()], Some(9));
             std::fs::remove_file(files.state_path()).unwrap();
-            write_state(&files.state_path(), &other).unwrap();
+            let _ = write_state(&files.state_path(), &other).unwrap();
             let (s, log) = logged(|| source(&clock, &url, &files).unwrap());
             assert_eq!(
                 held(&s),
@@ -2048,7 +2205,7 @@ mod tests {
             &[r2.cert.der().clone()],
             Some(9),
         );
-        write_state(&files.state_path(), &attacker).unwrap();
+        let _ = write_state(&files.state_path(), &attacker).unwrap();
         // The operator recovers with a new bootstrap file; no fetch succeeds yet.
         let r3 = TestCa::new("root 3");
         files.bootstrap(&[&r3]);
@@ -2091,7 +2248,7 @@ mod tests {
             &[r1.cert.der().clone()],
             Some(10),
         );
-        write_state(&files.state_path(), &newer).unwrap();
+        let _ = write_state(&files.state_path(), &newer).unwrap();
         let s = source(&clock, url, &files).unwrap();
         s.inner
             .endpoint
@@ -2102,7 +2259,7 @@ mod tests {
         assert_eq!(std::fs::read(&aside).unwrap(), newer);
         // A file that is no longer stale when the source goes in force (a fetch of the new
         // source wrote it) is kept.
-        write_state(&files.state_path(), &attacker).unwrap();
+        let _ = write_state(&files.state_path(), &attacker).unwrap();
         let s = source(&clock, url, &files).unwrap();
         let fresh = state_document(
             &key,
@@ -2114,13 +2271,42 @@ mod tests {
             Some(11),
         );
         std::fs::remove_file(files.state_path()).unwrap();
-        write_state(&files.state_path(), &fresh).unwrap();
+        let _ = write_state(&files.state_path(), &fresh).unwrap();
         s.inner
             .endpoint
             .as_ref()
             .unwrap()
             .set_aside_stale_state(&s.inner.key, TD);
         assert_eq!(std::fs::read(files.state_path()).unwrap(), fresh);
+    }
+
+    /// A write of the state file that waits for the one before it, which a disk can hold up for
+    /// as long as it likes, keeps no place of the request whose fetch it follows.
+    #[tokio::test]
+    async fn a_write_of_the_state_file_that_waits_keeps_no_place() {
+        let r1 = TestCa::new("root 1");
+        let endpoint = TestEndpoint::start(r1.svid(|_| {}), &doc(&[&r1], 1)).await;
+        let files = Files::new(&[&r1]);
+        let clock = attenuo_core::ManualClock::new();
+        let source = source(&clock, &endpoint.url(), &files).unwrap();
+        let state = source.inner.endpoint.as_ref().unwrap();
+        let write_before = state.write_lock.lock().await;
+        let place = Arc::new(());
+        let request = source.bundle(now(&clock), |_| true);
+        crate::place::holding(Arc::clone(&place), request)
+            .await
+            .unwrap();
+        let given_back = async {
+            while Arc::strong_count(&place) > 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), given_back)
+            .await
+            .expect("the place is given back while the write waits");
+        assert!(matches!(state_of(&files, &source), Ok(StateRead::Missing)));
+        drop(write_before);
+        assert!(state_roots(&files, &source, &sha(&[&r1])).await);
     }
 
     #[tokio::test]
@@ -2203,7 +2389,7 @@ mod tests {
         };
         let write = |bytes: &[u8]| {
             let _ = std::fs::remove_file(files.state_path());
-            write_state(&files.state_path(), bytes).unwrap();
+            let _ = write_state(&files.state_path(), bytes).unwrap();
         };
         write(&good(&key, TD, ENDPOINT_ID));
         let s = source(&clock, url, &files).unwrap();
@@ -2223,8 +2409,16 @@ mod tests {
             o.insert("attenuo_spiffe_bundle_state".into(), 1.into());
             o.remove("bootstrap_sha256");
         });
+        // The good file, with the first member of its bundle there twice.
+        let twice = |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let (from, to) = ("\"bundle\": {", "\"bundle\": {\"keys\": [],");
+            assert!(text.contains(from), "{text}");
+            text.replacen(from, to, 1).into_bytes()
+        };
         for (bytes, want) in [
             (b"not json".to_vec(), "not a JSON document"),
+            (twice(&good(&key, TD, ENDPOINT_ID)), "duplicate member"),
             (b"[]".to_vec(), "not a JSON object"),
             (
                 member(&|o| {
@@ -2306,6 +2500,7 @@ mod tests {
         );
         for (bytes, want) in [
             (b"{".to_vec(), "not a JSON document"),
+            (br#"{"keys": [], "keys": []}"#.to_vec(), "duplicate member"),
             (br#"{"keys": []}"#.to_vec(), "no x509-svid key"),
         ] {
             std::fs::write(files.bootstrap_path(), bytes).unwrap();

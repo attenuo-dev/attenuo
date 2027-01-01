@@ -30,11 +30,17 @@
 pub(crate) mod access;
 pub(crate) mod admin;
 pub(crate) mod admin_routes;
+#[cfg(unix)]
+pub(crate) mod beneath;
+#[cfg(not(unix))]
+#[path = "beneath_elsewhere.rs"]
+pub(crate) mod beneath;
 mod compared;
 pub(crate) mod digests;
 pub mod egress;
 pub(crate) mod files;
 pub(crate) mod guard;
+pub(crate) mod hardlinks;
 mod held;
 pub(crate) mod imports;
 pub mod key_reload;
@@ -249,6 +255,15 @@ impl std::fmt::Debug for Tenancy {
     }
 }
 
+/// Whether another account than root and `account` can change a directory of this owner and mode.
+/// In a sticky one only its owner and the owner of an entry may rename or remove that entry, which
+/// is enough for a directory `above` the one asked about.
+#[cfg(unix)]
+fn others_can_change(owner: u32, mode: u32, account: u32, above: bool) -> bool {
+    let sticky = above && mode & 0o1000 != 0;
+    ![0, account].contains(&owner) || (mode & 0o022 != 0 && !sticky)
+}
+
 impl Tenancy {
     /// The settings of `config`'s `[tenancy]` with tenancy on, checked
     /// ([`crate::config::TenancySection::check_enabled`]). `None` without the section or with
@@ -343,6 +358,56 @@ impl Tenancy {
         &self.directory
     }
 
+    /// Whether a tenant's directory is safe from a second name of another account's file, as a
+    /// start and each tenants reload need it ([`hardlinks::check`]).
+    ///
+    /// # Errors
+    ///
+    /// Why it is not.
+    pub(crate) fn check_hardlinks(&self) -> Result<Option<hardlinks::Ground>, String> {
+        let section = self.platform.tenancy.as_ref();
+        hardlinks::check(section.is_some_and(|t| t.allow_unprotected_hardlinks))
+    }
+
+    /// What a start warns of: a tenants directory, or a directory above it, that another account
+    /// than the platform's may change. The directories above it are those of its path as the
+    /// config writes it and of the path with its links resolved.
+    pub(crate) fn start_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        #[cfg(unix)]
+        let written = self.platform.tenancy.as_ref();
+        #[cfg(unix)]
+        for dir in self
+            .directory
+            .ancestors()
+            .chain(
+                written
+                    .and_then(|t| t.directory.as_deref())
+                    .into_iter()
+                    .flat_map(|w| w.ancestors().skip(1)),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let Ok(meta) = std::fs::metadata(dir) else {
+                continue;
+            };
+            let account = rustix::process::geteuid().as_raw();
+            let above = dir != self.directory;
+            if others_can_change(meta.uid(), meta.mode(), account, above) {
+                warnings.push(format!(
+                    "another account can change {}, which holds the tenants' directories \
+                     ([tenancy] directory): its owner is {} and its mode {:04o}. Whoever can \
+                     change it chooses what a tenant is, so it must be the platform's alone",
+                    dir.display(),
+                    meta.uid(),
+                    meta.mode() & 0o7777
+                ));
+            }
+        }
+        warnings
+    }
+
     /// The egress rule of the tenants.
     pub fn egress(&self) -> &egress::Egress {
         &self.egress
@@ -388,6 +453,18 @@ impl Tenancy {
     /// The import markers the platform's config pins.
     pub(crate) fn import_pins(&self) -> &attenuo_audit::tenant_import::ImportPins {
         &self.pins
+    }
+
+    /// The keys `[tenancy] dropped_audit_kids` lists: none on Postgres, where the digests in
+    /// force hold a tenant to its keys, and a keys reload alone drops one.
+    pub(crate) fn dropped_audit_kids(&self) -> &[String] {
+        if self.platform.store.is_postgres() {
+            return &[];
+        }
+        self.platform
+            .tenancy
+            .as_ref()
+            .map_or(&[], |t| &t.dropped_audit_kids)
     }
 
     /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
@@ -711,6 +788,9 @@ pub struct Tenants {
     pub refused: Vec<(String, String)>,
     /// When the directory was last read; `None` before the first reading.
     pub scanned_at: Option<OffsetDateTime>,
+    /// The names of the store's tenants, as the name guard of that reading left them
+    /// (`names::Verdict::names`).
+    pub names: Arc<BTreeMap<String, attenuo_audit::NameState>>,
 }
 
 /// What a reading changed, by tenant name.
@@ -1113,6 +1193,62 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
     )
 }
 
+/// [`in_force`], for a request that is about to change something of `tenant` or to issue a token
+/// for it: what the request was checked against (the tenant's clients, identity providers,
+/// operators and policy) must be what the tenant is served with now.
+///
+/// It is asked at two points. The body extractor of the routes
+/// ([`Body`](crate::routes::extract::Body)) asks once the body is read, since a client may send
+/// it slowly. A step that commits asks right before it writes
+/// ([`require_in_force_to_commit`]), since a key fetch or an external signer may have taken
+/// time. A reload that ends between the last check and the end of the commit does not stop that
+/// commit. The request's own proofs may be used up by then: a client assertion and a DPoP proof
+/// are recorded when they are checked.
+///
+/// # Errors
+///
+/// `404 tenant_unknown` when the tenant has no routes any more, as for a request sent now; else
+/// `503 temporarily_unavailable` (`tenant_changed`): the same request sent again is checked on
+/// the state in force.
+pub(crate) fn require_in_force(
+    app: &crate::state::AppState,
+    tenant: &crate::tenant::TenantState,
+) -> Result<(), crate::error::ApiError> {
+    if in_force(app, tenant) {
+        return Ok(());
+    }
+    if app.tenants().routable(tenant.id()).is_none() {
+        return Err(routes::tenant_unknown());
+    }
+    Err(replaced())
+}
+
+/// The refusal of a request whose tenant's state was replaced meanwhile.
+fn replaced() -> crate::error::ApiError {
+    crate::error::ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the tenant was reloaded while the request was under way; send the request again, with a \
+         new client assertion, DPoP proof or approver's ID token if it had one",
+    )
+    .with_description(crate::authz::TENANT_CHANGED)
+}
+
+/// [`require_in_force`], right before `step` uses anything up or writes.
+pub(crate) fn require_in_force_to_commit(
+    app: &crate::state::AppState,
+    tenant: &crate::tenant::TenantState,
+    step: &'static str,
+) -> Result<(), crate::error::ApiError> {
+    #[cfg(test)]
+    if app.tenants().run_commit_hook(step) {
+        return Err(replaced());
+    }
+    require_in_force(app, tenant).inspect_err(|_| {
+        tracing::debug!(tenant = %tenant.id(), step, "tenant replaced before the commit");
+    })
+}
+
 /// Every tenant of `tenants` that was loaded (enabled or not): the tenants the full rollback
 /// check judges besides the chains the database lists.
 #[cfg(feature = "postgres")]
@@ -1123,6 +1259,25 @@ pub(crate) fn registered(tenants: &Tenants) -> Vec<attenuo_core::TenantId> {
         .filter(|(_, e)| e.spec.is_some())
         .filter_map(|(n, _)| attenuo_core::TenantId::parse(n).ok())
         .collect()
+}
+
+/// Whether `tenants` know the tenant `name` as one that is not meant to be served, so that its
+/// chain has no keys by design (`crate::rollback::FullCheck::resting_by`): it is disabled, its
+/// name is retired (or may be: a retire takes only a tenant that is disabled or has no
+/// directory), or it has no directory while the store has its name. Not a tenant whose files were
+/// refused, whatever it was before: nobody knows what they were to say.
+#[cfg(feature = "postgres")]
+pub(crate) fn at_rest(tenants: &Tenants, name: &str) -> bool {
+    use attenuo_audit::NameState;
+    let in_store = tenants.names.get(name);
+    let Some(entry) = tenants.entries.get(name) else {
+        return in_store.is_some();
+    };
+    match &entry.spec {
+        _ if entry.retire_unknown.is_some() => true,
+        Some(spec) if entry.last_error.is_none() => !spec.enabled,
+        _ => in_store == Some(&NameState::Retired),
+    }
 }
 
 /// Whether `tenants` serve the tenant `name` (other than the default): loaded and enabled.
@@ -1288,6 +1443,7 @@ pub(crate) fn merge(old: &Tenants, scan: Compared, now: OffsetDateTime) -> (Tena
         entries: BTreeMap::new(),
         refused: Vec::new(),
         scanned_at: Some(now),
+        names: Arc::clone(&old.names),
     };
     let mut changes = Changes::default();
     for (name, loaded) in scan.tenants {

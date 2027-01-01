@@ -45,9 +45,6 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
-# clients are made with attenuo-tls's.
-reqwest = { workspace = true, features = ["rustls-tls"] }
 # Enables the `testing` module for this crate's own integration tests.
 attenuo-proxy = { path = ".", features = ["testing"] }
 # Paused time (`start_paused`) for the re-check ticks in `tests/session_and_stream_guard.rs`.

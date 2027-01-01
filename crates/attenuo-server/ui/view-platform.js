@@ -39,6 +39,7 @@ export const TOOL_GROUPS = [
   ['tenants', 'Tenants and guard reloads', ['admin.tenants.reload', 'admin.guard.reload']],
   ['access', 'Accesses to a tenant', ['platform.access']],
   ['takeover', 'Takeovers', ['cluster.promote']],
+  ['restored', 'Restored backups', ['admin.store.restored']],
   ['reloads', 'Operators and TLS reloads', ['admin.operators.reload', 'admin.tls.reload']],
   ['console', 'Console sign-ins', ['admin.console.login', 'admin.console.logout', 'admin.console.step_up', 'admin.console.sessions.revoke', 'console.sessions.reset']],
   ['accounts', 'Console accounts', ['admin.console.accounts.create', 'admin.console.accounts.activate', 'admin.console.accounts.deactivate', 'admin.console.accounts.delete']],

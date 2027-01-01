@@ -1103,6 +1103,11 @@ async fn the_start_refusals() {
              tls_client_auth_san_uri = \"spiffe://example.org/a\"\n",
             "must be https://",
         ),
+        (
+            "tls_client_spiffe_bundle_url = \"https://u:s3cret@spire.example.org/\"\n\
+             tls_client_auth_san_uri = \"spiffe://example.org/a\"\n",
+            "tls_client_spiffe_bundle_url \"https://***@spire.example.org/\": carries user info",
+        ),
     ] {
         let lists = format!("[[agents]]\nid = \"coder\"\n{entry}\n");
         write_config(

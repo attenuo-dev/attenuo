@@ -333,7 +333,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// off they stay in the default chain, as before. `platform.access` is not among them: its
 /// tenant's record goes to the tenant's chain and its second record to the platform chain
 /// (`crate::tenancy::access`).
-pub(crate) const PLATFORM_TOOLS: [&str; 18] = [
+pub(crate) const PLATFORM_TOOLS: [&str; 19] = [
     "admin.operators.reload",
     "admin.tls.reload",
     "admin.tenants.reload",
@@ -344,6 +344,7 @@ pub(crate) const PLATFORM_TOOLS: [&str; 18] = [
     "admin.console.step_up",
     "admin.console.sessions.revoke",
     "admin.platform.keys.reload",
+    crate::restored::RESTORE_TOOL,
     crate::join_settings::SESSIONS_RESET_TOOL,
     crate::scim::accounts::CREATE_TOOL,
     crate::scim::accounts::ACTIVATE_TOOL,
@@ -1020,6 +1021,21 @@ pub(crate) fn admin_record(
     arguments: Value,
     now: OffsetDateTime,
 ) -> DecisionRecord {
+    let subject = actor.subject();
+    admin_record_by(subject, tool, decision, reason, leases, arguments, now)
+}
+
+/// [`admin_record`] of the originating subject `subject`: for a change that no caller of the
+/// admin API made.
+pub(crate) fn admin_record_by(
+    subject: String,
+    tool: &str,
+    decision: Decision,
+    reason: &str,
+    leases: Vec<LeaseId>,
+    arguments: Value,
+    now: OffsetDateTime,
+) -> DecisionRecord {
     let call = ToolCall::new(AUDIT_SERVER, tool, arguments);
     DecisionRecord {
         id: uuid::Uuid::new_v4(),
@@ -1032,7 +1048,7 @@ pub(crate) fn admin_record(
         chain_id: None,
         decision,
         reason: reason.to_string(),
-        originating_subject: actor.subject(),
+        originating_subject: subject,
         agents: Vec::new(),
         chain_depth: 0,
         chain_digest: attenuo_core::digest::sha256_json(&Value::Null),

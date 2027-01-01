@@ -5,10 +5,9 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use attenuo_token::{Issuer, SignatureClass, SignerError, SignerErrorKind};
+use attenuo_token::{verify_ed25519, Issuer, SignatureClass, SignerError, SignerErrorKind};
 use cryptoki::context::Pkcs11;
 use cryptoki::error::RvError;
-use ring::signature::{UnparsedPublicKey, ED25519};
 
 use super::check::{check, Checked};
 use super::fault::{clean, error};
@@ -82,10 +81,9 @@ struct First {
 impl<T: Token> Access<T> {
     /// Whether `signature` of `message` is one of the key that the first session found.
     fn verifies(&self, message: &[u8], signature: &[u8]) -> bool {
-        self.public.get().is_some_and(|public| {
-            let public = UnparsedPublicKey::new(&ED25519, public);
-            public.verify(message, signature).is_ok()
-        })
+        self.public
+            .get()
+            .is_some_and(|public| verify_ed25519(public, message, signature))
     }
 
     fn pin(&self) -> Arc<Pin> {
@@ -753,9 +751,7 @@ mod tests {
     }
 
     fn verifies(hsm: &FakeHsm, message: &[u8], signature: &[u8]) -> bool {
-        UnparsedPublicKey::new(&ED25519, hsm.public())
-            .verify(message, signature)
-            .is_ok()
+        verify_ed25519(&hsm.public(), message, signature)
     }
 
     /// Sign as the class whose fail-fast window is not the subject of the test: each failure

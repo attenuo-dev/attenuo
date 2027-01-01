@@ -417,7 +417,7 @@ impl Trust {
     }
 
     fn verifies(&self, kid: &str, context: &str, payload: &[u8], signature: &str) -> bool {
-        let mut d = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut d = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         for part in [
             kid.as_bytes(),
             context.as_bytes(),

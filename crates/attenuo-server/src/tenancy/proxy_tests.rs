@@ -1309,14 +1309,14 @@ async fn authzen_a_tenant_out_of_force_during_the_decision_answers_no_true() {
 }
 
 /// The keys of a fake IdP on loopback, and the ID tokens it signs.
-struct FakeIdp {
+pub(crate) struct FakeIdp {
     _server: Spawned,
-    issuer: String,
+    pub(crate) issuer: String,
     key: attenuo_token::dpop::DpopKey,
 }
 
 impl FakeIdp {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let key = attenuo_token::dpop::DpopKey::generate().unwrap();
         let mut jwk = key.public_jwk().clone();
         jwk["kid"] = json!("idp-1");
@@ -1337,7 +1337,7 @@ impl FakeIdp {
     }
 
     /// An ID token of `alice` for the client `aud`.
-    fn id_token(&self, aud: &str, now: time::OffsetDateTime) -> String {
+    pub(crate) fn id_token(&self, aud: &str, now: time::OffsetDateTime) -> String {
         let now = now.unix_timestamp();
         self.key.sign_jws(
             &json!({"alg": self.key.alg(), "typ": "JWT", "kid": "idp-1"}),
