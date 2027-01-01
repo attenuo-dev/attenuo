@@ -155,6 +155,7 @@ impl Db {
                 return AppState::from_config_on_postgres(&cfg, clock, &pg, leader).map(Arc::new);
             }
             cfg.server.public_url = Some("https://attenuo.example".into());
+            cfg.admin.serve_on_main_listener = true;
             let storage = crate::state::Storage::Postgres {
                 config: Box::new(pg),
                 leader,

@@ -82,7 +82,7 @@ impl Fixture {
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
              [issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo\"\n\
              private_key_pem_path = {:?}\n[audit]\ncheckpoint_every = 4\n\
-             [admin]\ntoken = \"{}\"\n",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n",
             root.join("issuer.pem").display().to_string(),
             platform(),
         ))

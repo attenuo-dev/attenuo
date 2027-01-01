@@ -560,7 +560,7 @@ fn a_swap_in_the_middle_of_the_reads_is_refused() {
 }
 
 /// The directory of a volume that was written again is exchanged with a link, at any step of the
-/// read for a build. The link leads to a directory outside the tenant's that holds the same volume:
+/// read for a build and for one or more steps. The link leads to a directory outside the tenant's that holds the same volume:
 /// the same names and bytes at the same places, so that only the mode of a file tells it from the
 /// tenant's. The files are the tenant's own or the read is refused.
 #[test]
@@ -615,13 +615,13 @@ fn files_at_another_place_are_never_from_outside() {
             given
         ));
         let (steps, mut refused) = (steps.get(), 0);
-        for comes_back in [false, true] {
+        for stays in [usize::MAX, 1, 2, 5] {
             for n in 0..steps {
                 let (out, again, mut step) = (away.clone(), back.clone(), 0);
                 let exchange = move |_: meanwhile::At<'_>| {
                     if step == n {
                         out();
-                    } else if comes_back && step == n + 1 {
+                    } else if step > n && step - n == stays {
                         again();
                     }
                     step += 1;
