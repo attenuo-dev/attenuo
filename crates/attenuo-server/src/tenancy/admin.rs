@@ -129,41 +129,52 @@ fn tenants_json(
 /// The name of the read of [`places_moved`].
 const PLACES: &str = "the places of the tenants' files, for their list";
 
-/// Whether the files of each of `tenants` are at another place now than when it was loaded
-/// ([`crate::tenancy::spec::TenantSpec::moved`]), by name, without those that cannot tell: a
-/// tenant that is not loaded, or whose `tenant.toml` is another one or cannot be followed to its
-/// files. Links are followed, and no file but each `tenant.toml` is read. One read for all, within
-/// [`LIST_READS_DEADLINE`](crate::tenancy::readiness::LIST_READS_DEADLINE): when it is late, none
-/// is there.
+/// Whether the files of each of `tenants` are at another place now than when it was loaded, by
+/// name, without those that cannot tell ([`crate::tenancy::spec::moved_now`]) and those that are
+/// not loaded. The tenants are looked at one after another, in all within
+/// [`LIST_READS_DEADLINE`](crate::tenancy::readiness::LIST_READS_DEADLINE): those not looked at by
+/// then are left out.
 async fn places_moved(
     state: &Arc<AppState>,
     tenancy: &Arc<Tenancy>,
     tenants: &Arc<Tenants>,
 ) -> std::collections::BTreeMap<String, bool> {
-    let (reader, tenancy, tenants) = (Arc::clone(state), Arc::clone(tenancy), Arc::clone(tenants));
-    let look = move |_: &AppState| {
-        let moved = |(name, e): (&String, &TenantEntry)| {
-            let spec = e.spec.as_ref()?;
-            let now = crate::tenancy::spec::places_now(tenancy.directory(), &spec.id).ok()?;
-            Some((name.clone(), spec.moved(&now)?))
-        };
-        tenants.entries.iter().filter_map(moved).collect()
-    };
-    let limit = crate::tenancy::readiness::LIST_READS_DEADLINE;
-    let read = async move { reader.blocking(look).await };
-    #[cfg(test)]
-    let read = {
-        let held = crate::read_limits_tests::held(state, PLACES);
-        async move {
-            held.await;
-            read.await
+    use std::sync::{Mutex, PoisonError};
+    let found = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let specs: Vec<_> = tenants
+        .entries
+        .values()
+        .filter_map(|e| e.spec.clone())
+        .collect();
+    let (reader, tenancy) = (Arc::clone(state), Arc::clone(tenancy));
+    // Gone when nobody waits for the answer any more: then no further tenant is looked at.
+    let into = Arc::downgrade(&found);
+    let read = async move {
+        for spec in specs {
+            #[cfg(test)]
+            crate::read_limits_tests::held(&reader, &format!("{PLACES}: {}", spec.id)).await;
+            let (tenancy, name) = (Arc::clone(&tenancy), spec.id.to_string());
+            let look = move |_: &AppState| {
+                let limit = crate::tenancy::spec::LOOK_TIME;
+                crate::tenancy::spec::moved_now(tenancy.directory(), &spec, limit)
+            };
+            let moved = reader.blocking(look).await;
+            let Some(into) = into.upgrade() else {
+                return;
+            };
+            if let Some(moved) = moved {
+                into.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(name, moved);
+            }
         }
     };
-    let found = state.reload_reads.within(PLACES, limit, read).await;
-    found.unwrap_or_else(|why| {
-        tracing::warn!(reason = %why, "where the tenants' files are now is not known");
-        std::collections::BTreeMap::new()
-    })
+    let limit = crate::tenancy::readiness::LIST_READS_DEADLINE;
+    if let Err(why) = state.reload_reads.within(PLACES, limit, read).await {
+        tracing::warn!(reason = %why, "where the files of some tenants are now is not known");
+    }
+    let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *found)
 }
 
 /// `GET /admin/tenants` (role `admin`): every tenant other than the default as loaded last,

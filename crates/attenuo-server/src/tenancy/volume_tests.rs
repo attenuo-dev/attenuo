@@ -923,3 +923,118 @@ async fn the_status_does_not_wait_for_files_that_do_not_answer() {
     s.state.reload_reads.set_limits(&[]);
     assert_eq!(s.moved("acme").await, true);
 }
+
+/// Make `tenant.toml` of `tenant` `len` bytes long, with a comment at its end.
+fn grow(f: &Fixture, tenant: &str, len: u64) {
+    let toml = f.in_tenant(tenant, spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let room = usize::try_from(len).unwrap() - text.len() - 2;
+    std::fs::write(&toml, format!("{text}#{}\n", "x".repeat(room))).unwrap();
+}
+
+/// A `tenant.toml` that became larger than [`spec::LOOK_BYTES`] is not read for the list: only its
+/// own tenant is not told, and so with five of them, each listed before the others, where one
+/// parse takes longer than the whole list may. One that was loaded so large is not told either, and
+/// its tenant is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_tenant_file_keeps_no_other_tenant_from_the_status() {
+    let f = Fixture::with_loopback();
+    let large = ["a1", "a2", "a3", "a4", "a5"];
+    for tenant in large {
+        f.tenant(tenant, true);
+    }
+    f.mounted("acme");
+    for (tenant, len) in [
+        ("loaded-large", spec::LOOK_BYTES + 1),
+        ("loaded-largest-told", spec::LOOK_BYTES),
+    ] {
+        f.tenant(tenant, true);
+        grow(&f, tenant, len);
+    }
+    let s = f.start();
+    assert_eq!(s.policies("loaded-large").await, StatusCode::OK);
+    assert_eq!(s.moved("a1").await, false);
+    f.both_again(STAMPS[1]);
+    for grown in [&large[..1], &large[..]] {
+        for tenant in grown {
+            f.tenant(tenant, true);
+            grow(&f, tenant, 31 << 19);
+        }
+        let (_, body) = s.send("GET", "/admin/tenants", &platform(), "").await;
+        for tenant in large {
+            let want = if grown.contains(&tenant) {
+                Value::Null
+            } else {
+                json!(false)
+            };
+            assert_eq!(entry(&body, tenant)["files_moved"], want, "{tenant}");
+        }
+        assert_eq!(entry(&body, "acme")["files_moved"], true);
+        assert_eq!(entry(&body, "loaded-large")["files_moved"], Value::Null);
+        assert_eq!(entry(&body, "loaded-largest-told")["files_moved"], false);
+    }
+}
+
+/// A `tenant.toml` that grows between the look at its size and the read is not told, and no more
+/// of it is read than it had room for. So it is when its paths are not followed in time.
+#[test]
+fn the_look_at_one_tenant_is_bounded() {
+    let f = Fixture::with_loopback();
+    f.mounted("acme");
+    let spec = f.start().spec("acme");
+    f.both_again(STAMPS[1]);
+    let now = |limit| spec::moved_now(&f.tenants(), &spec, limit);
+    assert_eq!(now(spec::LOOK_TIME), Some(true));
+    assert_eq!(now(Duration::ZERO), None);
+
+    let toml = f.in_tenant("acme", spec::TENANT_FILE);
+    let text = std::fs::read(&toml).unwrap();
+    let (at, grown) = (toml.clone(), [&text[..], &vec![b'#'; 31 << 19]].concat());
+    let grows = move || std::fs::write(&at, &grown).unwrap();
+    crate::tenancy::paths::AFTER_SIZE.with(|h| *h.borrow_mut() = Some(Box::new(grows)));
+    let told = now(spec::LOOK_TIME);
+    crate::tenancy::paths::AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    assert_eq!(told, None);
+    assert!(std::fs::metadata(&toml).unwrap().len() > spec::LOOK_BYTES);
+    std::fs::write(&toml, text).unwrap();
+    assert_eq!(now(spec::LOOK_TIME), Some(true));
+}
+
+/// A tenant whose files do not answer costs the status of those after it, not of those before it,
+/// and none of those after it is looked at once the list was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tenants_looked_at_in_time_are_told() {
+    let f = Fixture::with_loopback();
+    f.mounted("acme");
+    f.tenant("beta", true);
+    f.tenant("gamma", true);
+    let s = f.start();
+    f.both_again(STAMPS[1]);
+    let what = "the places of the tenants' files";
+    let of = |tenant: &str| format!("{what}, for their list: {tenant}");
+    let limit = Duration::from_secs(2);
+    s.state.reload_reads.set_limits(&[(what, limit)]);
+    let beta = crate::read_limits_tests::hold(&s.state, &of("beta"));
+    let (_, body) = s.send("GET", "/admin/tenants", &platform(), "").await;
+    beta.began(1).await;
+    for (tenant, want) in [
+        ("acme", json!(true)),
+        ("beta", Value::Null),
+        ("gamma", Value::Null),
+    ] {
+        assert_eq!(entry(&body, tenant)["files_moved"], want, "{tenant}");
+    }
+    let gamma = crate::read_limits_tests::hold(&s.state, &of("gamma"));
+    drop(beta);
+    let began = std::time::Instant::now();
+    while s
+        .state
+        .reload_reads
+        .unended(&format!("{what}, for their list"))
+        > 0
+    {
+        assert!(began.elapsed().as_secs() < 30, "gamma is looked at");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(gamma);
+}

@@ -60,7 +60,7 @@ use crate::config::{
 use crate::tenancy::beneath::FileId;
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
-use crate::tenancy::paths::{name_of, FileNames, TenantDir};
+use crate::tenancy::paths::{name_of, FileNames, TenantDir, MAX_FILE_BYTES};
 
 /// The file of a tenant, in its directory.
 pub const TENANT_FILE: &str = "tenant.toml";
@@ -608,7 +608,15 @@ pub struct FilesState {
 /// As [`file_digests`].
 pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
     let state = || {
-        let (dir, file_path, bytes, file, marked) = find(parent, id)?;
+        let mut dir = TenantDir::open(parent, id.clone())?;
+        let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
+        let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+            format!(
+                "{TENANT_FILE}: {}",
+                crate::config::toml_error_text(&text, &e)
+            )
+        })?;
+        let marked = check_paths(&mut dir, &mut file)?;
         Ok(FilesState {
             files: digest_files(&dir, &file_path, &bytes, &marked)?,
             enabled: file.enabled,
@@ -621,41 +629,44 @@ pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
     state().map_err(|e: String| format!("tenant `{id}`: {e}"))
 }
 
-/// The [`Places`] of the files of the tenant `id` now. Of the files only `tenant.toml` is read.
+/// The largest `tenant.toml` that [`moved_now`] reads. The path rule has room for 16 MiB, which
+/// takes seconds to parse; this is room for more than a thousand entries.
+pub(crate) const LOOK_BYTES: u64 = 256 * 1024;
+
+/// How long [`moved_now`] follows the paths of one tenant.
+pub(crate) const LOOK_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a path of the tenant of `spec`, loaded from `parent`, leads to another place now
+/// ([`TenantSpec::moved`]), for a list of many tenants: what one of them has in its directory
+/// takes little of the time for the others. Of the files only `tenant.toml` is read, up to
+/// [`LOOK_BYTES`], and only the one that was loaded is parsed. Its paths are followed for
+/// `limit` ([`LOOK_TIME`]).
 ///
-/// # Errors
-///
-/// As [`file_digests`], but for a file that is where it is named and cannot be read.
-pub(crate) fn places_now(parent: &Path, id: &TenantId) -> Result<Places, String> {
-    let (_, _, bytes, file, _) = find(parent, id).map_err(|e| format!("tenant `{id}`: {e}"))?;
-    Ok(Places {
-        tenant_toml: ContentSha256::of(&bytes),
+/// `None` when it cannot be told: one of these bounds is passed, `tenant.toml` is another one,
+/// or a path leads to no file it may.
+pub(crate) fn moved_now(
+    parent: &Path,
+    spec: &TenantSpec,
+    limit: std::time::Duration,
+) -> Option<bool> {
+    let mut dir = TenantDir::open(parent, spec.id.clone()).ok()?;
+    let (_, bytes, text) = read_tenant_file(&dir, LOOK_BYTES).ok()?;
+    let tenant_toml = ContentSha256::of(&bytes);
+    if spec.files.get(TENANT_FILE)?.sha256 != tenant_toml {
+        return None;
+    }
+    let mut file: TenantFile = toml::from_str(&text).ok()?;
+    dir.until(std::time::Instant::now() + limit);
+    check_paths(&mut dir, &mut file).ok()?;
+    spec.moved(&Places {
+        tenant_toml,
         at: places(&file),
     })
 }
 
-/// The directory of the tenant `id`, the path and the bytes of its `tenant.toml`, what that
-/// holds, with canonical paths, and what the paths name: the path rule is applied, and no file
-/// it names is read.
-fn find(
-    parent: &Path,
-    id: &TenantId,
-) -> Result<(TenantDir, PathBuf, Vec<u8>, TenantFile, Marked), String> {
-    let mut dir = TenantDir::open(parent, id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir)?;
-    let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
-        format!(
-            "{TENANT_FILE}: {}",
-            crate::config::toml_error_text(&text, &e)
-        )
-    })?;
-    let marked = check_paths(&mut dir, &mut file)?;
-    Ok((dir, file_path, bytes, file, marked))
-}
-
 /// The tenant's `tenant.toml`: its path, bytes and text. Refused when it is a link, not a
-/// regular file, unreadable or not UTF-8.
-fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), String> {
+/// regular file, unreadable, larger than `max` bytes or not UTF-8.
+fn read_tenant_file(dir: &TenantDir, max: u64) -> Result<(PathBuf, Vec<u8>, String), String> {
     let file_path = dir.root().join(TENANT_FILE);
     // First for the text of a refusal; the read itself follows no link either.
     if dir.is_link(TENANT_FILE) {
@@ -664,8 +675,9 @@ fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), Strin
         ));
     }
     let bytes = dir
-        .read(&file_path)
-        .map_err(|e| format!("{TENANT_FILE} {e}"))?;
+        .read_file_of(&file_path, max)
+        .map_err(|e| format!("{TENANT_FILE} {e}"))?
+        .bytes;
     let text =
         String::from_utf8(bytes.to_vec()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
     Ok((file_path, bytes.to_vec(), text))
@@ -723,7 +735,7 @@ fn read_inner(
     mode: &LoadMode,
 ) -> Result<ReadTenant, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
     if let Some(want) = &mode.tenant_file_sha256 {
         if ContentSha256::of(&bytes) != *want {
             mode.files_changed.set(true);
@@ -1670,7 +1682,7 @@ pub(crate) fn read_checked(
     spec: &TenantSpec,
 ) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
     let mut fresh: TenantFile =
         toml::from_str(&text).map_err(|_| format!("{TENANT_FILE} no longer parses"))?;
     let marked = check_paths(&mut dir, &mut fresh)?;
