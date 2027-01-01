@@ -56,6 +56,7 @@ pub(crate) mod proxy;
 pub(crate) mod readiness;
 pub(crate) mod reads;
 pub(crate) mod reload_lock;
+pub(crate) mod report_checks;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -197,6 +198,9 @@ pub struct Tenancy {
     /// (`crate::cluster_status::on_disk`): a report reads at most one tenant's files once at a
     /// time, so reads that end late never pile up.
     pub(crate) report_key_reads: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Which tenants' files a load would refuse, of those a cluster report found changed
+    /// ([`report_checks`]).
+    pub(crate) report_checks: report_checks::ReportChecks,
     /// Tests: run with the tenant's name on the blocking thread of a cluster report's read of
     /// its key files, before it reads, so a test can hold a read past the report's bound.
     #[cfg(test)]
@@ -333,6 +337,7 @@ impl Tenancy {
             before_platform_keys_put_back: std::sync::Mutex::new(None),
             head_reads: std::sync::Mutex::default(),
             report_key_reads: std::sync::Mutex::default(),
+            report_checks: report_checks::ReportChecks::default(),
             #[cfg(test)]
             before_report_key_read: std::sync::Mutex::new(None),
             #[cfg(test)]

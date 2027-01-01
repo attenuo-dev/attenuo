@@ -35,6 +35,10 @@
 //!   other files have another.
 //!   It may also remove what a newer pass wrote, and then the tenant is built once more.
 //!
+//! - The cluster report checks a tenant whose files changed once for each change
+//!   ([`crate::tenancy::report_checks`]), and its builds and refusals count here as any other's:
+//!   the load that follows finds the policies built.
+//!
 //! **Several tenants at a time.** At a start [`in_order`] spreads the tenants over a few threads
 //! of its own and gives the answers in the order of the names. A reload reads the files within
 //! limits and checks what they gave on the blocking pool ([`crate::tenancy::reads::each`]). All

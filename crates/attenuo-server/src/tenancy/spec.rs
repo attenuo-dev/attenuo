@@ -376,7 +376,34 @@ pub(crate) fn read(
     id: &TenantId,
     cx: &LoadContext<'_>,
 ) -> Result<ReadTenant, String> {
-    read_inner(parent, id, cx, &LoadMode::default()).map_err(|e| {
+    read_by(parent, id, cx, &LoadMode::default())
+}
+
+/// [`read`], and nothing is logged, neither here nor by [`ReadTenant::check`]: for the cluster
+/// report ([`crate::tenancy::report_checks`]), which runs every few seconds.
+///
+/// # Errors
+///
+/// As [`load`].
+pub(crate) fn read_quietly(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+) -> Result<ReadTenant, String> {
+    let mode = LoadMode {
+        quiet_warnings: true,
+        ..LoadMode::default()
+    };
+    read_by(parent, id, cx, &mode)
+}
+
+fn read_by(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    mode: &LoadMode,
+) -> Result<ReadTenant, String> {
+    read_inner(parent, id, cx, mode).map_err(|e| {
         cx.policies.forget(id.as_str());
         format!("tenant `{id}`: {e}")
     })
@@ -394,8 +421,8 @@ pub(crate) struct ReadTenant {
     bytes: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
     /// As [`TenantSpec::names`].
     names: FileNames,
-    /// Whether the read was a quiet one (for one of the tenant's own routes): then
-    /// [`check`](Self::check) logs nothing of what it builds either.
+    /// Whether the read was a quiet one (for one of the tenant's own routes, or the cluster
+    /// report): then [`check`](Self::check) logs nothing of what it builds either.
     quiet_warnings: bool,
 }
 
@@ -409,6 +436,11 @@ pub(crate) struct LoadedTenant {
 }
 
 impl ReadTenant {
+    /// The digests of the files read.
+    pub(crate) fn files(&self) -> &FileDigests {
+        &self.files
+    }
+
     /// Check the sections of the tenant from the bytes [`read`] read, and nothing else: its
     /// policies are parsed and validated here, which takes the processor's time and none of a
     /// disk's, unless [`LoadContext::policies`] knows that they build. A refusal forgets what
@@ -489,7 +521,8 @@ struct LoadMode {
     redact_egress: bool,
     /// The warnings of the console roles, and all that the checks of the sections log of what
     /// they build, are not logged. The tenant's own admin can ask for such a load at any time,
-    /// so its route would write them to the platform's log again and again.
+    /// so its route would write them to the platform's log again and again. So would the
+    /// cluster report.
     quiet_warnings: bool,
 }
 
