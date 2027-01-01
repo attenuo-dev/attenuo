@@ -183,7 +183,27 @@ We use the [DCO](https://developercertificate.org/) instead of a CLA. By signing
 git commit -s
 ```
 
-This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine. If a commit in your PR has no sign-off, you will be asked to add it with `git rebase --signoff`. No CI check enforces this yet.
+This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine.
+
+Before opening a PR, fetch its base branch and check your commits locally.
+For a fork with the project's repository named `upstream`, run the following
+from the root of a full clone. Substitute `origin` if that is your remote.
+
+```sh
+git fetch upstream main
+python3 scripts/check-signoff.py upstream/main
+```
+
+This read-only helper checks every commit in the range against its author's
+name and email. It reports short commit IDs and cannot tell who is a
+maintainer. The maintainer exception still applies. This is a local aid,
+not a CI requirement or a check of legal rights.
+
+If the only missing sign-off is on your own last unpublished commit and you
+can certify it, run `git commit --amend --no-edit -s` with a clean index and
+check again. For older or already published commits, coordinate with the
+maintainer before rewriting history. Never certify someone else's work on
+their behalf.
 
 ## Pull requests
 
