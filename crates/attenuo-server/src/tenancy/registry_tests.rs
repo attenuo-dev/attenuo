@@ -2676,6 +2676,21 @@ fn the_files_of_a_tenant_have_a_bound_together() {
     }
     sized("d", 16 * MIB - toml.len() as u64);
     assert_eq!(report(), Ok(5));
+    // Its second read, the fifth of all, takes no more than the first one did.
+    let (path, calls) = (f.root("acme").join("tenant.toml"), std::cell::Cell::new(0));
+    AFTER_SIZE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_len(MIB).unwrap();
+            }
+        }));
+    });
+    let grown = report();
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    let changed = "tenant `acme`: tenant.toml changed while the tenant's files were read";
+    assert_eq!(grown, Err(changed.to_owned()));
 
     // Room to the last byte: three files of 16 MiB, one of them named twice, and the rest.
     let toml = agents(&["a", "b", "a", "c", "d"]);
@@ -2764,7 +2779,8 @@ fn the_files_of_a_tenant_have_a_bound_together() {
 
 /// A file with the most entries of every list that is compared with another one loads in a few
 /// seconds, also in a build without optimisations. The bound is far above that, for a busy
-/// machine; a load that walks a list once for each entry of another takes longer than it.
+/// machine. That no list is walked once for each entry of another is for a test with longer
+/// ones: `clientauth::tests::a_long_list_of_clients_is_checked_and_searched_in_bounded_time`.
 #[test]
 fn the_longest_lists_of_a_tenant_file_load_in_bounded_time() {
     let f = Fixture::new();

@@ -1843,15 +1843,18 @@ fn digest_files_keeping(
                         h(&name_of(written_as));
                     }
                 });
-                // `tenant.toml` is counted already, also where one of its keys names it.
+                // `tenant.toml` is counted already, also where one of its keys names it, and has
+                // the size it was counted with.
                 let counted = canonical == file_path;
                 let most = if counted {
-                    MAX_FILE_BYTES
+                    toml_bytes.len() as u64
                 } else {
                     left.min(MAX_FILE_BYTES)
                 };
                 let read = dir.read_file_of(canonical, most).map_err(|e| {
-                    if most < MAX_FILE_BYTES && e == larger_than(most) {
+                    if counted && e == larger_than(most) {
+                        format!("{TENANT_FILE} changed while the tenant's files were read")
+                    } else if most < MAX_FILE_BYTES && e == larger_than(most) {
                         too_much(&name_of(written_as))
                     } else {
                         format!("`{}` {e}", written_as.display())
