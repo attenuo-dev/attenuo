@@ -153,6 +153,7 @@ fn run(threads: usize, calls: usize, sum: bool) -> Run {
                                 decision_id: id,
                                 seq: entry.seq,
                                 at: now,
+                                left_out: false,
                             };
                             leases.add_label(&LeaseId::new("l1"), &label).unwrap();
                         }

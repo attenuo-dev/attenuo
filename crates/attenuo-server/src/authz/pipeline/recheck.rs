@@ -216,6 +216,8 @@ impl Pipeline {
             limit: None,
             charged: None,
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
         }
     }

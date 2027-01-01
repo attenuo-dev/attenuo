@@ -1395,6 +1395,7 @@ describe("AdminClient console endpoints", () => {
       argsContainUntrusted: false,
       untrustedArgs: [],
       source: "store",
+      indexIncomplete: false,
     });
     expect(ev.usage).toEqual({ calls: 0, amount: 0, destinationSeen: false, source: "request" });
     expect(ev.approvalBy).toBeUndefined();
@@ -1450,6 +1451,7 @@ describe("AdminClient console endpoints", () => {
         tainted_by: ["web/fetch"],
         args_contain_untrusted: true,
         untrusted_args: ["title"],
+        index_incomplete: true,
         source: "request",
       },
       approval: { present: true, by: "user" },
@@ -1458,7 +1460,11 @@ describe("AdminClient console endpoints", () => {
     delete answer.limit;
     const { fetch, calls } = mockFetch(() => jsonResponse(answer));
     const admin = new AdminClient(URL_, "adm", { fetch });
-    const session: StatedSession = { taintedBy: ["web/fetch"], untrustedArgs: ["title"] };
+    const session: StatedSession = {
+      taintedBy: ["web/fetch"],
+      untrustedArgs: ["title"],
+      indexIncomplete: true,
+    };
     const approval: StatedApproval = { by: "user" };
     const usage: StatedUsage = { calls: 2, amount: 15, destinationSeen: true };
     const ev = await admin.policyEvaluate(
@@ -1469,7 +1475,11 @@ describe("AdminClient console endpoints", () => {
     );
     const sent = calls[0]!.body as Record<string, unknown>;
     // Members left out are not sent; names are the server's; no budget block appears.
-    expect(sent.session).toEqual({ tainted_by: ["web/fetch"], untrusted_args: ["title"] });
+    expect(sent.session).toEqual({
+      tainted_by: ["web/fetch"],
+      untrusted_args: ["title"],
+      index_incomplete: true,
+    });
     expect(sent.approval).toEqual({ by: "user" });
     expect(sent.usage).toEqual({ calls: 2, amount: 15, destination_seen: true });
     expect(sent).not.toHaveProperty("budget");
@@ -1481,6 +1491,7 @@ describe("AdminClient console endpoints", () => {
       argsContainUntrusted: true,
       untrustedArgs: ["title"],
       source: "request",
+      indexIncomplete: true,
     });
     expect(ev.usage).toEqual({ calls: 2, amount: 15, destinationSeen: true, source: "request" });
     expect(ev.approvalBy).toBe("user");

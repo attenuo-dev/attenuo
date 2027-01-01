@@ -35,6 +35,8 @@ pub(crate) struct ApprovalRow {
     pub(crate) consumed_by: Option<String>,
     pub(crate) jkt: Option<String>,
     pub(crate) x5t_s256: Option<String>,
+    pub(crate) index_incomplete: bool,
+    pub(crate) untrusted_args_left_out: u64,
     pub(crate) cells: ApprovalCells,
 }
 
@@ -77,6 +79,8 @@ impl ApprovalRow {
             arguments: content.arguments,
             labels: content.labels,
             untrusted_args: content.untrusted_args,
+            untrusted_args_left_out: self.untrusted_args_left_out,
+            index_incomplete: self.index_incomplete,
             decision_id: self.decision_id,
             chain: content.chain,
             created_at: self.created_at,

@@ -137,7 +137,7 @@ The cursors live in the same file as the log, so restoring an older backup also 
 
 ## What `omit_arguments` removes
 
-With `omit_arguments = true` each record loses, whole, every member that holds or is computed from a call's arguments: `arguments_digest`, `approval.call_hash`, `budget`, `usage` and `labels.untrusted_args`. `stream.omitted` lists the ones that line lost.
+With `omit_arguments = true` each record loses, whole, every member that holds or is computed from a call's arguments: `arguments_digest`, `approval.call_hash`, `budget`, `usage`, `labels.untrusted_args` and `labels.untrusted_args_left_out`. `stream.omitted` lists the ones that line lost.
 
 The line also has no `entry_hash` or `prev_hash`. Those hashes cover the whole record, so with them a reader could guess an argument (an amount, a name from a short list), rebuild the record, hash it and compare. Instead the line has `blinded_entry_hash` and `blinded_prev_hash`: HMAC-SHA256 of each hash under a key that belongs to the sink, and `stream.hashes` says `"blinded-hmac-sha256"`. The key is made when the sink first starts, is kept in the database, and is never sent or shown. Renaming the sink gives it a new key.
 

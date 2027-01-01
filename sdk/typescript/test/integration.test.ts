@@ -957,7 +957,7 @@ describe.skipIf(!enabled)("filtered export and revocation by selector", () => {
     expect(live.labels).toMatchObject({ source: "store", tainted: false });
 
     // Stated: one call left on the `calls: 2` limit, and a tainted run.
-    const session = { taintedBy: ["web/fetch"], untrustedArgs: ["path"] };
+    const session = { taintedBy: ["web/fetch"], untrustedArgs: ["path"], indexIncomplete: true };
     const ok = await admin.policyEvaluate("github", "read_file", read, {
       token: coder,
       budget: { callsRemaining: 1 },
@@ -972,6 +972,7 @@ describe.skipIf(!enabled)("filtered export and revocation by selector", () => {
       argsContainUntrusted: true,
       untrustedArgs: ["path"],
       source: "request",
+      indexIncomplete: true,
     });
     expect(ok.usage).toEqual({ calls: 3, amount: 7, destinationSeen: true, source: "request" });
 

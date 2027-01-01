@@ -279,6 +279,8 @@ fn take_in(store: &dyn LeaseStore, retry: &ToolCall, other_lease: bool) -> (bool
         arguments: serde_json::to_value(&call.arguments).unwrap(),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated".into(),
         chain: chain(),
         created_at: f.now,

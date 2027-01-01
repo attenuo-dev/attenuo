@@ -344,6 +344,10 @@ export class RpcError extends AttenuoError {
  *   not zero); else undefined.
  * - `untrustedArgs`: the arguments that copy an untrusted result of the run (empty when the
  *   server sent none).
+ * - `untrustedArgsLeftOut`: how many more arguments do and are not named there.
+ * - `indexIncomplete`: true when the run has read more than the server indexed, so an argument
+ *   that is not named may still copy it. `false` does not say that everything was indexed: a
+ *   server before 0.7.0 does not send it.
  */
 export class DeniedError extends AttenuoError {
   readonly reason: string;
@@ -354,6 +358,8 @@ export class DeniedError extends AttenuoError {
   readonly limit: BudgetLimit | undefined;
   readonly usage: RunUsage | undefined;
   readonly untrustedArgs: UntrustedArg[];
+  readonly untrustedArgsLeftOut: number;
+  readonly indexIncomplete: boolean;
 
   constructor(reason: string, decisionId?: string, detail = "", data?: Json) {
     const message = detail || `attenuo: denied: ${reason}`;
@@ -366,6 +372,9 @@ export class DeniedError extends AttenuoError {
     this.limit = budgetLimitOf(this.data.limit);
     this.usage = runUsageOf(this.data.usage);
     this.untrustedArgs = untrustedArgsOf(this.data.untrusted_args);
+    const leftOut = this.data.untrusted_args_left_out;
+    this.untrustedArgsLeftOut = typeof leftOut === "number" ? leftOut : 0;
+    this.indexIncomplete = this.data.index_incomplete === true;
   }
 }
 
@@ -379,8 +388,8 @@ export class DeniedError extends AttenuoError {
  * approvals as the server keeps for one run (32; its diagnostic is
  * `"too many pending approvals for this run"`). The call is then simply denied, and
  * `callToolWithApproval` throws this error at once, without calling `onApproval`. `callHash` is
- * the RFC 8785 hash of the call the approval is bound to. `data`, `usage` and `untrustedArgs`
- * are set as on `DeniedError`.
+ * the RFC 8785 hash of the call the approval is bound to. `data`, `usage`, `untrustedArgs`,
+ * `untrustedArgsLeftOut` and `indexIncomplete` are set as on `DeniedError`.
  */
 export class ApprovalRequiredError extends DeniedError {
   constructor(
@@ -402,7 +411,8 @@ export class ApprovalRequiredError extends DeniedError {
  * certificate (or neither), asked for this exact call and a person declined it a short time ago.
  * No new approval was opened and nobody was told. `approvalId` names the declined approval.
  * `blockedUntil` is when asking again makes sense; before it the same call gets this error
- * again. `data`, `usage` and `untrustedArgs` are set as on `DeniedError`.
+ * again. `data`, `usage`, `untrustedArgs`, `untrustedArgsLeftOut` and `indexIncomplete` are set
+ * as on `DeniedError`.
  */
 export class ApprovalDeclinedError extends DeniedError {
   constructor(

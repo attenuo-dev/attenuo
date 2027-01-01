@@ -78,7 +78,7 @@
 //!   },
 //!   "session_id": "s-123",
 //!   "now_unix": 1760000100,
-//!   "session": { "tainted": true, "tainted_by": ["web/fetch"] },
+//!   "session": { "tainted": true, "tainted_by": ["web/fetch"], "index_incomplete": false },
 //!   "args_contain_untrusted": true,
 //!   "untrusted_args": ["body"],
 //!   "untrusted_outbound": false,
@@ -101,7 +101,10 @@
 //! guard.
 //! `session.tainted` is true once the delegation run has read an untrusted upstream result
 //! (or when its taint state could not be read), and `session.tainted_by` names the sources as
-//! `"<server>/<tool>"`. They come from [`CallLabels`], which
+//! `"<server>/<tool>"`. `session.index_incomplete` is true when the index the arguments are
+//! matched with may lack some of what the run has read: a result was cut when it was indexed, or
+//! taken out again to make room, or the run's state could not be read. An argument that matched
+//! nothing may then still carry untrusted text. They come from [`CallLabels`], which
 //! [`PolicyEngine::authorize_labelled`] takes; [`PolicyEngine::authorize`] evaluates an
 //! untainted run. `untrusted_args` names the arguments of the call that carry a verbatim span
 //! of an untrusted result of the run (phase 2: the server's span index, matched on a tainted
@@ -407,6 +410,9 @@ pub struct SessionLabels {
     pub tainted: bool,
     /// `"<server>/<tool>"` of every source that labelled the run.
     pub tainted_by: BTreeSet<String>,
+    /// The run's span index may lack some of what its untrusted results held, so an argument that
+    /// matched nothing ([`ArgLabels`]) is not known to be clean.
+    pub index_incomplete: bool,
 }
 
 impl SessionLabels {
@@ -416,21 +422,37 @@ impl SessionLabels {
     }
 
     /// The labels of a run whose taint state could not be read: tainted, with no known
-    /// source (fail closed).
+    /// source and an index that may lack something (fail closed).
     pub fn unknown() -> Self {
         Self {
             tainted: true,
             tainted_by: BTreeSet::new(),
+            index_incomplete: true,
         }
     }
 
-    /// A run labelled by these sources; tainted when there is at least one.
+    /// A run labelled by these sources, its index complete; tainted when there is at least one.
     pub fn from_sources<S: Into<String>>(sources: impl IntoIterator<Item = S>) -> Self {
         let tainted_by: BTreeSet<String> = sources.into_iter().map(Into::into).collect();
         Self {
             tainted: !tainted_by.is_empty(),
             tainted_by,
+            index_incomplete: false,
         }
+    }
+
+    /// The labels someone states for a dry run or a policy test. What follows from the rest of
+    /// them cannot be denied: a run with a source, or whose index lacks some of a result, is
+    /// tainted.
+    pub fn stated<S: Into<String>>(
+        sources: impl IntoIterator<Item = S>,
+        tainted: Option<bool>,
+        index_incomplete: Option<bool>,
+    ) -> Self {
+        let mut session = Self::from_sources(sources);
+        session.index_incomplete = index_incomplete.unwrap_or_default();
+        session.tainted |= tainted.unwrap_or_default() || session.index_incomplete;
+        session
     }
 }
 
