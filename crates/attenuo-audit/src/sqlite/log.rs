@@ -70,7 +70,16 @@ pub(super) const RETAINED_CHECKPOINT: &str =
 /// column (say, flips `decision` from `deny` to `allow`) without touching the JSON, the hash would
 /// still verify, so the mismatch is surfaced as a corrupt entry instead.
 pub(super) fn entry_from_row(row: &Row<'_>) -> Result<AuditEntry, AuditError> {
-    crate::log::entry_from_columns(crate::log::EntryColumns {
+    crate::log::entry_from_columns(columns_of(row)?)
+}
+
+/// [`entry_from_row`] for the walks of a verify ([`crate::log::entry_to_verify`]).
+pub(super) fn entry_to_verify(row: &Row<'_>) -> Result<AuditEntry, AuditError> {
+    crate::log::entry_to_verify(columns_of(row)?)
+}
+
+fn columns_of(row: &Row<'_>) -> rusqlite::Result<crate::log::EntryColumns> {
+    Ok(crate::log::EntryColumns {
         seq: row.get(0)?,
         prev_hash: row.get(1)?,
         entry_hash: row.get(2)?,
@@ -2292,7 +2301,7 @@ impl SqliteAudit {
                     // The raw seq pages on even when the row does not decode.
                     let seq: i64 = row.get(0)?;
                     next = seq.saturating_add(1);
-                    page.push_back(entry_from_row(row));
+                    page.push_back(entry_to_verify(row));
                 }
                 if n < VERIFY_PAGE || next > upper {
                     done = true;

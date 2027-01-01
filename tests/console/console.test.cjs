@@ -1347,6 +1347,20 @@ test('a pruned log, from stubbed answers: the explorer line, a pruned seq, the p
     assert.deepEqual(await out.locator('.pill.big').allTextContents(), ['chain broken']);
     assert.equal(await kvValue(out, 'Span counts'), 'all right');
     assert.equal(await out.locator('#span-counts').count(), 0);
+    assert.equal(await out.locator('#newer-records').count(), 0);
+
+    // Records with members this server does not know: no pass, and no broken chain when nothing
+    // else is wrong. The names are text of the log.
+    stub.verify = { ...stub.verify, first_bad_seq: null, newer_records: { entries: 2, first_seq: 23, members: ['labels.example', '<b>x</b>'] } };
+    await button('Verify now').click();
+    await out.locator('#newer-records').waitFor();
+    assert.deepEqual(await out.locator('.pill.big.bad').allTextContents(), ['newer records']);
+    assert.match(await out.locator('#newer-records').innerText(), /labels\.example, <b>x<\/b>\), the first at seq 23\./);
+    await bothThemes('verify-newer-records', probe);
+    stub.verify = { ...stub.verify, bad_checkpoints: [{ seq: 250, reason: 'signature does not verify' }] };
+    await button('Verify now').click();
+    await out.locator('.pill.big', { hasText: 'chain broken' }).waitFor();
+    assert.equal(await out.locator('#newer-records').count(), 1);
 
     await onlyPruned410s(probe);
   } finally {

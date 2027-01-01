@@ -27,7 +27,7 @@
 //! store it was imported from, and those at or past it are version 2 of its tenant. The
 //! verifier takes the version each seq needs from the chain ([`ChainRef::tenant_at`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use attenuo_core::DecisionRecord;
 use attenuo_token::verify_detached;
@@ -40,7 +40,8 @@ use time::OffsetDateTime;
 
 use crate::chain::ChainRef;
 use crate::error::AuditError;
-use crate::log::{walk_entries, AuditEntry, VerifyReport};
+use crate::log::{walk_signed, AuditEntry, VerifyReport};
+use crate::newer::NewerRecords;
 
 /// Domain-separation string for checkpoint signatures of the default chain (version 1).
 pub const CHECKPOINT_CONTEXT: &str = "attenuo-checkpoint-v1";
@@ -1045,6 +1046,10 @@ pub struct SignedVerifyReport {
     /// key. Left out of the JSON when there is none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sealed_entries: u64,
+    /// The records with members this version does not know ([`NewerRecords`]), `None` (and left
+    /// out of the JSON) when there is none. With one, `ok` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_records: Option<NewerRecords>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1103,10 +1108,22 @@ impl SignedVerifyReport {
     pub fn chain(&self) -> VerifyReport {
         VerifyReport {
             entries: self.entries,
-            ok: self.first_bad_seq.is_none(),
+            ok: self.first_bad_seq.is_none() && self.newer_records.is_none(),
             first_bad_seq: self.first_bad_seq,
             unauthenticated_start: None,
         }
+    }
+
+    /// Whether the one thing that keeps the report from `ok` is that the log holds records with
+    /// members this version does not know: a later version of attenuo reads them. It is not a
+    /// pass. Of an export ask [`ExportReport::only_newer`](crate::ExportReport::only_newer).
+    pub fn only_newer(&self) -> bool {
+        self.newer_records
+            .as_ref()
+            .is_some_and(|n| n.entries > 0 && n.unsigned_seq.is_none())
+            && self.first_bad_seq.is_none()
+            && self.bad_checkpoints.is_empty()
+            && self.bad_anchors.is_empty()
     }
 }
 
@@ -1179,6 +1196,11 @@ where
 /// Whatever error an item of `entries` carries other than [`AuditError::Corrupt`] (a store fault
 /// while reading the log), which is propagated. A corrupt entry, a broken chain and a bad
 /// checkpoint are not errors: they are reported in the [`SignedVerifyReport`].
+///
+/// The walk goes on past a record with members this version does not know when it is as written
+/// in everything else, its text hashes to its `entry_hash`, and a checkpoint that verifies
+/// covers it: `newer_records` has it, and the report is not `ok`. Without such a checkpoint it
+/// is a break.
 pub fn verify_with_checkpoints_in<I>(
     chain: &ChainRef,
     entries: I,
@@ -1194,17 +1216,42 @@ where
     let mut last_seq = None;
     let mut ok_count = 0u64;
     let mut sealed_entries = 0u64;
-    let walked = walk_entries(chain, entries, start.expected_first(chain), |e| {
+    let mut ordered: Vec<&Checkpoint> = checkpoints.iter().collect();
+    ordered.sort_by_key(|c| c.seq);
+    let checked: Vec<Result<(), String>> =
+        ordered.iter().map(|cp| keys.verify_in(chain, cp)).collect();
+    // What a checkpoint with a good signature says of each seq.
+    let signed: HashSet<(u64, &str)> = ordered
+        .iter()
+        .zip(&checked)
+        .filter(|(_, r)| r.is_ok())
+        .map(|(cp, _)| (cp.seq, cp.head_hash.as_str()))
+        .collect();
+    let mut newer: Option<NewerRecords> = None;
+    // The records with unknown members since the last checkpoint that vouches for the walk.
+    let mut waiting: Option<NewerRecords> = None;
+    let mut walked = walk_signed(chain, entries, start.expected_first(chain), |e| {
         last_seq = Some(e.seq);
         ok_count += 1;
         sealed_entries += u64::from(e.is_sealed());
         if wanted.contains_key(&e.seq) {
             hashes.insert(e.seq, e.entry_hash.clone());
         }
+        if let Some(names) = e.newer_members() {
+            let w = waiting.get_or_insert_default();
+            w.entries += 1;
+            w.first_seq.get_or_insert(e.seq);
+            w.note(names);
+        }
+        if signed.contains(&(e.seq, e.entry_hash.as_str())) {
+            if let Some(w) = waiting.take() {
+                let n = newer.get_or_insert_default();
+                n.entries += w.entries;
+                n.first_seq = n.first_seq.or(w.first_seq);
+                n.note(&w.members);
+            }
+        }
     })?;
-
-    let mut ordered: Vec<&Checkpoint> = checkpoints.iter().collect();
-    ordered.sort_by_key(|c| c.seq);
     let mut bad = Vec::new();
     let mut last_signed: Option<u64> = None;
     // The seqs that bound a stretch, in order: the start of the walk when it is a fixed point
@@ -1214,14 +1261,14 @@ where
         Start::Anchored { seq, .. } => vec![*seq],
         Start::Window => Vec::new(),
     };
-    for cp in &ordered {
+    for (cp, checked) in ordered.iter().zip(checked) {
         let mut fail = |reason: String| {
             bad.push(BadCheckpoint {
                 seq: cp.seq,
                 reason,
             })
         };
-        if let Err(reason) = keys.verify_in(chain, cp) {
+        if let Err(reason) = checked {
             fail(reason);
             continue;
         }
@@ -1245,6 +1292,15 @@ where
             None => {}
         }
     }
+    // No checkpoint vouches for these, so nothing says that they were written and not changed.
+    // After a break nothing is said of them: the walk did not come to what may cover them.
+    if let Some(w) = waiting.filter(|_| walked.ok) {
+        let n = newer.get_or_insert_default();
+        n.unsigned_seq = w.first_seq;
+        n.note(&w.members);
+        walked.ok = false;
+        walked.first_bad_seq = w.first_seq;
+    }
     let unsigned_tail = match (last_seq, last_signed) {
         (Some(l), Some(s)) => l.saturating_sub(s),
         (Some(_), None) => ok_count,
@@ -1252,7 +1308,7 @@ where
     };
     Ok(SignedVerifyReport {
         entries: walked.entries,
-        ok: walked.ok && bad.is_empty(),
+        ok: walked.ok && bad.is_empty() && newer.is_none(),
         first_bad_seq: walked.first_bad_seq,
         checkpoints: checkpoints.len() as u64,
         last_signed_seq: last_signed,
@@ -1267,6 +1323,7 @@ where
         // A start with no verified checkpoint after it closes no stretch.
         widest_checkpoint_gap: widest_gap(points),
         sealed_entries,
+        newer_records: newer,
     })
 }
 

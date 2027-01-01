@@ -815,7 +815,13 @@ async fn run(cli: Cli) -> Result<Outcome> {
             let mut resp = client?
                 .admin_get(&format!("{}/verify", chain.admin_base()))
                 .await?;
-            let ok = verify_passed(&resp);
+            let outcome = if verify_passed(&resp) {
+                Outcome::Ok
+            } else if only_newer_records(&resp) {
+                Outcome::Exit(EXIT_NEWER_RECORDS)
+            } else {
+                Outcome::No
+            };
             add_checkpoint_spacing(&mut resp, expect_checkpoint_every);
             if json {
                 print_json(&resp)?;
@@ -826,7 +832,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
                     outln!("{}", render::escape_quoted(&line))?;
                 }
             }
-            Ok(if ok { Outcome::Ok } else { Outcome::No })
+            Ok(outcome)
         }
         Command::Policy(PolicyCmd::Test(args)) => {
             let opts = policy_cmd::TestOptions::from(&args);
@@ -1723,6 +1729,58 @@ fn verify_passed(resp: &Value) -> bool {
     resp["ok"] == true && resp["span_counts_ok"] != false
 }
 
+/// What `audit verify` exits with when the one thing that keeps a log from verifying is that it
+/// holds records with members this version does not know.
+const EXIT_NEWER_RECORDS: u8 = 3;
+
+/// Whether that is the one thing wrong in the server's verify report `resp`
+/// ([`attenuo_audit::SignedVerifyReport::only_newer`]), its span counts included.
+fn only_newer_records(resp: &Value) -> bool {
+    let none = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let newer = &resp["newer_records"];
+    newer["entries"].as_u64().is_some_and(|n| n > 0)
+        && newer["unsigned_seq"].is_null()
+        && resp["first_bad_seq"].is_null()
+        && none(&resp["bad_checkpoints"])
+        && none(&resp["bad_anchors"])
+        && resp["span_counts_ok"] != false
+}
+
+/// The lines on records with members this version does not know (`newer_records`).
+fn newer_lines(resp: &Value) -> Vec<String> {
+    let newer = &resp["newer_records"];
+    let names: Vec<String> = newer["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|n| render::escape_quoted(&json!(n).to_string()))
+        .collect();
+    let names = names.join(", ");
+    let mut out = Vec::new();
+    if let Some(n) = newer["entries"].as_u64().filter(|n| *n > 0) {
+        out.push(format!(
+            "records NEWER than this version: {n}, the first at seq {}, with members it does \
+             not know: {names}. {}What these members say was not checked, so this is not a \
+             pass: verify with a newer version of attenuo",
+            newer["first_seq"],
+            if only_newer_records(resp) {
+                "A checkpoint covers each of them, and their hashes and links are right. "
+            } else {
+                ""
+            }
+        ));
+    }
+    if let Some(seq) = newer["unsigned_seq"].as_u64() {
+        out.push(format!(
+            "the record at seq {seq} has members this version does not know, and no valid \
+             checkpoint covers it, so nothing says that it was not changed. If a newer \
+             version wrote the log, verify with that version"
+        ));
+    }
+    out
+}
+
 /// Add `checkpoint_spacing` to the verify report `v`: the interval its widest stretch between
 /// checkpoints (`widest_checkpoint_gap`) is held to, where that interval came from
 /// (`--expect-checkpoint-every`, else the server's `checkpoint_every`, else none), and whether
@@ -1795,7 +1853,19 @@ fn verify_lines(resp: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if resp["first_bad_seq"].is_null() {
         let anchors_ok = resp["bad_anchors"].as_array().is_none_or(Vec::is_empty);
+        let newer = !resp["newer_records"].is_null();
         match resp["pruned_through"].as_u64() {
+            // Not "OK": what the members this version does not know say was not checked.
+            Some(b) if anchors_ok && newer => out.push(format!(
+                "audit chain links: {} entries verified from seq {} (pruned through {b}; anchor \
+                 signature OK)",
+                resp["entries"],
+                b + 1
+            )),
+            None if anchors_ok && newer => out.push(format!(
+                "audit chain links: {} entries verified",
+                resp["entries"]
+            )),
             Some(b) if anchors_ok => out.push(format!(
                 "audit chain OK: {} entries verified from seq {} (pruned through {b}; anchor \
                  signature OK)",
@@ -1824,6 +1894,7 @@ fn verify_lines(resp: &Value) -> Vec<String> {
             resp["first_bad_seq"], resp["entries"]
         ));
     }
+    out.extend(newer_lines(resp));
     // What is sealed was not read, so an OK does not speak for it.
     if let Some(n) = resp["sealed_entries"].as_u64().filter(|n| *n > 0) {
         out.push(format!(
@@ -2598,6 +2669,8 @@ async fn audit_verify_files(
         None => None,
     };
     let mut ok = true;
+    // Whether the one thing wrong in the files is records this version does not fully know.
+    let mut only_newer = true;
     let mut reports = Vec::new();
     // What `--open` works on: the files with what their checkpoints cover.
     let mut to_open = Vec::new();
@@ -2621,6 +2694,7 @@ async fn audit_verify_files(
             let cross = attenuo_audit::cross_check_with(export, checkpoints, &keys, options);
             let anchors = attenuo_audit::cross_check_anchors_with(export, anchors, &keys, options);
             file_ok &= cross.ok && anchors.ok;
+            only_newer &= cross.ok && anchors.ok;
             v["shipped"] = serde_json::to_value(&cross)?;
             v["shipped_anchors"] = serde_json::to_value(&anchors)?;
             v["expect_head"] = json!(options.expect_head);
@@ -2631,6 +2705,7 @@ async fn audit_verify_files(
         let signed = form_signed(&chains[i], export, &report, &keys, file_ok);
         v["chain"]["form_signed"] = json!(signed);
         ok &= file_ok;
+        only_newer &= report.report.ok || report.only_newer();
         to_open.extend(attenuo_audit::open_check::VerifiedExport::new(
             export, &report,
         ));
@@ -2638,6 +2713,7 @@ async fn audit_verify_files(
     }
     let links = attenuo_audit::link_exports(&refs);
     ok &= links.is_empty();
+    only_newer &= links.is_empty();
     // Only files that verify say which keys to trust, so no key is asked for before.
     let verified = ok;
     let opened = checks.opening.map(|opening| match opening {
@@ -2653,6 +2729,7 @@ async fn audit_verify_files(
     let open_json = opened.as_ref().map(open_cmd::Opened::json).transpose()?;
     ok &= opened.as_ref().is_none_or(open_cmd::Opened::ok);
     let outcome = match (verified, ok) {
+        (false, _) if only_newer => Outcome::Exit(EXIT_NEWER_RECORDS),
         (false, _) => Outcome::No,
         (true, true) => Outcome::Ok,
         (true, false) => Outcome::Exit(1),
@@ -2762,6 +2839,8 @@ async fn audit_verify_files(
             "{}",
             if ok {
                 "all files: OK"
+            } else if !verified && only_newer {
+                "all files: NOT A PASS: they hold records newer than this version"
             } else {
                 "all files: FAILED"
             }
@@ -3366,6 +3445,42 @@ mod tests {
             lines[2],
             "checkpoint at seq 5 INVALID: signature does not verify"
         );
+    }
+
+    /// The exit status of their own for records of a later version: only when the report has
+    /// nothing else against the log.
+    #[test]
+    fn newer_records_alone_have_their_own_exit_status() {
+        let report = json!({"entries": 9, "ok": false, "first_bad_seq": null, "checkpoints": 1,
+                            "last_signed_seq": 9, "unsigned_tail": 0, "bad_checkpoints": [],
+                            "bad_anchors": [], "span_counts_ok": true,
+                            "newer_records": {"entries": 1, "first_seq": 4, "members": ["a\u{1b}"]}});
+        assert!(only_newer_records(&report) && !verify_passed(&report));
+        let lines = verify_lines(&report);
+        assert_eq!(lines[0], "audit chain links: 9 entries verified");
+        assert!(lines[1].contains("1, the first at seq 4") && !lines[1].contains('\u{1b}'));
+        for (member, value) in [
+            ("first_bad_seq", json!(7)),
+            (
+                "bad_checkpoints",
+                json!([{"seq": 9, "reason": "bad signature"}]),
+            ),
+            (
+                "bad_anchors",
+                json!([{"through_seq": 2, "reason": "bad signature"}]),
+            ),
+            ("span_counts_ok", json!(false)),
+            (
+                "newer_records",
+                json!({"entries": 1, "first_seq": 4, "unsigned_seq": 9, "members": ["a"]}),
+            ),
+            ("newer_records", json!({"entries": 0, "members": []})),
+            ("newer_records", Value::Null),
+        ] {
+            let mut other = report.clone();
+            other[member] = value;
+            assert!(!only_newer_records(&other), "{member}");
+        }
     }
 
     #[test]
