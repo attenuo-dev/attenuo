@@ -383,6 +383,7 @@ function sessionFields(field) {
   const taintedIn = flagSelect('ev-session-tainted', 'not stated');
   const untrustedIn = h('input', { id: 'ev-session-untrusted-args', autocomplete: 'off', spellcheck: 'false', placeholder: 'title, body' });
   const argsIn = flagSelect('ev-session-args', 'not stated');
+  const incompleteIn = flagSelect('ev-session-incomplete', 'not stated');
   const node = h('details', { class: 'wide override-form session-form' },
     h('summary', null, 'Run labels (optional): state the taint instead of reading the store'),
     h('div', { class: 'eval-form' },
@@ -390,6 +391,7 @@ function sessionFields(field) {
       field('ev-session-tainted', 'Tainted', taintedIn),
       field('ev-session-untrusted-args', 'Untrusted arguments (comma-separated)', untrustedIn),
       field('ev-session-args', 'Arguments contain untrusted', argsIn),
+      field('ev-session-incomplete', 'Run read more than was indexed', incompleteIn),
       h('p', { class: 'wide small muted' }, 'Not stated, Tainted follows whether a source is named and Arguments contain untrusted whether an argument is. Leave every field empty to read the run\'s taint state from the store and match the arguments against its untrusted output.')));
 
   /** The block to send, or null when nothing is stated. */
@@ -401,6 +403,7 @@ function sessionFields(field) {
     if (taintedIn.value) b.tainted = taintedIn.value === 'true';
     if (args.length) b.untrusted_args = args;
     if (argsIn.value) b.args_contain_untrusted = argsIn.value === 'true';
+    if (incompleteIn.value) b.index_incomplete = incompleteIn.value === 'true';
     return Object.keys(b).length ? b : null;
   }
 
@@ -506,6 +509,7 @@ function labelsResult(s) {
       ['Tainted by', names(s.tainted_by)],
       ['Arguments contain untrusted', s.args_contain_untrusted ? 'yes' : 'no'],
       ['Untrusted arguments', names(s.untrusted_args)],
+      ['Run read more than was indexed', s.index_incomplete ? 'yes' : 'no'],
     ]));
 }
 

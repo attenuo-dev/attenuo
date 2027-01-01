@@ -43,6 +43,8 @@ fn approval(n: u32, root: &str, hop: &str) -> Approval {
         arguments: json!({}),
         labels: vec![],
         untrusted_args: vec![],
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-{n}"),
         chain: chain("alice", (root, hop)),
         created_at: t0(),

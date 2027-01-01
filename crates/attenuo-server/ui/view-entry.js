@@ -133,7 +133,8 @@ function verdict(entry, held) {
       ['DPoP-bound', only(() => (r.dpop_bound ? 'yes' : 'no'))],
       ['Certificate-bound', r.cert_bound ? 'yes' : undefined],
       ['Run tainted by', taintedBy(r.labels)],
-      ['Untrusted arguments', untrustedArgs(r.labels && r.labels.untrusted_args)],
+      ['Untrusted arguments', untrustedArgs(r.labels)],
+      ['Not checked', indexIncomplete(r.labels)],
       ['Action search', searchCounts(r.search)],
       ['ID-JAG ceiling', ceilingClaims(r.id_jag_ceiling)],
       ['Prune', prune ? pruneRecordInfo(entry) : undefined],
@@ -164,14 +165,26 @@ function taintedBy(labels) {
 }
 
 // labels.untrusted_args (ADR-0009 phase 2): which argument matched which result, and how.
-// Argument names come from the agent's call; h() renders them as text.
-export function untrustedArgs(args) {
-  if (!args || !args.length) return undefined;
+// untrusted_args_left_out counts the arguments that have no entry. `of` is a record's labels or an
+// approval, which have the same members. Argument names come from the agent's call; h() renders
+// them as text.
+export function untrustedArgs(of) {
+  const args = (of && of.untrusted_args) || [];
+  const more = (of && of.untrusted_args_left_out) || 0;
+  if (!args.length && !more) return undefined;
   return h('ul', null, args.map((a) => h('li', null,
     mono(a.arg), ' ', h('span', { class: 'tag' }, a.kind), ' ',
     a.seq !== undefined && a.seq !== null
       ? link(['entry', a.seq], `tool_result at seq ${a.seq}`)
-      : h('strong', null, 'not checked: too large, or the index could not be read. Treat it as untrusted.'))));
+      : h('strong', null, 'not checked: too large, or the index could not be read. Treat it as untrusted.'))),
+    more ? h('li', null, h('strong', null, `and ${more} more, not named here`)) : null);
+}
+
+// index_incomplete (a record's labels or an approval): an argument that is not in the list above
+// was looked for in a part of what the run has read only.
+export function indexIncomplete(of) {
+  if (!of || !of.index_incomplete) return undefined;
+  return h('strong', null, 'Some of what this run has read was too long to check. An argument may carry untrusted text that is not named here.');
 }
 
 function chainPanel(entry, leaseStates, held) {

@@ -499,8 +499,8 @@ fn a_value_shared_by_arguments_is_one_probe_for_each_owner_sr91() {
         "subject": "hello there",
     }));
     let probes = super::pipeline::arg_probes(&call, &pinned_arguments(&c, &call));
-    let per_value = fingerprints(&json!("mallory@evil.example")).len();
-    let subject = fingerprints(&json!("hello there")).len();
+    let per_value = fingerprints(&json!("mallory@evil.example")).list.len();
+    let subject = fingerprints(&json!("hello there")).list.len();
     assert_eq!(probes.fingerprinted, vec!["bcc", "subject", "to"]);
     assert_eq!(probes.pairs, 2 * per_value + subject);
     assert_eq!(probes.probes.len(), per_value + subject, "{probes:?}");

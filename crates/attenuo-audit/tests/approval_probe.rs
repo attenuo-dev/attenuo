@@ -52,6 +52,8 @@ fn pending(n: usize, call_hash: &str, ttl: Duration) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated".into(),
         chain: chain("alice", ("l1", "l2")),
         created_at: t0(),

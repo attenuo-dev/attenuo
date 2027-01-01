@@ -2004,6 +2004,8 @@ async fn an_approval_token_is_signed_by_vault() {
             arguments: json!({}),
             labels: Vec::new(),
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             decision_id: uuid::Uuid::new_v4().to_string(),
             chain: verified.chain.clone(),
             created_at: now,

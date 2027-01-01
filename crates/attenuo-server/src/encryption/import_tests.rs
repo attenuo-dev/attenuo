@@ -226,6 +226,8 @@ fn write_values(store: &SqliteLeaseStore, n: u32) {
         arguments: json!({"repo": "alice/site", "n": n}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("decision-{n}"),
         chain: DelegationChain::root(
             OriginatingUser {

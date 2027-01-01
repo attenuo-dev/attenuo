@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = crate::console::SIGN_INS_SCHEMA;
+pub const SCHEMA_VERSION: u32 = crate::spans::LEFT_OUT_SCHEMA;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -315,7 +315,22 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       written",
         apply: |conn| Ok(conn.execute_batch(super::console::SIGN_INS_STEP)?),
     },
+    Migration {
+        version: crate::spans::LEFT_OUT_SCHEMA,
+        description: "`run_labels.left_out`: whether the span index of the run may lack some of \
+                      what its results held, 1 on every row there is; `approvals.index_incomplete` and `approvals.args_left_out` \
+                      (0): what an approval shows of it; no row is rewritten",
+        apply: |conn| Ok(conn.execute_batch(LEFT_OUT_STEP)?),
+    },
 ];
+
+/// The step of [`LEFT_OUT_SCHEMA`](crate::spans::LEFT_OUT_SCHEMA).
+const LEFT_OUT_STEP: &str = "ALTER TABLE run_labels
+    ADD COLUMN left_out INTEGER NOT NULL DEFAULT 1 CHECK (left_out IN (0, 1));
+ALTER TABLE approvals
+    ADD COLUMN index_incomplete INTEGER NOT NULL DEFAULT 0 CHECK (index_incomplete IN (0, 1));
+ALTER TABLE approvals
+    ADD COLUMN args_left_out INTEGER NOT NULL DEFAULT 0 CHECK (args_left_out >= 0);";
 
 const _: () = assert!(
     MIGRATIONS[MIGRATIONS.len() - 1].version == SCHEMA_VERSION,
@@ -1482,11 +1497,23 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
+/// The SQL of [`undo_left_out_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_left_out {
+    () => {
+        "ALTER TABLE approvals DROP COLUMN args_left_out; \
+         ALTER TABLE approvals DROP COLUMN index_incomplete; \
+         ALTER TABLE run_labels DROP COLUMN left_out; "
+    };
+}
+
 /// The SQL of [`undo_sign_ins_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_sign_ins {
     () => {
-        "DROP TABLE console_used_sign_ins; \
+        concat!(
+            undo_left_out!(),
+            "DROP TABLE console_used_sign_ins; \
          ALTER TABLE console_scim_state DROP COLUMN cancel_counter; \
          CREATE TABLE console_logins ( \
              state_sha256   BLOB    PRIMARY KEY CHECK (length(state_sha256) = 32), \
@@ -1498,6 +1525,7 @@ macro_rules! undo_sign_ins {
          ALTER TABLE console_logins ADD COLUMN started_at_change INTEGER NOT NULL DEFAULT 0; \
          CREATE INDEX console_logins_client_idx ON console_logins(client, created_at); \
          CREATE INDEX console_logins_expiry_idx ON console_logins(expires_at); "
+        )
     };
 }
 
@@ -1527,6 +1555,15 @@ macro_rules! undo_console_accounts {
              ALTER TABLE console_logins DROP COLUMN started_at_change; "
         )
     };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the version before the
+/// step that says what a span index lacks: its three columns dropped. The other `undo_` SQL of
+/// this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_left_out_sql() -> &'static str {
+    undo_left_out!()
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to the tables of the
@@ -1977,13 +2014,24 @@ pub fn undo_tenant_column_sql() -> String {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
-    let has = |table: &str| -> rusqlite::Result<bool> {
+    let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> {
         conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",
-            [table],
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |r| r.get(0),
         )
     };
+    let has = |table: &str| has_column(table, "tenant");
+    // The columns of the newest step, where the copy has them.
+    for (table, column) in [
+        ("run_labels", "left_out"),
+        ("approvals", "index_incomplete"),
+        ("approvals", "args_left_out"),
+    ] {
+        if has_column(table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};"))?;
+        }
+    }
     // The notes of deliveries and the table of the delegated token keys, where the copy has them.
     conn.execute_batch("DROP TABLE IF EXISTS sink_notes; DROP TABLE IF EXISTS delegated_keys;")?;
     // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.

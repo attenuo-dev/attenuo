@@ -245,6 +245,8 @@ fn approval(n: u32) -> Approval {
         arguments: json!({"repo": "alice/site", "n": n}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{n}"),
         chain: chain("alice", ("r0", "r1")),
         created_at: now(),
@@ -365,6 +367,7 @@ pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u6
                 decision_id: "d-label".into(),
                 seq: 5,
                 at: now(),
+                left_out: false,
             },
         )
         .unwrap();
@@ -1028,6 +1031,7 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
                 decision_id: "d-label".into(),
                 seq: 5,
                 at: now(),
+                left_out: false,
             },
         )
         .unwrap();

@@ -395,6 +395,10 @@ class Denied(AttenuoError):
       reads per-user windows and a figure is not zero); else ``None``.
     - ``untrusted_args``: the arguments that copy an untrusted result of the run, as
       :class:`UntrustedArg` values (empty when the server sent none).
+    - ``untrusted_args_left_out``: how many more arguments do and are not named there.
+    - ``index_incomplete``: ``True`` when the run has read more than the server indexed, so an
+      argument that is not named may still copy it. ``False`` does not say that everything was
+      indexed: a server before 0.7.0 does not send it.
     """
 
     def __init__(
@@ -411,6 +415,9 @@ class Denied(AttenuoError):
         self.limit = budget_limit_from_json(self.data.get("limit"))
         self.usage = run_usage_from_json(self.data.get("usage"))
         self.untrusted_args = untrusted_args_from_json(self.data.get("untrusted_args"))
+        left_out = self.data.get("untrusted_args_left_out")
+        self.untrusted_args_left_out: int = left_out if type(left_out) is int else 0
+        self.index_incomplete: bool = self.data.get("index_incomplete") is True
         self.message = message or f"attenuo: denied: {reason}"
         text = f"{self.message} (decision {decision_id})" if decision_id else self.message
         super().__init__(text)
@@ -429,7 +436,8 @@ class ApprovalRequired(Denied):
     approvals for this run"``). The call is then simply denied, and ``call_tool_with_approval``
     raises this error at once, without calling ``on_approval``. ``expires_at`` is when the
     approval lapses; ``call_hash`` is the RFC 8785 hash of the call it is bound to. ``data``,
-    ``usage`` and ``untrusted_args`` are set as on :class:`Denied`.
+    ``usage``, ``untrusted_args``, ``untrusted_args_left_out`` and ``index_incomplete`` are set as
+    on :class:`Denied`.
     """
 
     def __init__(
@@ -457,8 +465,8 @@ class ApprovalDeclined(Denied):
     TLS client certificate (or neither), asked for this exact call and a person declined it
     a short time ago. No new approval was opened and nobody was told. ``approval_id`` names
     the declined approval. ``blocked_until`` is when asking again makes sense; before it the
-    same call gets this error again. ``data``, ``usage`` and ``untrusted_args`` are set as on
-    :class:`Denied`.
+    same call gets this error again. ``data``, ``usage``, ``untrusted_args``,
+    ``untrusted_args_left_out`` and ``index_incomplete`` are set as on :class:`Denied`.
     """
 
     def __init__(

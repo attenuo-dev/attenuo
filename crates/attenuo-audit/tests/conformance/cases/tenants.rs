@@ -106,6 +106,8 @@ fn approval(n: u32, root: &str, child: &str) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: vec![],
         untrusted_args: vec![],
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{n}"),
         chain: chain("alice", (root, child)),
         created_at: t0(),
@@ -141,6 +143,7 @@ fn label() -> RunLabel {
         decision_id: "d-label".into(),
         seq: 1,
         at: t0(),
+        left_out: false,
     }
 }
 

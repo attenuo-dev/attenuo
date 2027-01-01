@@ -489,6 +489,9 @@ pub struct Metrics {
     /// decision (allow, deny).
     results_recorded: [AtomicU64; 2],
     taint_matches: [AtomicU64; 2],
+    /// Decisions on calls of a run whose span index may lack some of what it has read, by
+    /// decision (allow, deny).
+    index_incomplete: [AtomicU64; 2],
     /// SR-55: time to acquire a run's lock, observed once per guarded decision (its count is
     /// the guarded decisions).
     run_lock_wait: Histogram,
@@ -728,6 +731,7 @@ impl Default for Metrics {
             approvals_decline_lookup_errors: AtomicU64::default(),
             results_recorded: Default::default(),
             taint_matches: Default::default(),
+            index_incomplete: Default::default(),
             run_lock_wait: Histogram::new(&STAGE_BUCKETS),
             wal: OnceLock::new(),
             append: OnceLock::new(),
@@ -1817,6 +1821,12 @@ impl Metrics {
     /// could not be checked against it); see `Pipeline::arg_taint` for which calls are matched.
     pub fn taint_match(&self, allowed: bool) {
         self.taint_matches[usize::from(!allowed)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one decision of a run whose span index may lack some of what the run has read
+    /// (`labels.index_incomplete` of its record).
+    pub fn index_incomplete(&self, allowed: bool) {
+        self.index_incomplete[usize::from(!allowed)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record how long a guarded decision waited for its run's lock (SR-55).
@@ -3274,6 +3284,20 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "{PREFIX}_taint_matches_total{{decision=\"{decision}\"}} {n}"
+            );
+        }
+        header_lines(
+            out,
+            "index_incomplete_decisions_total",
+            "Decisions in runs that have read more than the server indexed, so an argument with \
+             no match may still copy it, by decision.",
+            "counter",
+        );
+        for (i, decision) in ["allow", "deny"].iter().enumerate() {
+            let n = self.index_incomplete[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_index_incomplete_decisions_total{{decision=\"{decision}\"}} {n}"
             );
         }
     }

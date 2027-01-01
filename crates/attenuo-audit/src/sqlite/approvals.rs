@@ -14,10 +14,10 @@ use crate::value_seal::ApprovalCells;
 pub(super) const APPROVAL_COLUMNS: &str =
     "id, chain_id, lease, call_hash, server, tool, arguments, labels, \
      decision_id, chain, created_at, expires_at, state, approver_subject, approver_method, \
-     decided_at, consumed_by, jkt, untrusted_args, x5t_s256";
+     decided_at, consumed_by, jkt, untrusted_args, x5t_s256, index_incomplete, args_left_out";
 
 /// How many columns [`APPROVAL_COLUMNS`] names: the index of a column selected after them.
-pub(super) const APPROVAL_COLUMN_COUNT: usize = 20;
+pub(super) const APPROVAL_COLUMN_COUNT: usize = 22;
 
 pub(super) fn approval_from_row(r: &Row<'_>) -> Result<ApprovalRow, AuditError> {
     let text = |i: usize| -> Result<String, AuditError> { Ok(r.get::<_, String>(i)?) };
@@ -36,6 +36,8 @@ pub(super) fn approval_from_row(r: &Row<'_>) -> Result<ApprovalRow, AuditError> 
         consumed_by: opt(16)?,
         jkt: opt(17)?,
         x5t_s256: opt(19)?,
+        index_incomplete: r.get(20)?,
+        untrusted_args_left_out: u64::try_from(r.get::<_, i64>(21)?).unwrap_or(0),
         cells: ApprovalCells {
             call_hash: text(3)?,
             server: text(4)?,

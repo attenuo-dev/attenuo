@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use attenuo_core::fingerprint::fingerprints;
+use attenuo_core::fingerprint::{fingerprints, TakenFingerprints};
 use attenuo_core::{DelegationChain, OutputLabel, ResultCall, ToolCall};
 use attenuo_proxy::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, RequestAuth, Stage,
@@ -666,7 +666,7 @@ impl Authorizer for ServerAuthorizer {
         })?;
         let spans = match self.pipeline.output_label_of(&call.server, &call.tool) {
             OutputLabel::Untrusted => fingerprints(result),
-            OutputLabel::Trusted => Vec::new(),
+            OutputLabel::Trusted => TakenFingerprints::default(),
         };
         let call = call.clone();
         on_blocking_pool(&self.pipeline, move |p| {
@@ -866,6 +866,8 @@ fn auth_decision(d: super::PipelineDecision) -> AuthDecision {
         limit: d.limit.as_ref().map(LimitHit::to_json),
         untrusted_args: (!d.untrusted_args.is_empty())
             .then(|| untrusted_args_json(&d.untrusted_args)),
+        untrusted_args_left_out: d.untrusted_args_left_out,
+        index_incomplete: d.index_incomplete,
         usage: d.usage.as_ref().map(usage_json),
     }
 }

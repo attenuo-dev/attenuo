@@ -356,6 +356,7 @@ async def test_denied_budget_exhausted_has_the_limit(make: Any) -> None:  # noqa
     assert e.value.limit.to_json() == limit  # stated back as it came
     assert e.value.data == data
     assert e.value.usage is None and e.value.untrusted_args == []
+    assert (e.value.untrusted_args_left_out, e.value.index_incomplete) == (0, False)
 
 
 async def test_denied_usage_and_untrusted_args(make: Any) -> None:  # noqa: F811
@@ -372,6 +373,8 @@ async def test_denied_usage_and_untrusted_args(make: Any) -> None:  # noqa: F811
             {"arg": "to", "seq": 41, "kind": "leaf"},
             {"arg": "body", "kind": "unreadable"},
         ],
+        "untrusted_args_left_out": 6,
+        "index_incomplete": True,
     }
     client, _ = make(denial(data))
     with pytest.raises(Denied) as e:
@@ -386,6 +389,7 @@ async def test_denied_usage_and_untrusted_args(make: Any) -> None:  # noqa: F811
         UntrustedArg(arg="to", kind="leaf", seq=41),
         UntrustedArg(arg="body", kind="unreadable", seq=None),
     ]
+    assert (e.value.untrusted_args_left_out, e.value.index_incomplete) == (6, True)
     assert e.value.limit is None
 
     # Without per-user windows (all zero, so left out by the server).
@@ -404,6 +408,7 @@ async def test_approval_required_keeps_its_data(make: Any) -> None:  # noqa: F81
         "approval_id": "appr-1",
         "expires_at": "2026-11-12T10:00:00Z",
         "untrusted_args": [{"arg": "repo", "seq": 7, "kind": "kgram"}],
+        "index_incomplete": True,
         "usage": {"calls": 1, "amount": 0, "destination_seen": False},
     }
     client, _ = make(denial(data, code=-32008))
@@ -412,6 +417,7 @@ async def test_approval_required_keeps_its_data(make: Any) -> None:  # noqa: F81
     assert (e.value.approval_id, e.value.call_hash) == ("appr-1", "ab" * 32)
     assert e.value.expires_at is not None
     assert e.value.untrusted_args == [UntrustedArg("repo", "kgram", 7)]
+    assert (e.value.untrusted_args_left_out, e.value.index_incomplete) == (0, True)
     assert e.value.usage == RunUsage(1, 0, False)
     assert e.value.data == data
 
@@ -456,6 +462,8 @@ async def test_a_blocked_reask_is_approval_declined(make: Any) -> None:  # noqa:
 
 def test_denied_tolerates_odd_shapes() -> None:
     d = Denied("x", "id", data={"limit": "no", "usage": [1], "untrusted_args": [3, {"arg": 1}]})
+    odd = Denied("x", "id", data={"untrusted_args_left_out": True, "index_incomplete": "yes"})
+    assert (odd.untrusted_args_left_out, odd.index_incomplete) == (0, False)
     assert d.limit is None and d.usage is None
     assert d.untrusted_args == [UntrustedArg(arg="1", kind="", seq=None)]
     # Positional construction as before keeps working.

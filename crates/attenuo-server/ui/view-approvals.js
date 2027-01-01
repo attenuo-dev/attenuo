@@ -8,7 +8,7 @@ import {
   h, append, replace, link, mono, time, pill, empty, loading, kv, table, jsonTree,
 } from './dom.js';
 import { api, qs, showNotice, needsRole } from './api.js';
-import { untrustedArgs } from './view-entry.js';
+import { indexIncomplete, untrustedArgs } from './view-entry.js';
 
 // Approvals per page; the server's maximum is 500.
 const PAGE = 100;
@@ -159,7 +159,8 @@ function render(root, a) {
         ['Calling hop lease', link(['lease', a.lease], mono(a.lease))],
         ['Holder', mono(holderText(a))],
         ['Labels the run carried', labels],
-        ['Arguments that count as untrusted', untrustedArgs(a.untrusted_args)],
+        ['Arguments that count as untrusted', untrustedArgs(a)],
+        ['Not checked', indexIncomplete(a)],
         ['Gated decision', link(['record', a.decision_id], mono(a.decision_id))],
         ['Created', time(a.created_at)],
         ['Expires', time(a.expires_at)],

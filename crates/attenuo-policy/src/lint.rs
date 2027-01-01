@@ -1107,6 +1107,7 @@ mod tests {
             "@id(\"p\")\npermit(principal, action, resource) when { ",
             "!resource.destructive || (context.session.tainted_by.contains(\"web/fetch\") && ",
             "!context.args_contain_untrusted && context.untrusted_args.isEmpty() && ",
+            "!context.session.index_incomplete && ",
             "context.approval.present && context.approval.by == \"user\") };\n",
         );
         let r = lint(text, &schema());

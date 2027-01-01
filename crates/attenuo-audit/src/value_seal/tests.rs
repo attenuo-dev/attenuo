@@ -66,6 +66,8 @@ fn approval(id: &str, v: &str) -> Approval {
             seq: Some(3),
             kind: UntrustedKind::Leaf,
         }],
+        untrusted_args_left_out: 2,
+        index_incomplete: true,
         decision_id: "decision".into(),
         chain: DelegationChain::root(
             OriginatingUser {

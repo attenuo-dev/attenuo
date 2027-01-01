@@ -764,6 +764,7 @@ pub fn seed_default(s: &dyn Leases) {
         decision_id: "seed-label".into(),
         seq: 1,
         at: old,
+        left_out: false,
     };
     s.add_label(&root, &label).unwrap();
     s.add_label(&gone, &label).unwrap();

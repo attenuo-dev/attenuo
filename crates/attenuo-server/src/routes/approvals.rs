@@ -147,6 +147,12 @@ pub fn approval_json(a: &Approval, now: OffsetDateTime) -> Value {
     if !a.untrusted_args.is_empty() {
         v["untrusted_args"] = crate::authz::untrusted_args_json(&a.untrusted_args);
     }
+    if a.untrusted_args_left_out > 0 {
+        v["untrusted_args_left_out"] = json!(a.untrusted_args_left_out);
+    }
+    if a.index_incomplete {
+        v["index_incomplete"] = json!(true);
+    }
     v
 }
 
@@ -834,6 +840,8 @@ mod tests {
             arguments: json!({}),
             labels: Vec::new(),
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             decision_id: "d".into(),
             chain: DelegationChain {
                 originating_user: OriginatingUser {

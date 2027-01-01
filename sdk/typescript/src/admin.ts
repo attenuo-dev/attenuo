@@ -776,6 +776,11 @@ export interface StatedSession {
   untrustedArgs?: readonly string[];
   /** `context.args_contain_untrusted` (server default: whether `untrustedArgs` is non-empty). */
   argsContainUntrusted?: boolean;
+  /**
+   * `context.session.index_incomplete`: the run has read more than the server indexed (server
+   * default: false; `true` taints the run).
+   */
+  indexIncomplete?: boolean;
 }
 
 /** Who granted the approval a dry run is evaluated with. */
@@ -823,6 +828,8 @@ export interface EvaluationLabels {
   argsContainUntrusted: boolean;
   untrustedArgs: string[];
   source: "store" | "request";
+  /** The run has read more than the server indexed; false from a server before 0.7.0. */
+  indexIncomplete: boolean;
 }
 
 /** `context.usage` of a dry run. */
@@ -1246,6 +1253,7 @@ function statedSessionJson(st: StatedSession): Json {
     out.untrusted_args = [...st.untrustedArgs];
   }
   if (st.argsContainUntrusted !== undefined) out.args_contain_untrusted = st.argsContainUntrusted;
+  if (st.indexIncomplete !== undefined) out.index_incomplete = st.indexIncomplete;
   return out;
 }
 
@@ -1298,6 +1306,7 @@ function evaluationOf(b: Json): PolicyEvaluation {
       argsContainUntrusted: session.args_contain_untrusted === true,
       untrustedArgs: strs(session.untrusted_args).map(String),
       source: String(session.source ?? "") as EvaluationLabels["source"],
+      indexIncomplete: session.index_incomplete === true,
     };
   }
   const usage = obj(b.usage);

@@ -390,6 +390,7 @@ pub async fn evaluate_policies(
             "tainted_by": session.tainted_by,
             "args_contain_untrusted": args.contain_untrusted,
             "untrusted_args": args.untrusted,
+            "index_incomplete": session.index_incomplete,
             "source": session_source,
         },
         "approval": { "present": approval.present, "by": approval.by },
@@ -611,17 +612,19 @@ fn approval_from_json(v: &Value) -> Result<attenuo_policy::ApprovalContext, ApiE
 }
 
 /// The optional `session` member of a dry run: `{"tainted_by": ["<server>/<tool>", ...],
-/// "tainted": bool, "untrusted_args": ["<argument>", ...], "args_contain_untrusted": bool}`.
-/// `tainted` defaults to whether `tainted_by` is non-empty, `args_contain_untrusted` to
-/// whether `untrusted_args` is (ADR-0009 phase 2); either may be set `true` alone.
+/// "tainted": bool, "untrusted_args": ["<argument>", ...], "args_contain_untrusted": bool,
+/// "index_incomplete": bool}`. `tainted` defaults to whether `tainted_by` is non-empty,
+/// `args_contain_untrusted` to whether `untrusted_args` is (ADR-0009 phase 2); either may be set
+/// `true` alone. `index_incomplete` defaults to `false`, and `true` makes the run tainted.
 fn session_from_json(v: &Value) -> Result<(SessionLabels, ArgLabels), ApiError> {
     let bad = |m: &str| ApiError::bad_request("invalid_request", format!("`session`: {m}"));
     let obj = v.as_object().ok_or_else(|| bad("expected an object"))?;
-    const KNOWN: [&str; 4] = [
+    const KNOWN: [&str; 5] = [
         "tainted",
         "tainted_by",
         "untrusted_args",
         "args_contain_untrusted",
+        "index_incomplete",
     ];
     if let Some(k) = obj.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         return Err(bad(&format!("unknown member `{k}`")));
@@ -644,10 +647,11 @@ fn session_from_json(v: &Value) -> Result<(SessionLabels, ArgLabels), ApiError> 
             Some(_) => Err(bad(&format!("`{key}` must be a boolean"))),
         }
     };
-    let mut session = SessionLabels::from_sources(strings("tainted_by")?);
-    if let Some(t) = flag("tainted")? {
-        session.tainted = t || !session.tainted_by.is_empty();
-    }
+    let session = SessionLabels::stated(
+        strings("tainted_by")?,
+        flag("tainted")?,
+        flag("index_incomplete")?,
+    );
     let mut args = ArgLabels::from_args(strings("untrusted_args")?);
     if let Some(c) = flag("args_contain_untrusted")? {
         args.contain_untrusted = c || !args.untrusted.is_empty();

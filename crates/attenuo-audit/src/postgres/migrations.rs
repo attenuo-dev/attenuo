@@ -27,10 +27,11 @@ use super::{get, Tx};
 use crate::console::SIGN_INS_SCHEMA;
 use crate::error::AuditError;
 use crate::key_rows::REPLACED_KEYS_SCHEMA;
+use crate::spans::LEFT_OUT_SCHEMA;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = SIGN_INS_SCHEMA;
+pub const POSTGRES_SCHEMA_VERSION: u32 = LEFT_OUT_SCHEMA;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1913,6 +1914,15 @@ CREATE INDEX console_used_sign_ins_until_idx ON console_used_sign_ins (keep_unti
 ALTER TABLE console_scim_state
     ADD COLUMN cancel_counter BIGINT NOT NULL DEFAULT 0 CHECK (cancel_counter >= 0);";
 
+/// The step of [`LEFT_OUT_SCHEMA`], as SQLite's: whether the span index of a run may lack some of
+/// what its results held, true on every row there is, and what an approval shows of it. A
+/// constant default, so no row is rewritten.
+const V_LEFT_OUT: &str = "ALTER TABLE run_labels
+    ADD COLUMN left_out BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE approvals
+    ADD COLUMN index_incomplete BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN args_left_out BIGINT NOT NULL DEFAULT 0 CHECK (args_left_out >= 0);";
+
 /// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
 /// table, empty, which no server writes yet.
 ///
@@ -2397,6 +2407,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // A build of the version before reads and writes the table that goes.
         compatible_from: SIGN_INS_SCHEMA,
         sql: V_SIGN_INS,
+    },
+    Migration {
+        version: LEFT_OUT_SCHEMA,
+        description: "`run_labels.left_out`: whether the span index of the run may lack some of \
+                      what its results held, true on every row there is; `approvals.index_incomplete` (false) and \
+                      `approvals.args_left_out` (0): what an approval shows of it; no row is \
+                      rewritten",
+        // A build of the version before does not know the column and would not set it.
+        compatible_from: LEFT_OUT_SCHEMA,
+        sql: V_LEFT_OUT,
     },
 ];
 
@@ -3707,11 +3727,12 @@ mod tests {
     /// A build of the version before does not run on version 22, where it would let a person
     /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
     /// not know, nor on 27, which has the number alone, nor on 28, with the table of what a rewrap
-    /// replaced, nor on 29, where the table it keeps the console's sign-ins in is gone: it refuses
+    /// replaced, nor on 29, where the table it keeps the console's sign-ins in is gone, nor on 30,
+    /// where it would not set the mark of a run whose span index lacks something: it refuses
     /// the schema (`SchemaTooNew`), at open and at a takeover. This build runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_29() {
-        for version in [22, 23, 24, 25, 26, 27, 28, 29] {
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_30() {
+        for version in [22, 23, 24, 25, 26, 27, 28, 29, 30] {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));

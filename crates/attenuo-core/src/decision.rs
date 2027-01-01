@@ -702,12 +702,26 @@ pub struct RecordLabels {
     /// Omitted when empty, so the hashes of records without matches do not change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untrusted_args: Vec<UntrustedArg>,
+    /// How many more arguments of the call count as untrusted and have no entry in
+    /// `untrusted_args`, which a record keeps a bounded number of. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub untrusted_args_left_out: u64,
+    /// The run's span index may not hold all that the run's untrusted results held: one was
+    /// cut when it was indexed, or taken out again to make room, or the run's state could not be
+    /// read. An argument with no entry in `untrusted_args` may then still carry untrusted text.
+    /// What the policies saw as `context.session.index_incomplete`. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index_incomplete: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl RecordLabels {
-    /// No taint sources and no untrusted arguments.
+    /// Nothing to record: no taint sources, no untrusted arguments, a complete span index.
     pub fn is_empty(&self) -> bool {
-        self.tainted_by.is_empty() && self.untrusted_args.is_empty()
+        *self == Self::default()
     }
 }
 

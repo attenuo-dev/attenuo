@@ -142,8 +142,8 @@ pub struct ExportSinkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<RecordKind>>,
     /// Remove, whole, every member that holds or is computed from a call's arguments
-    /// (`arguments_digest`, `approval.call_hash`, `budget`, `usage`, `labels.untrusted_args`);
-    /// see [`super::wire::omit_arguments`].
+    /// (`arguments_digest`, `approval.call_hash`, `budget`, `usage`, `labels.untrusted_args`,
+    /// `labels.untrusted_args_left_out`); see [`super::wire::omit_arguments`].
     #[serde(default)]
     pub omit_arguments: bool,
     /// What is sent of a record stored sealed under a customer-held key. Without effect while
