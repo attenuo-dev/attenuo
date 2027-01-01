@@ -231,6 +231,7 @@ The step seals what is stored **from now on**. It does not touch what is there. 
 | SQLite: free pages of the file | They can hold rows that were deleted earlier. Run [`attenuo audit compact`](../reference/cli.md#audit-compact---db-path) on the stopped server **before** the step, or after it if you did not. |
 | SQLite's write-ahead log | Nothing, as a rule: the step empties it. When another process reads the file at that moment it cannot, and the report says so: stop that process and run the command again. |
 | Postgres: old row versions | Run `VACUUM "<schema>".budget_meta` as the owner of the schema after the step. The old rows with the keys of the run limits are in that table. A transaction in the same database that is older than the step keeps them: end it first. |
+| Postgres: rows deleted earlier in other tables | They can stay in the files of the tables until Postgres uses the space again. A `VACUUM` frees the space and does not overwrite it. `VACUUM (FULL)` of a table writes a new file: run it while no server runs. |
 | Postgres: the write-ahead log, its archive and replicas | They hold the old rows for as long as you keep them. Shorten the retention, or wait it out. |
 | Audit exports, archives and SIEM copies | attenuo cannot reach them. Treat them as clear text. |
 | Disk and volume snapshots | As backups. |

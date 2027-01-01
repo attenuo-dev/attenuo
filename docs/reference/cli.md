@@ -1111,7 +1111,7 @@ A run that stops in between leaves a store on which no server starts. On Postgre
 
 A store that holds sealed entries, or whose record of the step was pruned, with the keys of its run limits in the clear is an error (exit 1): it was changed outside attenuo. No server starts on it either. It never migrates the store.
 
-What was stored before stays readable without the key: the records of the audit log before the step, the values of the other tables, and every backup made before, which also holds the keys of the run limits. On SQLite the free pages of the file can hold rows that were deleted before, until [`audit compact`](#audit-compact---db-path) is run. On Postgres the old versions of the three rows stay in the table until a vacuum, and in the write-ahead log and its archive for as long as those are kept.
+What was stored before stays readable without the key: the records of the audit log before the step, the values of the other tables, and every backup made before, which also holds the keys of the run limits. On SQLite the free pages of the file can hold rows that were deleted before, until [`audit compact`](#audit-compact---db-path) is run. On Postgres the old versions of the three rows stay in the table until a vacuum, rows of any table that were deleted before can stay in its file until the space is used again, and both are in the write-ahead log and its archive for as long as those are kept.
 
 **The report.** The text says what was checked, what was written and what to do next. With `--json`:
 

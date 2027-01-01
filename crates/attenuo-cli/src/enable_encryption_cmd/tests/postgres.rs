@@ -2,6 +2,9 @@
 //! `tests/store.rs`; without it each test says why and passes, unless
 //! `ATTENUO_REQUIRE_POSTGRES=1`.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
 use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{PostgresAudit, PostgresLeaseStore};
 use attenuo_server::encryption::offline;
@@ -445,15 +448,38 @@ fn the_vacuum_names_one_table_whatever_the_schema_is_called() {
         return;
     };
     assert_eq!(vacuum_of("attenuo"), "VACUUM \"attenuo\".budget_meta");
-    for part in ["Order", "a.b", "a\"b"] {
-        let schema = format!("{}{part}", s.config.schema);
-        let statement = vacuum_of(&schema);
-        let quoted = statement["VACUUM ".len()..].trim_end_matches(".budget_meta");
+    let own = &s.config.schema;
+    for (schema, quoted) in [
+        (format!("{own}Order"), format!("\"{own}Order\"")),
+        (format!("{own}a.b"), format!("\"{own}a.b\"")),
+        (format!("{own}a\"b"), format!("\"{own}a\"\"b\"")),
+    ] {
+        let _dropped = Extra(&s, quoted.clone());
         s.sql(&format!(
             "CREATE SCHEMA {quoted}; CREATE TABLE {quoted}.budget_meta (a int)"
         ));
-        s.sql(&statement);
-        s.sql(&format!("DROP SCHEMA {quoted} CASCADE"));
+        assert_eq!(vacuum_of(&schema), format!("VACUUM {quoted}.budget_meta"));
+        s.sql(&vacuum_of(&schema));
+    }
+}
+
+/// A schema beside that of a test, dropped with it.
+struct Extra<'a>(&'a Schema, String);
+
+impl Drop for Extra<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = &self.0.handle {
+            let _ = h.execute_batch(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.1));
+        }
+    }
+}
+
+/// Set when it is dropped, so that a thread that waits for it ends with a test that fails too.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -484,30 +510,32 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     assert_eq!(held(), 3, "the step leaves them");
     let step = real.json["next_steps"][0].as_str().unwrap();
     let statement = step.split('`').nth(1).unwrap();
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let until = Instant::now() + Duration::from_secs(60);
+    let (done, drops) = (AtomicBool::new(false), AtomicUsize::new(0));
     std::thread::scope(|s| {
         let other = format!("{}_other", owner.admin.config.schema);
-        let (admin, done) = (&owner.admin, &done);
+        let (admin, done, drops) = (&owner.admin, &done, &drops);
         s.spawn(move || {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let _dropped = Extra(admin, other.clone());
+            while !done.load(Ordering::SeqCst) {
                 admin.sql(&format!(
                     "CREATE SCHEMA {other}; CREATE TABLE {other}.t (a int)"
                 ));
                 admin.sql(&format!("DROP SCHEMA {other} CASCADE"));
+                drops.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let handle = db.s.handle.as_ref().unwrap();
-        let ran: Vec<_> = (0..50).map(|_| handle.execute_batch(statement)).collect();
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        for answer in ran {
-            answer.unwrap();
+        let _done = Done(done);
+        while drops.load(Ordering::SeqCst) < 50 {
+            assert!(Instant::now() < until, "no drops beside it");
+            db.s.sql(statement);
         }
     });
     // A transaction of another test that is older than the step keeps the old rows until it ends.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let until = Instant::now() + Duration::from_secs(60);
     while held() != 0 {
-        assert!(std::time::Instant::now() < until, "after {statement}");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(Instant::now() < until, "after {statement}");
+        std::thread::sleep(Duration::from_millis(100));
         db.s.sql(statement);
     }
     db.a_server_goes_on();

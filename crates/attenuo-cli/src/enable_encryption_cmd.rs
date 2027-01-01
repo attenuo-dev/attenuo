@@ -701,7 +701,8 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
             format!(
                 "run `{}` in the database as the owner of {}: until then the \
                  file of that table holds the old versions of its rows, which are the keys of \
-                 the run limits in the clear",
+                 the run limits in the clear. End every transaction in the database that is older \
+                 than this step first: it keeps them",
                 crate::render::escape_controls(&vacuum_of(&pg.schema)),
                 name(store)
             ),
