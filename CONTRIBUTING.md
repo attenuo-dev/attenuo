@@ -21,6 +21,50 @@ Open an issue for anything bigger than a small fix so the approach can be agreed
 
 On Linux, run `cat /proc/sys/fs/protected_hardlinks` as the user who will run the tests, inside the same container if you use one. Expect `1`. If the value is different or unreadable, tests that start a server with tenancy enabled can fail during setup. The server checks this setting to protect files across tenant directories. Use a host or VM where the test user can read `1`, or check the Linux CI results for those tests. See the [tenancy prerequisites](docs/guides/turning-tenancy-on.md).
 
+### Start with the part you changed
+
+Run one of these from the repository root while you work. The SDK examples use
+a POSIX shell and leave the real-server integration suites to CI.
+
+**Markdown** (Python 3, Git, no Rust build). Stage any new pages first so the
+checks that read Git's list of tracked files include them.
+
+```sh
+python3 scripts/check-links.py
+python3 scripts/check-public-hygiene.py
+python3 scripts/check-upgrading.py
+```
+
+**One Rust library** (the toolchain in `rust-toolchain.toml`). Replace
+`attenuo-core` with your library's package name. Drop `--lib` to include the
+package's integration tests and doctests.
+
+```sh
+cargo test --locked -p attenuo-core --lib
+```
+
+**Python SDK** (Python 3.10 or later with venv, tested here with 3.13). The first three commands set
+up the environment. Repeat the last command as you edit.
+
+```sh
+cd sdk/python
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/python -m pytest -q -m 'not integration'
+```
+
+**TypeScript SDK** (Node.js 22.12 or later and npm). Install once per lockfile
+change. Rebuild and test after editing.
+
+```sh
+cd sdk/typescript
+npm ci
+npm run build
+npm test
+```
+
+### Full workspace
+
 Run these workspace checks before pushing. CI also runs checks for specific changes.
 
 ```sh
@@ -139,7 +183,27 @@ We use the [DCO](https://developercertificate.org/) instead of a CLA. By signing
 git commit -s
 ```
 
-This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine. If a commit in your PR has no sign-off, you will be asked to add it with `git rebase --signoff`. No CI check enforces this yet.
+This appends `Signed-off-by: Your Name <you@example.com>` using your git identity. The name should be yours and the email should match the commit author; a GitHub noreply address is fine.
+
+Before opening a PR, fetch its base branch and check your commits locally.
+For a fork with the project's repository named `upstream`, run the following
+from the root of a full clone. Substitute `origin` if that is your remote.
+
+```sh
+git fetch upstream main
+python3 scripts/check-signoff.py upstream/main
+```
+
+This read-only helper checks every commit in the range against its author's
+name and email. It reports short commit IDs and cannot tell who is a
+maintainer. The maintainer exception still applies. This is a local aid,
+not a CI requirement or a check of legal rights.
+
+If the only missing sign-off is on your own last unpublished commit and you
+can certify it, run `git commit --amend --no-edit -s` with a clean index and
+check again. For older or already published commits, coordinate with the
+maintainer before rewriting history. Never certify someone else's work on
+their behalf.
 
 ## Pull requests
 

@@ -1100,11 +1100,7 @@ mod tests {
     impl Drop for Fifo {
         /// End the reads that wait, or the test's runtime waits for their threads for ever.
         fn drop(&mut self) {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-                .open(&self.0);
+            crate::test_end_fifo_reads(&self.0);
         }
     }
 

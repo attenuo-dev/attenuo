@@ -402,6 +402,32 @@ test('lease page of the run: user windows match `attenuo lease tree`', async () 
   await bothThemes('lease-user-windows');
 });
 
+test('keyboard: open a lease revocation and cancel it without changing the lease', async () => {
+  await c.go(`#/lease/${data.rootLease}`);
+  await c.page.locator('ul.leases').waitFor();
+  const trigger = c.page.getByRole('button', { name: 'Revoke…', exact: true });
+  const focused = (locator) => locator.evaluate((el) => el === document.activeElement);
+  const keyboard = c.page.keyboard;
+  assert.equal((await leaseRow(data.rootLease)).active, true);
+
+  // Walk the tab order, including the navigation. A direct focus() would hide a skipped button.
+  for (let i = 0; i < 50 && !await focused(trigger); i++) await keyboard.press('Tab');
+  assert.ok(await focused(trigger), 'Tab did not reach Revoke');
+  await keyboard.press('Enter');
+  const dialog = c.page.getByRole('dialog', { name: 'Revoke lease' });
+  await dialog.waitFor();
+  assert.ok(await focused(dialog.getByLabel(/Reason/)), 'the reason should have initial focus');
+  await keyboard.type('keyboard smoke test');
+  await keyboard.press('Tab');
+  assert.ok(await focused(dialog.getByLabel(/Type the last/)), 'Tab should reach confirmation');
+  await keyboard.type(data.rootLease.slice(-6));
+  assert.ok(await dialog.getByRole('button', { name: 'Revoke', exact: true }).isEnabled());
+  await keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.ok(await focused(trigger), 'Escape did not return focus to Revoke');
+  assert.equal((await leaseRow(data.rootLease)).active, true, 'Escape revoked the lease');
+});
+
 test('leaving the page closes an open revoke dialog', async () => {
   await c.go(`#/lease/${data.rootLease}`);
   await c.page.locator('ul.leases').waitFor();
