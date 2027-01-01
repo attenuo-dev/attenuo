@@ -88,7 +88,7 @@ struct Key {
     name: String,
 }
 
-/// There was no place in time, or the room was full.
+/// There was no place in time, the room was full, or those of the name were sent away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NoPlace {
     /// When to try again, in seconds.
@@ -252,7 +252,8 @@ impl Lane {
     ///
     /// # Errors
     ///
-    /// [`NoPlace`] after [`WAIT`], or at once for the one that gives way in a full room.
+    /// [`NoPlace`] after [`WAIT`], or at once for the one that gives way in a full room and for
+    /// those that [`send_away`](Self::send_away) takes out.
     pub(super) async fn place(
         self: &Arc<Self>,
         group: Group,
@@ -317,8 +318,8 @@ impl Lane {
         }
     }
 
-    /// Answer every callback of `name` that waits with [`NoPlace::now`]. None of them has a place
-    /// for that, so the rate stays for the other keys.
+    /// Answer every callback of `name` that waits with [`NoPlace::now`]. None of them takes
+    /// a place, so the rate stays for the other keys.
     pub(super) fn send_away(&self, name: &str) {
         let mut state = self.state();
         state.turns.retain(|k| k.name != name);
