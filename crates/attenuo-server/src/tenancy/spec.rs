@@ -646,15 +646,25 @@ pub(crate) const LOOK_BYTES: u64 = 256 * 1024;
 /// How long [`moved_now`] follows the paths of one tenant.
 pub(crate) const LOOK_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
+// Some tenants that use up their time still leave some for the others.
+const _: () = assert!(
+    LOOK_TIME.as_millis() * 10 <= crate::tenancy::readiness::LIST_READS_DEADLINE.as_millis()
+);
+
 /// Whether a path of the tenant of `spec`, loaded from `parent`, leads to another place now
 /// ([`TenantSpec::moved`]), for a list of many tenants: what one of them has in its directory
 /// takes little of the time for the others. Of the files only `tenant.toml` is read, up to
 /// [`LOOK_BYTES`], and only the one that was loaded is parsed. Its paths are followed for
-/// `limit` ([`LOOK_TIME`]).
+/// [`LOOK_TIME`].
 ///
 /// `None` when it cannot be told: one of these bounds is passed, `tenant.toml` is another one,
 /// or a path leads to no file it may.
-pub(crate) fn moved_now(
+pub(crate) fn moved_now(parent: &Path, spec: &TenantSpec) -> Option<bool> {
+    moved_within(parent, spec, LOOK_TIME)
+}
+
+/// [`moved_now`], with the paths followed for `limit`.
+pub(crate) fn moved_within(
     parent: &Path,
     spec: &TenantSpec,
     limit: std::time::Duration,
