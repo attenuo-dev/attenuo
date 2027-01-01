@@ -369,7 +369,10 @@ async fn reload_policies(
                 let inputs = crate::state::PolicyInputs::read(&c, i.as_str(), &bounds)?;
                 inputs.build().map(|(engine, _)| (engine, c))
             })
-            .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
+            .map_err(|e| {
+                let why = crate::tenancy::bounds::short(format!("{e:#}"), t.directory());
+                Some(format!("tenant `{i}`: {why}"))
+            })?;
             Ok::<_, Option<String>>((spec, engine, config))
         };
         // Here, where the load ends: it goes on when nobody waits for the answer any more.

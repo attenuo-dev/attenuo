@@ -614,11 +614,11 @@ impl AdminCredentials {
             anyhow::bail!("the default tenant's operators are the platform config's");
         }
         if ops.len() > MAX_TENANT_OPERATORS {
-            anyhow::bail!(
-                "[[operators]] holds {} entries; a tenant may have at most \
-                 {MAX_TENANT_OPERATORS}",
-                ops.len()
-            );
+            anyhow::bail!(crate::tenancy::bounds::refusal(
+                "[[operators]]",
+                ops.len(),
+                MAX_TENANT_OPERATORS
+            ));
         }
         let plain: Vec<AdminOperator> = ops
             .iter()

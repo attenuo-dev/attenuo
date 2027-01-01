@@ -70,6 +70,7 @@
 //! followed at any component ([`StatePlace::Tenant`]). When a directory on its path became a link
 //! or is gone since the load, nothing is written and the log says so.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -519,19 +520,17 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
 /// The writers' lock of the state file `key` (a [`canonical`] path), one per path in the
 /// process while a source holds it.
 fn state_lock(key: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    type Locks = Vec<(PathBuf, Weak<tokio::sync::Mutex<()>>)>;
-    static LOCKS: Mutex<Locks> = Mutex::new(Vec::new());
+    type Locks = BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
+    static LOCKS: Mutex<Locks> = Mutex::new(Locks::new());
     let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-    locks.retain(|(_, w)| w.strong_count() > 0);
-    if let Some(lock) = locks
-        .iter()
-        .find(|(p, _)| p == key)
-        .and_then(|(_, w)| w.upgrade())
-    {
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
         return lock;
     }
     let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.push((key.to_path_buf(), Arc::downgrade(&lock)));
+    locks.insert(key.to_path_buf(), Arc::downgrade(&lock));
+    if crate::client_spiffe::walk_at(locks.len()) {
+        locks.retain(|_, w| w.strong_count() > 0);
+    }
     lock
 }
 

@@ -1989,7 +1989,7 @@ fn a_tenant_has_at_most_32_operators() {
     assert!(delta.spec.is_none());
     let reason = delta.last_error.as_deref().unwrap();
     assert!(
-        reason.contains("[[operators]] holds 33 entries; a tenant may have at most 32"),
+        reason.contains("[[operators]] has 33 entries; at most 32 are allowed"),
         "{reason}"
     );
 }

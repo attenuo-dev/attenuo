@@ -289,12 +289,11 @@ impl ActorTrustRegistry {
         // (`build_entry`), so its extra roots are trusted for its fetches and no other.
         let client = crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[])?;
         let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut listed = std::collections::BTreeSet::new();
         for cfg in entries {
             let entry = build_entry(cfg, &client)?;
             let shown = crate::idp::jwks::url_for_log(&entry.label);
-            if out.iter().any(|e| {
-                e.config.issuer == entry.config.issuer && e.trust_domain == entry.trust_domain
-            }) {
+            if !listed.insert((entry.config.issuer.clone(), entry.trust_domain.clone())) {
                 anyhow::bail!("[[actor_trust]] `{shown}` is listed twice");
             }
             if !quiet {

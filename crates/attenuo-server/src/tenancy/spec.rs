@@ -31,6 +31,9 @@
 //! refused, and so is any unknown key. `[audit.retention]` is in the ADR's list but is refused
 //! until the PR that defines it.
 //!
+//! **Bounded lists.** Each list of the file has a most number of entries
+//! (`crate::tenancy::bounds`), checked before a path it names is opened.
+//!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
 //! `[approvals.notify]` and `[leases.notify]` `secret_env` and `headers`) is refused: the
@@ -47,7 +50,7 @@
 //! upstream-credential and export checks), on a copy of the platform config with the tenant's
 //! sections in place. Nothing is started: no client, notifier or sink.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use attenuo_core::TenantId;
@@ -58,9 +61,12 @@ use crate::config::{
     PepConfig, PolicySection, RootGrant, TenantCaps,
 };
 use crate::tenancy::beneath::FileId;
+use crate::tenancy::bounds::short;
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
-use crate::tenancy::paths::{name_of, FileNames, TenantDir, MAX_FILE_BYTES};
+use crate::tenancy::paths::{
+    larger_than, name_of, FileNames, TenantDir, MAX_FILE_BYTES, MAX_TENANT_BYTES,
+};
 
 /// The file of a tenant, in its directory.
 pub const TENANT_FILE: &str = "tenant.toml";
@@ -340,6 +346,8 @@ fn places(file: &TenantFile) -> Vec<(PathBuf, Use)> {
 pub struct LoadContext<'a> {
     /// The platform config: the sections a tenant cannot set, and the base of the checks.
     pub platform: &'a Config,
+    /// The tenants directory (canonical).
+    pub directory: &'a Path,
     /// `[tenancy] egress_allow`.
     pub egress: &'a EgressAllow,
     /// The caps of `[tenancy]`.
@@ -477,7 +485,7 @@ impl ReadTenant {
         };
         let (operators, user_exchange) = check().map_err(|e| {
             cx.policies.forget(id.as_str());
-            format!("tenant `{id}`: {e}")
+            format!("tenant `{id}`: {}", short(e, cx.directory))
         })?;
         Ok(LoadedTenant {
             spec: TenantSpec {
@@ -610,12 +618,14 @@ pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
     let state = || {
         let mut dir = TenantDir::open(parent, id.clone())?;
         let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
-        let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+        let refused = |e: toml::de::Error| {
             format!(
                 "{TENANT_FILE}: {}",
                 crate::config::toml_error_text(&text, &e)
             )
-        })?;
+        };
+        crate::tenancy::bounds::check(&text.parse().map_err(refused)?)?;
+        let mut file: TenantFile = toml::from_str(&text).map_err(refused)?;
         let marked = check_paths(&mut dir, &mut file)?;
         Ok(FilesState {
             files: digest_files(&dir, &file_path, &bytes, &marked)?,
@@ -626,7 +636,7 @@ pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
             },
         })
     };
-    state().map_err(|e: String| format!("tenant `{id}`: {e}"))
+    state().map_err(|e: String| format!("tenant `{id}`: {}", short(e, parent)))
 }
 
 /// The largest `tenant.toml` that [`moved_now`] reads. The path rule has room for 16 MiB, which
@@ -738,7 +748,18 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The reading of [`read`], [`read_quietly`] and [`read_for_tenant_route`]; the reason of a
+/// refusal is a [`short`] one.
 fn read_inner(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    mode: &LoadMode,
+) -> Result<ReadTenant, String> {
+    read_files(parent, id, cx, mode).map_err(|e| short(e, parent))
+}
+
+fn read_files(
     parent: &Path,
     id: &TenantId,
     cx: &LoadContext<'_>,
@@ -767,6 +788,7 @@ fn read_inner(
         )
     })?;
     check_keys(&table)?;
+    crate::tenancy::bounds::check(&table)?;
     let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -810,8 +832,8 @@ fn read_inner(
                 if let Some(left_out) = ROUTE_REFUSAL_LOG.allow(id.as_str()) {
                     tracing::warn!(
                         tenant = %id,
-                        field = %field,
-                        reason = %e,
+                        field = %short(field.clone(), parent),
+                        reason = %short(e, parent),
                         left_out,
                         "a tenant's URL is refused by the egress rule; its route is told only that"
                     );
@@ -874,9 +896,10 @@ pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> 
 /// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.
 fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
     if roles.len() > MAX_CONSOLE_ROLES {
-        return Err(format!(
-            "[[console_roles]] has {} entries; at most {MAX_CONSOLE_ROLES} are allowed",
-            roles.len()
+        return Err(crate::tenancy::bounds::refusal(
+            "[[console_roles]]",
+            roles.len(),
+            MAX_CONSOLE_ROLES,
         ));
     }
     for (i, m) in roles.iter().enumerate() {
@@ -1308,15 +1331,15 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
             Use::NotSecret => dir.file(&field, path)?,
             Use::Secret | Use::SecretOfSink => {
                 let c = dir.file(&field, path)?;
-                marked.secret.push(c.clone());
+                marked.secret.insert(c.clone());
                 if usage != Use::SecretOfSink {
-                    marked.judged.push(c.clone());
+                    marked.judged.insert(c.clone());
                 }
                 c
             }
             Use::Written => {
                 let c = dir.written_file(&field, path)?;
-                marked.written.push(c.clone());
+                marked.written.insert(c.clone());
                 c
             }
         };
@@ -1339,12 +1362,12 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
 #[derive(Default)]
 struct Marked {
     /// The files the server writes: left out of the digest.
-    written: Vec<PathBuf>,
+    written: BTreeSet<PathBuf>,
     /// The files that hold a secret. A file two fields name holds one when either says so.
-    secret: Vec<PathBuf>,
+    secret: BTreeSet<PathBuf>,
     /// Those of `secret` whose owner and mode a load judges: all but the ones that only a
     /// [`Use::SecretOfSink`] names.
-    judged: Vec<PathBuf>,
+    judged: BTreeSet<PathBuf>,
 }
 
 impl Marked {
@@ -1691,10 +1714,21 @@ pub(crate) fn read_checked(
     parent: &Path,
     spec: &TenantSpec,
 ) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
+    read_as_checked(parent, spec).map_err(|e| match e {
+        NotAsChecked::Refused(why) => NotAsChecked::Refused(short(why, parent)),
+        others @ NotAsChecked::OtherFiles(_) => others,
+    })
+}
+
+fn read_as_checked(
+    parent: &Path,
+    spec: &TenantSpec,
+) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
-    let mut fresh: TenantFile =
-        toml::from_str(&text).map_err(|_| format!("{TENANT_FILE} no longer parses"))?;
+    let no_longer = |_| format!("{TENANT_FILE} no longer parses");
+    crate::tenancy::bounds::check(&text.parse().map_err(no_longer)?)?;
+    let mut fresh: TenantFile = toml::from_str(&text).map_err(no_longer)?;
     let marked = check_paths(&mut dir, &mut fresh)?;
     let others = || {
         NotAsChecked::OtherFiles(
@@ -1767,6 +1801,14 @@ fn digest_files(
 }
 
 /// [`digest_files`], keeping each file's bytes, by canonical path, in `keep` when given.
+///
+/// The files have at most [`MAX_TENANT_BYTES`] together: one that would pass that is not read,
+/// and the tenant is refused. A load, the build of a tenant's state, a policy reload and the
+/// cluster report read a tenant's files here. Besides, a policy reload measures the policy file
+/// alone first ([`crate::tenancy::policy_reload::size_of`]).
+///
+/// The files that the server writes count where they are read, so with `keep`. The report,
+/// which has no digest of them, does not open them.
 fn digest_files_keeping(
     dir: &TenantDir,
     file_path: &Path,
@@ -1779,7 +1821,14 @@ fn digest_files_keeping(
     let digest = |name: String, path: &Path, sha256: ContentSha256| FileDigest {
         name,
         sha256,
-        secret: marked.secret.iter().any(|secret| secret == path),
+        secret: marked.secret.contains(path),
+    };
+    let mut left = MAX_TENANT_BYTES.saturating_sub(toml_bytes.len() as u64);
+    let too_much = |name: &str| {
+        format!(
+            "`{name}`: with it the tenant's files have more than {MAX_TENANT_BYTES} bytes together, \
+             which is the most for {TENANT_FILE} and all the files it names"
+        )
     };
     for (written_as, canonical) in dir.checked() {
         if marked.written.contains(canonical) {
@@ -1794,9 +1843,26 @@ fn digest_files_keeping(
                         h(&name_of(written_as));
                     }
                 });
-                let read = dir
-                    .read_file(canonical)
-                    .map_err(|e| format!("`{}` {e}", written_as.display()))?;
+                // `tenant.toml` is counted already, also where one of its keys names it, and has
+                // the size it was counted with.
+                let counted = canonical == file_path;
+                let most = if counted {
+                    toml_bytes.len() as u64
+                } else {
+                    left.min(MAX_FILE_BYTES)
+                };
+                let read = dir.read_file_of(canonical, most).map_err(|e| {
+                    if counted && e == larger_than(most) {
+                        format!("{TENANT_FILE} changed while the tenant's files were read")
+                    } else if most < MAX_FILE_BYTES && e == larger_than(most) {
+                        too_much(&name_of(written_as))
+                    } else {
+                        format!("`{}` {e}", written_as.display())
+                    }
+                })?;
+                if !counted {
+                    left -= read.bytes.len() as u64;
+                }
                 let sha256 = ContentSha256::of(&read.bytes);
                 if let Some(keep) = keep.as_deref_mut() {
                     keep.insert(canonical.clone(), read);
@@ -1809,10 +1875,17 @@ fn digest_files_keeping(
         named.insert(name.clone(), digest(name, canonical, sha256));
     }
     // The files the server writes, for the checks that read them: not in the digest, and one
-    // that cannot be read is theirs to refuse.
+    // that cannot be read is theirs to refuse. Each is small, and read before it is counted.
     if let Some(keep) = keep {
         for canonical in &marked.written {
             let now = crate::client_spiffe_endpoint::read_written(dir, canonical)?;
+            let bytes = now.file.as_ref().ok().and_then(Option::as_ref);
+            left = left
+                .checked_sub(bytes.map_or(0, |f| f.bytes.len() as u64))
+                .ok_or_else(|| {
+                    let name = canonical.strip_prefix(dir.root()).unwrap_or(canonical);
+                    too_much(&name.display().to_string())
+                })?;
             keep.insert_written(canonical.clone(), now);
         }
     }

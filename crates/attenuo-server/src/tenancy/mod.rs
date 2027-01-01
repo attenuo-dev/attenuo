@@ -35,6 +35,7 @@ pub(crate) mod beneath;
 #[cfg(not(unix))]
 #[path = "beneath_elsewhere.rs"]
 pub(crate) mod beneath;
+pub(crate) mod bounds;
 mod compared;
 pub(crate) mod digests;
 pub mod egress;
@@ -660,6 +661,7 @@ impl Tenancy {
     ) -> spec::LoadContext<'_> {
         spec::LoadContext {
             platform: &self.platform,
+            directory: &self.directory,
             egress: self.egress.allow(),
             caps: self.caps,
             overrides: &self.overrides,

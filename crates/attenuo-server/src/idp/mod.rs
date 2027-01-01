@@ -407,7 +407,8 @@ impl IdpRegistry {
         // One client for every entry without `ca_pem_path`; an entry with one gets its own,
         // so its extra roots are trusted for its fetches and no other.
         let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
-        let mut out = Vec::with_capacity(idps.len());
+        let mut out: Vec<TrustedIdp> = Vec::with_capacity(idps.len());
+        let mut issuers = std::collections::BTreeSet::new();
         for cfg in idps {
             if cfg.issuer.is_empty() {
                 anyhow::bail!("[[idps]]: issuer must not be empty");
@@ -417,10 +418,7 @@ impl IdpRegistry {
             if !quiet {
                 log_warnings_of(None, cfg);
             }
-            if out
-                .iter()
-                .any(|t: &TrustedIdp| t.config.issuer == cfg.issuer)
-            {
+            if !issuers.insert(cfg.issuer.as_str()) {
                 anyhow::bail!("[[idps]]: issuer `{shown}` is listed twice");
             }
             if cfg.allowed_algs.is_empty() {

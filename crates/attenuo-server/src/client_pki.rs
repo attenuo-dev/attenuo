@@ -126,7 +126,7 @@ impl CaFile {
 
 /// The CA files read for one start or reload, by path, so that each is read once and the
 /// agents and the PEPs that name one see the same bytes.
-pub(crate) type CaFiles = Vec<(PathBuf, Arc<CaFile>)>;
+pub(crate) type CaFiles = std::collections::HashMap<PathBuf, Arc<CaFile>>;
 
 /// The name a client's certificate must carry.
 #[derive(Debug, Clone, PartialEq, Eq)]

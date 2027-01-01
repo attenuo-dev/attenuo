@@ -38,7 +38,7 @@ pub const MAX_CACHE_SECONDS_RANGE: (u64, u64) = (30, 3_600);
 /// `subject_token_type`, in bytes.
 const MAX_VALUE_BYTES: usize = 2_048;
 /// Most `[[token_brokers]]` entries of one file: each has its own places for requests.
-const MAX_BROKERS: usize = 32;
+pub(crate) const MAX_BROKERS: usize = 32;
 /// Most upstreams with `kind = "user_exchange"` in one file: each has metric series of its own,
 /// and a tenant's file is written by the tenant.
 const MAX_USER_EXCHANGE_UPSTREAMS: usize = 128;

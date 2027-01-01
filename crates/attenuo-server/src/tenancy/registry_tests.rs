@@ -2554,3 +2554,268 @@ fn a_start_warns_of_who_can_change_the_tenants_directory() {
         }
     }
 }
+
+/// `n` `[[section]]` entries, each with an id or name of its own and what `more` adds.
+fn entries(section: &str, key: &str, n: usize, more: impl Fn(usize) -> String) -> String {
+    (0..n)
+        .map(|i| format!("[[{section}]]\n{key} = \"e{i:05}\"\n{}\n", more(i)))
+        .collect()
+}
+
+/// A tenant's file with a list over its bound is refused with the list and the bound, before a
+/// path it names is opened, and for the cluster report too. The other tenants load, and the
+/// same list in the platform's own config is not bounded.
+#[test]
+fn a_tenant_file_with_too_long_a_list_is_refused_and_the_others_load() {
+    let mut f = Fixture::new();
+    full_tenant(&f, "acme");
+    let missing = |_| "ca_pem_path = \"no-such-file.pem\"".to_owned();
+    f.write("globex", &entries("agents", "id", 10_001, missing));
+    let why = f.refused("globex");
+    assert!(
+        why.contains("[[agents]] has 10001 entries; at most 10000 are allowed"),
+        "{why}"
+    );
+    let id = attenuo_core::TenantId::parse("globex").unwrap();
+    let reported = spec::files_state(&f.dir, &id).unwrap_err();
+    assert!(reported.contains("at most 10000"), "{reported}");
+    f.load("acme").unwrap();
+
+    f.config.agents = (0..10_001)
+        .map(|i| crate::config::AgentConfig::with_secret_sha256(format!("e{i}"), hex64('a')))
+        .collect();
+    crate::clientauth::ClientRules::from_config(&f.config)
+        .check(&f.config.agents, &[], time::OffsetDateTime::now_utc())
+        .unwrap();
+    f.load("acme").unwrap();
+}
+
+/// A tenant whose file names a path, or an agent an id, of many megabytes is refused or warned
+/// about in few words: the reason keeps its start and its end, for a load, for the cluster report
+/// and for a build.
+#[test]
+fn a_reason_with_a_path_of_many_megabytes_is_short() {
+    let f = Fixture::new();
+    let long = "A".repeat(15 * 1024 * 1024);
+    f.write(
+        "acme",
+        &format!("[policy]\npolicies_path = \"../{long}\"\n"),
+    );
+    let starts = "tenant `acme`: [policy] policies_path `../AAAA";
+    let ends = "AAAA` holds `..`: a tenant file names only files inside its own directory";
+    let fits = |why: &str| {
+        assert!(why.len() < 1_200, "{} bytes", why.len());
+        assert!(why.starts_with(starts) && why.ends_with(ends), "{why}");
+        assert!(why.contains("characters left out"), "{why}");
+    };
+    fits(&f.refused("acme"));
+    fits(&f.load_here("acme").unwrap_err());
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    fits(&spec::files_state(&f.dir, &id).unwrap_err());
+
+    // A refusal by the checks of the sections, which name an entry by its id.
+    let twice = format!("[[agents]]\nid = \"{}\"\n", "b".repeat(5 * 1024 * 1024)).repeat(2);
+    f.write("acme", &twice);
+    let why = f.refused("acme");
+    assert!(why.len() < 1_200, "{} bytes", why.len());
+    assert!(why.contains("[[agents]]"), "{why}");
+
+    // A build finds another file than the one that was loaded.
+    full_tenant(&f, "beta");
+    let spec = f.load("beta").unwrap();
+    f.write(
+        "beta",
+        &format!("[policy]\npolicies_path = \"../{long}\"\n"),
+    );
+    let Err(e) = spec::read_checked(&f.dir, &spec) else {
+        panic!("the other file is taken");
+    };
+    assert!(e.to_string().len() < 1_200);
+}
+
+/// The files of one tenant have at most 64 MiB together, `tenant.toml` included: with more, no
+/// byte of the file that would pass it is read, for a load, for the cluster report and for a
+/// build. The files here are sparse, as a file of a tenant may be. Each is counted once,
+/// whatever number of keys name it, and the other tenants load.
+#[test]
+fn the_files_of_a_tenant_have_a_bound_together() {
+    use crate::tenancy::paths::AFTER_SIZE;
+    const MIB: u64 = 1024 * 1024;
+    let f = Fixture::new();
+    full_tenant(&f, "beta");
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let sized = |name: &str, len: u64| {
+        let file = std::fs::File::create(f.root("acme").join(name)).unwrap();
+        file.set_len(len).unwrap();
+    };
+    let agents = |files: &[&str]| -> String {
+        let of = |(i, name): (usize, &&str)| {
+            format!("[[agents]]\nid = \"a{i}\"\nca_pem_path = \"{name}\"\n")
+        };
+        files.iter().enumerate().map(of).collect()
+    };
+    let report = || spec::files_state(&f.dir, &id).map(|s| s.files.iter().count());
+    // How many files were opened and found small enough to read.
+    let read = |run: &dyn Fn()| {
+        let n = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&n);
+        AFTER_SIZE
+            .with(|h| *h.borrow_mut() = Some(Box::new(move || counted.set(counted.get() + 1))));
+        run();
+        AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+        n.get()
+    };
+    let too_much = "with it the tenant's files have more than 67108864 bytes together, which is \
+                    the most for tenant.toml and all the files it names";
+
+    // `tenant.toml` counts once, also where a key names it.
+    let toml = agents(&["a", "b", "c", "tenant.toml", "d"]);
+    f.write("acme", &toml);
+    for name in ["a", "b", "c"] {
+        sized(name, 16 * MIB);
+    }
+    sized("d", 16 * MIB - toml.len() as u64);
+    assert_eq!(report(), Ok(5));
+    // Its second read, the fifth of all, takes no more than the first one did.
+    let (path, calls) = (f.root("acme").join("tenant.toml"), std::cell::Cell::new(0));
+    AFTER_SIZE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_len(MIB).unwrap();
+            }
+        }));
+    });
+    let grown = report();
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    let changed = "tenant `acme`: tenant.toml changed while the tenant's files were read";
+    assert_eq!(grown, Err(changed.to_owned()));
+
+    // Room to the last byte: three files of 16 MiB, one of them named twice, and the rest.
+    let toml = agents(&["a", "b", "a", "c", "d"]);
+    f.write("acme", &toml);
+    for name in ["a", "b", "c"] {
+        sized(name, 16 * MIB);
+    }
+    let rest = 16 * MIB - toml.len() as u64;
+    sized("d", rest);
+    assert_eq!(report(), Ok(5));
+
+    // One byte more.
+    sized("d", rest + 1);
+    let want = format!("tenant `acme`: `d`: {too_much}");
+    let reads = read(&|| assert_eq!(report(), Err(want.clone())));
+    assert_eq!(reads, 4, "tenant.toml, a, b and c");
+    let reads = read(&|| assert_eq!(f.load_here("acme").unwrap_err(), want));
+    assert_eq!(reads, 4, "tenant.toml, a, b and c");
+    f.load("beta").unwrap();
+
+    // A file that grows once its size was taken is not read on.
+    sized("d", rest);
+    let (d, calls) = (f.root("acme").join("d"), std::cell::Cell::new(0));
+    AFTER_SIZE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                let file = std::fs::File::options().write(true).open(&d).unwrap();
+                file.set_len(64 * MIB).unwrap();
+            }
+        }));
+    });
+    let grown = report();
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    assert_eq!(
+        grown,
+        Err("tenant `acme`: `d` grew while it was read".to_owned())
+    );
+
+    // A file that the server writes counts for a load, which reads it.
+    let toml =
+        format!("{toml}[[agents]]\nid = \"s\"\ntls_client_spiffe_bundle_state_path = \"state\"\n");
+    f.write("acme", &toml);
+    sized("d", 16 * MIB - toml.len() as u64 - 10);
+    f.secret("acme", "state", "0123456789");
+    let why = f.load_here("acme").unwrap_err();
+    assert!(!why.contains(too_much), "{why}");
+    f.secret("acme", "state", "0123456789a");
+    let want = format!("tenant `acme`: `state`: {too_much}");
+    assert_eq!(f.load_here("acme").unwrap_err(), want);
+
+    // The build of a tenant that was loaded, whose files changed since.
+    let upstream = |name: &str| {
+        f.secret("beta", name, "upstream-credential-value\n");
+        format!(
+            "[[upstreams]]\nname = \"{name}\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{name}\"\n"
+        )
+    };
+    let names = ["a", "b", "c", "d"];
+    f.write("beta", &names.map(upstream).concat());
+    let spec = f.load("beta").unwrap();
+    spec::read_checked(&f.dir, &spec).unwrap();
+    for name in names {
+        let mut file = std::fs::File::options();
+        let file = file.write(true).open(f.root("beta").join(name)).unwrap();
+        file.set_len(16 * MIB).unwrap();
+    }
+    match spec::read_checked(&f.dir, &spec) {
+        Err(spec::NotAsChecked::Refused(why)) => assert!(why.ends_with(too_much), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // Its `tenant.toml` has too long a list now: no path of it is followed.
+    let many = "[[agents]]\nid = \"a\"\nca_pem_path = \"no-such-file\"\n".repeat(10_001);
+    f.write("beta", &many);
+    match spec::read_checked(&f.dir, &spec) {
+        Err(spec::NotAsChecked::Refused(why)) => {
+            assert_eq!(
+                why,
+                "[[agents]] has 10001 entries; at most 10000 are allowed"
+            );
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// A file with the most entries of every list that is compared with another one loads in a few
+/// seconds, also in a build without optimisations. The bound is far above that, for a busy
+/// machine. That no list is walked once for each entry of another is for a test with longer
+/// ones: `clientauth::tests::a_long_list_of_clients_is_checked_and_searched_in_bounded_time`.
+#[test]
+fn the_longest_lists_of_a_tenant_file_load_in_bounded_time() {
+    let f = Fixture::new();
+    f.file("acme", "policy.cedar", POLICY);
+    let sha = |i| format!("secret_sha256 = \"{i:064x}\"");
+    for i in 0..1_024 {
+        f.secret("acme", &format!("s/{i}"), "upstream-credential-value\n");
+    }
+    let mut toml = String::from("[policy]\npolicies_path = \"policy.cedar\"\n");
+    toml += &entries("agents", "id", 10_000, sha);
+    toml += &entries("peps", "id", 10_000, |i| sha(i + 10_000));
+    toml += &entries("root_grants", "agent", 10_000, |_| {
+        "issuer = \"https://idp.example.com/0\"\ncapabilities = [\"github:*\"]".to_owned()
+    });
+    for i in 0..32 {
+        toml += &format!(
+            "[[idps]]\nissuer = \"https://idp.example.com/{i}\"\n\
+             jwks_url = \"https://idp.example.com/{i}/jwks\"\n[idps.client_ids]\n"
+        );
+        // Half of the agents, the last ones, so that each look-up of the others misses.
+        for a in 5_000..10_000 {
+            toml += &format!("e{a:05} = \"c\"\n");
+        }
+    }
+    toml += &entries("upstreams", "name", 1_024, |i| {
+        format!(
+            "url = \"https://mcp.example.com/mcp\"\n[upstreams.credential]\n\
+             kind = \"bearer\"\nsecret_path = \"s/{i}\""
+        )
+    });
+    f.write("acme", &toml);
+    let started = std::time::Instant::now();
+    let spec = f.load("acme").unwrap();
+    let took = started.elapsed();
+    assert_eq!(spec.file.agents.len(), 10_000);
+    assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    eprintln!("loaded in {took:?}");
+}

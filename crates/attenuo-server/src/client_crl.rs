@@ -428,7 +428,7 @@ pub(crate) struct Loading {
     /// Each file read: the CRL and its DER bytes (kept only while loading, for the signature
     /// check of each entry that names it).
     files: Vec<(PathBuf, Arc<CrlFile>, Vec<u8>)>,
-    issuer_files: Vec<(PathBuf, Arc<CaFile>)>,
+    issuer_files: crate::client_pki::CaFiles,
     total_bytes: u64,
     total_entries: usize,
     /// Each CRL signature checked so far, by file (its index in `files`) and key
@@ -451,7 +451,7 @@ impl Loading {
         Self {
             now: now.unix_timestamp(),
             files: Vec::new(),
-            issuer_files: Vec::new(),
+            issuer_files: HashMap::new(),
             total_bytes: 0,
             total_entries: 0,
             signatures: HashMap::new(),
@@ -501,18 +501,18 @@ impl Loading {
     }
 
     fn issuer_file(&mut self, path: &Path) -> Result<Arc<CaFile>, String> {
-        if let Some((_, f)) = self.issuer_files.iter().find(|(p, _)| p == path) {
+        if let Some(f) = self.issuer_files.get(path) {
             return Ok(f.clone());
         }
         let f = Arc::new(crate::client_pki::read_ca_file(path)?);
-        self.issuer_files.push((path.to_owned(), f.clone()));
+        self.issuer_files.insert(path.to_owned(), f.clone());
         Ok(f)
     }
 
     /// [`issuer_file`](Self::issuer_file) of a file that was read, for `crate::fuzzing`.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn add_issuer_file(&mut self, path: &Path, file: CaFile) {
-        self.issuer_files.push((path.to_owned(), Arc::new(file)));
+        self.issuer_files.insert(path.to_owned(), Arc::new(file));
     }
 }
 
