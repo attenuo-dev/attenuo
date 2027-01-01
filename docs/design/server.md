@@ -557,9 +557,9 @@ A read of `key_history` that fails names the tenant and the row, and a full hist
 
 5. Read the last lines. They show the number of rows of every tenant and its highest `n`. The two are equal in a history without a gap. On SQLite the three triggers of the table follow: `key_history_next`, `key_history_no_delete` and `key_history_no_update`.
 
-After an error everything is as it was. After a run that did something else than you meant, put the whole backup of step 2 back before any server starts.
+After an error everything is as it was. After a run that did something else than you meant, put the whole backup of step 2 back before any server starts. On SQLite, do it as [Restoring](../guides/backup-restore.md#restoring) says. The first start on that file ends every login, unless you run `attenuo audit restore-mark --db <file> --keep-access` first. Do that only when no server ran since step 2.
 
-A server that was forgotten in step 1 loses no row. On Postgres a script waits for a transaction that is still writing the table and keeps its rows, and while the script runs a new one waits. On SQLite a script stops at its first line with `database is locked` while another program writes. Stop that server all the same.
+A server that was forgotten in step 1 loses no row. On Postgres a script waits for a transaction that is still writing the table and keeps its rows. One that comes while the script runs waits, and its row is then refused if the script gave the rows other numbers: the server has to read the history again. On SQLite a script stops at its `BEGIN` with `database is locked` while another program writes. Stop that server all the same.
 
 A name that has no rows is an error too: `the key history of tenant acne has no rows` on Postgres, `CHECK constraint failed: rows_and_trigger_are_there` on SQLite. The rows go in through the same guards as any other, so a row that is not of the stored form is refused. On SQLite the guards do not compare a `kid` with its key; only a read by attenuo does. Servers read the table from the step on that also writes it ([plan](kms-signer-plan.md#pr-4-the-audit-key-and-the-rollback-guard-security-review), PR 4d). Such a server shows after a repair whether the history is whole, so start one and look at its log before you start the others. A server from before that step says nothing about the table.
 
