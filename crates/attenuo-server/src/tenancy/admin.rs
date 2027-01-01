@@ -154,10 +154,8 @@ async fn places_moved(
             #[cfg(test)]
             crate::read_limits_tests::held(&reader, &format!("{PLACES}: {}", spec.id)).await;
             let (tenancy, name) = (Arc::clone(&tenancy), spec.id.to_string());
-            let look = move |_: &AppState| {
-                let limit = crate::tenancy::spec::LOOK_TIME;
-                crate::tenancy::spec::moved_now(tenancy.directory(), &spec, limit)
-            };
+            let look =
+                move |_: &AppState| crate::tenancy::spec::moved_now(tenancy.directory(), &spec);
             let moved = reader.blocking(look).await;
             let Some(into) = into.upgrade() else {
                 return;

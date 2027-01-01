@@ -933,9 +933,8 @@ fn grow(f: &Fixture, tenant: &str, len: u64) {
 }
 
 /// A `tenant.toml` that became larger than [`spec::LOOK_BYTES`] is not read for the list: only its
-/// own tenant is not told, and so with five of them, each listed before the others, where one
-/// parse takes longer than the whole list may. One that was loaded so large is not told either, and
-/// its tenant is served.
+/// own tenant is not told, and so with five of them, each listed before the others. One that was
+/// loaded so large is not told either: its tenant is served, and the cluster report reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_tenant_file_keeps_no_other_tenant_from_the_status() {
     let f = Fixture::with_loopback();
@@ -953,6 +952,8 @@ async fn a_large_tenant_file_keeps_no_other_tenant_from_the_status() {
     }
     let s = f.start();
     assert_eq!(s.policies("loaded-large").await, StatusCode::OK);
+    let id = TenantId::parse("loaded-large").unwrap();
+    assert!(spec::files_state(&f.tenants(), &id).unwrap().enabled);
     assert_eq!(s.moved("a1").await, false);
     f.both_again(STAMPS[1]);
     for grown in [&large[..1], &large[..]] {
@@ -975,29 +976,40 @@ async fn a_large_tenant_file_keeps_no_other_tenant_from_the_status() {
     }
 }
 
-/// A `tenant.toml` that grows between the look at its size and the read is not told, and no more
-/// of it is read than it had room for. So it is when its paths are not followed in time.
+/// A `tenant.toml` that grows between the look at its size and the read is refused by the read and
+/// not told. So it is when its paths are not followed in time, those the server writes too.
 #[test]
 fn the_look_at_one_tenant_is_bounded() {
+    use crate::tenancy::paths::{TenantDir, AFTER_SIZE};
     let f = Fixture::with_loopback();
     f.mounted("acme");
     let spec = f.start().spec("acme");
     f.both_again(STAMPS[1]);
-    let now = |limit| spec::moved_now(&f.tenants(), &spec, limit);
-    assert_eq!(now(spec::LOOK_TIME), Some(true));
-    assert_eq!(now(Duration::ZERO), None);
+    let now = || spec::moved_now(&f.tenants(), &spec);
+    assert_eq!(now(), Some(true));
+    let none = Duration::ZERO;
+    assert_eq!(spec::moved_within(&f.tenants(), &spec, none), None);
+    let open = || TenantDir::open(&f.tenants(), TenantId::parse("acme").unwrap()).unwrap();
+    let (mut dir, state) = (open(), Path::new("bundle.json"));
+    dir.written_file("state", state).unwrap();
+    dir.until(std::time::Instant::now());
+    let late = dir.written_file("state", state).unwrap_err();
+    assert!(late.contains("too long"), "{late}");
 
     let toml = f.in_tenant("acme", spec::TENANT_FILE);
     let text = std::fs::read(&toml).unwrap();
     let (at, grown) = (toml.clone(), [&text[..], &vec![b'#'; 31 << 19]].concat());
     let grows = move || std::fs::write(&at, &grown).unwrap();
-    crate::tenancy::paths::AFTER_SIZE.with(|h| *h.borrow_mut() = Some(Box::new(grows)));
-    let told = now(spec::LOOK_TIME);
-    crate::tenancy::paths::AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    AFTER_SIZE.with(|h| *h.borrow_mut() = Some(Box::new(grows)));
+    let told = now();
+    std::fs::write(&toml, &text).unwrap();
+    let dir = open();
+    let read = dir.read_file_of(&dir.root().join(spec::TENANT_FILE), spec::LOOK_BYTES);
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
     assert_eq!(told, None);
-    assert!(std::fs::metadata(&toml).unwrap().len() > spec::LOOK_BYTES);
+    assert_eq!(read.map(|_| ()).unwrap_err(), "grew while it was read");
     std::fs::write(&toml, text).unwrap();
-    assert_eq!(now(spec::LOOK_TIME), Some(true));
+    assert_eq!(now(), Some(true));
 }
 
 /// A tenant whose files do not answer costs the status of those after it, not of those before it,
