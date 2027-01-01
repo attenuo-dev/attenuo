@@ -1687,8 +1687,8 @@ async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
 
 /// A path in a tenant file is never followed through a link it wrote: what the loaded config
 /// holds is the canonical file that was checked, while its name is the one written. The same
-/// content at another place is the same file by its digest, and a build refuses it until the
-/// tenant is loaded again.
+/// content at another place is the same file by its digest: a build is given it under the place
+/// that was checked, until the tenant is loaded again. Another content there is refused.
 #[cfg(unix)]
 #[test]
 fn the_loaded_config_holds_the_checked_path() {
@@ -1704,8 +1704,16 @@ fn the_loaded_config_holds_the_checked_path() {
     f.file("acme", "other/policy.cedar", POLICY);
     std::fs::remove_file(f.root("acme").join("via")).unwrap();
     std::os::unix::fs::symlink(f.root("acme").join("other"), f.root("acme").join("via")).unwrap();
+    let files = spec::read_checked(&f.dir, &spec).unwrap();
+    crate::tenancy::files::with_checked(std::sync::Arc::new(files), || {
+        assert_eq!(crate::tenancy::files::read_to_string(p).unwrap(), POLICY);
+        let there = f.root("acme").join("other/policy.cedar");
+        assert!(crate::tenancy::files::read_to_string(&there).is_err());
+    });
+    f.file("acme", "other/policy.cedar", &format!("{POLICY}\n"));
     let why = spec::read_checked(&f.dir, &spec).err().unwrap().to_string();
-    assert!(why.contains("resolves elsewhere"), "{why}");
+    assert!(why.contains("not the files that were checked"), "{why}");
+    f.file("acme", "other/policy.cedar", POLICY);
     let again = f.load("acme").unwrap();
     assert_eq!(again.files, spec.files);
     assert!(!again.same_places(&spec));
@@ -2580,6 +2588,49 @@ fn a_tenant_file_with_too_long_a_list_is_refused_and_the_others_load() {
         .check(&f.config.agents, &[], time::OffsetDateTime::now_utc())
         .unwrap();
     f.load("acme").unwrap();
+}
+
+/// A tenant whose file names a path, or an agent an id, of many megabytes is refused or warned
+/// about in few words: the reason keeps its start and its end, for a load, for the cluster report
+/// and for a build.
+#[test]
+fn a_reason_with_a_path_of_many_megabytes_is_short() {
+    let f = Fixture::new();
+    let long = "A".repeat(15 * 1024 * 1024);
+    f.write(
+        "acme",
+        &format!("[policy]\npolicies_path = \"../{long}\"\n"),
+    );
+    let starts = "tenant `acme`: [policy] policies_path `../AAAA";
+    let ends = "AAAA` holds `..`: a tenant file names only files inside its own directory";
+    let fits = |why: &str| {
+        assert!(why.len() < 1_200, "{} bytes", why.len());
+        assert!(why.starts_with(starts) && why.ends_with(ends), "{why}");
+        assert!(why.contains("characters left out"), "{why}");
+    };
+    fits(&f.refused("acme"));
+    fits(&f.load_here("acme").unwrap_err());
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    fits(&spec::files_state(&f.dir, &id).unwrap_err());
+
+    // A refusal by the checks of the sections, which name an entry by its id.
+    let twice = format!("[[agents]]\nid = \"{}\"\n", "b".repeat(5 * 1024 * 1024)).repeat(2);
+    f.write("acme", &twice);
+    let why = f.refused("acme");
+    assert!(why.len() < 1_200, "{} bytes", why.len());
+    assert!(why.contains("[[agents]]"), "{why}");
+
+    // A build finds another file than the one that was loaded.
+    full_tenant(&f, "beta");
+    let spec = f.load("beta").unwrap();
+    f.write(
+        "beta",
+        &format!("[policy]\npolicies_path = \"../{long}\"\n"),
+    );
+    let Err(e) = spec::read_checked(&f.dir, &spec) else {
+        panic!("the other file is taken");
+    };
+    assert!(e.to_string().len() < 1_200);
 }
 
 /// A file with the most entries of every list that is compared with another one loads in a few

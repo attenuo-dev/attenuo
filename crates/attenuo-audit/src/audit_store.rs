@@ -809,14 +809,20 @@ pub trait AuditExportCursors: Send + Sync {
 
 /// The whole audit store: [`AuditLog`], [`AuditRetention`] and [`AuditExportCursors`] on the
 /// default chain, [`AuditChainsIn`] for every other tenant's chain, and
-/// [`AuditTenancy`](crate::AuditTenancy) for the store's tenancy state. Implemented for every
-/// type that implements all five, so there is nothing to implement here.
+/// [`AuditTenancy`](crate::AuditTenancy) for the store's tenancy state, and
+/// [`KeyHistoryIn`](crate::KeyHistoryIn) for the key history of every tenant. Implemented for
+/// every type that implements all six, so there is nothing to implement here.
 ///
 /// # Errors
 ///
 /// Store faults are listed on [`AuditSink`].
 pub trait AuditStore:
-    AuditLog + AuditRetention + AuditExportCursors + AuditChainsIn + crate::AuditTenancy
+    AuditLog
+    + AuditRetention
+    + AuditExportCursors
+    + AuditChainsIn
+    + crate::AuditTenancy
+    + crate::KeyHistoryIn
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test hooks below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
@@ -833,6 +839,7 @@ where
         + AuditExportCursors
         + AuditChainsIn
         + crate::AuditTenancy
+        + crate::KeyHistoryIn
         + 'static,
 {
     #[cfg(any(test, feature = "testing"))]

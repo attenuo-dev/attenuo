@@ -102,3 +102,57 @@ fn a_refusal_shows_a_long_key_cut_and_escaped() {
         format!("[policy] catalog {shown} read inputs has 1025 entries; at most 1024 are allowed")
     );
 }
+
+/// A reason within the limit is not touched. A longer one keeps its start and its end, has at
+/// most the limit of its own text, escapes counted as its JSON text has them, and shows nothing
+/// of the directory's path.
+#[test]
+fn a_long_reason_keeps_its_start_and_its_end() {
+    let dir = std::path::Path::new("/srv/tenants");
+    let same = |reason: &str| assert_eq!(short(reason.to_owned(), dir), reason);
+    same("");
+    same(&"x".repeat(1_024));
+    same(&"\u{20ac}".repeat(1_024));
+    same(&"\"".repeat(512));
+    same("`/srv/tenants/acme/a` is not a regular file");
+
+    let why = short(format!("key `{}` is refused", "a".repeat(5_000)), dir);
+    let want = format!(
+        "key `{} (3993 characters left out) {}` is refused",
+        "a".repeat(763),
+        "a".repeat(244)
+    );
+    assert_eq!(why, want);
+
+    for filler in [
+        "x", "\u{20ac}", "\"", "\\", "\n", "\u{1}", "\u{8}", "\u{c}", "\u{7f}",
+    ] {
+        for n in [1_025, 3_000, 100_000] {
+            let why = short(format!("start {} end", filler.repeat(n)), dir);
+            assert!(why.starts_with("start ") && why.ends_with(" end"), "{why}");
+            let json = serde_json::to_string(&why).unwrap();
+            let left_out = why.split_once(" (").unwrap().1.split_once(") ").unwrap().0;
+            let told = left_out.len() + " () ".len();
+            let of_it = json.chars().count() - 2 - told;
+            assert!((1_013..=1_024).contains(&of_it), "{filler:?}: {of_it}");
+            let kept = why.chars().count() - told;
+            let all = "start  end".len() + n;
+            assert_eq!(left_out, format!("{} characters left out", all - kept));
+        }
+    }
+
+    // The directory at the cut: replaced before it.
+    for at in 740..780 {
+        let why = short(
+            format!("{}/srv/tenants/acme/{}", "x".repeat(at), "y".repeat(2_000)),
+            dir,
+        );
+        assert!(!why.contains("/srv"), "{why}");
+    }
+    // A text that is short enough once the directory is replaced.
+    let many = "/srv/tenants/a ".repeat(70);
+    assert_eq!(
+        short(many.clone(), dir),
+        many.replace("/srv/tenants", "<tenants>")
+    );
+}

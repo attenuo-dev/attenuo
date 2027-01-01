@@ -2928,10 +2928,20 @@ impl PartialEq for CountInto {
 
 impl Eq for CountInto {}
 
+/// The most characters of an id, or of an issuer, that [`shown`] gives.
+const SHOWN_ID: usize = 200;
+
 /// An id as it is written into a warning or a refusal: escaped, so that one with a newline or
-/// another control character cannot forge a log line.
+/// another control character cannot forge a log line, and at most [`SHOWN_ID`] characters of
+/// it, as one id can be in many warnings.
 pub(crate) fn shown(id: &str) -> String {
-    id.escape_debug().to_string()
+    let mut chars = id.chars();
+    let mut out: String = chars.by_ref().take(SHOWN_ID).collect();
+    out = out.escape_debug().to_string();
+    if chars.next().is_some() {
+        out.push('\u{2026}');
+    }
+    out
 }
 
 /// The most agents [`ClientRules::check`] names in its warnings for one `[[idps]]` entry whose
@@ -5221,6 +5231,15 @@ mod tests {
             rest[1].contains("idp1") && rest[1].contains("for 23 other agent(s)"),
             "{rest:?}"
         );
+    }
+
+    /// An id in a warning is escaped and at most 200 characters of it are there.
+    #[test]
+    fn a_warning_shows_a_long_id_cut() {
+        assert_eq!(shown("a\nb"), "a\\nb");
+        assert_eq!(shown(&"x".repeat(200)), "x".repeat(200));
+        let cut = format!("{}\u{2026}", "\\n".repeat(200));
+        assert_eq!(shown(&"\n".repeat(1_000)), cut);
     }
 
     /// A long list is checked, searched and compared with its successor in time that grows with

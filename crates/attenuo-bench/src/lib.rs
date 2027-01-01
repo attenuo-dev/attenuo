@@ -25,8 +25,10 @@
 #![warn(unreachable_pub)]
 #![warn(clippy::missing_errors_doc)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -376,9 +378,21 @@ impl Drop for Proc {
     }
 }
 
+/// A port of 127.0.0.1 that nothing listens on now, and that this process was not given before.
+/// The port is free again until the child binds it, so without the second condition two starts
+/// at the same time (the tests run in one process) could get the same one, and the server of the
+/// one would answer the health check of the other.
 fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(l.local_addr()?.port())
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    for _ in 0..1000 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = l.local_addr()?.port();
+        let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if given.insert(port) {
+            return Ok(port);
+        }
+    }
+    bail!("every free port found was given to another start before")
 }
 
 fn find_bin(dir: &Path, name: &str) -> Result<PathBuf> {
@@ -1549,6 +1563,14 @@ mod tests {
         drop(dirs);
         drop(a);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// So many that the system gives some of them twice.
+    #[test]
+    fn no_port_is_given_twice() {
+        let ports: Vec<u16> = (0..2000).map(|_| free_port().unwrap()).collect();
+        let different: BTreeSet<u16> = ports.iter().copied().collect();
+        assert_eq!(different.len(), ports.len());
     }
 
     /// A directory already there under a name the next run would take is passed over, never

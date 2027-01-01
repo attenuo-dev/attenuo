@@ -13,6 +13,7 @@ This guide is for an operator who runs a server with tenancy on, and wants to br
 | Export cursors and open notices | Tokens. Agents must get new ones |
 | | The source's private key. The tenant gets a key of its own |
 | | Usage windows of single users, span indexes, MCP sessions |
+| | The history of the source's signing keys. The report says how many rows stay behind |
 
 **No command takes an import out again.** The only way back is a backup of the target.
 

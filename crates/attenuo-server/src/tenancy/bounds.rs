@@ -1,4 +1,5 @@
-//! How many entries each list of a `tenant.toml` may hold.
+//! How many entries each list of a `tenant.toml` may hold, and how long the reason is that
+//! refuses one.
 //!
 //! The platform reads every tenant's file at a start, a tenants reload and a takeover, and the
 //! other tenants wait meanwhile. So each list of a tenant's file is bounded, also a list or a
@@ -113,6 +114,58 @@ fn within<'a>(
         }
     }
     Ok(())
+}
+
+/// The most characters of the reason a tenant's files are refused with, as JSON text. It quotes
+/// what the files say, such as a path or an id, and is in the log, in `last_error` of
+/// `GET /admin/tenants`, in the answer of a tenants reload and in the record of it. The row of
+/// the cluster report has a smaller bound of its own; here a reason is to be read whole, with
+/// what to do about it at its end.
+const MAX_REASON: usize = 1_024;
+
+/// `reason`, or when its JSON text would be longer than [`MAX_REASON`] its first three quarters
+/// and its last quarter with the number of the characters between: a reason starts with the key
+/// and ends with the rule. `directory`, the tenants directory, is then replaced by `<tenants>`
+/// first, so that none of it is left cut in two where an answer shows its own places replaced.
+pub(crate) fn short(reason: String, directory: &std::path::Path) -> String {
+    /// How many characters of `of` take at most `room` as JSON text, and their bytes.
+    fn fit(of: impl Iterator<Item = char>, mut room: usize) -> (usize, usize) {
+        let (mut chars, mut bytes) = (0, 0);
+        for c in of {
+            let takes = match c {
+                '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
+                c if c < ' ' => 6,
+                _ => 1,
+            };
+            let Some(left) = room.checked_sub(takes) else {
+                break;
+            };
+            room = left;
+            chars += 1;
+            bytes += c.len_utf8();
+        }
+        (chars, bytes)
+    }
+    if fit(reason.chars(), MAX_REASON).1 == reason.len() {
+        return reason;
+    }
+    let directory = directory.display().to_string();
+    let reason = if directory.is_empty() {
+        reason
+    } else {
+        reason.replace(&directory, "<tenants>")
+    };
+    let (first, head) = fit(reason.chars(), MAX_REASON / 4 * 3);
+    let (last, tail) = fit(reason[head..].chars().rev(), MAX_REASON / 4);
+    let left_out = reason.chars().count() - first - last;
+    if left_out == 0 {
+        return reason;
+    }
+    format!(
+        "{} ({left_out} characters left out) {}",
+        &reason[..head],
+        &reason[reason.len() - tail..]
+    )
 }
 
 /// A key as a refusal shows it: some are the tenant's own words (a server of the catalog), so
