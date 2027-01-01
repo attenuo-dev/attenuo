@@ -337,7 +337,8 @@ url = "http://127.0.0.1:3001/mcp"
 # or serve_on_main_listener = true below.
 # listen = "127.0.0.1:9102"
 # Keep /admin/* on [server] listen although other hosts reach it: only when something in front
-# of the server keeps /admin/ away from agents. Logs a warning. Not with `listen`.
+# of the server keeps /admin/ (with tenancy on also /t/<tenant>/admin/) away from agents. Logs
+# a warning. Not with `listen`.
 # serve_on_main_listener = false
 
 # Named operators, each with its own token and a role (ADR-0016): viewer (reads), operator
@@ -617,9 +618,9 @@ diagnostics = "peps"
 # listen, else [server] listen or the host of [server] public_url, is not loopback). Set it to
 # true to follow the README quick start or `attenuo token root` on this machine.
 allow_root_mint = false
-# Demo containers only (the docker-compose demo): accept allow_root_mint although that
-# listener is not loopback, for a container that binds 0.0.0.0 behind a port published on the
-# host's loopback. Never in a deployment.
+# Demo containers only (the docker-compose demo): accept allow_root_mint although
+# another host reaches that listener, for a container that binds 0.0.0.0 behind a port
+# published on the host's loopback. Never in a deployment.
 # allow_root_mint_off_loopback = false
 
 [proxy]

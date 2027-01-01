@@ -94,7 +94,7 @@ attenuo.example.com {
 }
 ```
 
-Behind such a proxy `[server] public_url` is its `https://` URL, so the server asks for one of the two keys above although it listens on `127.0.0.1`. With `[admin] listen` (the better choice) the `/admin/*` block is not needed, and harmless. With `serve_on_main_listener = true` the block is what hides `/admin` from the public name, and operators reach it on `127.0.0.1:8080` directly. With tenancy on, the same listener serves each tenant's `/t/<tenant>/admin/*` too, so hide that as well: `@admin path /admin/* /t/*/admin/*`.
+Behind such a proxy `[server] public_url` is its `https://` URL, so the server asks for one of the two keys above although it listens on `127.0.0.1`. With `[admin] listen` (the better choice) the `/admin/*` block is not needed, and harmless. With `serve_on_main_listener = true` the block is what hides `/admin` from the public name, and operators reach it on `127.0.0.1:8080` directly. With tenancy on, the same listener serves each tenant's `/t/<tenant>/admin/*` too, so hide that as well, with `@admin path_regexp ^/(t/[^/]+/)?admin/` in place of the `@admin` line above. A `path` with `/t/*/admin/*` is not enough: a `*` there stops at the next `/`.
 
 For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block (with tenancy on also `location ~ ^/t/[^/]+/admin/ { return 404; }`). Untested.
 
