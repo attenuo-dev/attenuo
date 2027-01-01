@@ -688,7 +688,7 @@ impl RequestParts {
 }
 
 /// The output-labelling members of the context (ADR-0009), always present:
-/// `session: {tainted, tainted_by}`, `args_contain_untrusted` and `untrusted_args` (the
+/// `session: {tainted, tainted_by, index_incomplete}`, `args_contain_untrusted` and `untrusted_args` (the
 /// arguments that matched the run's span index, phase 2), `untrusted_outbound` (one of them is
 /// an outbound input of the tool, as the caller computed it), and `approval: {present, by}` (a
 /// granted approval the call consumed, if any); and the run-limit member (ADR-0010),
@@ -716,6 +716,10 @@ fn label_pairs(
                     .iter()
                     .map(|s| RestrictedExpression::new_string(s.clone())),
             ),
+        ),
+        (
+            "index_incomplete".to_string(),
+            RestrictedExpression::new_bool(labels.session.index_incomplete),
         ),
     ])?;
     let approval = record(vec![
@@ -805,7 +809,11 @@ fn label_json(labels: &CallLabels, untrusted_outbound: bool) -> Map<String, Valu
     let mut m = Map::new();
     m.insert(
         "session".into(),
-        json!({ "tainted": labels.session.tainted, "tainted_by": labels.session.tainted_by }),
+        json!({
+            "tainted": labels.session.tainted,
+            "tainted_by": labels.session.tainted_by,
+            "index_incomplete": labels.session.index_incomplete,
+        }),
     );
     m.insert(
         "args_contain_untrusted".into(),
@@ -1931,7 +1939,10 @@ mod tests {
 
     fn tainted_labels() -> CallLabels {
         CallLabels {
-            session: crate::SessionLabels::from_sources(["web/fetch", "mail/read"]),
+            session: crate::SessionLabels {
+                index_incomplete: true,
+                ..crate::SessionLabels::from_sources(["web/fetch", "mail/read"])
+            },
             args: crate::ArgLabels::from_args(["body", "to"]),
             ..Default::default()
         }

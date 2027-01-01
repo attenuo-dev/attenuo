@@ -117,6 +117,8 @@ fn approval(n: u32, lease: &str, expires_at: OffsetDateTime) -> Approval {
         arguments: json!({"repo": "carol/site", "n": n}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("src-gated-{n}"),
         chain: chain("carol", (&format!("{p}0"), lease)),
         created_at: wall(),
@@ -211,6 +213,7 @@ fn single_as(dir: &Path, name: &str, signer: &Issuer, p: &str, n0: u32) -> PathB
                 decision_id: format!("{p}-d-label"),
                 seq: 5,
                 at: wall(),
+                left_out: false,
             },
         )
         .unwrap();

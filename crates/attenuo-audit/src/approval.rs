@@ -187,6 +187,12 @@ pub struct Approval {
     /// (ADR-0009 phase 2), as in the gated decision's `labels.untrusted_args`. Empty when there
     /// are none, and for approvals stored before phase 2.
     pub untrusted_args: Vec<UntrustedArg>,
+    /// How many more arguments of the call matched, or were not looked up, and have no entry in
+    /// `untrusted_args`: the gated decision's `labels.untrusted_args_left_out`.
+    pub untrusted_args_left_out: u64,
+    /// The run's span index may not hold all that the run has read: the gated decision's
+    /// `labels.index_incomplete`. False for an approval stored before schema version 30.
+    pub index_incomplete: bool,
     /// Id of the decision record that answered `approval_required`.
     pub decision_id: String,
     /// The delegation chain that made the call: whose run it is (`originating_user`) and what

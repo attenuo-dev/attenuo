@@ -697,13 +697,16 @@ class StatedSession:
     non-empty; ``True`` alone taints the run with no named source). ``untrusted_args``: the
     call's arguments that carry a span of untrusted output. ``args_contain_untrusted``:
     ``context.args_contain_untrusted`` (server default: whether ``untrusted_args`` is
-    non-empty). The answer's ``labels.source`` is then ``request``. The server answers 400
-    ``invalid_request`` for a malformed block."""
+    non-empty). ``index_incomplete``: ``context.session.index_incomplete``, the run has read more
+    than the server indexed (server default: ``False``; ``True`` taints the run). The answer's
+    ``labels.source`` is then ``request``. The server answers 400 ``invalid_request`` for a
+    malformed block."""
 
     tainted_by: Sequence[str] = ()
     tainted: bool | None = None
     untrusted_args: Sequence[str] = ()
     args_contain_untrusted: bool | None = None
+    index_incomplete: bool | None = None
 
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -715,6 +718,8 @@ class StatedSession:
             out["untrusted_args"] = list(self.untrusted_args)
         if self.args_contain_untrusted is not None:
             out["args_contain_untrusted"] = self.args_contain_untrusted
+        if self.index_incomplete is not None:
+            out["index_incomplete"] = self.index_incomplete
         return out
 
 
@@ -774,13 +779,15 @@ class EvaluationBudget:
 @dataclass(frozen=True)
 class EvaluationLabels:
     """The run's output labels the dry run decided with (ADR-0009); ``source`` is ``store``
-    or ``request``."""
+    or ``request``. ``index_incomplete``: the run has read more than the server indexed
+    (``False`` from a server before 0.7.0, which does not say)."""
 
     tainted: bool
     tainted_by: list[str]
     args_contain_untrusted: bool
     untrusted_args: list[str]
     source: str
+    index_incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -1382,6 +1389,7 @@ def _evaluation_labels(v: Any) -> EvaluationLabels | None:
         args_contain_untrusted=v.get("args_contain_untrusted") is True,
         untrusted_args=[str(x) for x in v.get("untrusted_args") or []],
         source=str(v.get("source", "")),
+        index_incomplete=v.get("index_incomplete") is True,
     )
 
 

@@ -779,6 +779,11 @@ pub struct RunLabel {
     pub seq: u64,
     /// When the result was recorded.
     pub at: OffsetDateTime,
+    /// The span index may not hold all that the run's results held: a result of this source was
+    /// cut when it was indexed, or the store had no room for one of the run
+    /// ([`RunState::add_spans`]). Once set it stays set. A run's index is complete only when no
+    /// label of the run has it.
+    pub left_out: bool,
 }
 
 /// What a store holds per lease. Shared by the memory and SQLite implementations.
@@ -1299,6 +1304,15 @@ impl MemoryTenant {
                 Ok(())
             }
         }
+    }
+
+    /// Say on every label of the run that its span index does not hold all ([`RunLabel::left_out`]).
+    /// Lock order: rows, spans, labels.
+    fn mark_left_out(&self, chain_id: &LeaseId) -> Result<(), AuditError> {
+        if let Some(labels) = self.labels.lock()?.get_mut(chain_id) {
+            labels.values_mut().for_each(|l| l.left_out = true);
+        }
+        Ok(())
     }
 
     /// After a revocation: a revoked run's span index ends with it (`crate::spans`), and so
@@ -1883,9 +1897,16 @@ impl RunState for MemoryTenant {
         }
         let mut labels = self.labels.lock()?;
         let first = labels.entry(chain_id.clone()).or_default();
-        match first.get(&label.source) {
-            Some(cur) if cur.seq <= label.seq => {}
-            _ => {
+        match first.get_mut(&label.source) {
+            Some(cur) if cur.seq <= label.seq => cur.left_out |= label.left_out,
+            Some(cur) => {
+                let left_out = cur.left_out || label.left_out;
+                *cur = RunLabel {
+                    left_out,
+                    ..label.clone()
+                };
+            }
+            None => {
                 first.insert(label.source.clone(), label.clone());
             }
         }
@@ -1922,6 +1943,7 @@ impl RunState for MemoryTenant {
         let mut all = self.spans.lock()?;
         let key = all.key()?;
         let mut hashes = distinct_hashes(&key, spans);
+        let mut left_out = hashes.len() > MAX_SPANS_PER_RUN;
         hashes.truncate(MAX_SPANS_PER_RUN);
         let run = all.runs.entry(chain_id.clone()).or_default();
         // `len` is the sum of the sets' sizes; the sets are read only as far as the drop goes.
@@ -1931,6 +1953,7 @@ impl RunState for MemoryTenant {
             .map(|(s, v)| Ok::<_, std::convert::Infallible>((*s, v.len())));
         let Ok(gone) = evictions(run.len, stored, hashes.len());
         for old in gone {
+            left_out |= old != seq;
             run.remove(old);
         }
         run.remove(seq);
@@ -1939,6 +1962,9 @@ impl RunState for MemoryTenant {
         }
         run.len += hashes.len();
         run.by_seq.insert(seq, hashes);
+        if left_out {
+            self.mark_left_out(chain_id)?;
+        }
         Ok(())
     }
 
@@ -1961,7 +1987,11 @@ impl RunState for MemoryTenant {
         let mut hashes = distinct_hashes(&key, spans);
         let run = all.runs.entry(chain_id.clone()).or_default();
         run.remove(seq);
-        hashes.truncate(message_room(run.len, hashes.len()));
+        let room = message_room(run.len, hashes.len());
+        if room < hashes.len() {
+            self.mark_left_out(chain_id)?;
+        }
+        hashes.truncate(room);
         if hashes.is_empty() {
             return Ok(0);
         }

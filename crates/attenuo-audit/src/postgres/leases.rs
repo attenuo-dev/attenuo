@@ -1141,14 +1141,20 @@ pub(super) fn add_label_on(
         known(tx, t, chain_id)?;
         let seq = i64::try_from(label.seq)
             .map_err(|_| AuditError::Storage(format!("label seq {} out of range", label.seq)))?;
-        // One row per source: the label with the smallest seq wins. A row of another tenant
+        // One row per source: the label with the smallest seq wins, and `left_out` stays once
+        // any of them had it. A row of another tenant
         // under this run's id is never updated (`Tx::upsert`); the run is this tenant's
         // (`known` above), so there is none.
         tx.upsert(
-            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at, tenant) \
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain_id, source) DO NOTHING",
-            "UPDATE run_labels SET decision_id = $3, seq = $4, at = $5 \
-             WHERE chain_id = $1 AND source = $2 AND tenant = $6 AND $4 < seq",
+            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at, tenant, left_out) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (chain_id, source) DO NOTHING",
+            "UPDATE run_labels SET \
+               decision_id = CASE WHEN $4 < seq THEN $3 ELSE decision_id END, \
+               at = CASE WHEN $4 < seq THEN $5 ELSE at END, \
+               seq = LEAST(seq, $4), \
+               left_out = left_out OR $7 \
+             WHERE chain_id = $1 AND source = $2 AND tenant = $6 \
+               AND ($4 < seq OR ($7 AND NOT left_out))",
             &[
                 &chain_id.0,
                 &label.source,
@@ -1156,10 +1162,22 @@ pub(super) fn add_label_on(
                 &seq,
                 &at,
                 &t,
+                &label.left_out,
             ],
         )?;
         Ok(())
     })
+}
+
+/// Say on every label of the run that its span index does not hold all
+/// ([`RunLabel::left_out`]), in the transaction that leaves something out.
+fn mark_left_out(tx: &mut Tx<'_>, t: &str, chain_id: &LeaseId) -> Result<(), AuditError> {
+    tx.execute(
+        "UPDATE run_labels SET left_out = true \
+         WHERE chain_id = $1 AND tenant = $2 AND NOT left_out",
+        &[&chain_id.0, &t],
+    )?;
+    Ok(())
 }
 
 impl PostgresLeaseStore {
@@ -1176,6 +1194,7 @@ impl PostgresLeaseStore {
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
         let mut hashes = hmac_keys::spans(spans, || w.hmac_keys())?;
+        let over_cap = hashes.len() > MAX_SPANS_PER_RUN;
         hashes.truncate(MAX_SPANS_PER_RUN);
         let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
         w.run(tenant, |tx| {
@@ -1243,6 +1262,9 @@ impl PostgresLeaseStore {
                 .into_iter()
                 .map(|s| i64::try_from(s).unwrap_or(i64::MAX))
                 .collect();
+            }
+            if over_cap || gone.iter().any(|old| *old != seq) {
+                mark_left_out(tx, t, chain_id)?;
             }
             gone.push(seq);
             let deleted = tx.execute(DELETE_SEQS, &[&chain_id.0, &gone, &t])?;
@@ -1320,10 +1342,11 @@ impl PostgresLeaseStore {
                 total = u64::try_from(counted).unwrap_or(0) + deleted;
             }
             let held = usize::try_from(total - deleted).unwrap_or(usize::MAX);
-            let kept: Vec<Vec<u8>> = hashes[..message_room(held, hashes.len())]
-                .iter()
-                .map(|h| h.to_vec())
-                .collect();
+            let room = message_room(held, hashes.len());
+            if room < hashes.len() {
+                mark_left_out(tx, t, chain_id)?;
+            }
+            let kept: Vec<Vec<u8>> = hashes[..room].iter().map(|h| h.to_vec()).collect();
             let inserted = if kept.is_empty() {
                 0
             } else {
@@ -1720,7 +1743,7 @@ impl RunStateIn for PostgresLeaseStore {
         let t = tenant.as_str();
         self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query(
-                "SELECT source, decision_id, seq, at FROM run_labels WHERE chain_id = $1 \
+                "SELECT source, decision_id, seq, at, left_out FROM run_labels WHERE chain_id = $1 \
                  AND tenant = $2 ORDER BY seq",
                 &[&chain_id.0, &t],
             )?
@@ -1735,6 +1758,7 @@ impl RunStateIn for PostgresLeaseStore {
                         AuditError::Storage(format!("label seq {seq} out of range"))
                     })?,
                     at: parse_time(&at)?,
+                    left_out: get(r, 4)?,
                 })
             })
             .collect()

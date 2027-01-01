@@ -8,7 +8,9 @@ use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalState, ApprovalTake, AuditSink, ChainOptions, ChangeUnit,
     ChargeOutcome, Holder, LeaseCnf, RecordedChanges, RunLabel, TenantLeaseStore, TwoStep,
 };
-use attenuo_core::fingerprint::{fingerprints_up_to, pinned_arguments, Fingerprint};
+use attenuo_core::fingerprint::{
+    fingerprints_up_to, pinned_arguments, Fingerprint, TakenFingerprints,
+};
 use attenuo_core::limits::{
     charges_for, MAX_LIMIT, REASON_BUDGET_ERROR, REASON_BUDGET_EXHAUSTED, REASON_LIMIT_ARG_INVALID,
 };
@@ -127,6 +129,10 @@ pub struct PipelineDecision {
     /// The arguments that count as untrusted: they matched the run's span index, or were not
     /// looked up (the record's `labels.untrusted_args`). Empty when none do.
     pub untrusted_args: Vec<UntrustedArg>,
+    /// How many more arguments do and have no entry there (`labels.untrusted_args_left_out`).
+    pub untrusted_args_left_out: u64,
+    /// The run has read more than its span index holds (`labels.index_incomplete`).
+    pub index_incomplete: bool,
     /// For a call to a destructive tool: the run's usage of it before the call, as Cedar saw
     /// it (the record's `usage`). `None` for any other tool, or when the call was decided
     /// before usage was read.
@@ -283,11 +289,13 @@ pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> A
 
 /// The entries of `found` a decision carries, at most [`MAX_UNTRUSTED_ARG_ENTRIES`], in the order
 /// of `found`: first the arguments that were not looked up, then an entry of each other argument
-/// before a second one of any, so that an argument with many matches keeps no other one out.
-fn shown_args(found: BTreeSet<UntrustedArg>) -> Vec<UntrustedArg> {
+/// before a second one of any, so that an argument with many matches keeps no other one out. With
+/// them, how many arguments of `found` have no entry.
+fn shown_args(found: BTreeSet<UntrustedArg>) -> (Vec<UntrustedArg>, u64) {
     if found.len() <= MAX_UNTRUSTED_ARG_ENTRIES {
-        return found.into_iter().collect();
+        return (found.into_iter().collect(), 0);
     }
+    let all = arguments_of(&found);
     let mut ranked: Vec<((bool, usize), UntrustedArg)> = Vec::with_capacity(found.len());
     let mut nth = 0;
     for entry in found {
@@ -302,7 +310,14 @@ fn shown_args(found: BTreeSet<UntrustedArg>) -> Vec<UntrustedArg> {
     ranked.truncate(MAX_UNTRUSTED_ARG_ENTRIES);
     let mut shown: Vec<_> = ranked.into_iter().map(|(_, entry)| entry).collect();
     shown.sort();
-    shown
+    let left_out = all - arguments_of(&shown);
+    (shown, left_out as u64)
+}
+
+/// How many arguments `entries` names.
+fn arguments_of<'a>(entries: impl IntoIterator<Item = &'a UntrustedArg>) -> usize {
+    let names: BTreeSet<&str> = entries.into_iter().map(|e| e.arg.as_str()).collect();
+    names.len()
 }
 
 /// How many locks `Pipeline::run_guard` spreads runs over. Two runs that share one only
@@ -716,9 +731,10 @@ impl Pipeline {
                 call.tool = (*tool).to_string();
                 let mut budget = self.budget_view(engine, chain, &call);
                 self.add_user_windows(engine, &mut budget, chain, &call, now);
-                let args = self.arg_taint(engine, chain, &call, &run.session);
+                let mut session = run.session.clone();
+                let args = self.arg_taint(engine, chain, &call, &mut session);
                 let labels = CallLabels {
-                    session: run.session.clone(),
+                    session,
                     args: args.context,
                     approval: ApprovalContext::default(),
                     budget: budget.context,
@@ -776,16 +792,18 @@ impl Pipeline {
             Ok(()) => {
                 let (run, args) =
                     crate::telemetry::stage_span!("attenuo.run_state").in_scope(|| {
-                        let run = self.run_labels(chain);
+                        let mut run = self.run_labels(chain);
                         budget = self.budget_view(engine, chain, call);
                         self.add_user_windows(engine, &mut budget, chain, call, now);
-                        let args = self.arg_taint(engine, chain, call, &run.session);
+                        let args = self.arg_taint(engine, chain, call, &mut run.session);
+                        run.record.index_incomplete = run.session.index_incomplete;
                         (run, args)
                     });
                 tracing::Span::current().record("attenuo.tainted", run.session.tainted);
                 let mut diagnostics = Vec::new();
                 record_labels = run.record;
                 record_labels.untrusted_args = args.record;
+                record_labels.untrusted_args_left_out = args.left_out;
                 label_sources = run.sources;
                 // Leases are live, so a granted approval for this exact call may be used: the
                 // one a presented token names, or else the one the identical retry finds.
@@ -1074,6 +1092,8 @@ impl Pipeline {
             limit: None,
             charged: None,
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
         };
         // As that, for a tenant whose keys cannot be used: which call it was, what the policy and
@@ -1130,6 +1150,9 @@ impl Pipeline {
                 if !record_labels.untrusted_args.is_empty() {
                     self.metrics.taint_match(record.decision.is_allow());
                 }
+                if record_labels.index_incomplete {
+                    self.metrics.index_incomplete(record.decision.is_allow());
+                }
                 // Subject, agent, server and tool come from the caller: Debug-format them so
                 // a newline cannot forge a log line (SR-18).
                 tracing::info!(
@@ -1173,6 +1196,8 @@ impl Pipeline {
                     limit,
                     charged,
                     untrusted_args: record_labels.untrusted_args,
+                    untrusted_args_left_out: record_labels.untrusted_args_left_out,
+                    index_incomplete: record_labels.index_incomplete,
                     usage: budget.usage,
                 }
             }
@@ -1213,6 +1238,8 @@ impl Pipeline {
                 PipelineDecision {
                     budget: budget.context,
                     untrusted_args: record_labels.untrusted_args,
+                    untrusted_args_left_out: record_labels.untrusted_args_left_out,
+                    index_incomplete: record_labels.index_incomplete,
                     usage: budget.usage,
                     ..undecided(REASON_AUDIT_ERROR, None, diagnostics)
                 }
@@ -1767,6 +1794,8 @@ impl Pipeline {
             arguments: serde_json::to_value(&call.arguments).unwrap_or_default(),
             labels,
             untrusted_args: record_labels.untrusted_args.clone(),
+            untrusted_args_left_out: record_labels.untrusted_args_left_out,
+            index_incomplete: record_labels.index_incomplete,
             decision_id: decision_id.to_string(),
             chain: chain.clone(),
             created_at: now,
@@ -1864,23 +1893,32 @@ impl Pipeline {
     }
 
     /// The output labels of `chain`'s delegation run (ADR-0009), read from the lease store by
-    /// chain id. Fails closed: a store error, or a chain with no hops, is a tainted run with no
-    /// known source.
+    /// chain id, and whether its span index may lack some of what it has read. Fails closed: a
+    /// store error, or a chain with no hops, is a tainted run with no known source and such an
+    /// index.
     pub fn run_labels(&self, chain: &DelegationChain) -> RunLabels {
+        let unknown = |error: String| RunLabels {
+            session: SessionLabels::unknown(),
+            record: RecordLabels {
+                index_incomplete: true,
+                ..RecordLabels::default()
+            },
+            sources: Vec::new(),
+            error: Some(error),
+        };
         let Some(chain_id) = chain_id_of(chain) else {
-            return RunLabels {
-                session: SessionLabels::unknown(),
-                record: RecordLabels::default(),
-                sources: Vec::new(),
-                error: Some("chain has no hops: no run to read labels for".into()),
-            };
+            return unknown("chain has no hops: no run to read labels for".into());
         };
         match self.leases.labels(&LeaseId::new(chain_id)) {
             Ok(labels) => RunLabels {
-                session: SessionLabels::from_sources(labels.iter().map(|l| l.source.clone())),
+                session: SessionLabels {
+                    index_incomplete: labels.iter().any(|l| l.left_out),
+                    ..SessionLabels::from_sources(labels.iter().map(|l| l.source.clone()))
+                },
                 record: RecordLabels {
                     tainted_by: labels.iter().map(|l| l.seq).collect(),
-                    untrusted_args: Vec::new(),
+                    index_incomplete: labels.iter().any(|l| l.left_out),
+                    ..RecordLabels::default()
                 },
                 sources: labels
                     .iter()
@@ -1893,15 +1931,10 @@ impl Pipeline {
             },
             Err(e) => {
                 tracing::error!(error = %e, "run taint state unreadable; treating the run as tainted");
-                RunLabels {
-                    session: SessionLabels::unknown(),
-                    record: RecordLabels::default(),
-                    sources: Vec::new(),
-                    error: Some(format!(
-                        "taint state unreadable, run treated as tainted: {}",
-                        told(&e)
-                    )),
-                }
+                unknown(format!(
+                    "taint state unreadable, run treated as tainted: {}",
+                    told(&e)
+                ))
             }
         }
     }
@@ -1943,6 +1976,9 @@ impl Pipeline {
     /// `seq`. When the index cannot be read, every unpinned argument that has a fingerprint
     /// counts so. The diagnostics say why.
     ///
+    /// After a look-up, `session.index_incomplete` is read again: a result recorded since
+    /// `session` was read can have taken an older one out of the index before the look-up.
+    ///
     /// Empty for a call that has a name over [`attenuo_policy::MAX_ARGUMENT_NAME_BYTES`], which
     /// the engine denies for that alone.
     ///
@@ -1952,7 +1988,7 @@ impl Pipeline {
         engine: &PolicyEngine,
         chain: &DelegationChain,
         call: &ToolCall,
-        session: &SessionLabels,
+        session: &mut SessionLabels,
     ) -> ArgTaint {
         if !session.tainted || !matches_arguments(engine, call) {
             return ArgTaint::default();
@@ -2015,10 +2051,18 @@ impl Pipeline {
                     ));
                 }
             }
+            if !session.index_incomplete {
+                let now = self.run_labels(chain);
+                session.index_incomplete = now.session.index_incomplete;
+                error = error.or(now.error);
+            }
         }
+        let context = ArgLabels::from_args(found.iter().map(|u| u.arg.clone()));
+        let (record, left_out) = shown_args(found);
         ArgTaint {
-            context: ArgLabels::from_args(found.iter().map(|u| u.arg.clone())),
-            record: shown_args(found),
+            context,
+            record,
+            left_out,
             error,
         }
     }
@@ -2027,7 +2071,8 @@ impl Pipeline {
     /// `tool_result` record (digest and size from [`result_digest`], the fingerprint count, no
     /// content) and, unless the catalog marks the tool's output trusted ([`output_label`]),
     /// add a label `{source, decision_id, seq, at}` to the run's taint state and `spans` (the
-    /// result's fingerprints) to the run's span index under the record's `seq`. A trusted
+    /// result's fingerprints) to the run's span index under the record's `seq`. When `spans` is
+    /// cut, the label says so, and the run's index counts as incomplete from then on. A trusted
     /// result's `spans` are dropped and its record says 0. Returns the record's `seq`.
     ///
     /// [`output_label`]: Self::output_label
@@ -2043,15 +2088,16 @@ impl Pipeline {
         call: &ResultCall,
         decision_id: Uuid,
         digest: (String, u64),
-        spans: &[Fingerprint],
+        spans: &TakenFingerprints,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<u64, String> {
         let label = self.output_label_of(&call.server, &call.tool);
+        let none = TakenFingerprints::default();
         let spans = if label == OutputLabel::Untrusted {
             spans
         } else {
-            &[]
+            &none
         };
         let (digest, size) = digest;
         let info = ResultInfo {
@@ -2059,7 +2105,7 @@ impl Pipeline {
             size,
             error: is_error,
             label,
-            fingerprints: spans.len() as u64,
+            fingerprints: spans.list.len() as u64,
         };
         let record = DecisionRecord::tool_result(now, call, decision_id, info);
         let append_failed = |e: attenuo_audit::AuditError| {
@@ -2105,7 +2151,7 @@ impl Pipeline {
         call: &ResultCall,
         record: DecisionRecord,
         decision_id: String,
-        spans: &[Fingerprint],
+        spans: &TakenFingerprints,
         now: OffsetDateTime,
         message: bool,
     ) -> Result<attenuo_audit::AuditEntry, String> {
@@ -2143,16 +2189,18 @@ impl Pipeline {
             decision_id,
             seq: entry.seq,
             at: now,
+            left_out: spans.cut,
         };
+        // Before the fingerprints: the store says on the run's labels what it has no room for.
         unit.add_label(&chain_id, &run_label).map_err(|e| {
             tracing::error!(error = %e, "run label write failed; withholding the result");
             REASON_LABEL_ERROR.to_string()
         })?;
         let spans_written = if message {
-            unit.add_message_spans(&chain_id, entry.seq, spans)
+            unit.add_message_spans(&chain_id, entry.seq, &spans.list)
                 .map(|_| ())
         } else {
-            unit.add_spans(&chain_id, entry.seq, spans)
+            unit.add_spans(&chain_id, entry.seq, &spans.list)
         };
         spans_written.map_err(|e| {
             tracing::error!(error = %e, "span index write failed; withholding the result");
@@ -2223,7 +2271,7 @@ impl Pipeline {
         &self,
         message: &ResultCall,
         digest: (String, u64),
-        spans: &[Fingerprint],
+        spans: &TakenFingerprints,
         now: OffsetDateTime,
     ) -> Result<Option<u64>, String> {
         let message = self.bounded_message(message);
@@ -2236,7 +2284,7 @@ impl Pipeline {
             size,
             error: false,
             label: OutputLabel::Untrusted,
-            fingerprints: spans.len() as u64,
+            fingerprints: spans.list.len() as u64,
         };
         let record = DecisionRecord::upstream_message(now, &message, info);
         let entry = self.append_labelled(&message, record, String::new(), spans, now, true)?;

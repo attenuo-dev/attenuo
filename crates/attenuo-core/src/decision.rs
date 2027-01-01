@@ -702,12 +702,26 @@ pub struct RecordLabels {
     /// Omitted when empty, so the hashes of records without matches do not change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untrusted_args: Vec<UntrustedArg>,
+    /// How many more arguments of the call count as untrusted and have no entry in
+    /// `untrusted_args`, which a record keeps a bounded number of. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub untrusted_args_left_out: u64,
+    /// The run's span index may not hold all that the run's untrusted results held: one was
+    /// cut when it was indexed, or taken out again to make room, or the run's state could not be
+    /// read. An argument with no entry in `untrusted_args` may then still carry untrusted text.
+    /// What the policies saw as `context.session.index_incomplete`. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index_incomplete: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl RecordLabels {
-    /// No taint sources and no untrusted arguments.
+    /// Nothing to record: no taint sources, no untrusted arguments, a complete span index.
     pub fn is_empty(&self) -> bool {
-        self.tainted_by.is_empty() && self.untrusted_args.is_empty()
+        *self == Self::default()
     }
 }
 
@@ -1105,6 +1119,38 @@ mod tests {
             },
             hops: Vec::new(),
         }
+    }
+
+    /// A record with nothing left out has neither member, so a reader that does not know them
+    /// still checks it.
+    #[test]
+    fn labels_name_what_was_left_out_only_when_something_was() {
+        let of = |l: &RecordLabels| serde_json::to_value(l).unwrap();
+        let mut labels = RecordLabels {
+            tainted_by: vec![4],
+            ..RecordLabels::default()
+        };
+        assert_eq!(of(&labels), serde_json::json!({"tainted_by": [4]}));
+        labels.untrusted_args_left_out = 2;
+        labels.index_incomplete = true;
+        let v = serde_json::json!({
+            "tainted_by": [4], "untrusted_args_left_out": 2, "index_incomplete": true
+        });
+        assert_eq!(of(&labels), v);
+        assert_eq!(serde_json::from_value::<RecordLabels>(v).unwrap(), labels);
+        for only in [
+            RecordLabels {
+                untrusted_args_left_out: 1,
+                ..RecordLabels::default()
+            },
+            RecordLabels {
+                index_incomplete: true,
+                ..RecordLabels::default()
+            },
+        ] {
+            assert!(!only.is_empty());
+        }
+        assert!(RecordLabels::default().is_empty());
     }
 
     /// A result record names the chain and the call as the decision on that call does,

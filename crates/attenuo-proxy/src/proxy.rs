@@ -3634,20 +3634,17 @@ async fn screen_message(
             });
         }
         out.forward.push(msg);
-    } else if verdict.reason == REASON_APPROVAL_REQUIRED {
-        out.replies.push(jsonrpc::with_usage(
+    } else {
+        let refusal = if verdict.reason == REASON_APPROVAL_REQUIRED {
             approval_required_response(
                 id,
                 verdict.decision_id,
                 &call.call_hash(),
                 verdict.approval.as_ref(),
                 verdict.untrusted_args.as_ref(),
-            ),
-            verdict.usage.as_ref(),
-        ));
-    } else {
-        out.replies.push(jsonrpc::with_declined(
-            jsonrpc::with_usage(
+            )
+        } else {
+            jsonrpc::with_declined(
                 denied_response_with(
                     id,
                     &verdict.reason,
@@ -3655,10 +3652,16 @@ async fn screen_message(
                     verdict.limit.as_ref(),
                     verdict.untrusted_args.as_ref(),
                 ),
-                verdict.usage.as_ref(),
-            ),
-            verdict.declined.as_ref(),
-        ));
+                verdict.declined.as_ref(),
+            )
+        };
+        let refusal = jsonrpc::with_unnamed(
+            refusal,
+            verdict.untrusted_args_left_out,
+            verdict.index_incomplete,
+        );
+        out.replies
+            .push(jsonrpc::with_usage(refusal, verdict.usage.as_ref()));
     }
 }
 

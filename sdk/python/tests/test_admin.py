@@ -1362,7 +1362,7 @@ async def test_policy_evaluate_with_stated_session_approval_and_usage(make: Any)
         reason="policy_allow",
         session={
             "tainted": True, "tainted_by": ["web/fetch"], "args_contain_untrusted": True,
-            "untrusted_args": ["title"], "source": "request",
+            "untrusted_args": ["title"], "index_incomplete": True, "source": "request",
         },
         approval={"present": True, "by": "user"},
         usage={"calls": 2, "amount": 15, "destination_seen": True, "source": "request"},
@@ -1376,18 +1376,24 @@ async def test_policy_evaluate_with_stated_session_approval_and_usage(make: Any)
         "create_issue",
         {"title": "x"},
         token="t",
-        session=StatedSession(tainted_by=["web/fetch"], untrusted_args=["title"]),
+        session=StatedSession(
+            tainted_by=["web/fetch"], untrusted_args=["title"], index_incomplete=True
+        ),
         approval=StatedApproval(by="user"),
         usage=StatedUsage(calls=2, amount=15, destination_seen=True),
     )
     sent = json.loads(seen[-1].content)
     # Members left unset are not sent; no budget block appears.
-    assert sent["session"] == {"tainted_by": ["web/fetch"], "untrusted_args": ["title"]}
+    assert sent["session"] == {
+        "tainted_by": ["web/fetch"],
+        "untrusted_args": ["title"],
+        "index_incomplete": True,
+    }
     assert sent["approval"] == {"by": "user"}
     assert sent["usage"] == {"calls": 2, "amount": 15, "destination_seen": True}
     assert "budget" not in sent
     assert ev.allowed and ev.limit is None
-    assert ev.labels == EvaluationLabels(True, ["web/fetch"], True, ["title"], "request")
+    assert ev.labels == EvaluationLabels(True, ["web/fetch"], True, ["title"], "request", True)
     assert ev.usage == EvaluationUsage(2, 15, True, "request")
     assert ev.approval_by == "user"
 

@@ -73,7 +73,7 @@ pub const MAX_FINGERPRINTS_PER_VALUE: usize = 2_000;
 /// Most characters of one result that k-grams are taken from, over all its strings in order.
 /// Winnowing keeps about 2 k-grams in 9 characters, so [`MAX_FINGERPRINTS_PER_VALUE`] is
 /// reached well before this on ordinary text; the bound is for repetitive text, which yields
-/// few distinct k-grams however long it is.
+/// few distinct k-grams however long it is. A result with more text is reported as cut.
 pub const MAX_KGRAM_CHARS: usize = 64 * 1024;
 
 /// How deep a string that parses as JSON is expanded into its own strings: once, so a JSON
@@ -82,8 +82,8 @@ const MAX_JSON_EXPANSION: usize = 1;
 
 /// Most bytes of string content read from one value: the first 1 MiB, in document order. The
 /// proxy fingerprints every result before relaying it, so this bounds the work (NFKC and
-/// scanning) for a huge result; text past it is not fingerprinted, and an argument that has such
-/// text is reported as cut.
+/// scanning) for a huge result; text past it is not fingerprinted, and a value that has such text
+/// is reported as cut.
 pub const MAX_TEXT_BYTES: usize = 1 << 20;
 
 /// Characters that end an entity token, besides whitespace.
@@ -171,16 +171,20 @@ pub fn normalise(s: &str) -> String {
 /// every string first, then leaves, then k-grams (see the module docs), the k-grams of its
 /// first [`MAX_KGRAM_CHARS`] characters. Numbers, booleans and object keys are not
 /// fingerprinted.
-pub fn fingerprints(value: &Value) -> Vec<Fingerprint> {
+///
+/// `cut` says that the result may hold a fingerprint that `list` does not: it has more than
+/// [`MAX_FINGERPRINTS_PER_VALUE`], or text past [`MAX_KGRAM_CHARS`] or [`MAX_TEXT_BYTES`]. What is
+/// never fingerprinted (a number, an object key) does not count as cut.
+pub fn fingerprints(value: &Value) -> TakenFingerprints {
     let bounds = Bounds {
         max: MAX_FINGERPRINTS_PER_VALUE,
         text_bytes: MAX_TEXT_BYTES,
         kgram_chars: MAX_KGRAM_CHARS,
     };
-    take(value, bounds).list
+    take(value, bounds)
 }
 
-/// What [`fingerprints_up_to`] took from a value.
+/// What [`fingerprints`] or [`fingerprints_up_to`] took from a value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TakenFingerprints {
     /// The distinct fingerprints, in the order [`fingerprints`] takes them.
@@ -625,6 +629,11 @@ mod tests {
     use serde_json::json;
     use time::{Duration, OffsetDateTime};
 
+    /// The fingerprints of a result, for the tests that do not ask whether it was cut.
+    fn fingerprints(value: &Value) -> Vec<Fingerprint> {
+        super::fingerprints(value).list
+    }
+
     fn has(fps: &[Fingerprint], kind: FingerprintKind, text: &str) -> bool {
         fps.contains(&Fingerprint::of(kind, &normalise(text)))
     }
@@ -928,6 +937,42 @@ mod tests {
             assert!(less.cut, "{value}");
             assert_eq!(less.list, all.list[..all.list.len() - 1], "{value}");
         }
+    }
+
+    #[test]
+    fn a_result_is_cut_only_when_some_of_it_is_not_fingerprinted() {
+        let cut = |value: &Value| {
+            let t = super::fingerprints(value);
+            (t.list.len(), t.cut)
+        };
+        // The number of fingerprints.
+        let max = MAX_FINGERPRINTS_PER_VALUE;
+        assert_eq!(cut(&leaves(max)), (max, false));
+        assert_eq!(cut(&leaves(max + 1)), (max, true));
+        assert_eq!(cut(&json!(words(3_000))), (max, true));
+        // The text that k-grams are taken from, in one string and over several.
+        let line = "the same forty characters, again & again";
+        assert_eq!(line.len(), 40);
+        let repeated = |chars: usize| line.repeat(chars / 40 + 1)[..chars].to_owned();
+        let (fits, over) = (cut(&json!(repeated(MAX_KGRAM_CHARS))), |n: usize| {
+            cut(&json!([repeated(MAX_KGRAM_CHARS - 40), repeated(n)]))
+        });
+        assert!(fits.0 < 20 && !fits.1, "{fits:?}");
+        assert!(cut(&json!(repeated(MAX_KGRAM_CHARS + 1))).1);
+        assert!(!over(40).1);
+        assert!(over(41).1);
+        // A string without k-grams leaves none out.
+        assert!(!cut(&json!([repeated(MAX_KGRAM_CHARS), "98 EUR today"])).1);
+        // The bytes that are read at all.
+        let spaces = |n: usize| " ".repeat(n);
+        assert_eq!(cut(&json!([spaces(MAX_TEXT_BYTES)])), (0, false));
+        assert_eq!(cut(&json!([spaces(MAX_TEXT_BYTES), "x"])), (0, true));
+        // What is never fingerprinted is not cut.
+        assert_eq!(
+            cut(&json!({"a key longer than that": 1_234_567_890})),
+            (0, false)
+        );
+        assert_eq!(cut(&json!(["short", null, true])), (0, false));
     }
 
     /// A result has its own bound, and an argument the one the caller gives.

@@ -230,6 +230,8 @@ fn approval(n: usize) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: vec![],
         untrusted_args: vec![],
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{n}"),
         chain: chain("alice", (&root(n), &child(n))),
         created_at: t0(),
@@ -665,6 +667,7 @@ fn run(ctx: &Ctx, h: &Handles, path: Path, n: usize) -> (Kind, String, Option<St
                     decision_id: format!("d-label-{n}"),
                     seq: 1,
                     at: t0(),
+                    left_out: false,
                 },
             )
         }),

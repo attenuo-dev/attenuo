@@ -21,9 +21,9 @@ use time::OffsetDateTime;
 
 /// A memory log whose appends can be made to fail.
 #[derive(Default)]
-struct FlakyAudit {
+pub(super) struct FlakyAudit {
     inner: MemoryAudit,
-    fail: AtomicBool,
+    pub(super) fail: AtomicBool,
 }
 
 impl AuditSink for FlakyAudit {

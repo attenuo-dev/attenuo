@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use attenuo_core::fingerprint::fingerprints;
+use attenuo_core::fingerprint::{fingerprints, TakenFingerprints};
 use attenuo_core::{DelegationChain, OutputLabel, ResultCall, ToolCall};
 use attenuo_proxy::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, RequestAuth, Stage,
@@ -664,10 +664,10 @@ impl Authorizer for ServerAuthorizer {
             tracing::error!(error = %e, "result has no canonical form; withholding it");
             REASON_LABEL_ERROR.to_string()
         })?;
-        let spans = match self.pipeline.output_label_of(&call.server, &call.tool) {
-            OutputLabel::Untrusted => fingerprints(result),
-            OutputLabel::Trusted => Vec::new(),
-        };
+        let spans = spans_of(
+            self.pipeline.output_label_of(&call.server, &call.tool),
+            result,
+        );
         let call = call.clone();
         on_blocking_pool(&self.pipeline, move |p| {
             p.record_result(&call, decision_id, digest, &spans, is_error, now)
@@ -855,6 +855,19 @@ impl Authorizer for ServerAuthorizer {
     }
 }
 
+/// What the index takes of `result`, whose tool is labelled `label` now. Nothing of a trusted one,
+/// and it says so: the label is read again when the result is recorded, and if a reload has made
+/// the tool untrusted by then, the run has read a result that is not in its index.
+pub(super) fn spans_of(label: OutputLabel, result: &Value) -> TakenFingerprints {
+    match label {
+        OutputLabel::Untrusted => fingerprints(result),
+        OutputLabel::Trusted => TakenFingerprints {
+            list: Vec::new(),
+            cut: true,
+        },
+    }
+}
+
 /// What the proxy is told of a pipeline decision.
 fn auth_decision(d: super::PipelineDecision) -> AuthDecision {
     AuthDecision {
@@ -866,6 +879,8 @@ fn auth_decision(d: super::PipelineDecision) -> AuthDecision {
         limit: d.limit.as_ref().map(LimitHit::to_json),
         untrusted_args: (!d.untrusted_args.is_empty())
             .then(|| untrusted_args_json(&d.untrusted_args)),
+        untrusted_args_left_out: d.untrusted_args_left_out,
+        index_incomplete: d.index_incomplete,
         usage: d.usage.as_ref().map(usage_json),
     }
 }

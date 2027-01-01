@@ -141,6 +141,9 @@ mod arg_taint_tests;
 /// be made to fail.
 #[cfg(test)]
 mod budget_tests;
+/// Runs that have read more than their span index holds.
+#[cfg(test)]
+mod index_incomplete_tests;
 /// The place of the comparison with the issued chain, and its log line.
 #[cfg(test)]
 mod issued_tests;

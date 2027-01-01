@@ -1298,7 +1298,9 @@ def test_dry_run_with_a_stated_budget_session_approval_and_usage(stack: Stack) -
     assert not live.labels.tainted
 
     # Stated: one call left on the `calls: 2` limit, and a tainted run.
-    session = StatedSession(tainted_by=["web/fetch"], untrusted_args=["path"])
+    session = StatedSession(
+        tainted_by=["web/fetch"], untrusted_args=["path"], index_incomplete=True
+    )
     ok = admin.policy_evaluate(
         "github",
         "read_file",
@@ -1311,7 +1313,7 @@ def test_dry_run_with_a_stated_budget_session_approval_and_usage(stack: Stack) -
     assert (ok.decision, ok.reason) == ("allow", "policy_allow") and ok.limit is None
     assert ok.budget is not None and ok.budget.source == "request" and ok.budget.limited
     assert ok.budget.calls_remaining == 1
-    assert ok.labels == EvaluationLabels(True, ["web/fetch"], True, ["path"], "request")
+    assert ok.labels == EvaluationLabels(True, ["web/fetch"], True, ["path"], "request", True)
     assert ok.usage == EvaluationUsage(3, 7, True, "request")
 
     # The stated figures run out: refused as the live call would be, with the limit it hit.

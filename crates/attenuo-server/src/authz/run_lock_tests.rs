@@ -50,7 +50,12 @@ pub(super) struct Rendezvous {
     /// Run by a `check_all` that fails (`no_check`), before it answers: a test changes the
     /// world in the middle of the read.
     pub(super) on_failed_check: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Run once, by the next look-up in a span index, before it reads.
+    pub(super) before_find_spans: Mutex<Option<BeforeFindSpans>>,
 }
+
+/// What a test does to the store right before a look-up.
+pub(super) type BeforeFindSpans = Box<dyn FnOnce(&MemoryLeaseStore) + Send>;
 
 impl Rendezvous {
     /// A store over memory that waits for nothing: budget reads see the store as it is
@@ -68,6 +73,7 @@ impl Rendezvous {
             no_cnf: false.into(),
             no_check: false.into(),
             on_failed_check: Mutex::new(None),
+            before_find_spans: Mutex::new(None),
         }
     }
 }
@@ -209,6 +215,10 @@ impl RunState for Rendezvous {
     }
 
     fn find_spans(&self, c: &LeaseId, f: &[Fingerprint]) -> Result<Vec<SpanHit>, AuditError> {
+        let before = self.before_find_spans.lock().unwrap().take();
+        if let Some(f) = before {
+            f(&self.inner);
+        }
         self.inner.find_spans(c, f)
     }
 
@@ -426,6 +436,7 @@ fn runs_with_audit(
         no_cnf: false.into(),
         no_check: false.into(),
         on_failed_check: Mutex::new(None),
+        before_find_spans: Mutex::new(None),
     });
     for l in ["l1", "l2"] {
         leases
@@ -784,6 +795,7 @@ fn declining_run_with_policy(
         no_cnf: false.into(),
         no_check: false.into(),
         on_failed_check: Mutex::new(None),
+        before_find_spans: Mutex::new(None),
     });
     leases
         .register(&LeaseId::new("l1"), None, now + Duration::hours(1))

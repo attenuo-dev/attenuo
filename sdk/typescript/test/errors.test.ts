@@ -356,6 +356,7 @@ describe("a denial keeps what the server says (K-3)", () => {
     expect(e.data).toEqual(data);
     expect(e.usage).toBeUndefined();
     expect(e.untrustedArgs).toEqual([]);
+    expect([e.untrustedArgsLeftOut, e.indexIncomplete]).toEqual([0, false]);
   });
 
   it("carries usage, per-user windows and untrusted arguments", async () => {
@@ -372,6 +373,8 @@ describe("a denial keeps what the server says (K-3)", () => {
         { arg: "to", seq: 41, kind: "leaf" },
         { arg: "body", kind: "unreadable" },
       ],
+      untrusted_args_left_out: 6,
+      index_incomplete: true,
     };
     const { ob } = client(denial(data));
     const e = (await caught(ob.callTool("TOK", "mail", "send"))) as DeniedError;
@@ -387,6 +390,7 @@ describe("a denial keeps what the server says (K-3)", () => {
       { arg: "body", kind: "unreadable" },
     ];
     expect(e.untrustedArgs).toEqual(args);
+    expect([e.untrustedArgsLeftOut, e.indexIncomplete]).toEqual([6, true]);
     expect(e.limit).toBeUndefined();
 
     const zero = { ...data, usage: { calls: 0, amount: 0, destination_seen: false } };
@@ -464,9 +468,12 @@ describe("a denial keeps what the server says (K-3)", () => {
       limit: "no",
       usage: [1],
       untrusted_args: [3, { arg: 1 }],
+      untrusted_args_left_out: "6",
+      index_incomplete: "yes",
     });
     expect([d.limit, d.usage]).toEqual([undefined, undefined]);
     expect(d.untrustedArgs).toEqual([{ arg: "1", kind: "" }]);
+    expect([d.untrustedArgsLeftOut, d.indexIncomplete]).toEqual([0, false]);
     expect(new DeniedError("policy_deny", "id-1", "m").data).toEqual({});
     expect(new ApprovalRequiredError("id", "a", undefined, undefined).data).toEqual({});
   });
