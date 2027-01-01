@@ -22,7 +22,7 @@ Three start-up checks only warn while the server is reached from its own host, a
 - the host of `[server] public_url` (`localhost`, `127.0.0.0/8` and `[::1]` are loopback; `localhost.` with a dot at its end is not). Such a URL names a proxy or a tunnel in front of a listener on loopback;
 - the host of `[admin_ui.oidc] redirect_uri` when the console is enabled, for the same reason (not for the approvals check).
 
-Two more checks use this list, and count only what reaches the listener that serves the admin API: where the [admin API](#admin) may be served, and [`[dev] allow_root_mint`](#dev). With `[admin] listen` set that is this address alone; without it, `[server] listen` and the host of `[server] public_url`.
+Two more checks use this list, and count only what reaches the listener that serves the admin API: where the [admin API](#admin) may be served, and [`[dev] allow_root_mint`](#dev). With `[admin] listen` set that is this address alone: when it is not loopback the server logs a warning, and refuses only the root mint. Without it, that is `[server] listen` and the host of `[server] public_url`.
 
 The refusal names the first of them that applies, with its value. `[metrics] listen` and `[admin_ui.scim] listen` do not count: they take none of these credentials. A policy reload of the platform only warns about the approval audience, and the next start refuses. With tenancy on, the checks of client secrets and of approvals also hold for each tenant's `[[agents]]`, `[[peps]]`, policies and `[approvals]` in its `tenant.toml`, at start and at every reload: a tenant that does not pass is refused, and what it had stays in force.
 

@@ -85,7 +85,7 @@ These steps use `psql` and the `attenuo` CLI. Replace `db.internal` with your da
 
 7. **Route traffic to the leader.** Point the load balancer's health check for routing at `GET /leaderz` (200 on the leader only), and keep `GET /readyz` for health. On Kubernetes, the Helm chart does this with a label ([below](#on-kubernetes)).
 
-8. **Check the cluster** on any node, with an admin credential, at the address of that node that serves the admin API (`[admin] listen`):
+8. **Check the cluster** on any node, with an admin credential, at the address of that node that serves the admin API (`[admin] listen`, else `[server] listen`):
 
    ```sh
    curl -s -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" http://127.0.0.1:9102/admin/cluster

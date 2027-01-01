@@ -482,8 +482,8 @@ fn plain_http_public_url_off_loopback_is_refused_at_startup_s9() {
 }
 
 /// S-3: the dev root mint stops the server off loopback unless the demo-only opt-in is set.
-/// What counts is the listener the admin API is on: the main one here (S-1 opt-in), a
-/// loopback `[admin] listen` at the end.
+/// What counts is the listener the admin API is on: the main one (S-1 opt-in), with what
+/// `public_url` names in front of it, or `[admin] listen`.
 #[test]
 fn dev_root_mint_off_loopback_is_refused_at_startup_s3() {
     let mut cfg = base_config();
