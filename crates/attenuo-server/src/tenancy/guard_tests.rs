@@ -96,7 +96,7 @@ impl Fixture {
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
              [issuer]\nissuer = \"{PUBLIC}\"\n\
-             [admin]\ntoken = \"{}\"\n{}",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n{}",
             admin_token(),
             sections("default", &default_policy.display().to_string(), true)
         ))
@@ -1218,6 +1218,7 @@ async fn a_tenant_that_asks_for_approvals_names_the_client_that_decides() {
     let mut f = Fixture::new(None);
     f.config.server.public_url = Some("https://localhost:8443".into());
     f.config.admin.listen = Some("0.0.0.0:0".parse().unwrap());
+    f.config.admin.serve_on_main_listener = false;
     edit(&f, SET, "");
     let before = end();
     let (_, state) = f.server();

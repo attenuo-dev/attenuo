@@ -649,7 +649,7 @@ impl Bed {
              [server]\npublic_url = \"https://attenuo.test\"\n{}\n\
              [proxy]\nstream_recheck_seconds = 1\n{}\n\
              [audit]\nsqlite_path = {:?}\n\
-             [admin]\ntoken = {:?}\n\
+             [admin]\nserve_on_main_listener = true\ntoken = {:?}\n\
              [approvals]\nclient_id = \"approval-page\"\n\
              [policy]\npolicies_path = {policy:?}\n{catalog}\n{idps}\n{agents}\n\
              [[token_brokers]]\nname = \"corp\"\ntoken_url = {corp_url:?}\n\

@@ -887,6 +887,7 @@ async fn without_tenancy_there_is_no_tenants_revoke() {
         f.config.tenancy = None;
         f.config.admin.operators.clear();
         f.config.admin.listen = private.then(|| "127.0.0.1:0".parse().unwrap());
+        f.config.admin.serve_on_main_listener = !private;
         f.config.admin_ui.allow_write = true;
         let state = Arc::new(AppState::from_config(&f.config).unwrap());
         let main = f.router(&state);

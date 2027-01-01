@@ -91,7 +91,7 @@ For an ID-JAG, send `subject_token_type=urn:ietf:params:oauth:token-type:id-jag`
 
 ### Development only: a root token without an IdP
 
-`data/dev.toml` above sets `[dev] allow_root_mint = true` (`config/example.toml` ships with `false`). This mounts `POST /admin/root-token`, which mints a root token for whichever user the admin names. Nothing about that user is verified, so it is for local development only: the server logs a warning at startup, and refuses to start with the setting on when the admin API's listener (`[admin] listen` when set, else `[server] listen`) is not a loopback address. With the setting off (the default) the route does not exist and answers 404. Use it in place of step 1:
+`data/dev.toml` above sets `[dev] allow_root_mint = true` (`config/example.toml` ships with `false`). This mounts `POST /admin/root-token`, which mints a root token for whichever user the admin names. Nothing about that user is verified, so it is for local development only: the server logs a warning at startup, and refuses to start with the setting on when another host reaches the admin API's listener (`[admin] listen` when set, else `[server] listen` or the host of `[server] public_url`, is not loopback). With the setting off (the default) the route does not exist and answers 404. Use it in place of step 1:
 
 ```sh
 ROOT=$(curl -s -X POST $SRV/admin/root-token -H "Authorization: Bearer $ADMIN" \

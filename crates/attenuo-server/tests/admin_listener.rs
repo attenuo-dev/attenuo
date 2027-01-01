@@ -272,8 +272,9 @@ async fn run_serves_the_admin_listener_next_to_the_main_one_and_the_console() {
     running.stop(state).await;
 }
 
-/// Off loopback, with no admin listener, the server refuses to start unless the opt-in says to
-/// serve the admin API on the main listener; an admin listener of its own needs neither.
+/// With no admin listener, a server off loopback, or one on loopback with a public URL in front
+/// of it, refuses to start unless the opt-in says to serve the admin API on the main listener;
+/// an admin listener of its own needs neither.
 #[test]
 fn off_loopback_the_admin_api_needs_its_own_listener_or_the_opt_in() {
     let dir = tempfile::tempdir().unwrap();
@@ -281,21 +282,31 @@ fn off_loopback_the_admin_api_needs_its_own_listener_or_the_opt_in() {
     // Neither of these is what this test is about.
     cfg.dev.allow_root_mint = false;
     cfg.server.public_url = Some("https://attenuo.example.com".into());
-    cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
-    let err = attenuo_server::build(&cfg).err().expect("must refuse");
-    let msg = err.to_string();
-    assert!(msg.contains("not a loopback address"), "{msg}");
-    assert!(msg.contains("[admin] listen"), "{msg}");
-    assert!(msg.contains("serve_on_main_listener = true"), "{msg}");
-    cfg.admin.serve_on_main_listener = true;
-    let _ = attenuo_server::build(&cfg).unwrap();
-    cfg.admin.serve_on_main_listener = false;
-    cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
-    let _ = attenuo_server::build(&cfg).unwrap();
-    // Both at once is a contradiction.
-    cfg.admin.serve_on_main_listener = true;
-    let err = attenuo_server::build(&cfg).err().expect("must refuse");
-    assert!(err.to_string().contains("contradict"), "{err}");
+    for (listen, named) in [
+        ("0.0.0.0:8080", "[server] listen = 0.0.0.0:8080"),
+        (
+            "127.0.0.1:8080",
+            "[server] public_url = \"https://attenuo.example.com\"",
+        ),
+    ] {
+        cfg.server.listen = listen.parse().unwrap();
+        cfg.admin.listen = None;
+        cfg.admin.serve_on_main_listener = false;
+        let err = attenuo_server::build(&cfg).err().expect("must refuse");
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("{named} is not loopback")), "{msg}");
+        assert!(msg.contains("[admin] listen"), "{msg}");
+        assert!(msg.contains("serve_on_main_listener = true"), "{msg}");
+        cfg.admin.serve_on_main_listener = true;
+        let _ = attenuo_server::build(&cfg).unwrap();
+        cfg.admin.serve_on_main_listener = false;
+        cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
+        let _ = attenuo_server::build(&cfg).unwrap();
+        // Both at once is a contradiction.
+        cfg.admin.serve_on_main_listener = true;
+        let err = attenuo_server::build(&cfg).err().expect("must refuse");
+        assert!(err.to_string().contains("contradict"), "{err}");
+    }
 }
 
 /// Off loopback with the opt-in, the admin API is on the main listener, as before S-1.

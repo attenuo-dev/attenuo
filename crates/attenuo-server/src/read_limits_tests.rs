@@ -148,7 +148,7 @@ impl Server {
         let admin = uuid::Uuid::new_v4().simple().to_string();
         let text = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://localhost:8443\"\n\
-             [admin]\ntoken = \"{admin}\"\n\
+             [admin]\nserve_on_main_listener = true\ntoken = \"{admin}\"\n\
              [policy]\npolicies_path = {:?}\n\
              [issuer]\nprivate_key_pem_path = {:?}\n\
              [[agents]]\nid = \"a\"\njwks_url = \"https://127.0.0.1:1/jwks\"\nca_pem_path = {:?}\n\

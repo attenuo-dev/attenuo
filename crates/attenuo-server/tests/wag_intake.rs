@@ -232,6 +232,7 @@ fn config(
         ),
     ]);
     cfg.server.public_url = Some(BASE.into());
+    cfg.admin.serve_on_main_listener = true;
     cfg.issuer.issuer = BASE.into();
     cfg.issuer.audience = "attenuo-test".into();
     cfg.admin.token = Some(ADMIN.into());

@@ -1017,7 +1017,7 @@ mod tests {
         let admin = uuid::Uuid::new_v4().simple().to_string();
         let base = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{admin}\"\n"
+             [admin]\nserve_on_main_listener = true\ntoken = \"{admin}\"\n"
         );
         let path = tmp.path().join("attenuo.toml");
         std::fs::write(&path, &base).unwrap();
@@ -1128,7 +1128,8 @@ mod tests {
             std::fs::write(at("policies.cedar"), "").unwrap();
             let base = format!(
                 "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-                 [admin]\ntoken = \"{admin}\"\n[policy]\npolicies_path = \"{}\"\n",
+                 [admin]\nserve_on_main_listener = true\ntoken = \"{admin}\"\n\
+                 [policy]\npolicies_path = \"{}\"\n",
                 at("policies.cedar").display()
             );
             let config_path = at("attenuo.toml");

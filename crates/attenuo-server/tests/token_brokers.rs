@@ -40,6 +40,7 @@ private_key_pem_path = "DIR/keys/issuer.pem"
 sqlite_path = "DIR/audit.sqlite"
 
 [admin]
+serve_on_main_listener = true
 token = "broker-test-admin-0123456789abcdef"
 
 [dev]

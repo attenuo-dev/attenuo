@@ -332,11 +332,11 @@ url = "http://127.0.0.1:3001/mcp"
 # token = "<output of openssl rand -hex 32>"
 # Serve /admin/* on a listener of its own, and not on [server] listen (which then answers
 # those paths as unknown ones, 404). /healthz and /readyz stay on the main listener. Point the
-# CLI's --server (ATTENUO_SERVER) at this address for admin commands. When [server] listen is
-# not a loopback address the server refuses to start unless this is set, or
-# serve_on_main_listener = true below.
+# CLI's --admin-server (ATTENUO_ADMIN_SERVER) at this address. When [server] listen, or the
+# host of [server] public_url, is not loopback, the server refuses to start unless this is set,
+# or serve_on_main_listener = true below.
 # listen = "127.0.0.1:9102"
-# Keep /admin/* on [server] listen although it is not loopback: only when something in front
+# Keep /admin/* on [server] listen although other hosts reach it: only when something in front
 # of the server keeps /admin/ away from agents. Logs a warning. Not with `listen`.
 # serve_on_main_listener = false
 
@@ -613,12 +613,12 @@ diagnostics = "peps"
 [dev]
 # DEVELOPMENT ONLY. Mounts POST /admin/root-token, which mints root tokens for a user nobody
 # verified (admin bearer + [[root_grants]] only). The server logs a warning when this is on,
-# and refuses to start with it when the admin API's listener ([admin] listen, else
-# [server] listen) is not a loopback address. Set it to true
-# to follow the README quick start or `attenuo token root` on this machine.
+# and refuses to start with it when another host reaches the admin API's listener ([admin]
+# listen, else [server] listen or the host of [server] public_url, is not loopback). Set it to
+# true to follow the README quick start or `attenuo token root` on this machine.
 allow_root_mint = false
-# Demo containers only (the docker-compose demo): accept allow_root_mint although listen is not
-# loopback, for a container that binds 0.0.0.0 behind a port published on the host's loopback.
+# Demo containers only (the docker-compose demo): accept allow_root_mint although that
+# listener is not loopback, for a container that binds 0.0.0.0 behind a port published on the host's loopback.
 # Never in a deployment.
 # allow_root_mint_off_loopback = false
 

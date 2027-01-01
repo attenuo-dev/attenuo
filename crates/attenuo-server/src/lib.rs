@@ -70,8 +70,9 @@
 //! **Admin listener.** With `[admin] listen` set, every `/admin/*` route above is served on
 //! that address only ([`admin_router`]), behind the same admin bearer, and the main listener
 //! answers those paths as it answers any unknown path. Without it they are on the main
-//! listener, which the server accepts off loopback only with `[admin] serve_on_main_listener =
-//! true` (S-1). `/healthz`, `/readyz` and everything else stay on the main listener.
+//! listener, which the server accepts, when `[server] listen` or the host of `[server]
+//! public_url` is not loopback, only with `[admin] serve_on_main_listener = true` (S-1).
+//! `/healthz`, `/readyz` and everything else stay on the main listener.
 //!
 //! **Identity provider's listener.** With `[admin_ui.scim]` a listener of its own on
 //! `[admin_ui.scim] listen` serves `/scim/v2/*` to the console's identity provider, behind the

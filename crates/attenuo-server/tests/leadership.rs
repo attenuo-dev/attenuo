@@ -75,6 +75,9 @@ impl Harness {
         }];
         cfg.admin.token = Some(ADMIN.into());
         cfg.dev.allow_root_mint = true;
+        // `public_url` is not loopback, and the tests ask for both on the main listener.
+        cfg.dev.allow_root_mint_off_loopback = true;
+        cfg.admin.serve_on_main_listener = true;
         // A config file for the operators and agents reloads: the same server, the same
         // admin.
         let file = dir.path().join("attenuo.toml");
@@ -83,7 +86,7 @@ impl Harness {
             &file,
             format!(
                 "{CONFIG}private_key_pem_path = {:?}\n\n[audit]\nsqlite_path = {:?}\n\n\
-                 [admin]\ntoken = \"{ADMIN}\"\n",
+                 [admin]\nserve_on_main_listener = true\ntoken = \"{ADMIN}\"\n",
                 key.to_string_lossy(),
                 cfg.audit.sqlite_path,
             ),
@@ -326,6 +329,7 @@ async fn the_only_node_shows_itself_in_the_cluster_view() {
     cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
     cfg.policy.policies_path = Some(policy.clone());
     cfg.admin.token = Some(ADMIN.into());
+    cfg.admin.serve_on_main_listener = true;
     let (router, state) = attenuo_server::build(&cfg).unwrap();
     assert!(state.leadership.is_single());
     let server = spawn_router(router).await.unwrap();
@@ -584,6 +588,7 @@ async fn a_slow_body_times_out_on_the_admin_and_console_listeners() {
     let mut cfg = Config::default();
     cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
     cfg.admin.token = Some(ADMIN.into());
+    cfg.admin.serve_on_main_listener = true;
     cfg.limits.request_body_timeout_seconds = 1;
     let (_, state) = attenuo_server::build(&cfg).unwrap();
     let admin = spawn_router(attenuo_server::admin_router(state.clone()))

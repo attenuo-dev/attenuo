@@ -2381,6 +2381,8 @@ async fn the_console_checks_the_admin_scope_with_tenancy_on() {
     .unwrap();
     let mut with = cfg.clone();
     with.server.public_url = Some("https://attenuo.example".into());
+    with.admin.serve_on_main_listener = true;
+    with.dev.allow_root_mint_off_loopback = true;
     with.tenancy = Some(crate::config::TenancySection {
         enabled: true,
         directory: Some(tenants),
