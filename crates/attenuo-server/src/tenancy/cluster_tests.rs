@@ -3516,10 +3516,11 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     // The sink comes to hold a checkpoint of the platform chain past its head while a
     // standby waits: its takeover judges the platform chain and finds a rollback.
     let d = db.start("d", &url).await.expect("d starts");
-    let e = db.start("e", &url).await.expect("e starts");
     db.run_out();
     assert_eq!(d.tick().await, Role::Leader { epoch: 4 });
     assert!(d.eventually_serving().await.is_some());
+    // Started once `d` leads: its timer would else take the lease that ran out.
+    let e = db.start("e", &url).await.expect("e starts");
     assert_eq!(e.tick().await, Role::Standby);
     reference.plant(attenuo_core::tenant::PLATFORM, &key, 13);
     drop(d);
