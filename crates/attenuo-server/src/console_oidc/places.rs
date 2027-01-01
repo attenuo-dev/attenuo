@@ -132,6 +132,8 @@ struct LaneState {
     next_number: u64,
     #[cfg(test)]
     wait: Option<Duration>,
+    #[cfg(test)]
+    given: u64,
 }
 
 struct Waiter {
@@ -315,6 +317,34 @@ impl Lane {
         }
     }
 
+    /// Answer every callback of `name` that waits with [`NoPlace::now`]. None of them has a place
+    /// for that, so the rate stays for the other keys.
+    pub(super) fn send_away(&self, name: &str) {
+        let mut state = self.state();
+        state.turns.retain(|k| k.name != name);
+        let of_name: Vec<Key> = state
+            .waiting
+            .keys()
+            .filter(|k| k.name == name)
+            .cloned()
+            .collect();
+        for waiter in of_name
+            .iter()
+            .filter_map(|k| state.waiting.remove(k))
+            .flatten()
+        {
+            // One that went away needs no answer.
+            let _ = waiter.answer.send(Err(NoPlace::now()));
+        }
+        self.show(&state);
+    }
+
+    /// How many places it gave, for a test.
+    #[cfg(test)]
+    pub(super) fn given(&self) -> u64 {
+        self.state().given
+    }
+
     /// Start no call for `pause` from now: the provider asked for less.
     pub(super) fn pause(&self, pause: Duration) {
         let mut state = self.state();
@@ -334,6 +364,10 @@ impl Lane {
             };
             match waiter.answer.send(Ok(place)) {
                 Ok(()) => {
+                    #[cfg(test)]
+                    {
+                        state.given += 1;
+                    }
                     state.used += 1;
                     state.used_by_tenants += usize::from(key.tenants);
                     state.last = Some(if key.tenants {
@@ -613,6 +647,36 @@ mod tests {
         assert!(b2.is_finished());
         assert!(!a[1].is_finished() && !b.is_finished() && !c.is_finished());
         drop(place);
+    }
+
+    /// The callbacks of one name that wait are sent away at once, in both groups, and use up
+    /// nothing: the others keep their turns and the whole rate that is left.
+    #[tokio::test(start_paused = true)]
+    async fn the_waiting_of_one_name_are_sent_away() {
+        let lane = lane(2, 1, 4, 100);
+        let first = lane.place(Group::Main, "t").await.unwrap();
+        let second = lane.place(Group::Main, "b").await.unwrap();
+        let mut away = Vec::new();
+        for group in [Group::Main, Group::Tenants, Group::Main, Group::Main] {
+            let lane = lane.clone();
+            away.push(tokio::spawn(async move { lane.place(group, "t").await }));
+            settle().await;
+        }
+        let b = arrive(&lane, "b").await;
+        let c = arrive(&lane, "c").await;
+        assert_eq!(room_and_used(&lane), (6, 2));
+        lane.send_away("t");
+        assert_eq!(room_and_used(&lane), (2, 2));
+        for t in away {
+            assert_eq!(t.await.unwrap().unwrap_err(), NoPlace::now());
+        }
+        // A name that has none waiting changes nothing.
+        lane.send_away("t");
+        assert!(!b.is_finished() && !c.is_finished());
+        drop((first, second));
+        settle().await;
+        assert!(b.is_finished() && c.is_finished(), "the burst is theirs");
+        assert_eq!(lane.given(), 4);
     }
 
     /// Which of these have a place, by their number; the ones that wait are left alone.

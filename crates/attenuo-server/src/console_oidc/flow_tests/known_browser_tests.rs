@@ -388,7 +388,8 @@ async fn the_kept_places_have_a_rate_of_their_own() {
     assert!(took >= Duration::from_millis(1_900), "{took:?}");
 }
 
-/// Callbacks of an account that wait for a kept place get none once its third code was refused.
+/// Callbacks of an account that wait for a kept place are sent away once its third code was
+/// refused, and use up none of the places' rate.
 #[tokio::test]
 async fn those_that_wait_when_an_account_becomes_unknown_get_no_kept_place() {
     let h = H::start().await;
@@ -424,6 +425,7 @@ async fn those_that_wait_when_an_account_becomes_unknown_get_no_kept_place() {
     }
     assert_eq!(codes.iter().filter(|full| **full).count(), 4);
     assert_eq!(h.idp.token_calls(), 4);
+    assert_eq!(h.oidc.kept.given(), 4);
 }
 
 /// A provider that refuses the console's own client says nothing of the account: it stays known.
