@@ -4,9 +4,10 @@
 
 use super::turn_tests::{callback_with, callbacks_of, callbacks_of_are, code_of};
 use super::*;
+use crate::console_oidc::places::{NoPlace, REFUSED_CODES_IN_A_ROW};
 use crate::console_oidc::{
-    day_of, BROWSER_COOKIE, CALLBACK_PLACES, KEPT_BURST, KEPT_PLACES, KEPT_PLACES_OF_TENANTS,
-    KEPT_PLACES_PER_ACCOUNT, MAX_WAITING_KNOWN, SESSION_COOKIE,
+    code_refused, day_of, kept_place, BROWSER_COOKIE, CALLBACK_PLACES, KEPT_BURST, KEPT_PLACES,
+    KEPT_PLACES_OF_TENANTS, KEPT_PLACES_PER_ACCOUNT, MAX_WAITING_KNOWN, SESSION_COOKIE,
 };
 
 /// The client address that everyone in a test has.
@@ -388,7 +389,8 @@ async fn the_kept_places_have_a_rate_of_their_own() {
     assert!(took >= Duration::from_millis(1_900), "{took:?}");
 }
 
-/// Callbacks of an account that wait for a kept place get none once its third code was refused.
+/// Callbacks of an account that wait for a kept place are sent away once its third code was
+/// refused, and use up none of the places' rate.
 #[tokio::test]
 async fn those_that_wait_when_an_account_becomes_unknown_get_no_kept_place() {
     let h = H::start().await;
@@ -424,6 +426,30 @@ async fn those_that_wait_when_an_account_becomes_unknown_get_no_kept_place() {
     }
     assert_eq!(codes.iter().filter(|full| **full).count(), 4);
     assert_eq!(h.idp.token_calls(), 4);
+    assert_eq!(h.oidc.kept.given(), 4);
+}
+
+/// One that was just given its place when the third code of the account was refused gives the
+/// place back.
+#[tokio::test]
+async fn a_place_given_as_the_account_becomes_unknown_is_given_back() {
+    let h = H::start().await;
+    let account = h.oidc.sign_ins.account(&h.idp.issuer, "a", false);
+    let first = kept_place(&h.oidc, &account).await.unwrap();
+    let second = kept_place(&h.oidc, &account).await.unwrap();
+    let third = kept_place(&h.oidc, &account);
+    tokio::pin!(third);
+    assert!(futures_util::poll!(&mut third).is_pending());
+    // The place of the first goes to the third before that looks.
+    drop(first);
+    assert_eq!(h.oidc.kept.given(), 3);
+    for _ in 0..REFUSED_CODES_IN_A_ROW {
+        code_refused(&h.oidc, Some(account));
+    }
+    assert_eq!(third.await.unwrap_err(), NoPlace::now());
+    assert_eq!(callbacks_of(&h, "kept"), (1, 0, 0));
+    drop(second);
+    assert_eq!(callbacks_of(&h, "kept"), (0, 0, 0));
 }
 
 /// A provider that refuses the console's own client says nothing of the account: it stays known.
