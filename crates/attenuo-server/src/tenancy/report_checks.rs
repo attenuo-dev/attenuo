@@ -20,7 +20,8 @@
 //!   later by up to the time of a pass and the time it serves.
 //! - **A pause after a long pass** ([`QUICK`]). Files that change again and again do not keep a
 //!   core busy: until the pause is over no pass starts, and a tenant whose files are not those of
-//!   the last pass is not known. What it found of the others counts.
+//!   the last pass is not known. What it found of the others counts. After a quicker pass there
+//!   is none, so each `GET /admin/cluster` can make one more.
 //! - **With the guard that is on disk**, as a takeover reloads the guard before the tenants.
 //! - **Not known is refused.** Files that change while they are read, a guard that cannot be
 //!   read or does not parse, a check that is late: the report then names the tenant, and the

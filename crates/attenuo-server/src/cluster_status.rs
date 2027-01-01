@@ -1930,8 +1930,8 @@ async fn tenancy_on_disk(state: &Arc<AppState>) -> Result<Option<TenancyFound>, 
 
 /// The tenants of `found` whose files are not those in memory and that a tenants reload would
 /// refuse, with the guard on disk, or of which that is not known: their check was late or has not
-/// begun, or the files changed meanwhile ([`crate::tenancy::report_checks`]). `retired` are the other tenants
-/// with a directory. None without a cluster: no other node takes over.
+/// begun, or the files changed meanwhile ([`crate::tenancy::report_checks`]).
+/// `retired` are the other tenants with a directory. None without a cluster: no other node takes over.
 async fn refused_by_a_load(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
