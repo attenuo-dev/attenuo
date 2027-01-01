@@ -94,9 +94,9 @@ attenuo.example.com {
 }
 ```
 
-Behind such a proxy `[server] public_url` is its `https://` URL, so the server asks for one of the two keys above although it listens on `127.0.0.1`. With `[admin] listen` (the better choice) the `/admin/*` block is not needed, and harmless. With `serve_on_main_listener = true` the block is what hides `/admin` from the public name, and operators reach it on `127.0.0.1:8080` directly.
+Behind such a proxy `[server] public_url` is its `https://` URL, so the server asks for one of the two keys above although it listens on `127.0.0.1`. With `[admin] listen` (the better choice) the `/admin/*` block is not needed, and harmless. With `serve_on_main_listener = true` the block is what hides `/admin` from the public name, and operators reach it on `127.0.0.1:8080` directly. With tenancy on, the same listener serves each tenant's `/t/<tenant>/admin/*` too, so hide that as well: `@admin path /admin/* /t/*/admin/*`.
 
-For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block. Untested.
+For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block (with tenancy on also `location ~ ^/t/[^/]+/admin/ { return 404; }`). Untested.
 
 attenuo builds the AuthZEN discovery document from `[server] public_url`, which is required whenever `listen` is not a loopback address, so a forged `Host` header cannot put another host's URLs into a document a shared cache might keep. Only on a loopback listener without `public_url` does it fall back to `Host`, and then it accepts only `localhost`, `127.0.0.1` or `[::1]` (with an optional port) and answers 400 `invalid_host` to anything else. It does not use `X-Forwarded-*` headers. The OAuth discovery documents and the `resource_metadata` of the proxy's 401 answers have no fallback: they are built from `public_url` only, and are off without it.
 

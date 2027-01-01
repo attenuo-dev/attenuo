@@ -3125,9 +3125,10 @@ impl DevSection {
                      that another host reaches the admin API's listener. POST \
                      /admin/root-token mints root tokens for users nobody has verified, so it \
                      is refused there. Mint root tokens from an OIDC ID token or ID-JAG instead \
-                     ([[idps]]), or keep that setting on loopback for local development. (A demo \
-                     container that binds 0.0.0.0 behind a loopback-only published port may set \
-                     [dev] allow_root_mint_off_loopback = true; never in a deployment.)"
+                     ([[idps]]), or, for local development, keep that setting or an [admin] \
+                     listen of its own on loopback. (A demo container that binds 0.0.0.0 \
+                     behind a loopback-only published port may set [dev] \
+                     allow_root_mint_off_loopback = true; never in a deployment.)"
                 );
             }
             tracing::warn!(
@@ -7896,11 +7897,13 @@ mod tests {
     ];
 
     /// Every shipped config: the loopback ones start as they are, the container ones through
-    /// the keys they set.
-    const SHIPPED: [&str; 7] = [
+    /// the keys they set (the chart sets those of `kind-config.toml` in the environment).
+    const SHIPPED: [&str; 9] = [
         include_str!("../../../examples/github-leak-demo/config.toml"),
         include_str!("../../../examples/multi-hop-demo/config.toml"),
         include_str!("../../../examples/idp-exchange-demo/config.toml"),
+        include_str!("../../../examples/spend-limit-demo/config.toml"),
+        include_str!("../../../examples/wag-demo/config.toml"),
         include_str!("../../../examples/github-leak-demo/config.docker.toml"),
         include_str!("../../../config/example.toml"),
         include_str!("../../../deploy/compose-ha/attenuo.toml"),

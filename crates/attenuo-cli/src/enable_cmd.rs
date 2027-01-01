@@ -387,8 +387,9 @@ fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
                   With [tenancy] keys_directory the first server made it, in \
                   <keys_directory>/platform/signing.pem; with [tenancy.vault], back Vault up"
         .to_owned();
-    let config = "[server] public_url and the [tenancy] section with its directory, egress_allow \
-                  and the place of the keys, and a scope or a tenant on every \
+    let config = "[server] public_url, [admin] listen for a public_url that is not loopback, and \
+                  the [tenancy] section with its directory, egress_allow and the place of the \
+                  keys, and a scope or a tenant on every \
                   [[admin.operators]] entry";
     let vault = "with [tenancy.vault], make the platform chain's key in Vault and pin it in the \
                  config of every server before the first start: a server never makes a key there";

@@ -1400,7 +1400,6 @@ async fn a_reload_refuses_a_published_example_secret_and_keeps_the_earlier_files
     for section in ["agents", "peps"] {
         let mut f = Fixture::new();
         f.config.server.listen = "0.0.0.0:0".parse().unwrap();
-        f.config.admin.serve_on_main_listener = true;
         full_tenant(&f, "acme");
         let (app, state) = server(&f);
         let spec = || {

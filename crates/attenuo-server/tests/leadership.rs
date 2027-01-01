@@ -588,7 +588,6 @@ async fn a_slow_body_times_out_on_the_admin_and_console_listeners() {
     let mut cfg = Config::default();
     cfg.audit.sqlite_path = dir.path().join("a.sqlite").to_string_lossy().into_owned();
     cfg.admin.token = Some(ADMIN.into());
-    cfg.admin.serve_on_main_listener = true;
     cfg.limits.request_body_timeout_seconds = 1;
     let (_, state) = attenuo_server::build(&cfg).unwrap();
     let admin = spawn_router(attenuo_server::admin_router(state.clone()))

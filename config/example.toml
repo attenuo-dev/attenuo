@@ -618,8 +618,8 @@ diagnostics = "peps"
 # true to follow the README quick start or `attenuo token root` on this machine.
 allow_root_mint = false
 # Demo containers only (the docker-compose demo): accept allow_root_mint although that
-# listener is not loopback, for a container that binds 0.0.0.0 behind a port published on the host's loopback.
-# Never in a deployment.
+# listener is not loopback, for a container that binds 0.0.0.0 behind a port published on the
+# host's loopback. Never in a deployment.
 # allow_root_mint_off_loopback = false
 
 [proxy]

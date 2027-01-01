@@ -254,10 +254,10 @@ Check on each of them that `drift` in `GET /admin/cluster` is empty. It does not
    ```
 
 3. **On Postgres,** put the tenant's directory on every node, with the same bytes. Then go on at once: until the leader has reloaded, a node with the new directory cannot take the lead.
-4. Reload the tenants with a platform admin credential. On Postgres, ask the leader:
+4. Reload the tenants with a platform admin credential, at the address that serves the admin API: `[admin] listen`, or `[server] listen` with `serve_on_main_listener = true`. On Postgres, ask the leader:
 
    ```sh
-   curl -s -X POST -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" https://attenuo.example.com/admin/tenants/reload
+   curl -s -X POST -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" http://127.0.0.1:9102/admin/tenants/reload
    ```
 
 5. Read the answer. **A tenant that was refused still gives a 200.** `complete` must be `true`. If it is `false`, `changes.refused`, `held` and `without_keys` say which tenant and why ([reference](../reference/http-api.md#tenants)).
