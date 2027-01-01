@@ -20,5 +20,5 @@
 - [ ] Reference docs (docs/reference/) and any page that described the old behaviour updated
 
 ## Process
-- [ ] Commits follow Conventional Commits and are signed off (`git commit -s`, DCO)
+- [ ] Commits follow Conventional Commits. Non-maintainer authors signed off their commits (`git commit -s`, see [DCO](https://github.com/attenuo-dev/attenuo/blob/main/CONTRIBUTING.md#developer-certificate-of-origin)).
 - [ ] Breaking changes are marked with `!` and a `BREAKING CHANGE:` footer

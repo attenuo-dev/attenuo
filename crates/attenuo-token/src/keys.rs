@@ -140,9 +140,12 @@ const SMALL_ORDER_Y: [[u8; 32]; 5] = [
 /// Whether `raw` is an Ed25519 public key no honest signer has: a point of small order (any
 /// of the eight, with either sign bit), or a y coordinate that is not reduced (y at least
 /// p = 2^255 - 19, the non-canonical encodings). Under such a key some signatures verify for
-/// every message: with the identity point, `R` = the identity and `s` = 0 is one. `aws-lc-rs` does
-/// not refuse these keys, so every key the issuer takes from outside the process goes through
-/// this check first.
+/// every message: with the identity point, `R` = the identity and `s` = 0 is one. So every key the
+/// issuer takes from outside the process goes through this check first.
+///
+/// The library does not replace it: `aws-lc-rs` refuses a y that is not reduced, but takes the
+/// points of small order, the identity among them. `ring`, which earlier builds used, takes both
+/// kinds, so this check is also what gives every build the same answer.
 pub fn is_weak_ed25519_key(raw: &[u8; 32]) -> bool {
     let mut y = *raw;
     y[31] &= 0x7f;

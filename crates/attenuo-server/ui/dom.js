@@ -95,7 +95,8 @@ export function modal(labelledBy, content, opts = {}) {
       ev.preventDefault();
       return;
     }
-    dialog.remove();
+    // Close before detaching so the browser restores focus to the opener.
+    close();
   });
   dialog.addEventListener('close', () => {
     if (!closing && busy() && dialog.isConnected) dialog.showModal();
