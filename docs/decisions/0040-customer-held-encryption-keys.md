@@ -109,8 +109,9 @@ The query columns of a sealed row hold copies of the header's tags (or `''` for 
 | `checkpoints`, `audit_anchors`, `chain_meta`, export cursors | nothing | hashes, signatures, positions | |
 | `delegated_keys` ([ADR-0041](0041-cloud-kms-and-hsm-signers.md)) | nothing | certificates of public keys, key ids, node names, times | |
 | `key_history` ([ADR-0041](0041-cloud-kms-and-hsm-signers.md)) | nothing | public keys, key ids, the kind of place each key was held, times | |
+| `user_connections` ([ADR-0046](0046-per-user-upstream-credentials.md) section 8; nothing writes it yet) | `user_info` (provider, issuer and user key), `credential` (provider, the token, its kind and its data) | random id, the provider's configured name, state, version, times, order of the sign-ins: lookups and changes. There was never a clear row, so a clear value is always refused. The provider's name is also in both sealed values and compared with the clear one at each open | `user_tag` (issuer and user key together: find, replace and delete a user's connections) |
 
-**Rollback of a sealed cell.** The associated data of a value names its tenant, table, column and row key, so a value cannot be moved to another cell. It does not carry a version, so someone who can write the table can put back an older ciphertext of the same cell (an earlier `approver_subject`, `claims` or `limits`). That is a rollback of enforcement state, which the database writer can already do to any clear row (the database is inside the trust boundary for integrity, ADR-0037 section 8; attacker A11 with write access, section 9). A version in the associated data would not stop it either: the writer rolls back the version column with the value, and nothing outside the database holds the current version. The audit chain, which is hashed and signed, is where the evidence of each change lives.
+**Rollback of a sealed cell.** The associated data of a value names its tenant, table, column and row key, so a value cannot be moved to another cell. It does not carry a version, so someone who can write the table can put back an older ciphertext of the same cell (an earlier `approver_subject`, `claims`, `limits` or `credential`). That is a rollback of enforcement state, which the database writer can already do to any clear row (the database is inside the trust boundary for integrity, ADR-0037 section 8; attacker A11 with write access, section 9). A version in the associated data would not stop it either: the writer rolls back the version column with the value, and nothing outside the database holds the current version. The audit chain, which is hashed and signed, is where the evidence of each change lives.
 
 **Keys stored in the database** are in section 7.
 
@@ -281,6 +282,7 @@ Keyed tags: `HMAC-SHA256(tag key, ["attenuo-tag-v1", field, value])`, the first 
 | identical-retry approval | `approvals_call_idx` | `call_hash` | tag | equality within a run |
 | revoke by user, lease tree by user | `lease_subjects (subject)` | `subject` | tag | equality |
 | console sessions of a subject | `console_sessions (issuer, subject)` | `subject` | tag (platform key) | equality |
+| connections of a user | `user_connections (user_tag, provider)` | `user_tag` | tag | equality within one index epoch, clear provider beside it |
 
 S2 (decrypt and scan) stays the fallback for fields with no tag; it does not scale to a month of a busy log. S3 leaks exactly what BYOK customers ask to hide.
 

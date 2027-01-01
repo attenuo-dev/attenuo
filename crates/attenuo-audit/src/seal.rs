@@ -192,6 +192,10 @@ pub enum TagField {
     /// The digest that finds an identical retry of an approval (`approvals.call_hash`). No
     /// record header holds it.
     CallHash,
+    /// The user of a stored connection (`user_connections.user_tag`): the canonical JSON array
+    /// of the issuer and the user key, which [`ConnectionUser`](crate::ConnectionUser) makes. No
+    /// record header holds it.
+    User,
 }
 
 impl TagField {
@@ -204,6 +208,7 @@ impl TagField {
             TagField::Server => "server",
             TagField::Tool => "tool",
             TagField::CallHash => "call_hash",
+            TagField::User => "user_tag",
         }
     }
 }

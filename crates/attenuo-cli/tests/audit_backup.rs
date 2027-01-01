@@ -219,7 +219,9 @@ async fn a_backup_of_a_running_server_restores_into_a_server_that_verifies() {
         restored.path().join("issuer.pem"),
     )
     .unwrap();
+    sign_in_at_a_tool(&restored.path().join("audit.sqlite"));
     let (server, state) = start(restored.path()).await;
+    assert_eq!(tool_sign_ins(&restored.path().join("audit.sqlite")), 0);
     // The backup's head, then one record of the restore.
     let log = state.unscoped_audit().range(entries, 10).unwrap();
     assert_eq!(log.len(), 2, "{log:?}");
@@ -279,6 +281,29 @@ async fn restore_mark(db: &Path, args: &[&str], json: bool) -> Output {
     run(c).await
 }
 
+/// Put the sign-ins of two users at a tool into the file, one of them of the tenant `acme`. No
+/// server stores one yet, and their sealed values open under no key.
+fn sign_in_at_a_tool(db: &Path) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    for (n, tenant) in [(1, "default"), (2, "acme")] {
+        c.execute(
+            "INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, credential, \
+             state, version, created_at, updated_at) VALUES (?1, printf('%032x', ?2), 'github', \
+             't1:' || printf('%032x', ?2), '{\"ct\":\"AA\"}', '{\"ct\":\"AB\"}', 'connected', 1, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            rusqlite::params![tenant, n],
+        )
+        .unwrap();
+    }
+}
+
+/// How many sign-ins of users at tools the file has.
+fn tool_sign_ins(db: &Path) -> i64 {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.query_row("SELECT count(*) FROM user_connections", [], |r| r.get(0))
+        .unwrap()
+}
+
 /// The reasons of the restore records in the log, oldest first.
 fn restores(state: &AppState) -> Vec<String> {
     let log = state.unscoped_audit().range(1, 1000).unwrap();
@@ -300,6 +325,7 @@ async fn an_operator_marks_a_copy_made_by_another_tool() {
     let t = assert_exit(&restore_mark(&db, &["--end-access"], false).await, 2);
     assert!(t.contains("refused: in_use: "), "{t}");
     stop(server, state).await;
+    sign_in_at_a_tool(&db);
 
     let out = restore_mark(&db, &[], true).await;
     assert_exit(&out, 0);
@@ -307,6 +333,7 @@ async fn an_operator_marks_a_copy_made_by_another_tool() {
     assert_eq!(json_of(&out)["changed"], false);
     let (server, state) = start(dir.path()).await;
     assert_eq!(live(&state, &[&lease]), [true]);
+    assert_eq!(tool_sign_ins(&db), 2);
     assert!(restores(&state).is_empty());
     stop(server, state).await;
 
@@ -316,6 +343,7 @@ async fn an_operator_marks_a_copy_made_by_another_tool() {
     assert_eq!(json_of(&out)["changed"], true);
     let (server, state) = start(dir.path()).await;
     assert_eq!(live(&state, &[&lease]), [false]);
+    assert_eq!(tool_sign_ins(&db), 0);
     assert_eq!(restores(&state), ["restored_access_ended"]);
     stop(server, state).await;
     let out = restore_mark(&db, &[], true).await;
@@ -332,6 +360,7 @@ async fn an_operator_keeps_the_access_of_a_copy_that_lost_nothing() {
     let (server, state) = start(dir.path()).await;
     register(&state, &lease);
     stop(server, state).await;
+    sign_in_at_a_tool(&db);
     let t = assert_exit(&restore_mark(&db, &["--keep-access"], false).await, 2);
     assert!(t.contains("refused: nothing_to_keep: "), "{t}");
 
@@ -341,10 +370,12 @@ async fn an_operator_keeps_the_access_of_a_copy_that_lost_nothing() {
     let t = assert_exit(&restore_mark(&copy, &[], false).await, 0);
     assert!(t.contains("RESTORED BACKUP"), "{t}");
     assert!(t.contains("the next server revokes every lease"), "{t}");
+    assert!(t.contains("deletes every user's sign-in at a tool"), "{t}");
     let t = assert_exit(&restore_mark(&copy, &["--keep-access"], false).await, 0);
     assert!(t.contains("the next server keeps the leases"), "{t}");
     let (server, state) = start(moved.path()).await;
     assert_eq!(live(&state, &[&lease]), [true]);
+    assert_eq!(tool_sign_ins(&copy), 2);
     assert_eq!(restores(&state), ["restored_access_kept"]);
     stop(server, state).await;
     let (server, state) = start(moved.path()).await;
@@ -377,10 +408,12 @@ async fn a_restore_the_log_cannot_record_yet_ends_the_access_all_the_same() {
             [marker.to_string()],
         )
         .unwrap();
+    sign_in_at_a_tool(&db);
     assert_exit(&restore_mark(&db, &["--end-access"], false).await, 0);
 
     let (server, state) = start(dir.path()).await;
     assert_eq!(live(&state, &[&lease]), [false]);
+    assert_eq!(tool_sign_ins(&db), 0);
     assert!(restores(&state).is_empty());
     let new = LeaseId::new("l2");
     register(&state, &new);
@@ -388,6 +421,11 @@ async fn a_restore_the_log_cannot_record_yet_ends_the_access_all_the_same() {
     let out = restore_mark(&db, &[], true).await;
     assert_eq!(json_of(&out)["access"], "ended");
     assert_eq!(json_of(&out)["ended"]["leases"], 1);
+    assert_eq!(json_of(&out)["ended"]["user_connections"], 2);
+    let t = assert_exit(&restore_mark(&db, &[], false).await, 0);
+    assert!(t.contains("deleted 2 sign-in(s) of users at tools"), "{t}");
+    // A sign-in made since stays, as the lease does.
+    sign_in_at_a_tool(&db);
     let t = assert_exit(&restore_mark(&db, &["--keep-access"], false).await, 2);
     assert!(
         t.contains("has ended the access in this file already"),
@@ -401,6 +439,7 @@ async fn a_restore_the_log_cannot_record_yet_ends_the_access_all_the_same() {
     let (server, state) = start(dir.path()).await;
     assert_eq!(restores(&state), ["restored_access_ended"]);
     assert_eq!(live(&state, &[&lease, &new]), [false, true]);
+    assert_eq!(tool_sign_ins(&db), 2);
     stop(server, state).await;
 }
 

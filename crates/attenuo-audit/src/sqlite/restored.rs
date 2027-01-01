@@ -1,16 +1,18 @@
 //! The mark of a backup copy, and what the first server on a restored one does about it.
 //!
 //! A SQLite file put back from a backup is the state of the day of the backup: a lease revoked
-//! since is live again, and so is a console session that was ended. The file alone does not
-//! show that it is old. So [`backup`](super::backup()) marks the copy it writes (never the
-//! database it reads), and the first server that starts on a marked file knows that it is a
-//! restored one. Before it serves, it ends the access the file brings back:
+//! since is live again, and so is a console session that was ended, and a user's sign-in at a
+//! tool that was deleted. The file alone does not show that it is old. So
+//! [`backup`](super::backup()) marks the copy it writes (never the database it reads), and the
+//! first server that starts on a marked file knows that it is a restored one. Before it serves,
+//! it ends the access the file brings back:
 //!
 //! 1. [`SqliteLeaseStore::end_restored_access`], in one transaction: every lease of every
 //!    tenant that is not revoked is revoked, with what a revocation deletes of its run (span
-//!    index, usage counters), every console session is deleted, and every sign-in in progress
-//!    is cancelled. The mark then says what was ended ([`BackupMark::ended`]), so a later start
-//!    does not do it again.
+//!    index, usage counters), every console session is deleted, every sign-in in progress is
+//!    cancelled, and every connection of a user at a tool ([`crate::user_connections`]), of
+//!    every tenant, is deleted. The mark then says what was ended ([`BackupMark::ended`]), so
+//!    a later start does not do it again.
 //! 2. The server writes a record of it into the audit log, and then removes the mark
 //!    ([`SqliteLeaseStore::forget_backup_mark`]). When the record cannot be written, the mark
 //!    stays and the next start writes it: the access is ended either way. A stop between the
@@ -32,7 +34,8 @@
 //! **What it does not undo.** Counters, windows, labels, single-use markers and the accounts of
 //! the console's identity provider stay as the backup had them
 //! (`docs/guides/backup-restore.md`). The leases get no reason: a tenant's reasons may be
-//! sealed, and this runs with no key.
+//! sealed, and this runs with no key. For the same reason the connections are deleted without
+//! being opened, and no tool is asked to end the login a connection held.
 //!
 //! **Trust.** Whoever can write the file can delete the mark, as they can change rows. It keeps
 //! an operator from bringing old access back without knowing; it is no defence against whoever
@@ -73,7 +76,8 @@ fn restored_cancel_step() -> Result<i64, AuditError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestoredAccess {
-    /// Every lease is revoked and every console session is ended.
+    /// Every lease is revoked, every console session is ended and every connection of a user at
+    /// a tool is deleted.
     End,
     /// Nothing is ended: an operator said that the copy lost nothing.
     Keep,
@@ -88,6 +92,10 @@ pub struct EndedAccess {
     pub leases: u64,
     /// How many console sessions it deleted, those that had run out included.
     pub console_sessions: u64,
+    /// How many connections of users at tools it deleted, of every tenant, those that needed a
+    /// new sign-in included. Zero in a mark that does not say: such a file had no table of them.
+    #[serde(default)]
+    pub user_connections: u64,
 }
 
 /// The mark of a copy. A member that a build does not know is ignored, and lost when it writes
@@ -236,10 +244,12 @@ impl SqliteLeaseStore {
             tx.execute(sql, USAGE_KINDS)?;
         }
         let console_sessions = super::console::delete_everything(&tx, restored_cancel_step()?)?;
+        let user_connections = tx.execute("DELETE FROM user_connections", [])?;
         mark.ended = Some(EndedAccess {
             at,
             leases: leases as u64,
             console_sessions: console_sessions as u64,
+            user_connections: user_connections as u64,
         });
         write(&tx, &mark)?;
         tx.commit()?;

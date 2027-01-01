@@ -148,7 +148,7 @@ Where a row asks you to start the source once more, make a new copy of its file 
 | `not_a_file`, `not_attenuo`, `integrity`, `unknown_schema`, `bad_value` | The source is damaged, or attenuo did not write it. Take another copy with `attenuo audit backup`. |
 | `schema_version` | Start this build's server on the source once and stop it. |
 | `opened_copy` | The file is an opened copy from `attenuo audit export --open`, not a store. Give the source's own SQLite file. |
-| `encryption` | The source has encrypted values. This build cannot import them. |
+| `encryption` | The source has encrypted values, or users' sign-ins at tools, which are always encrypted. This build cannot import them. |
 | `network_filesystem` | Copy the file to a local disk. |
 | `in_use` | Stop the server that runs on the source or on the target. On Postgres it can also be another store command, or a pooler that kept the lock of an earlier run. |
 | `restored` | The source is marked as a restored backup whose access is to be ended, or a server ended the access in it and could not record that yet. Start the source's server on it once, so that it does that, and stop it. (A copy that `attenuo audit backup` made is taken: the import refuses live leases in any case.) |

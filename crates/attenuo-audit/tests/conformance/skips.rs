@@ -52,6 +52,10 @@ const NO_RAW_KEY_ROWS_IN_MEMORY: &str = "an in-memory SQLite lease store is its 
 const NO_SECOND_HANDLE_IN_MEMORY: &str = "an in-memory SQLite database belongs to its one \
                                           connection: no second handle reaches it";
 
+const NO_SEALING: &str = "MemoryLeaseStore seals nothing, and a user's connection is stored only \
+                          sealed: it keeps none, which \
+                          user_connections_a_store_without_keys_keeps_none runs on it";
+
 /// Every case a backend skips, with the reason.
 pub const SKIPS: &[Skip] = &[
     Skip {
@@ -506,6 +510,96 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "user_connections_a_sign_in_is_kept_and_read_back",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_the_widest_values_are_kept",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_change_takes_the_version",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_nothing_is_changed_once_a_sign_in_is_needed",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_each_tenant_provider_and_user_is_its_own",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_users_connections_are_deleted_at_every_provider",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_providers_connections_are_deleted_in_steps",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_users_own_list_has_each_provider_once",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_list_goes_page_by_page",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_the_platform_and_unknown_forms_are_refused",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_second_handle_sees_them",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_of_two_changes_of_one_version_one_is_made",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_two_sign_ins_at_the_same_time_leave_one",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_deletion_beside_sign_ins_leaves_a_whole_one_or_none",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_a_second_handle_sees_them",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_of_two_changes_of_one_version_one_is_made",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_two_sign_ins_at_the_same_time_leave_one",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_a_deletion_beside_sign_ins_leaves_a_whole_one_or_none",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
@@ -699,15 +793,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 93),
+            ("memory", 107),
             ("sqlite", 3),
-            ("sqlite-memory", 19),
+            ("sqlite-memory", 23),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 115);
+    assert_eq!(SKIPS.len(), 133);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

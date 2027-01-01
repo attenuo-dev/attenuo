@@ -769,10 +769,12 @@ fn a_pruned_store_round_trips() {
     assert_eq!(report.schema_version, POSTGRES_SCHEMA_VERSION);
     assert_eq!(report.dpop_max_iat.as_deref(), Some("4000000000"));
     let head = report.head.clone().expect("a head");
-    // Every table the import copies holds rows.
-    assert_eq!(report.tables.len(), 29, "{:?}", report.tables);
+    // Every table the import copies holds rows, but for the connections of users, which are sealed
+    // and so are in no store without keys: `import_keys` has them.
+    assert_eq!(report.tables.len(), 30, "{:?}", report.tables);
     for t in &report.tables {
-        assert!(t.rows > 0, "table {} is empty in the test store", t.table);
+        let sealed_only = t.table == "user_connections";
+        assert_eq!(t.rows == 0, sealed_only, "rows of {}: {}", t.table, t.rows);
     }
     // r9 and its one child left (r28 was deleted).
     assert_eq!(report.leases.revoked, 2);
@@ -1500,9 +1502,10 @@ fn a_source_with_a_tenant_chain_is_refused() {
 }
 
 /// A source written with customer-held encryption keys (schema 21) is refused, as this
-/// version does not import them: a key row, a sealing time, a forget marker, a cursor whose
-/// blind key is wrapped. An `entry_hash_sealed` other than the one schema 21 writes, or none,
-/// is a schema this build does not know. Nothing is written; the file without them imports.
+/// version does not import them: a key row, a sealing time, a forget marker, a connection of a
+/// user, a cursor whose blind key is wrapped. An `entry_hash_sealed` other than the one schema 21
+/// writes, or none, is a schema this build does not know. Nothing is written; the file without
+/// them imports.
 #[test]
 fn a_source_with_encryption_rows_is_refused() {
     let Some((config, issuer, dir)) = setup("a_source_with_encryption_rows_is_refused") else {
@@ -1542,6 +1545,10 @@ fn a_source_with_encryption_rows_is_refused() {
         (
             "encryption_forget",
             "INSERT INTO encryption_forget (tenant, generation) VALUES ('acme', 1)",
+        ),
+        (
+            "user_connections",
+            &crate::common::connections::insert_sql(&[]),
         ),
     ] {
         let why = try_copy(&format!("{table}.db"), row, "encryption");
@@ -1637,8 +1644,9 @@ fn a_source_this_build_cannot_read_is_refused() {
     try_copy(
         "version-before.db",
         Some(&format!(
-            "{}; PRAGMA user_version = 22",
-            attenuo_audit::sqlite::undo_delegated_keys_sql()
+            "{}; PRAGMA user_version = {}",
+            attenuo_audit::sqlite::undo_user_connections_sql(),
+            attenuo_audit::SCHEMA_VERSION - 1
         )),
         "schema_version",
     );
@@ -1971,10 +1979,10 @@ fn a_source_this_build_cannot_read_is_refused() {
     assert_eq!(target.rows(), 0);
 }
 
-/// A source file of an older schema version, from before the key history, from before the
-/// delegated token keys too or from before the accounts of console operators too, is refused with
-/// both versions and is not changed: the import never migrates a source. Once a server of this
-/// version (here its store) has opened the file, it copies, with what it held.
+/// A source file of an older schema version, from before the connections of users, the key
+/// history, the delegated token keys or the accounts of console operators, is refused with both
+/// versions and is not changed: the import never migrates a source. Once a server of this version
+/// (here its store) has opened the file, it copies, with what it held.
 #[test]
 fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
     let test = "a_source_of_the_version_before_is_refused_until_it_is_migrated";
@@ -1982,6 +1990,11 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
         (
             KEY_HISTORY_SCHEMA - 1,
             attenuo_audit::sqlite::undo_key_history_sql(),
+            true,
+        ),
+        (
+            attenuo_audit::SCHEMA_VERSION - 1,
+            attenuo_audit::sqlite::undo_user_connections_sql(),
             true,
         ),
         (22, attenuo_audit::sqlite::undo_delegated_keys_sql(), true),
@@ -2024,9 +2037,11 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
             let found = report.tables.iter().find(|d| d.table == t);
             found.map(|d| d.rows).expect(t)
         };
-        assert_eq!(copied("key_history"), 0);
+        let history_kept = if version < KEY_HISTORY_SCHEMA { 0 } else { 6 };
+        assert_eq!(copied("key_history"), history_kept, "{version}");
         let keys_kept = if version < 23 { 0 } else { 3 };
-        assert_eq!(copied("delegated_keys"), keys_kept);
+        assert_eq!(copied("delegated_keys"), keys_kept, "{version}");
+        assert_eq!(copied("user_connections"), 0);
         for t in ["console_accounts", "console_groups", "console_scim_state"] {
             assert_eq!(copied(t) > 0, has_accounts, "{version} {t}");
         }
@@ -2176,6 +2191,13 @@ fn a_target_that_is_not_empty_is_refused() {
     let why = refused(import(&known), "not_empty");
     assert!(why.contains("key_history"), "{why}");
 
+    let connected = Target::new(&config);
+    connected
+        .batch(&crate::common::connections::insert_sql(&[]))
+        .unwrap();
+    let why = refused(import(&connected), "not_empty");
+    assert!(why.contains("user_connections"), "{why}");
+
     for (table, insert) in [
         (
             "cluster_in_force_entries",
@@ -2230,7 +2252,7 @@ fn a_target_that_is_not_empty_is_refused() {
         import_sqlite(&path, &bare, &keys(&issuer), ImportOptions::default()),
         "schema_version",
     );
-    for t in [&led, &leased, &signed_in, &keyed, &logged, &odd] {
+    for t in [&led, &leased, &signed_in, &keyed, &connected, &logged, &odd] {
         assert_ne!(t.marker(), "pending");
     }
 }

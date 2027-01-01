@@ -213,6 +213,7 @@ impl SqliteAudit {
                 "SELECT count(*) FROM tenant_export_cursors WHERE tenant = ?1 AND active = 1",
             )?,
             delegated_keys_until: super::delegated_keys::last_until(&tx, tenant, now)?,
+            user_connections: count("SELECT count(*) FROM user_connections WHERE tenant = ?1")?,
         };
         drop(tx);
         Ok(out)

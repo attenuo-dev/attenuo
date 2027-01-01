@@ -148,6 +148,9 @@ pub struct SqliteLeaseStore {
     /// Tests: how many `find_spans` calls ran, and how many probes they looked up in all.
     #[cfg(any(test, feature = "testing"))]
     span_lookups: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    /// Tests: [`with_connection_page`](Self::with_connection_page).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) connection_page: Option<usize>,
     /// Each tenant's quotas ([`crate::quota`]).
     quotas: crate::TenantQuotas,
     /// What the opener asked this store to keep until it is closed
@@ -397,6 +400,8 @@ impl SqliteLeaseStore {
             commit_hook: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             span_lookups: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            connection_page: None,
             quotas: crate::TenantQuotas::new(),
             held: None,
         })
@@ -481,6 +486,15 @@ impl SqliteLeaseStore {
     #[doc(hidden)]
     pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
         self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
+    /// Tests: how many connections a deletion of a user's reads at a time when it has to open
+    /// them ([`crate::sealed_connections`]).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_connection_page(mut self, rows: usize) -> Self {
+        self.connection_page = Some(rows);
         self
     }
 

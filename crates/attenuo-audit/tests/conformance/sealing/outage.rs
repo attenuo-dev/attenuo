@@ -441,8 +441,10 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
         assert!(seen.contains(&Call::Prepare));
         assert!(seen.contains(&Call::Tag));
         assert!(seen.contains(&Call::Lookup { fresh: true }));
-        // The run-limit keys are the store's: the first use of the store opened them.
-        let tables = SEALED_COLUMNS.iter().map(|c| c.table);
+        // The connections of users have their own test, in `connections.rs`. The run-limit keys
+        // are the store's: the first use of the store opened them.
+        let these = SEALED_COLUMNS.iter().filter(|c| !c.never_clear());
+        let tables = these.map(|c| c.table);
         for table in tables.chain((tenant == "default").then_some("budget_meta")) {
             let opened = seen
                 .iter()

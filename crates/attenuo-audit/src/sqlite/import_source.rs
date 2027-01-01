@@ -36,7 +36,8 @@
 //!    have been made without them): two rows of one key of a tenant table, a tenant compared
 //!    under another collation than the bytes, and a row or checkpoint of a chain at or below
 //!    its newest anchor's boundary (which nothing verifies or copies) are refused.
-//! 7. A file with rows of customer-held encryption keys (ADR-0040) is refused, except by
+//! 7. A file with rows of customer-held encryption keys (ADR-0040), or with a connection of a
+//!    user, which is always sealed (ADR-0046), is refused, except by
 //!    [`Source::open_with_keys`], and there only in a build that reads sealed records. The
 //!    caller then checks the keys before it copies anything (`postgres/import/keys.rs`).
 //!
@@ -78,7 +79,7 @@ use crate::store_copy::digest::Value;
 use crate::store_copy::{
     ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHAIN_META, CHECKPOINTS, ENCRYPTION_SPECS, TABLES,
     TENANT_ANCHORS, TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS, TENANT_NAMES,
-    TENANT_SPECS,
+    TENANT_SPECS, USER_CONNECTIONS,
 };
 
 /// The largest single value the import reads: a value past it is refused, so a file cannot
@@ -255,13 +256,16 @@ pub(crate) struct Source {
     /// The caller copies the rows of customer-held encryption keys and checks the keys
     /// itself ([`Source::open_with_keys`]); without it a file that holds any is refused.
     takes_keys: bool,
-    /// A table of the encryption keys holds a row: only with `takes_keys`.
+    /// A table of the encryption keys holds a row, or the one of the connections of users, whose
+    /// values are always sealed: only with `takes_keys`.
     pub(crate) encryption_rows: bool,
     /// The three run-limit keys of `budget_meta` when they are sealed: the name of each and the
     /// data key it is under. Only with `encryption_rows`; empty when the keys are clear.
     pub(crate) sealed_run_limit_keys: Vec<(&'static str, String)>,
     /// The highest `approvals.position` SQLite ever gave (`sqlite_sequence`), when it has one.
     pub(crate) approvals_sequence: Option<i64>,
+    /// The same for `user_connections.position`.
+    pub(crate) connections_sequence: Option<i64>,
     /// The file's size and its `-wal`'s, in bytes, for the report.
     pub(crate) file_bytes: u64,
     /// The `tenancy` marker as stored, when the file has one.
@@ -416,11 +420,14 @@ const TENANT_KEYS: &[(&TableSpec, &[&str])] = &[
     (&TENANT_NAMES, &["tenant"]),
 ];
 
-/// The same for the tables of the encryption keys.
+/// The same for the tables of the encryption keys and for the connections of users.
 const ENCRYPTION_KEYS_OF: &[(&TableSpec, &[&str])] = &[
     (&ENCRYPTION_SPECS[0], &["tenant", "dek_id"]),
     (&ENCRYPTION_SPECS[1], &["tenant"]),
     (&ENCRYPTION_SPECS[2], &["tenant"]),
+    (&USER_CONNECTIONS, &["tenant", "id"]),
+    (&USER_CONNECTIONS, &["tenant", "user_tag", "provider"]),
+    (&USER_CONNECTIONS, &["tenant", "position"]),
 ];
 
 /// Refuse two rows of one key of the tables of `keys` ([`TENANT_KEYS`],
@@ -605,6 +612,7 @@ impl Source {
             encryption_rows: false,
             sealed_run_limit_keys: Vec::new(),
             approvals_sequence: None,
+            connections_sequence: None,
             file_bytes,
             tenancy_marker: None,
             import_markers: Vec::new(),
@@ -775,13 +783,14 @@ impl Source {
         }
         // Customer-held encryption keys (schema 21): a file that holds a key row, a sealing
         // time or a forget marker is refused, never imported without them, unless the caller
-        // takes them. An export cursor whose blind key is wrapped is always refused: nothing
-        // writes one yet, so there is no form of it to check.
-        for table in crate::store_copy::ENCRYPTION_TABLES
-            .iter()
-            .copied()
-            .chain(["audit_export_cursors", "tenant_export_cursors"])
-        {
+        // takes them. So is one with a connection of a user, which nothing opens without its key.
+        // An export cursor whose blind key is wrapped is always refused: nothing writes one yet,
+        // so there is no form of it to check.
+        for table in crate::store_copy::ENCRYPTION_TABLES.iter().copied().chain([
+            USER_CONNECTIONS.name,
+            "audit_export_cursors",
+            "tenant_export_cursors",
+        ]) {
             let filter = if table.ends_with("_export_cursors") {
                 " WHERE blind_key_wrapped IS NOT NULL"
             } else {
@@ -1061,23 +1070,8 @@ impl Source {
             Ok(())
         })?;
         self.checkpoints = checkpoints;
-        self.approvals_sequence = self
-            .conn
-            .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'approvals'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                // A file whose `approvals` never had a row has no `sqlite_sequence` row.
-                rusqlite::Error::SqliteFailure(_, Some(m)) if m.contains("no such table") => {
-                    Ok(None)
-                }
-                e => Err(e),
-            })
-            .map_err(sql)?;
+        self.approvals_sequence = self.sequence("approvals")?;
+        self.connections_sequence = self.sequence(USER_CONNECTIONS.name)?;
         self.check_chains()?;
         Ok(())
     }
@@ -1709,6 +1703,25 @@ impl Source {
             Err(e) => return Err(e.into()),
         };
         Ok(row.map(|(s, h)| (u64::try_from(s).unwrap_or(0), h)))
+    }
+
+    /// The highest number SQLite ever gave a row of `table`, one whose key counts up
+    /// (`sqlite_sequence`), when it has given one.
+    fn sequence(&self, table: &str) -> Result<Option<i64>, ImportError> {
+        let given = self.conn.query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+            [table],
+            |r| r.get::<_, i64>(0),
+        );
+        match given {
+            Ok(n) => Ok(Some(n)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            // A file with no such table never had a row in any of these.
+            Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.contains("no such table") => {
+                Ok(None)
+            }
+            Err(e) => Err(sql(e)),
+        }
     }
 
     /// End the read transaction, and refuse when another connection committed to the file

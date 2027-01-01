@@ -563,6 +563,7 @@ fn migration_22_adds_the_accounts_and_groups() {
         "delegated_keys",
         "console_used_sign_ins",
         "key_history",
+        "user_connections",
     ] {
         assert_eq!(int(&format!("SELECT count(*) FROM {s}.{t}")), 0, "{t}");
     }

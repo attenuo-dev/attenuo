@@ -142,7 +142,8 @@ fn the_shipped_reader_version_is_the_one_tenancy_needs() {
 /// platform chain out for the readers that ask for it by itself (`postgres/tenant_chain.rs`);
 /// the names tenants were served under, where the
 /// platform has no name row (`names.rs`); the delegated token keys, of which the platform has
-/// none, since it signs no tokens (`delegated_keys.rs`); a name is retired only in a change unit of the
+/// none, since it signs no tokens (`delegated_keys.rs`); the connections of users at tools, of which
+/// it has none, since it has no users of tools (`user_connections.rs`); a name is retired only in a change unit of the
 /// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
 /// write the platform's records (`tenancy/names.rs`); the platform chain's keys reload
 /// (`tenancy/platform_keys.rs`), the export header that names the platform chain
@@ -172,6 +173,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-server/src/encryption/service.rs",
         "attenuo-audit/src/sqlite/import_source.rs",
         "attenuo-audit/src/tenant_import.rs",
+        "attenuo-audit/src/user_connections.rs",
         "attenuo-cli/src/main.rs",
         "attenuo-server/src/rollback.rs",
         "attenuo-server/src/routes/mod.rs",
