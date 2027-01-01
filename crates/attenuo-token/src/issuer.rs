@@ -394,6 +394,14 @@ impl Issuer {
         }
     }
 
+    /// A secret for `label` that only a holder of the issuer key's file can compute, the same on
+    /// every start and replica and for every PKCS#8 form of the file: HMAC-SHA256 of the label,
+    /// keyed by the key's seed. `None` when an external signer holds the key; its secret is
+    /// [`Issuer::secret_material`]. An audit key and delegated keys make no difference.
+    pub fn file_key_secret(&self, label: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        self.key.file().map(|k| k.secret_for(label))
+    }
+
     /// Also trust tokens signed by a retired key given as its raw 32-byte Ed25519 public key
     /// (an earlier version of an external signer's key). As [`Issuer::trust_previous_key`].
     ///

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{Config, ConsoleOidcSection};
 use crate::state::AppState;
 
-const ADMIN: &str = "admin";
+const ADMIN: &str = "console-flow-admin-0123456789abcdef";
 const CLIENT_ID: &str = "attenuo-console";
 const ADMINS: &str = "attenuo-admins";
 const VIEWERS: &str = "attenuo-viewers";
@@ -65,6 +65,11 @@ fn second_issuer(issuer: &str) -> attenuo_token::IssuerConfig {
     }
 }
 
+/// A key for the login cookies of a server that is not the one under test.
+fn sign_in_key() -> super::SignInKey {
+    super::SignInKey::of(&attenuo_token::Issuer::generate(second_issuer("")), b"")
+}
+
 type ClaimsTweak = Arc<dyn Fn(&mut Map<String, Value>) + Send + Sync>;
 
 /// What the test provider does differently, set per test.
@@ -74,8 +79,12 @@ struct Knobs {
     discovery_issuer: Option<String>,
     /// Advertise an `end_session_endpoint`.
     end_session: bool,
-    /// The token endpoint answers 400 `server_error` to everything.
-    token_error: bool,
+    /// The token endpoint answers 400 with this `error` to everything.
+    token_error: Option<&'static str>,
+    /// The token endpoint answers 307 with this `Location` to everything.
+    token_redirect: Option<String>,
+    /// The status of an answer with an ID token, in place of 200.
+    token_status: Option<AxStatus>,
     /// Sign the ID token with a key that is not in the JWKS (same `kid`).
     other_key: bool,
     /// Sign the ID token with HS256 (an algorithm the allow-list refuses).
@@ -86,6 +95,10 @@ struct Knobs {
     raw: Option<String>,
     /// Change the ID token's claims.
     claims: Option<ClaimsTweak>,
+    /// Take a code more than once.
+    reuse_codes: bool,
+    /// The token endpoint answers this status with this `Retry-After` to everything.
+    token_answer: Option<(u16, Option<&'static str>)>,
     /// Hold the token endpoint: it says it was reached, then waits to be released.
     hold_token: Option<Arc<Hold>>,
 }
@@ -219,8 +232,20 @@ async fn token(
         hold.release.notified().await;
     }
     let bad = |e: &str| (AxStatus::BAD_REQUEST, Json(json!({"error": e}))).into_response();
-    if s.knobs.lock().unwrap().token_error {
-        return bad("server_error");
+    if let Some((status, after)) = s.knobs.lock().unwrap().token_answer {
+        let mut answer = AxStatus::from_u16(status).unwrap().into_response();
+        if let Some(after) = after {
+            answer
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static(after));
+        }
+        return answer;
+    }
+    if let Some(error) = s.knobs.lock().unwrap().token_error {
+        return bad(error);
+    }
+    if let Some(to) = s.knobs.lock().unwrap().token_redirect.clone() {
+        return (AxStatus::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
     }
     let want = format!(
         "Basic {}",
@@ -248,7 +273,7 @@ async fn token(
     let Some(g) = grants.get_mut(&code) else {
         return bad("invalid_grant");
     };
-    if g.used {
+    if g.used && !s.knobs.lock().unwrap().reuse_codes {
         return bad("invalid_grant");
     }
     g.used = true;
@@ -262,7 +287,12 @@ async fn token(
     }
     let (nonce, fresh) = (g.nonce.clone(), g.fresh);
     drop(grants);
-    Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": s.id_token(&nonce, fresh)}))
+    let status = s.knobs.lock().unwrap().token_status;
+    let id_token = s.id_token(&nonce, fresh);
+    (
+        status.unwrap_or(AxStatus::OK),
+        Json(json!({"access_token": "opaque", "token_type": "Bearer", "id_token": id_token})),
+    )
         .into_response()
 }
 
@@ -353,6 +383,8 @@ struct Started {
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // The browser's side reaches the test's servers directly.
+        .no_proxy()
         .build()
         .unwrap()
 }
@@ -654,6 +686,16 @@ impl H {
             .collect()
     }
 
+    /// How many sign-ins are marked as used in the store.
+    fn used_sign_ins(&self) -> u32 {
+        rusqlite::Connection::open(&self.cfg.audit.sqlite_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM console_used_sign_ins", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
     async fn live(&self) -> usize {
         let now = self.state.now().unix_timestamp();
         self.oidc.sessions().live(now).await.unwrap()
@@ -678,6 +720,14 @@ fn assert_cookie_flags(cookies: &[String]) {
             vec!["HttpOnly", "Secure", "SameSite=Lax", "Path=/"]
         } else if c.starts_with(super::SESSION_COOKIE) {
             vec!["HttpOnly", "Secure", "SameSite=Strict", "Path=/"]
+        } else if c.starts_with(super::BROWSER_COOKIE) {
+            vec![
+                "HttpOnly",
+                "Secure",
+                "SameSite=Lax",
+                "Path=/",
+                "Max-Age=2592000",
+            ]
         } else {
             panic!("an unexpected cookie: {c}");
         }
@@ -716,9 +766,9 @@ async fn sign_in_end_to_end_then_a_write_with_csrf() {
         assert_eq!(URL_SAFE_NO_PAD.decode(&q[k]).unwrap().len(), 32, "{k}");
     }
     assert_ne!(q["state"], q["nonce"]);
-    assert_ne!(
-        s.login_cookie, q["state"],
-        "the login cookie is not the state"
+    assert!(
+        !s.login_cookie.contains(&q["state"]) && !s.login_cookie.contains(&q["nonce"]),
+        "the login cookie holds neither"
     );
 
     let code = h.idp.authorize(&s.location);
@@ -820,20 +870,15 @@ async fn the_callback_refuses_a_bad_or_foreign_state() {
         .await;
     assert_eq!(c, "console_login_state_invalid");
 
-    // No login cookie, then a wrong one: and the sign-in is used up by the attempt.
+    // No login cookie, then a wrong one.
     let s = h.start_login().await;
     let code = h.idp.authorize(&s.location);
-    let (_, c, _) = h
-        .refused(&[("code", &code), ("state", &s.state)], None)
-        .await;
-    assert_eq!(c, "console_login_state_invalid");
-    let (_, c, _) = h
-        .refused(
-            &[("code", &code), ("state", &s.state)],
-            Some(&s.login_cookie),
-        )
-        .await;
-    assert_eq!(c, "console_login_state_invalid", "a state is used once");
+    for cookie in [None, Some("not-the-cookie")] {
+        let (_, c, _) = h
+            .refused(&[("code", &code), ("state", &s.state)], cookie)
+            .await;
+        assert_eq!(c, "console_login_state_invalid", "{cookie:?}");
+    }
 
     // Login CSRF: the state of one browser with the login cookie of another.
     let mine = h.start_login().await;
@@ -885,9 +930,10 @@ async fn a_reused_state_or_code_is_refused() {
     let q = [("code", code.as_str()), ("state", s.state.as_str())];
     let r = h.callback(&q, Some(&s.login_cookie)).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    // The same callback again: the state is used.
+    // The same callback again: the provider refuses the used code
+    // (`turn_tests::a_sign_in_is_used_once_whatever_the_provider_takes` has one that does not).
     let (_, c, _) = h.refused(&q, Some(&s.login_cookie)).await;
-    assert_eq!(c, "console_login_state_invalid");
+    assert_eq!(c, "console_login_code_refused");
     // The used code with a fresh sign-in: the provider refuses it.
     let s2 = h.start_login().await;
     let (st, c, _) = h
@@ -1190,17 +1236,73 @@ fn the_unusable_id_token_warning_is_bounded_and_names_no_subject() {
     ));
 }
 
+/// A whole sign-in at a provider on loopback, with a proxy named by the environment: the
+/// discovery document, the code with the client secret, and the key set reach the provider and
+/// nothing reaches the proxy. A redirect of the token endpoint is not followed.
+#[tokio::test]
+async fn a_provider_on_loopback_is_reached_directly() {
+    use crate::idp::fetch_proxy_tests::{alone, proxy};
+    if !alone(module_path!(), "a_provider_on_loopback_is_reached_directly") {
+        return;
+    }
+    let proxy = proxy().await;
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    assert_eq!(h.whoami(&session).await.0, StatusCode::OK);
+    assert_eq!(h.idp.token_calls(), 1);
+    assert_eq!(proxy.seen(), [""; 0]);
+
+    for to in ["http://other.test/token", "https://other.test/token"] {
+        h.idp.knobs(|k| k.token_redirect = Some(to.into()));
+        let (_, code, _) = h.sign_in_refused().await;
+        assert_eq!(code, "console_idp_unavailable", "{to}");
+        assert_eq!(proxy.seen(), [""; 0], "{to}");
+    }
+    assert_eq!(h.idp.token_calls(), 3);
+}
+
+/// The answer of the token endpoint counts with the status 200 only, whatever its body says. (A
+/// 204 has no body on the wire, so its ID token does not arrive either.)
+#[tokio::test]
+async fn a_token_answer_with_another_status_than_200_signs_nobody_in() {
+    let h = H::start().await;
+    for status in [
+        AxStatus::CREATED,
+        AxStatus::ACCEPTED,
+        AxStatus::NO_CONTENT,
+        AxStatus::PARTIAL_CONTENT,
+    ] {
+        h.idp.knobs(|k| k.token_status = Some(status));
+        let (st, c, _) = h.sign_in_refused().await;
+        assert_eq!(
+            (st, c.as_str()),
+            (StatusCode::BAD_REQUEST, "console_login_code_refused"),
+            "{status}"
+        );
+    }
+    // A redirect is not followed, and says nothing of the code.
+    h.idp.knobs(|k| k.token_status = Some(AxStatus::FOUND));
+    let (st, c, _) = h.sign_in_refused().await;
+    assert_eq!(
+        (st, c.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "console_idp_unavailable")
+    );
+    assert_eq!(h.live().await, 0);
+    h.idp.knobs(|k| k.token_status = Some(AxStatus::OK));
+    h.sign_in().await;
+}
+
 #[tokio::test]
 async fn provider_failures_and_its_error_answer() {
     let h = H::start().await;
     // The token endpoint refuses.
-    h.idp.knobs(|k| k.token_error = true);
+    h.idp.knobs(|k| k.token_error = Some("server_error"));
     let (st, c, _) = h.sign_in_refused().await;
     assert_eq!(
         (st, c.as_str()),
         (StatusCode::BAD_REQUEST, "console_login_code_refused")
     );
-    h.idp.knobs(|k| k.token_error = false);
+    h.idp.knobs(|k| k.token_error = None);
 
     // An `error` from the provider, with script in it: a fixed answer, nothing reflected.
     let s = h.start_login().await;
@@ -1223,13 +1325,10 @@ async fn provider_failures_and_its_error_answer() {
         !body.contains("script") && !body.contains("alert"),
         "{body}"
     );
-    // The sign-in was used up by the error answer.
+    // Without the cookie, which the error answer took away, its `state` is of no sign-in.
     let code = h.idp.authorize(&s.location);
     let (_, c, _) = h
-        .refused(
-            &[("code", &code), ("state", &s.state)],
-            Some(&s.login_cookie),
-        )
+        .refused(&[("code", &code), ("state", &s.state)], None)
         .await;
     assert_eq!(c, "console_login_state_invalid");
     // RFC 9207: an `iss` that is not the issuer.
@@ -1328,7 +1427,7 @@ async fn every_set_cookie_has_the_exact_flags() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     all.extend(set_cookies(r.headers()));
-    assert!(all.len() >= 7, "{all:?}");
+    assert!(all.len() >= 8, "{all:?}");
     assert_cookie_flags(&all);
 }
 
@@ -1592,80 +1691,6 @@ async fn sessions_are_capped_per_account() {
     );
 }
 
-/// Sign-ins in progress are bounded per TCP peer address (an IPv6 /64 counts as one): past
-/// the bound the address's own oldest sign-in gives way, so a flood from one address never
-/// refuses anyone and never ends another address's sign-in. Headers play no part.
-#[tokio::test]
-async fn sign_ins_in_progress_are_bounded_per_address() {
-    use tower::ServiceExt;
-    let h = H::start().await;
-    let app = crate::admin_ui::router(h.state.clone(), &h.cfg);
-    let start = |peer: &str, forwarded: String| {
-        let app = app.clone();
-        let peer: std::net::SocketAddr = peer.parse().unwrap();
-        async move {
-            let mut req = axum::http::Request::builder()
-                .uri("/admin/ui/login")
-                .header("x-forwarded-for", forwarded)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            req.extensions_mut()
-                .insert(axum::extract::ConnectInfo(peer));
-            let r = app.oneshot(req).await.unwrap();
-            assert_eq!(r.status(), axum::http::StatusCode::SEE_OTHER);
-            started(r.headers())
-        }
-    };
-    let per = super::MAX_PENDING_LOGINS_PER_ADDRESS;
-    let victim = start("192.0.2.1:40000", "192.0.2.1".into()).await;
-    // One address, many ports and a different forwarded address each time.
-    let mut flood = Vec::new();
-    // A second apart: the oldest first (sign-ins of one second give way in an order of
-    // their own).
-    for i in 0..per + 4 {
-        h.clock.advance(Duration::from_secs(1));
-        let peer = format!("198.51.100.7:{}", 41000 + i);
-        flood.push(start(&peer, format!("203.0.113.{i}")).await);
-    }
-    // The victim's sign-in still completes.
-    let code = h.idp.authorize(&victim.location);
-    let r = h
-        .callback(
-            &[("code", &code), ("state", &victim.state)],
-            Some(&victim.login_cookie),
-        )
-        .await;
-    assert_eq!(r.status(), StatusCode::SEE_OTHER, "{:?}", r.text().await);
-    // The flooder's oldest four gave way; its newest `per` are still there.
-    for (i, s) in flood.iter().enumerate() {
-        let code = h.idp.authorize(&s.location);
-        let q = [("code", code.as_str()), ("state", s.state.as_str())];
-        if i < 4 {
-            let (_, c, _) = h.refused(&q, Some(&s.login_cookie)).await;
-            assert_eq!(c, "console_login_state_invalid", "sign-in {i}");
-        } else {
-            let r = h.callback(&q, Some(&s.login_cookie)).await;
-            assert_eq!(r.status(), StatusCode::SEE_OTHER, "sign-in {i}");
-        }
-    }
-    // Two addresses of one IPv6 /64 share the bound.
-    let first = start("[2001:db8:1:2::a]:40000", String::new()).await;
-    for _ in 1..per {
-        h.clock.advance(Duration::from_secs(1));
-        start("[2001:db8:1:2::a]:40001", String::new()).await;
-    }
-    h.clock.advance(Duration::from_secs(1));
-    start("[2001:db8:1:2::b]:40000", String::new()).await;
-    let code = h.idp.authorize(&first.location);
-    let (_, c, _) = h
-        .refused(
-            &[("code", &code), ("state", &first.state)],
-            Some(&first.login_cookie),
-        )
-        .await;
-    assert_eq!(c, "console_login_state_invalid");
-}
-
 /// A session id is chosen by the server at each sign-in: a cookie planted before the sign-in
 /// (session fixation) is neither adopted nor kept, and never names a session.
 #[tokio::test]
@@ -1699,7 +1724,7 @@ async fn a_planted_session_cookie_is_never_adopted() {
     assert_ne!(h.sign_in().await, session);
 }
 
-/// What a copy of the database holds of sign-in: SHA-256 digests. No session cookie, CSRF
+/// What a copy of the database holds of a sign-in that ended: SHA-256 digests. No session cookie, CSRF
 /// token, login cookie, `state`, nonce or PKCE verifier is in any of its files, so a stolen
 /// backup does not let anyone act as an operator or finish a sign-in in progress.
 #[tokio::test]
@@ -1713,7 +1738,8 @@ async fn the_database_holds_no_secret_of_a_sign_in() {
         .query_pairs()
         .into_owned()
         .collect();
-    let (nonce, verifier) = super::derived(&pending.login_cookie);
+    let (_, values) = h.oidc.sign_ins.open(&pending.login_cookie).unwrap();
+    let (nonce, verifier) = (values.nonce, values.verifier);
     assert_eq!(q["nonce"], nonce);
     assert_eq!(
         q["code_challenge"],
@@ -1741,8 +1767,8 @@ async fn the_database_holds_no_secret_of_a_sign_in() {
         has(&Sha256::digest(&id)),
         "the session row is not in the files"
     );
-    assert!(has(&Sha256::digest(pending.state.as_bytes())));
-    assert!(has(&Sha256::digest(pending.login_cookie.as_bytes())));
+    // And nothing of a sign-in in progress is, not even a digest.
+    assert!(!has(&Sha256::digest(pending.state.as_bytes())));
     for (name, secret) in [
         ("session cookie", session.as_bytes()),
         ("session id", &id[..]),
@@ -1770,8 +1796,6 @@ async fn a_session_keeps_the_client_id_of_its_sign_in() {
         clock_step_seconds: 60,
         max_sessions: 10,
         max_sessions_per_subject: 5,
-        max_pending_logins: 10,
-        max_pending_logins_per_client: 5,
     };
     let store = attenuo_audit::SqliteLeaseStore::open(h.dir.path().join("audit.sqlite")).unwrap();
     let row = store
@@ -1782,11 +1806,69 @@ async fn a_session_keeps_the_client_id_of_its_sign_in() {
     assert_eq!(row.external_id, None);
 }
 
+/// A session made with another issuer or client id than the configured one ends at its next
+/// request, whatever its claims map to. One from before the client id was kept is judged by its
+/// issuer alone.
+#[tokio::test]
+async fn a_session_of_another_issuer_or_client_id_ends() {
+    let h = H::start().await;
+    let row = |session: &str, set: &str| {
+        let id = Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap());
+        rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+            .unwrap()
+            .execute(
+                &format!("UPDATE console_sessions SET {set} WHERE id_sha256 = ?1"),
+                [id.as_slice()],
+            )
+            .unwrap()
+    };
+    for (set, stays) in [
+        ("issuer = issuer", true),
+        ("client_id = NULL", true),
+        ("issuer = 'https://other.example'", false),
+        ("client_id = 'another-client'", false),
+        ("issuer = 'https://other.example', client_id = NULL", false),
+    ] {
+        let session = h.sign_in().await;
+        assert_eq!(h.whoami(&session).await.0, StatusCode::OK, "{set}");
+        let live = h.live().await;
+        assert_eq!(row(&session, set), 1, "{set}");
+        let (st, v) = h.whoami(&session).await;
+        if stays {
+            assert_eq!(st, StatusCode::OK, "{set}: {v}");
+            assert_eq!(h.live().await, live, "{set}");
+        } else {
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{set}: {v}");
+            assert_eq!(v["code"], "console_session_invalid", "{set}: {v}");
+            assert_eq!(h.live().await, live - 1, "{set}: it is deleted");
+        }
+    }
+}
+
+/// After a restart with another client id, a session of the one before ends at its next request,
+/// also with no `[admin_ui.scim]`.
+#[tokio::test]
+async fn a_new_client_id_ends_the_sessions_of_the_old_one() {
+    let mut h = H::start().await;
+    let session = h.sign_in().await;
+    h.cfg.admin_ui.oidc.as_mut().unwrap().client_id = "another-client".into();
+    let h = h.restart().await;
+    assert_eq!(h.live().await, 1, "the start itself ends nothing");
+    let (st, v) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["code"], "console_session_invalid", "{v}");
+    assert_eq!(h.live().await, 0);
+}
+
 /// Sessions and sign-ins survive a restart on the same database file: a signed-in browser
-/// stays signed in, and a sign-in started before the restart completes after it.
+/// stays signed in, and a sign-in started before the restart completes after it, with the
+/// issuer's key in a file.
 #[tokio::test]
 async fn sessions_and_sign_ins_survive_a_restart() {
-    let h = H::start().await;
+    let h = H::start_config(|cfg, dir| {
+        cfg.issuer.private_key_pem_path = Some(dir.join("issuer.pem"));
+    })
+    .await;
     let session = h.sign_in().await;
     let gone = h.sign_in().await;
     let csrf = h.csrf(&gone).await;
@@ -1821,11 +1903,15 @@ async fn sessions_and_sign_ins_survive_a_restart() {
 async fn the_maintenance_pass_prunes_what_ended() {
     let h = H::start().await;
     h.sign_in().await;
-    h.start_login().await;
     assert_eq!(crate::prune_console_sessions(&h.state).await, 0);
+    // The session is over before the mark of its sign-in.
     h.clock.advance(Duration::from_secs(16 * 60));
     assert_eq!(h.live().await, 0);
-    assert_eq!(crate::prune_console_sessions(&h.state).await, 2);
+    assert_eq!(crate::prune_console_sessions(&h.state).await, 1);
+    assert_eq!(h.used_sign_ins(), 1);
+    h.clock.advance(Duration::from_secs(5 * 60));
+    assert_eq!(crate::prune_console_sessions(&h.state).await, 1);
+    assert_eq!(h.used_sign_ins(), 0);
     assert_eq!(crate::prune_console_sessions(&h.state).await, 0);
 }
 
@@ -2176,14 +2262,14 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
     // secret file's mode.
     let mut off = cfg.clone();
     off.admin_ui.enabled = false;
-    let e = super::ConsoleOidc::from_config(&off, metrics.clone(), store.clone())
+    let e = super::ConsoleOidc::from_config(&off, metrics.clone(), store.clone(), sign_in_key())
         .err()
         .unwrap()
         .to_string();
     assert!(e.contains("needs the console listener"), "{e}");
     let mut public = cfg.clone();
     public.admin_ui.listen = "0.0.0.0:9101".parse().unwrap();
-    let e = super::ConsoleOidc::from_config(&public, metrics.clone(), store.clone())
+    let e = super::ConsoleOidc::from_config(&public, metrics.clone(), store.clone(), sign_in_key())
         .err()
         .unwrap()
         .to_string();
@@ -2200,24 +2286,63 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
             .clone()
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let e = super::ConsoleOidc::from_config(&cfg, metrics.clone(), store.clone())
-            .err()
-            .unwrap()
-            .to_string();
+        let e =
+            super::ConsoleOidc::from_config(&cfg, metrics.clone(), store.clone(), sign_in_key())
+                .err()
+                .unwrap()
+                .to_string();
         assert!(e.contains("client_secret_file"), "{e}");
         assert!(!e.contains("\nx"), "{e}");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     assert!(!metrics.render().contains("console_token_logins_total"));
-    super::ConsoleOidc::from_config(&cfg, metrics.clone(), store.clone())
+    assert!(!metrics.render().contains("console_session_lookups_total"));
+    let on = super::ConsoleOidc::from_config(&cfg, metrics.clone(), store.clone(), sign_in_key())
         .unwrap()
         .unwrap();
+    assert_eq!(on.sessions().lookups().free().0, 16);
+    // On Postgres the turns of the session look-ups follow the pool.
+    let mut pooled = cfg.clone();
+    pooled.store.backend = crate::config::StoreBackend::Postgres;
+    pooled.store.pool_size = 4;
+    let on =
+        super::ConsoleOidc::from_config(&pooled, metrics.clone(), store.clone(), sign_in_key())
+            .unwrap()
+            .unwrap();
+    assert_eq!(on.sessions().lookups().free().0, 1);
     assert!(metrics
         .render()
         .contains("attenuo_console_token_logins_total 0\n"));
 }
 
+/// What a route writes to its end keeps the place of its request when the client goes away.
+#[tokio::test]
+async fn work_that_goes_to_its_end_keeps_the_place_of_its_request() {
+    let place = Arc::new(());
+    let (began, begins) = tokio::sync::oneshot::channel::<()>();
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let work = super::to_the_end(async move {
+        began.send(()).unwrap();
+        let _ = wait.await;
+    });
+    let request = tokio::spawn(crate::place::holding(Arc::clone(&place), work));
+    begins.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(Arc::strong_count(&place), 2);
+    go.send(()).unwrap();
+    let given_back = async {
+        while Arc::strong_count(&place) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let in_time = Duration::from_secs(20);
+    tokio::time::timeout(in_time, given_back).await.unwrap();
+}
+
 mod email_tests;
+mod known_browser_tests;
+mod lookup_tests;
 mod scim_tests;
 mod step_up_tests;
 mod tenant_views_tests;
@@ -2343,6 +2468,7 @@ fn each_refusal_answers_its_own_code() {
         Refusal::TenantSessionsFull,
         Refusal::IdpUnavailable,
         Refusal::KeysUnavailable,
+        Refusal::Overloaded,
         Refusal::Store,
         Refusal::StepUpAuthTimeMissing,
         Refusal::StepUpNotFresh,
@@ -2353,3 +2479,5 @@ fn each_refusal_answers_its_own_code() {
         assert_eq!(r.code(), r.into_api().stable_code(), "{r:?}");
     }
 }
+
+mod turn_tests;

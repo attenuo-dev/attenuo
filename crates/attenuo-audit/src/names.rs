@@ -35,6 +35,11 @@ pub const TOOL_TENANT_RETIRED: &str = "tenant.retired";
 /// that may hold one of a retire that was not made.
 pub const TENANT_NOT_RETIRED: &str = "admin_action_not_audited";
 
+/// The reason of the allowed [`TOOL_TENANT_RETIRED`] record, in both chains, of a tenant whose chain
+/// had no signature of its own when it was retired ([`ChainSigned::signed_through`]): the operator
+/// said so in the request. Any other retire has the reason of every operator's action.
+pub const TENANT_RETIRED_UNSIGNED: &str = "admin_action_chain_unsigned";
+
 /// The tool of the record that serves a retired name again, written to the platform chain and
 /// to the tenant's own chain.
 pub const TOOL_TENANT_NAME_REUSED: &str = "tenant.name_reused";
@@ -127,6 +132,19 @@ pub struct NameCounts {
     /// ([`NameCounts::keys_in_force`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegated_keys_until: Option<i64>,
+}
+
+/// How far a tenant's chain is signed
+/// ([`AuditTenancy::tenant_chain_signed`](crate::AuditTenancy::tenant_chain_signed)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChainSigned {
+    /// The seq of the chain's head, 0 for a chain with no record.
+    pub head_seq: u64,
+    /// The seq of the newest entry that a checkpoint or an anchor of the tenant's own part of the
+    /// chain covers, 0 for the checkpoint of a chain that had no record then (of its genesis hash),
+    /// `None` when it has none: nothing the tenant's keys signed is in the store then.
+    /// What an import brought says nothing here: the source store's key signed it.
+    pub signed_through: Option<u64>,
 }
 
 /// What a confirmation binds beside the name and the counts ([`NameCounts::digest`]).

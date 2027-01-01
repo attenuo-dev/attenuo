@@ -116,7 +116,7 @@ $ curl -sS "$ATTENUO_SERVER/token" -u planner:demo-planner-secret \
 == 5. The root token: alice from the IdP, the planner at hop 1
 # The originating user is built from the verified ID token: sub, iss, and the claims in
 # [[idps]] attribute_claims (email, amr), plus mfa derived from amr.
-$ attenuo token inspect "$ROOT_TOKEN" --verify
+$ printf "%s\n" "$ROOT_TOKEN" | attenuo token inspect - --verify
 user alice  (issuer http://127.0.0.1:40149)
   authenticated 2026-11-12T22:33:28Z
   attributes amr=["pwd","mfa"], email="alice@example.com", mfa=true

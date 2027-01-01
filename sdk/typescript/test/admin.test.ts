@@ -46,6 +46,30 @@ const header = {
 };
 
 describe("AdminClient", () => {
+  it("sends an id as one path segment, and refuses an empty or a dot one", async () => {
+    const { fetch, calls } = mockFetch(() => jsonResponse({ lease_id: "l", revoked: 0 }));
+    const admin = new AdminClient(URL_, "adm", { fetch });
+    const byId: Record<string, (id: string) => Promise<unknown>> = {
+      revokeLease: (id) => admin.revokeLease(id),
+      leaseStatus: (id) => admin.leaseStatus(id),
+      leaseTree: (id) => admin.leaseTree(id),
+      auditRecord: (id) => admin.auditRecord(id),
+      approval: (id) => admin.approval(id),
+      grantApproval: (id) => admin.grantApproval(id),
+      declineApproval: (id) => admin.declineApproval(id),
+    };
+    for (const [name, call] of Object.entries(byId)) {
+      for (const id of ["", ".", ".."]) {
+        await expect(call(id), `${name}(${JSON.stringify(id)})`).rejects.toBeInstanceOf(TypeError);
+      }
+    }
+    expect(calls).toHaveLength(0);
+    await admin.revokeLease("x/../../policies/reload?");
+    expect(calls[0]!.url.href).toBe(
+      `${URL_}/admin/leases/x%2F..%2F..%2Fpolicies%2Freload%3F/revoke`,
+    );
+  });
+
   it("revokes a lease with a reason and sends the admin bearer", async () => {
     const { fetch, calls } = mockFetch(() =>
       jsonResponse({ lease_id: "l1", revoked: 3, reason: "r" }),
@@ -555,6 +579,12 @@ describe("AdminClient", () => {
     expect(ok.calls[1]!.body).toEqual({ allow_drop_current: true, allow_drop_audit_key: true });
     await admin.keysReload({ allowMismatch: true });
     expect(ok.calls[2]!.body).toEqual({ allow_mismatch: true });
+  });
+
+  it.each([[["old"]], [[]]])("names the keys for the audit log only: %j", async (kids) => {
+    const ok = mockFetch(() => jsonResponse({ ...keysReloadAnswer, audit_only_kids: kids }));
+    const rep = await new AdminClient(URL_, "adm", { fetch: ok.fetch }).keysReload();
+    expect(rep.auditOnlyKids).toEqual(kids);
   });
 
   // A server sends both limits when the reload changed them, null for no limit, and neither when

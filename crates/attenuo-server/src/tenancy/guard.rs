@@ -303,7 +303,9 @@ pub(crate) fn check_tenant(
     crate::tenancy::files::with_checked(Arc::new(files), || {
         let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
         let bounds = PolicyBounds::of_caps(&spec.caps, Some(Arc::clone(guard)));
-        checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)
+        // A guard asks for no approval, so what a load found of `[approvals]` holds.
+        checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)?;
+        Ok::<_, anyhow::Error>(())
     })
     .map_err(|e| {
         checked.forget(name);

@@ -507,6 +507,13 @@ describe("approval tokens", () => {
     await expect(
       verifyApprovalToken(RUST_TOKEN, RUST_JWKS, { now: RUST_IAT + 120 }),
     ).rejects.toThrow("expired");
+    for (const now of [NaN, Infinity, -Infinity, "1", new Date()] as number[]) {
+      for (const token of [RUST_TOKEN, "not-a-token"]) {
+        const err = await verifyApprovalToken(token, RUST_JWKS, { now }).catch((e: unknown) => e);
+        expect(err, String(now)).toBeInstanceOf(TypeError);
+        expect(String(err)).toMatch(/now must be a finite number/);
+      }
+    }
   });
 
   it("parses approvalToken and retries with it in _meta", async () => {

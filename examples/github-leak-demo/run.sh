@@ -119,7 +119,7 @@ step 0 'printf "%s\n" demo-coder-secret | ATTENUO_TOKEN="$ROOT_TOKEN" attenuo to
 CODER="$(field token)"; CODER_LEASE="$(field lease)"
 
 say "3. What the coder's token says"
-step 0 'attenuo token inspect "$CODER" --verify'
+step 0 'printf "%s\n" "$CODER" | attenuo token inspect - --verify'
 
 say "4. The coder reads a public repo as intended: allowed"
 step 0 'ATTENUO_TOKEN="$CODER" attenuo call --upstream github --tool read_file --arg repo=alice/public-docs --arg path=README.md'

@@ -232,4 +232,14 @@ describe("verifyToken", () => {
     const far = Date.now() / 1000 + 10_000;
     await expect(verifyToken(jwt, signer.jwks, { now: far })).rejects.toThrow(/expired/);
   });
+
+  it("refuses a now that is not a finite number, before it reads the token", async () => {
+    for (const now of [NaN, Infinity, -Infinity, "1", new Date()] as number[]) {
+      for (const jwt of [await signer.mint(), "not-a-token"]) {
+        const err = await verifyToken(jwt, signer.jwks, { now }).catch((e: unknown) => e);
+        expect(err, String(now)).toBeInstanceOf(TypeError);
+        expect(String(err)).toMatch(/now must be a finite number/);
+      }
+    }
+  });
 });

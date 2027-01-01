@@ -10,7 +10,7 @@
 import { DpopKey, NonceCache, presented, resendOnce, type DpopKeyLike } from "./dpop.js";
 import type { FetchLike } from "./http.js";
 import { bearer, type Token } from "./token.js";
-import { MCP_ACCEPT, normalizeBase } from "./wire.js";
+import { MCP_ACCEPT, normalizeBase, pathSegment } from "./wire.js";
 
 /**
  * Headers an MCP client must send to attenuo.
@@ -77,7 +77,10 @@ export function mcpFetch(
   };
 }
 
-/** The MCP endpoint for upstream `server`: `http://host:8080/mcp/github`. */
+/**
+ * The MCP endpoint for upstream `server`: `http://host:8080/mcp/github`. The name is one
+ * percent-encoded path segment; `""`, `"."` and `".."` throw `TypeError`.
+ */
 export function mcpUrl(serverUrl: string, server: string): string {
-  return `${normalizeBase(serverUrl)}/mcp/${encodeURIComponent(server)}`;
+  return `${normalizeBase(serverUrl)}/mcp/${pathSegment(server, "server")}`;
 }

@@ -305,7 +305,16 @@ def test_wrong_options_of_a_call_are_not_a_bad_token() -> None:
     with pytest.raises(ValueError, match="at most one of"):
         verify_approval_token("a.b.c", SIGNER.jwks, jkt="k", x5t_s256="t")
     now: Any
-    for now in ("1", datetime.now(timezone.utc), [], 1j, float("nan"), Decimal("nan")):
+    for now in (
+        "1",
+        datetime.now(timezone.utc),
+        [],
+        1j,
+        *map(float, ("nan", "inf", "-inf")),
+        Decimal("nan"),
+        Decimal("snan"),
+        10**400,
+    ):
         with pytest.raises(TypeError):
             verify_token("a.b.c", SIGNER.jwks, now=now)
         with pytest.raises(TypeError):

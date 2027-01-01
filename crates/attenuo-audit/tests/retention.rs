@@ -10,10 +10,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use attenuo_audit::{
-    checkpoint_line, cross_check, entry_line, header_line, parse_export, parse_shipped,
-    verify_export, AnchorState, AuditEntry, AuditError, AuditLog, AuditRetention, AuditSink,
-    Checkpoint, CheckpointKeys, ExportHeader, LeaseRegistry, PlanBound, PruneGuard, PruneLimits,
-    ShippedAnchor, ShippedCheckpoint, SinkProgress, SqliteAudit, SqliteLeaseStore, PRUNE_TOOL,
+    checkpoint_line, cross_check, cross_check_anchors_with, cross_check_with, entry_line,
+    header_line, parse_export, parse_shipped, verify_export, AnchorState, AuditEntry, AuditError,
+    AuditLog, AuditRetention, AuditSink, Checkpoint, CheckpointKeys, CrossCheckOptions,
+    ExportHeader, LeaseRegistry, PlanBound, PruneGuard, PruneLimits, ShippedAnchor,
+    ShippedCheckpoint, SinkProgress, SqliteAudit, SqliteLeaseStore, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, ToolCall};
 use attenuo_token::{Issuer, IssuerConfig};
@@ -1904,9 +1905,8 @@ fn write_golden_files() {
 }
 
 /// Writes the golden files made from the committed ones, so they can change without new
-/// uuids everywhere: `shipped-relabelled.jsonl` (see [`relabelled_checkpoint`]), then
-/// `cross-checks.json`, what the Rust cross-checks answer for each export and shipped file, for
-/// the other suites.
+/// uuids everywhere: those of [`derived_files`], then `cross-checks.json`, what the Rust cross-checks answer for each
+/// export and shipped file, for the other suites.
 ///
 /// [`write_golden_files`] runs it; run it alone with `cargo test -p attenuo-audit --test
 /// retention write_derived_golden_files -- --ignored`.
@@ -1914,8 +1914,9 @@ fn write_golden_files() {
 #[ignore = "writes the golden files; run by hand"]
 fn write_derived_golden_files() {
     let dir = golden_dir();
-    let shipped = std::fs::read_to_string(dir.join("shipped.jsonl")).unwrap();
-    std::fs::write(dir.join(GOLDEN_RELABELLED), relabelled_checkpoint(&shipped)).unwrap();
+    for (name, text) in derived_files() {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
     let checks = serde_json::to_string_pretty(&golden_checks()).unwrap() + "\n";
     std::fs::write(dir.join(GOLDEN_CHECKS), checks).unwrap();
 }
@@ -1943,35 +1944,248 @@ fn relabelled_checkpoint(shipped: &str) -> String {
     out.join("\n") + "\n"
 }
 
-/// The committed relabelled file is the one [`relabelled_checkpoint`] makes now.
-#[test]
-fn the_golden_relabelled_file_is_current() {
+/// A shipped file whose newest checkpoint does not verify.
+const GOLDEN_NEWEST_UNSIGNED: &str = "shipped-newest-unsigned.jsonl";
+
+/// `shipped` with the checkpoint before the newest one delivered twice, and the newest one naming
+/// another `head_hash` in an envelope that agrees with it: its signature does not verify.
+fn newest_unsigned(shipped: &str) -> String {
+    use sha2::Digest;
+    let lines: Vec<&str> = shipped.lines().collect();
+    let last_cp = lines
+        .iter()
+        .rposition(|l| l.contains("\"checkpoint\":"))
+        .unwrap();
+    let mut v: Value = serde_json::from_str(lines[last_cp]).unwrap();
+    v["checkpoint"]["head_hash"] = json!("0".repeat(64));
+    let canonical = attenuo_core::jcs::to_vec(&v["checkpoint"]).unwrap();
+    v["checkpoint_sha256"] = json!(hex::encode(sha2::Sha256::digest(&canonical)));
+    let changed = serde_json::to_string(&v).unwrap();
+    let mut out: Vec<&str> = lines[..last_cp].to_vec();
+    out.push(lines[last_cp - 1]);
+    out.push(&changed);
+    out.extend(&lines[last_cp + 1..]);
+    out.join("\n") + "\n"
+}
+
+/// A shipped file with no checkpoint.
+const GOLDEN_ANCHORS_ONLY: &str = "shipped-anchors-only.jsonl";
+
+/// The anchor lines of `shipped`.
+fn anchors_only(shipped: &str) -> String {
+    shipped
+        .lines()
+        .filter(|l| l.contains("\"anchor\":"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// Exports with no entry, whose headers name a range past the head of the log: one that starts
+/// far past it, one that names entries there, and one that carries on from the last prune's
+/// anchor.
+const GOLDEN_EMPTY_LATER: &str = "empty-later.jsonl";
+const GOLDEN_EMPTY_CUT: &str = "empty-cut.jsonl";
+const GOLDEN_EMPTY_ANCHORED: &str = "empty-anchored.jsonl";
+
+/// Exports of one entry with no checkpoint and no anchor, which start past the head of the log:
+/// one that follows the head, one right after it and one far past it that do not, and one that
+/// follows the newest checkpoint of [`GOLDEN_NEWEST_UNSIGNED`].
+const GOLDEN_TAIL: &str = "tail.jsonl";
+const GOLDEN_TAIL_OTHER: &str = "tail-other.jsonl";
+const GOLDEN_TAIL_FAR: &str = "tail-far.jsonl";
+const GOLDEN_TAIL_UNSIGNED: &str = "tail-unsigned.jsonl";
+
+/// A shipped file whose only checkpoint is of the first archive, before the prunes it names.
+const GOLDEN_OLDER: &str = "shipped-older.jsonl";
+
+/// A shipped file without the checkpoints of the two prune records, the exports of a log that
+/// has other entries in their place (from the newest checkpoint on, and with the anchor of the
+/// last prune), and a shipped file whose only checkpoint is at seq 0.
+const GOLDEN_NO_PRUNE_CHECKPOINTS: &str = "shipped-no-prune-checkpoints.jsonl";
+const GOLDEN_OTHER_PRUNES: &str = "other-prunes.jsonl";
+const GOLDEN_OTHER_PRUNES_ANCHORED: &str = "other-prunes-anchored.jsonl";
+const GOLDEN_SEQ_0: &str = "shipped-seq-0.jsonl";
+
+/// `v` as one line, its members in name order whatever features `serde_json` is built with.
+fn sorted_line(v: &Value) -> String {
+    attenuo_core::jcs::to_string(v).unwrap() + "\n"
+}
+
+/// The header line of the `retained` export, naming `from` to `to`, with its anchor or not.
+fn header_only(retained: &str, (from, to): (u64, u64), anchored: bool) -> String {
+    let mut h: Value = serde_json::from_str(retained.lines().next().unwrap()).unwrap();
+    h["from"] = json!(from);
+    h["to"] = json!(to);
+    if !anchored {
+        h.as_object_mut().unwrap().remove("anchor");
+    }
+    sorted_line(&h)
+}
+
+/// The lines of the entries `seqs`, each the record of the first entry of `retained`, after an
+/// entry that hashes to `prev_hash`.
+fn made_entries(retained: &str, seqs: std::ops::RangeInclusive<u64>, prev_hash: &str) -> String {
+    let first = parse_export(retained).unwrap().entries.remove(0);
+    let record = attenuo_audit::canonical_record_json(&first.record);
+    let mut prev_hash = prev_hash.to_owned();
+    let mut out = String::new();
+    for seq in seqs {
+        let entry_hash = attenuo_audit::entry_hash_from_json(seq, &prev_hash, &record);
+        let line = json!({
+            "type": "entry",
+            "seq": seq,
+            "prev_hash": prev_hash,
+            "record": serde_json::from_str::<Value>(&record).unwrap(),
+            "entry_hash": entry_hash,
+        });
+        out.push_str(&sorted_line(&line));
+        prev_hash = entry_hash;
+    }
+    out
+}
+
+/// An export of the entry `seq` alone ([`made_entries`]).
+fn tail_export(retained: &str, seq: u64, prev_hash: &str) -> String {
+    header_only(retained, (seq, seq), false) + &made_entries(retained, seq..=seq, prev_hash)
+}
+
+/// The files made from the committed exports and shipped file, by name.
+fn derived_files() -> Vec<(&'static str, String)> {
     let dir = golden_dir();
     let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
-    assert_eq!(
-        read(GOLDEN_RELABELLED),
-        relabelled_checkpoint(&read("shipped.jsonl"))
-    );
+    let (shipped, retained) = (read("shipped.jsonl"), read("retained.jsonl"));
+    let head = parse_shipped(&shipped)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.checkpoint)
+        .max_by_key(|c| c.seq)
+        .unwrap();
+    let older = parse_export(&read("archive-1.jsonl"))
+        .unwrap()
+        .checkpoints
+        .pop()
+        .unwrap();
+    let older = ShippedCheckpoint::new(&older, None).to_line();
+    // The prunes' records are the entries 13 and 14, and the checkpoint before them is at 12.
+    let lines = |file: &str, keep: &dyn Fn(&Value) -> bool| -> String {
+        file.lines()
+            .filter(|l| keep(&serde_json::from_str(l).unwrap()))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    let no_prune_checkpoints = lines(&shipped, &|v| {
+        v["checkpoint"]["seq"].as_u64().unwrap_or(0) <= 12
+    });
+    let at_12 = parse_shipped(&shipped)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.checkpoint)
+        .find(|c| c.seq == 12)
+        .unwrap();
+    let other = made_entries(&retained, 13..=14, &at_12.head_hash);
+    let up_to_12 = lines(&retained, &|v| {
+        v["type"] == "header" || v["seq"].as_u64().is_some_and(|s| s <= 12)
+    });
+    let mut seq_0 = at_12;
+    seq_0.seq = 0;
+    vec![
+        (GOLDEN_NO_PRUNE_CHECKPOINTS, no_prune_checkpoints),
+        (
+            GOLDEN_OTHER_PRUNES,
+            header_only(&retained, (13, 14), false) + &other,
+        ),
+        (GOLDEN_OTHER_PRUNES_ANCHORED, up_to_12 + &other),
+        (GOLDEN_SEQ_0, ShippedCheckpoint::new(&seq_0, None).to_line()),
+        (GOLDEN_RELABELLED, relabelled_checkpoint(&shipped)),
+        (GOLDEN_NEWEST_UNSIGNED, newest_unsigned(&shipped)),
+        (GOLDEN_ANCHORS_ONLY, anchors_only(&shipped)),
+        (GOLDEN_OLDER, older + &anchors_only(&shipped)),
+        (
+            GOLDEN_EMPTY_LATER,
+            header_only(&retained, (1000, 999), false),
+        ),
+        (
+            GOLDEN_EMPTY_CUT,
+            header_only(&retained, (1000, 2000), false),
+        ),
+        (
+            GOLDEN_EMPTY_ANCHORED,
+            header_only(&retained, (11, 10), true),
+        ),
+        (GOLDEN_TAIL, tail_export(&retained, 15, &head.head_hash)),
+        (
+            GOLDEN_TAIL_OTHER,
+            tail_export(&retained, 15, &"a".repeat(64)),
+        ),
+        (
+            GOLDEN_TAIL_FAR,
+            tail_export(&retained, 1000, &head.head_hash),
+        ),
+        (
+            GOLDEN_TAIL_UNSIGNED,
+            tail_export(&retained, 15, &"0".repeat(64)),
+        ),
+    ]
+}
+
+/// The committed derived files are the ones made now from the committed shipped file.
+#[test]
+fn the_golden_derived_files_are_current() {
+    let dir = golden_dir();
+    for (name, text) in derived_files() {
+        let now = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(now, text, "{name}");
+    }
 }
 
 /// The file of the verdicts the Rust cross-checks give on the golden files.
 const GOLDEN_CHECKS: &str = "cross-checks.json";
 
-/// The export and shipped file of each verdict in [`GOLDEN_CHECKS`].
-const GOLDEN_PAIRS: [(&str, &str); 9] = [
-    ("archive-1.jsonl", "shipped.jsonl"),
-    ("archive-2.jsonl", "shipped.jsonl"),
-    ("retained.jsonl", "shipped.jsonl"),
-    ("rewound.jsonl", "shipped.jsonl"),
-    ("stale.jsonl", "shipped.jsonl"),
-    ("archive-2.jsonl", "shipped-bad-signature.jsonl"),
-    ("retained.jsonl", "shipped-bad-signature.jsonl"),
-    ("archive-2.jsonl", "shipped-other-anchor.jsonl"),
-    ("retained.jsonl", GOLDEN_RELABELLED),
+/// The export and shipped file of each verdict in [`GOLDEN_CHECKS`], and whether the export is
+/// to run to the head of the log.
+const GOLDEN_PAIRS: [(&str, &str, bool); 34] = [
+    ("archive-1.jsonl", "shipped.jsonl", false),
+    ("archive-2.jsonl", "shipped.jsonl", false),
+    ("retained.jsonl", "shipped.jsonl", false),
+    ("rewound.jsonl", "shipped.jsonl", false),
+    ("stale.jsonl", "shipped.jsonl", false),
+    ("archive-2.jsonl", "shipped-bad-signature.jsonl", false),
+    ("retained.jsonl", "shipped-bad-signature.jsonl", false),
+    ("archive-2.jsonl", "shipped-other-anchor.jsonl", false),
+    ("retained.jsonl", GOLDEN_RELABELLED, false),
+    ("archive-1.jsonl", GOLDEN_NEWEST_UNSIGNED, false),
+    ("archive-1.jsonl", "shipped.jsonl", true),
+    ("archive-2.jsonl", "shipped.jsonl", true),
+    ("retained.jsonl", "shipped.jsonl", true),
+    ("stale.jsonl", "shipped.jsonl", true),
+    ("archive-2.jsonl", "shipped-other-anchor.jsonl", true),
+    ("archive-1.jsonl", GOLDEN_NEWEST_UNSIGNED, true),
+    ("retained.jsonl", GOLDEN_ANCHORS_ONLY, false),
+    ("retained.jsonl", GOLDEN_ANCHORS_ONLY, true),
+    (GOLDEN_EMPTY_LATER, "shipped.jsonl", false),
+    (GOLDEN_EMPTY_LATER, "shipped.jsonl", true),
+    (GOLDEN_EMPTY_ANCHORED, "shipped.jsonl", false),
+    (GOLDEN_EMPTY_ANCHORED, "shipped.jsonl", true),
+    (GOLDEN_EMPTY_CUT, "shipped.jsonl", true),
+    (GOLDEN_TAIL, "shipped.jsonl", true),
+    (GOLDEN_TAIL_OTHER, "shipped.jsonl", true),
+    (GOLDEN_TAIL_FAR, "shipped.jsonl", false),
+    (GOLDEN_TAIL_FAR, "shipped.jsonl", true),
+    (GOLDEN_TAIL_UNSIGNED, GOLDEN_NEWEST_UNSIGNED, false),
+    (GOLDEN_TAIL_UNSIGNED, GOLDEN_NEWEST_UNSIGNED, true),
+    ("retained.jsonl", GOLDEN_OLDER, true),
+    (GOLDEN_OTHER_PRUNES, GOLDEN_NO_PRUNE_CHECKPOINTS, true),
+    (
+        GOLDEN_OTHER_PRUNES_ANCHORED,
+        GOLDEN_NO_PRUNE_CHECKPOINTS,
+        false,
+    ),
+    ("retained.jsonl", GOLDEN_NO_PRUNE_CHECKPOINTS, true),
+    (GOLDEN_EMPTY_LATER, GOLDEN_SEQ_0, true),
 ];
 
-/// What `cross_check` and `cross_check_anchors` answer for each of [`GOLDEN_PAIRS`], as the
-/// files on disk are now: the Python and TypeScript suites compare their reports with it.
+/// What `cross_check_with` and `cross_check_anchors_with` answer for each of [`GOLDEN_PAIRS`],
+/// as the files on disk are now: the Python and TypeScript suites compare their reports with it.
 fn golden_checks() -> Value {
     let dir = golden_dir();
     let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
@@ -1980,7 +2194,10 @@ fn golden_checks() -> Value {
             .unwrap();
     let checks: Vec<Value> = GOLDEN_PAIRS
         .iter()
-        .map(|(export, shipped)| {
+        .map(|(export, shipped, expect_head)| {
+            let options = CrossCheckOptions {
+                expect_head: *expect_head,
+            };
             let e = parse_export(&read(export)).unwrap();
             let text = read(shipped);
             let cps = parse_shipped(&text).unwrap();
@@ -1988,8 +2205,9 @@ fn golden_checks() -> Value {
             json!({
                 "export": export,
                 "shipped": shipped,
-                "checkpoints": cross_check(&e, &cps, &keys),
-                "anchors": attenuo_audit::cross_check_anchors(&e, &anchors, &keys),
+                "expect_head": expect_head,
+                "checkpoints": cross_check_with(&e, &cps, &keys, options),
+                "anchors": cross_check_anchors_with(&e, &anchors, &keys, options),
             })
         })
         .collect();
@@ -2056,6 +2274,176 @@ fn the_golden_files_verify() {
     assert_eq!((r.checked, r.matched, r.beyond_range), (2, 2, 0));
     let r = cross_check(&parsed[2], &cps, &keys);
     assert_eq!(r.below_range, 1);
+}
+
+/// An export that is to run to the head of the log, against shipped copies that show a longer
+/// one: each checkpoint and each prune record past its end is one mismatch, and a shipped file
+/// with no checkpoint is one. The export that does run to the head passes, and without the
+/// option nothing past the end is checked.
+#[test]
+fn an_export_that_is_to_run_to_the_head_fails_when_newer_items_were_shipped() {
+    let dir = golden_dir();
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    let keys =
+        CheckpointKeys::from_jwks(&serde_json::from_str::<Value>(&read("jwks.json")).unwrap())
+            .unwrap();
+    let head = CrossCheckOptions { expect_head: true };
+    let run = |export: &str, shipped: &str, options| {
+        let e = parse_export(&read(export)).unwrap();
+        assert!(verify_export(&e, &keys).unwrap().report.ok, "{export}");
+        let text = read(shipped);
+        let anchors = attenuo_audit::parse_shipped_anchors(&text).unwrap();
+        (
+            cross_check_with(&e, &parse_shipped(&text).unwrap(), &keys, options),
+            cross_check_anchors_with(&e, &anchors, &keys, options),
+        )
+    };
+    let at = |ms: &[attenuo_audit::ShippedMismatch]| {
+        ms.iter().map(|m| (m.seq, m.line)).collect::<Vec<_>>()
+    };
+    let past = "the export is to run to the head of the log";
+
+    // The retained export runs to the head: the same answer with the option as without.
+    let (c, a) = run("retained.jsonl", "shipped.jsonl", head);
+    assert!(c.ok && a.ok, "{c:?} {a:?}");
+    assert_eq!(
+        (c, a),
+        run(
+            "retained.jsonl",
+            "shipped.jsonl",
+            CrossCheckOptions::default()
+        )
+    );
+
+    // An archive ends where its prune did, so it does not run to the head.
+    let (c, a) = run("archive-1.jsonl", "shipped.jsonl", head);
+    assert!(!c.ok && !a.ok);
+    assert_eq!(at(&c.mismatches), [(10, 1), (12, 2), (13, 3), (14, 4)]);
+    assert_eq!(at(&a.mismatches), [(5, 5), (10, 6)]);
+    assert_eq!((c.beyond_range, a.beyond_range), (4, 2));
+    for m in c.mismatches.iter().chain(&a.mismatches) {
+        assert!(m.reason.contains(past), "{m:?}");
+    }
+    let (c, a) = run("archive-1.jsonl", "shipped.jsonl", Default::default());
+    assert!(c.ok && a.ok);
+    assert_eq!((c.beyond_range, a.beyond_range), (4, 2));
+
+    // The header holds the shipped anchor, whose prune record is past the end.
+    let (_, a) = run("archive-2.jsonl", "shipped.jsonl", head);
+    assert_eq!(at(&a.mismatches), [(5, 5), (10, 6)]);
+    assert!(a.mismatches[0].reason.contains(past), "{a:?}");
+    assert_eq!((a.checked, a.matched, a.beyond_range), (1, 0, 1));
+
+    // One mismatch for a checkpoint delivered twice, and a newer one that does not verify is
+    // named as that.
+    let (c, _) = run("archive-1.jsonl", GOLDEN_NEWEST_UNSIGNED, head);
+    assert_eq!(at(&c.mismatches), [(10, 1), (12, 2), (13, 3), (14, 5)]);
+    assert_eq!(c.beyond_range, 5);
+    assert_eq!(
+        c.mismatches[3].reason,
+        "shipped checkpoint does not verify: signature does not verify"
+    );
+
+    // Nothing in the shipped file shows how far the log ran.
+    let (c, a) = run("retained.jsonl", GOLDEN_ANCHORS_ONLY, head);
+    assert!(a.ok, "{a:?}");
+    assert_eq!(at(&c.mismatches), [(14, 0)]);
+    assert!(c.mismatches[0]
+        .reason
+        .contains("holds no checkpoint of an entry"));
+    let (c, _) = run("retained.jsonl", GOLDEN_ANCHORS_ONLY, Default::default());
+    assert!(c.ok);
+
+    // An export with no entry ends at seq 0, whatever range its header names: every shipped
+    // item is past that.
+    let shipped = parse_shipped(&read("shipped.jsonl")).unwrap();
+    let anchors = attenuo_audit::parse_shipped_anchors(&read("shipped.jsonl")).unwrap();
+    for file in [GOLDEN_EMPTY_LATER, GOLDEN_EMPTY_CUT, GOLDEN_EMPTY_ANCHORED] {
+        let e = parse_export(&read(file)).unwrap();
+        assert!(e.entries.is_empty());
+        let c = cross_check_with(&e, &shipped, &keys, head);
+        let a = cross_check_anchors_with(&e, &anchors, &keys, head);
+        assert_eq!(at(&c.mismatches), [(10, 1), (12, 2), (13, 3), (14, 4)]);
+        assert_eq!(at(&a.mismatches), [(5, 5), (10, 6)], "{file}");
+        assert!(a.mismatches[0].reason.contains(past), "{a:?}");
+    }
+
+    // One that starts after the newest shipped checkpoint follows it, or fails. The entries
+    // themselves verify: only the hash chain covers them.
+    for (file, shipped, reason) in [
+        (GOLDEN_TAIL, "shipped.jsonl", None),
+        (GOLDEN_TAIL_OTHER, "shipped.jsonl", Some("nothing ties")),
+        (GOLDEN_TAIL_FAR, "shipped.jsonl", Some("nothing ties")),
+        (
+            GOLDEN_TAIL_UNSIGNED,
+            GOLDEN_NEWEST_UNSIGNED,
+            Some("does not verify"),
+        ),
+        // Its header holds the anchor of the prune before it.
+        ("retained.jsonl", GOLDEN_OLDER, None),
+    ] {
+        let e = parse_export(&read(file)).unwrap();
+        let tail = attenuo_audit::VerifyOptions {
+            allow_unsigned_tail: true,
+            ..Default::default()
+        };
+        let r = attenuo_audit::verify_export_with(&e, &keys, tail).unwrap();
+        assert!(r.report.ok, "{file}: {r:?}");
+        let shipped = parse_shipped(&read(shipped)).unwrap();
+        assert!(cross_check(&e, &shipped, &keys).ok, "{file}");
+        let c = cross_check_with(&e, &shipped, &keys, head);
+        assert_eq!(c.ok, reason.is_none(), "{file}: {c:?}");
+        if let Some(reason) = reason {
+            let [m] = c.mismatches.as_slice() else {
+                panic!("{file}: {c:?}")
+            };
+            assert!(m.seq == 14 && m.reason.contains(reason), "{m:?}");
+        }
+    }
+
+    // A checkpoint at seq 0 shows no entry, so it shows no head either.
+    let e = parse_export(&read(GOLDEN_EMPTY_LATER)).unwrap();
+    let c = cross_check_with(
+        &e,
+        &parse_shipped(&read(GOLDEN_SEQ_0)).unwrap(),
+        &keys,
+        head,
+    );
+    assert_eq!(at(&c.mismatches), [(0, 0)]);
+    assert!(c.mismatches[0].reason.contains("no checkpoint of an entry"));
+}
+
+/// The entry at the seq of a shipped prune record is the one the anchor signs, also when no
+/// shipped checkpoint covers it.
+#[test]
+fn an_export_with_another_entry_in_place_of_a_prune_record_fails() {
+    let dir = golden_dir();
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    let keys =
+        CheckpointKeys::from_jwks(&serde_json::from_str::<Value>(&read("jwks.json")).unwrap())
+            .unwrap();
+    let text = read(GOLDEN_NO_PRUNE_CHECKPOINTS);
+    let anchors = attenuo_audit::parse_shipped_anchors(&text).unwrap();
+    for (file, matched) in [
+        (GOLDEN_OTHER_PRUNES, 0),
+        (GOLDEN_OTHER_PRUNES_ANCHORED, 0),
+        ("retained.jsonl", 2),
+    ] {
+        let e = parse_export(&read(file)).unwrap();
+        for expect_head in [false, true] {
+            let options = CrossCheckOptions { expect_head };
+            let c = cross_check_with(&e, &parse_shipped(&text).unwrap(), &keys, options);
+            assert!(c.ok, "{file}: {c:?}");
+            let a = cross_check_anchors_with(&e, &anchors, &keys, options);
+            assert_eq!((a.checked, a.matched), (2, matched), "{file}: {a:?}");
+            assert_eq!(a.ok, matched == 2, "{file}: {a:?}");
+            assert_eq!(a.mismatches.len(), 2 - matched as usize, "{file}: {a:?}");
+            for (m, seq) in a.mismatches.iter().zip([13, 14]) {
+                let want = format!("the export's entry at seq {seq} is not the record of this");
+                assert!(m.reason.contains(&want), "{m:?}");
+            }
+        }
+    }
 }
 
 /// The golden negative cases: each export verifies on its own, and the shipped anchors catch

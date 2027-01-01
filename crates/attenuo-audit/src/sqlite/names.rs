@@ -14,7 +14,9 @@ use time::OffsetDateTime;
 
 use super::{fmt_time, parse_time, SqliteAudit};
 use crate::error::AuditError;
-use crate::names::{check_name, not_retired, not_served, NameCounts, NameState, TenantName};
+use crate::names::{
+    check_name, not_retired, not_served, ChainSigned, NameCounts, NameState, TenantName,
+};
 
 /// `now` as `changed_at` holds it: to the microsecond, as Postgres keeps a time. `store import`
 /// copies a name to Postgres and compares what both hold, so it refuses a finer one.
@@ -152,6 +154,30 @@ impl SqliteAudit {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub(super) fn chain_signed(&self, tenant: &TenantId) -> Result<ChainSigned, AuditError> {
+        check_name(tenant)?;
+        let conn = self.read_conn()?;
+        // Of an imported chain only its own part counts. The checkpoint of an empty chain is at 0.
+        let (head, signed): (i64, Option<i64>) = conn.query_row(
+            "WITH own(low) AS (SELECT COALESCE((SELECT v2_from_seq FROM chain_meta \
+               WHERE tenant = ?1 AND genesis_version = 1), 0)) \
+             SELECT COALESCE((SELECT MAX(seq) FROM tenant_audit WHERE tenant = ?1), \
+               (SELECT MAX(through_seq) FROM tenant_audit_anchors WHERE tenant = ?1), 0), \
+             (SELECT MAX(s) FROM (SELECT MAX(seq) AS s FROM tenant_checkpoints \
+                 WHERE tenant = ?1 AND seq >= own.low \
+               UNION ALL SELECT MAX(through_seq) FROM tenant_audit_anchors \
+                 WHERE tenant = ?1 AND through_seq >= own.low)) \
+             FROM own",
+            [tenant.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let seq = |n: i64| u64::try_from(n).unwrap_or(0);
+        Ok(ChainSigned {
+            head_seq: seq(head),
+            signed_through: signed.map(seq),
+        })
     }
 
     pub(super) fn name_counts(

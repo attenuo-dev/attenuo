@@ -267,6 +267,7 @@ Where this differs from ADR-0037, section 6, and why:
 - ADR-0037 says a prune runs on the writer thread. Here it runs on its caller's thread holding the store's connection, which keeps every append of the store out for the same time, with less code. The bound on appends is the same.
 - ADR-0037 inserts the "before" checkpoint before the prune's transaction. Here it is inserted inside it, so a prune refused by the second check writes nothing at all. This is the stricter reading.
 - ADR-0037 has the thread look "every second while something is owed". Here it looks on every wake, and every second only while its last pass failed: a pass that succeeds leaves nothing owed but what was committed since, and that commit woke it.
+- 25 December 2026: with a chain per tenant ([ADR-0039](0039-multi-tenancy-and-console-sso.md)) a pass can succeed and leave out a chain that failed before. So the thread also looks every second while the last try of a tenant's chain is a failure it can get past.
 
 ### Amendment: two classes of signature, and a limit
 
@@ -278,6 +279,10 @@ Made for [ADR-0041](0041-cloud-kms-and-hsm-signers.md) in PR 2b of the [KMS sign
 4. `max_signatures_per_second` (none by default) bounds what one server asks of Vault. A fifth of it, at least 2 a second, is kept for the audit class. A token signature that finds no slot fails at once; an audit signature waits for the next one, inside the 2500 ms bound of one signature. With `[tenancy.vault]` the limit is one for every signer of the server, and each tenant has a part of it. The self-test of a keys reload never waits: a slot that is not there is owed, two at most. The limit refusing a signature says nothing about Vault, so it opens no window and is not counted in `signer_requests_total` but in `signer_rate_limited_total{class}`.
 5. `/readyz` has `checks.signer_audit` and `checks.signer_token`; `checks.signer` is failing while either is.
 6. The self-test compares its two signatures only for a backend that says it is deterministic, as Vault does. One that says it is not gives no secret material: the secret behind the DPoP nonces and subject digests must then come from a file.
+
+### The audit log's keys at a start with a key file
+
+- 26 December 2026: a start with a key file on SQLite is held to a part of what "The audit log's keys at start" says for an external signer: the key of the log's newest checkpoint must be among the verifying keys, or the start is refused. Keys of older checkpoints and anchors are named in a warning. `[issuer] dropped_audit_kids` names keys that must not be trusted any more, and both checks and the keys reload leave them out ([config](../reference/config.md#a-start-with-another-signing-key)). The chain of each tenant is held to the same rule: its tenant has no keys until the key is back or is listed.
 
 ### Vault API facts used from memory
 

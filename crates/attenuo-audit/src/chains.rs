@@ -44,6 +44,18 @@ pub struct ChainOwed {
     pub delivered: Option<u64>,
 }
 
+/// The newest checkpoint stored for one chain, and whether it verifies
+/// ([`AuditChainsIn::chain_newest_checkpoint`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewestCheckpoint {
+    /// The entry whose hash it signs.
+    pub seq: u64,
+    /// The key it names as its signer. Nothing proves the name when it does not verify.
+    pub kid: String,
+    /// Why it does not verify under the keys asked about; `None` when it does.
+    pub refused: Option<String>,
+}
+
 /// The schema step that adds the notes of what the checkpoint sink delivered on SQLite
 /// (`sink_notes`); on Postgres it does nothing.
 pub(crate) const SINK_NOTES_STEP: u32 = 27;
@@ -241,6 +253,30 @@ pub trait AuditChainsIn: Send + Sync {
     /// fault. The chains served before the error keep their checkpoints.
     fn chains_checkpoint_if_new(&self, now: OffsetDateTime) -> Result<usize, AuditError>;
 
+    /// A checkpoint of the head, at `now`, of each chain of `tenants` whose head has none, asked of
+    /// the store's signer together and waited for at most [`SIGNING_BUDGET`](crate::SIGNING_BUDGET)
+    /// for all of them, however many they are. For a chain that is about to lose its key: nothing
+    /// signs it after that.
+    ///
+    /// A chain with no record is signed at seq 0, its genesis hash, so that it too shows which key
+    /// it had.
+    ///
+    /// The answer for each of `tenants`, in their order: `Ok` when the head it had when this was
+    /// called is signed; [`AuditError::NoCheckpointSigner`] for a chain with no key now, which
+    /// nothing signs, whether its head has a checkpoint or not; the error of its own pass; a
+    /// timeout. A chain whose signer refuses holds up none of the others. One whose signer does not
+    /// answer uses up the time they share. `Ok` for each on a store that signs no checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// A fault of the read of the chains' heads: nothing was asked of the signer.
+    /// [`AuditError::ChainNotServed`] for the default tenant.
+    fn chains_checkpoint_heads(
+        &self,
+        tenants: &[TenantId],
+        now: OffsetDateTime,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError>;
+
     /// What the log holds of each chain of `tenants` that the checkpoint sink may not have, in
     /// their order, the default tenant's chain among them when it is named. A checkpoint or
     /// anchor recorded as delivered to the store's sink is left out, and one whose delivery
@@ -262,6 +298,24 @@ pub trait AuditChainsIn: Send + Sync {
         tenants: &[TenantId],
         store_keys: &CheckpointKeys,
     ) -> Result<Vec<Result<ChainOwed, AuditError>>, AuditError>;
+
+    /// The newest checkpoint the store holds for the chain of `tenant`, the default tenant's
+    /// chain among them, and whether it verifies under `keys` as a checkpoint of that chain: the
+    /// keys of an imported chain's source count for its imported section only. `None` for a chain
+    /// with no checkpoint, and on a store that compares the keys in another way before it serves
+    /// (Postgres, by the digests in force) or keeps no checkpoint (the memory store).
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn chain_newest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        keys: &CheckpointKeys,
+    ) -> Result<Option<NewestCheckpoint>, AuditError> {
+        let _ = (tenant, keys);
+        Ok(None)
+    }
 
     /// Note that the store's checkpoint sink delivered the checkpoint at `seq`, which signs
     /// `head_hash`, of the chain of `tenant`, the default tenant's chain among them. On SQLite
@@ -962,6 +1016,63 @@ pub(crate) fn refuse_imported_head(chain: &ChainRef, head: u64) -> Result<(), Au
         ),
         _ => Ok(()),
     }
+}
+
+/// What the head of a chain needs of the signer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadNeeds {
+    /// Nothing: it has a checkpoint.
+    Nothing,
+    /// A checkpoint.
+    Checkpoint,
+    /// The chain has no record. The timer signs none such: its head did not move.
+    Empty,
+    /// The chain has no key: nothing signs it, and on Postgres it cannot be told whether its head
+    /// is signed.
+    Key,
+}
+
+impl HeadNeeds {
+    /// `head` is the chain's head, `signed` whether it has a checkpoint and `key` whether the chain
+    /// has a key.
+    pub(crate) fn of(head: u64, signed: impl FnOnce() -> bool, key: bool) -> Self {
+        match (head, key) {
+            (_, false) => Self::Key,
+            (0, true) => Self::Empty,
+            (_, true) if signed() => Self::Nothing,
+            _ => Self::Checkpoint,
+        }
+    }
+}
+
+/// [`AuditChainsIn::chains_checkpoint_heads`] of a store whose chains need `heads`; `ask` asks its
+/// signer for the heads of the chains it is given.
+pub(crate) fn checkpoint_heads(
+    tenants: &[TenantId],
+    heads: Vec<(TenantId, HeadNeeds)>,
+    ask: impl FnOnce(&[TenantId]) -> Result<Vec<Result<(), AuditError>>, AuditError>,
+) -> Result<Vec<Result<(), AuditError>>, AuditError> {
+    let heads: BTreeMap<TenantId, HeadNeeds> = heads.into_iter().collect();
+    // A chain the store has no row of yet has no record, and the signer knows whether it has a key.
+    let needs = |t: &TenantId| heads.get(t).copied().unwrap_or(HeadNeeds::Empty);
+    // Whether the empty chain has its checkpoint at seq 0 is the signer's to see too.
+    let asked = |t: &TenantId| matches!(needs(t), HeadNeeds::Checkpoint | HeadNeeds::Empty);
+    let owed = tenants.iter().filter(|t| asked(t));
+    let owed: Vec<TenantId> = owed.cloned().collect();
+    let answers = if owed.is_empty() {
+        Vec::new()
+    } else {
+        ask(&owed)?
+    };
+    let mut answers = answers.into_iter();
+    let answer = |t| match needs(t) {
+        HeadNeeds::Nothing => Ok(()),
+        HeadNeeds::Key => Err(AuditError::NoCheckpointSigner),
+        HeadNeeds::Checkpoint | HeadNeeds::Empty => {
+            (answers.next()).unwrap_or_else(|| Err(AuditError::NoCheckpointSigner))
+        }
+    };
+    Ok(tenants.iter().map(answer).collect())
 }
 
 /// The seq of the first of `checkpoints` and `anchors`, the rows of the imported section of

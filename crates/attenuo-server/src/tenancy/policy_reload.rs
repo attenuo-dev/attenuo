@@ -35,7 +35,7 @@
 //! own. The answer has the policy warnings each time.
 //!
 //! **Its size.** The policy file is bounded by the tenant's `max_policy_bytes` before any file
-//! is read whole: found by the path rule, opened once without following a link at its last
+//! is read whole: found by the path rule, opened once without following a link at any
 //! component and without blocking, checked to be the file at the resolved path (else `409
 //! tenant_files_changed`), its size checked first, and a read that stops one byte past the bound (`422
 //! policy_too_large`). A file that grows past it while the tenant loads is
@@ -96,25 +96,24 @@ pub(crate) const TOOL: &str = "admin.policies.reload";
 /// What the answer says is unchanged after a refusal.
 const UNCHANGED: &str = "the tenant's policies in force are unchanged";
 
-/// `canonical` relative to the tenant's directory, with `/` separators: how the spec's file
-/// list names it, and how a record or an answer may name it (never the host's path).
 /// What [`size_of`] found of a tenant's policy file.
-enum Sized {
+pub(crate) enum Sized {
     /// Within the bound, or not readable this way (the load then refuses it).
     Within,
     /// Above the bound: its size, or at least one byte over it when it grew.
     Above(u64),
-    /// The file opened is not the file at the resolved path (another device or inode): it
-    /// was swapped while it was opened.
+    /// The file opened is not the file at the resolved path (none, or one of another device or
+    /// inode): it was replaced or removed while it was opened or measured.
     Changed,
 }
 
 /// How large the tenant's policy file `rel` is against `max`: read by the path rule (inside
-/// the tenant's directory once links are resolved, a regular file, no link at its last
-/// component, opened without blocking), through one handle whose device and inode must be
+/// the tenant's directory once links are resolved, a regular file, no link at any component of
+/// that place, opened without blocking), through one handle whose device and inode must be
 /// those of the file at the resolved path, at most one byte past `max`. Nothing of the file is
 /// kept: the load reads it again through the path rule.
-fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
+pub(crate) fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
+    use crate::tenancy::paths::{its_own, NotOwn};
     use std::io::Read as _;
     let Ok(mut dir) = crate::tenancy::paths::TenantDir::open(directory, id.clone()) else {
         return Sized::Within;
@@ -122,30 +121,31 @@ fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> Sized {
     let Ok(canonical) = dir.file("policies_path", Path::new(rel)) else {
         return Sized::Within;
     };
-    let Ok(file) = crate::tenancy::paths::open_no_follow(&canonical) else {
+    let Ok((mut file, held, name)) = dir.open_named(&canonical) else {
         return Sized::Within;
     };
+    let not_own = |file: &std::fs::File| match its_own(&held, name, file) {
+        Ok(()) => None,
+        Err(NotOwn::Replaced) => Some(Sized::Changed),
+        // The load refuses it.
+        Err(NotOwn::MoreNames | NotOwn::NoFile | NotOwn::Unreadable(_)) => Some(Sized::Within),
+    };
+    if let Some(why) = not_own(&file) {
+        return why;
+    }
     let Ok(meta) = file.metadata() else {
         return Sized::Within;
     };
-    if !meta.is_file() {
-        return Sized::Within;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        match std::fs::symlink_metadata(&canonical) {
-            Ok(there) if (there.dev(), there.ino()) == (meta.dev(), meta.ino()) => {}
-            _ => return Sized::Changed,
+    let size = if meta.len() > max {
+        Sized::Above(meta.len())
+    } else {
+        let mut bounded = (&mut file).take(max.saturating_add(1));
+        match std::io::copy(&mut bounded, &mut std::io::sink()) {
+            Ok(read) if read > max => Sized::Above(read),
+            _ => Sized::Within,
         }
-    }
-    if meta.len() > max {
-        return Sized::Above(meta.len());
-    }
-    match std::io::copy(&mut file.take(max.saturating_add(1)), &mut std::io::sink()) {
-        Ok(read) if read > max => Sized::Above(read),
-        _ => Sized::Within,
-    }
+    };
+    not_own(&file).unwrap_or(size)
 }
 
 /// Reload the policies of the tenant `tenant` (not the default, whose reload is
@@ -275,7 +275,7 @@ async fn reload_policies(
         Ok(sized) => sized,
         Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
     };
-    let swapped = "the policy file changed while it was opened";
+    let swapped = "the policy file changed while it was read";
     match sized {
         Sized::Within => {}
         Sized::Above(len) => {
@@ -559,6 +559,12 @@ fn log_put_in_force(
     sha256: Option<&str>,
 ) {
     crate::state::log_policies(tenant, &config.policy, engine, sha256);
+    if config
+        .approvals
+        .client_id_missing(engine.asks_for_approval())
+    {
+        tracing::warn!(tenant = %tenant, "{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
+    }
     crate::idp::log_warnings(tenant, &config.idps);
     config.log_upstream_warnings(tenant);
     config.log_unused_brokers(Some(tenant));

@@ -235,6 +235,20 @@ impl crate::AuditTenancy for MemoryAudit {
             ..crate::names::NameCounts::default()
         })
     }
+
+    /// The memory store signs no checkpoint.
+    fn tenant_chain_signed(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<crate::names::ChainSigned, AuditError> {
+        crate::names::check_name(tenant)?;
+        let chains = self.tenants.lock()?;
+        let head = chains.get(tenant).and_then(|c| c.last());
+        Ok(crate::names::ChainSigned {
+            head_seq: head.map_or(0, |e| e.seq),
+            signed_through: None,
+        })
+    }
 }
 
 impl MemoryAudit {
@@ -391,6 +405,16 @@ impl AuditChainsIn for MemoryAudit {
     /// No checkpoint is ever owed, as for one chain.
     fn chains_checkpoint_if_new(&self, _now: OffsetDateTime) -> Result<usize, AuditError> {
         Ok(0)
+    }
+
+    /// Nothing is asked: the memory store signs no checkpoint.
+    fn chains_checkpoint_heads(
+        &self,
+        tenants: &[TenantId],
+        _now: OffsetDateTime,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
+        tenants.iter().try_for_each(|t| tenant_chain(t).map(drop))?;
+        Ok(tenants.iter().map(|_| Ok(())).collect())
     }
 
     /// Nothing: the memory store keeps no checkpoint and no anchor.

@@ -153,7 +153,8 @@ impl Site {
     /// The sections that the default tenant's config and a tenant's file share.
     fn sections(&self, tenant: &str, policy: &str) -> String {
         format!(
-            "[policy]\npolicies_path = {policy:?}\n\
+            "[approvals]\nclient_id = \"approval-page\"\n\
+             [policy]\npolicies_path = {policy:?}\n\
              [policy.catalog.github.read_file]\nreadonly = true\n\
              [policy.catalog.github.delete_repo]\ndestructive = true\n\
              [[idps]]\nissuer = {issuer:?}\njwks_url = \"{issuer}/jwks\"\n\

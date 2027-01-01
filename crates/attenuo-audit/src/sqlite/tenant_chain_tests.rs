@@ -14,6 +14,7 @@ use crate::chain::{genesis_v2, ChainRef};
 use crate::chain_engine::ordinary_tail_limit;
 use crate::chains::AuditChainsIn;
 use crate::checkpoint::Checkpoint;
+use crate::enable::AuditTenancy as _;
 use crate::error::AuditError;
 use crate::log::AuditSink;
 use crate::pending::ChainOptions;
@@ -458,6 +459,38 @@ fn a_tenant_chain_waits_at_its_bound_for_its_own_checkpoint() {
         (r.first_bad_seq, r.unauthenticated_start),
         (Some(2), Some(1))
     );
+}
+
+/// How far a chain is signed is told by its anchors too, the newest of what there is.
+#[test]
+fn an_anchor_tells_how_far_a_chain_is_signed() {
+    let issuer = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 1000);
+    let a = t("chain-a");
+    let signed = || log.tenant_chain_signed(&a).unwrap().signed_through;
+    assert_eq!(signed(), None);
+    for i in 0..2 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    log.chain_checkpoint_signed(&a, now()).unwrap();
+    assert_eq!(signed(), Some(2));
+    for i in 2..5 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    // An anchor row, which the guard keeps out, put there behind the store's back.
+    exec(
+        &log,
+        &format!(
+            "DROP TRIGGER tenant_audit_anchors_insert; \
+             INSERT INTO tenant_audit_anchors VALUES ('chain-a', 3, '{}', 4, 'h', NULL, NULL, \
+             'at', 'k', 's', 'done', NULL)",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    assert_eq!(signed(), Some(3));
 }
 
 /// Each method refuses the default tenant: its chain is the log itself.

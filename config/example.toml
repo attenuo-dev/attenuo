@@ -93,6 +93,10 @@ private_key_pem_path = "data/issuer.pem"
 # Retired keys that verify the audit log only: no token, and not in the JWKS. Move a key here once
 # every token it signed has expired. /.well-known/attenuo-audit-keys.json lists it.
 # previous_audit_key_paths = ["data/issuer-older.pub"]
+# Keys that signed the audit log and must not be trusted any more, by kid. Without the old key in
+# one of the two lists above, a start on SQLite with another signing key is refused; an entry here
+# lets it pass and is recorded in the log. Keep it while the log holds what the key signed.
+# dropped_audit_kids = ["<kid of the key>"]
 
 # Hold the signing key in HashiCorp Vault's Transit engine instead (ADR-0035): the private key
 # never exists on this host. Remove private_key_pem_path above (both refuse to start) and list
@@ -237,8 +241,9 @@ allow_network_filesystem = false
 # here, so only a copy that already left the host shows a log rewritten and re-signed later
 # (`attenuo audit verify --file <export> --checkpoints <shipped.jsonl>`). kind = "webhook"
 # (POST, any 2xx), "file" (append JSON Lines on another mount, shipped by your own agent) or
-# "s3" (SigV4 PUT to an S3-compatible bucket). Delivery is queued and retried with backoff;
-# /readyz reports "degraded" when the queue is full or lags more than max_lag_seconds.
+# "s3" (SigV4 PUT to an S3-compatible bucket). A plain http:// URL off a literal loopback
+# address is refused unless allow_insecure_http = true. Delivery is queued and retried with
+# backoff; /readyz reports "degraded" when the queue is full or lags more than max_lag_seconds.
 # [audit.sink]
 # kind = "webhook"
 # url = "https://anchor.example.com/attenuo/checkpoints"
@@ -320,9 +325,10 @@ url = "http://127.0.0.1:3001/mcp"
 # Static bearer for /admin/*, the operator `admin` with role admin (recorded as
 # urn:attenuo:admin). Do not expose /admin publicly. No token ships here: generate one with
 # `openssl rand -hex 32` and put it here, or set ATTENUO_ADMIN_TOKEN (which overrides this
-# value). Without a token or [[admin.operators]] the admin routes answer 403. Off a loopback
-# `listen` address the server refuses to start with no admin credential at all, or with a token
-# shorter than 32 bytes or a published placeholder.
+# value). Without a token or [[admin.operators]] the admin routes answer 403. When the
+# server is reachable from another host (docs/reference/config.md, "What counts as reachable from
+# another host": `public_url` counts too), it refuses to start with no admin credential at all, or
+# with a token shorter than 32 bytes or a published placeholder.
 # token = "<output of openssl rand -hex 32>"
 # Serve /admin/* on a listener of its own, and not on [server] listen (which then answers
 # those paths as unknown ones, 404). /healthz and /readyz stay on the main listener. Point the
@@ -376,8 +382,8 @@ attribute_claims = ["email", "groups", "amr"]
 # (an agent with an actor_token from [[actor_trust]] needs no entry). Read at startup, and
 # again with [[peps]] by `attenuo admin agent reload` (POST /admin/agents/reload), which puts
 # changed lists in force without a restart; tokens already issued are not revoked by it.
-# The two secrets below are published: off loopback the server refuses them, at start and
-# on an agents reload.
+# The two secrets below are published: a server reachable from another host (see [admin]
+# token) refuses them, at start and on an agents reload.
 [[agents]]
 id = "planner"
 secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7a"   # "planner-secret-change-me"
@@ -495,7 +501,8 @@ ttl_seconds = 120
 # the run's root agent. Prefer a client the agent does not control, such as your approval page.
 # client_id = "attenuo-approvals"
 # With an approval policy loaded and client_id unset, the server warns, and refuses to start
-# when [server] listen is not loopback (SR-64). Set this only where the agent cannot obtain
+# when [server] listen, [server.forwarded_client_cert] listen or the host of [server]
+# public_url is not loopback (SR-64). Set this only where the agent cannot obtain
 # ID tokens for the user by itself.
 # allow_unset_client_id = false
 

@@ -243,11 +243,13 @@ macro_rules! with_cases {
             chains_a_chain_at_its_share_refuses_alone => cases::chains::a_chain_at_its_share_refuses_alone, [];
             chains_tenant_checkpoints_name_their_chain => cases::chains::tenant_checkpoints_name_their_chain, [SignedLog];
             chains_tenant_chains_are_signed_on_their_own => cases::chains::tenant_chains_are_signed_on_their_own, [SignedLog];
+            chains_the_heads_of_the_chains_named_are_signed => cases::chains::the_heads_of_the_chains_named_are_signed, [SignedLog];
             chains_the_platform_chain_is_signed_as_the_others_are => cases::chains::the_platform_chain_is_signed_as_the_others_are, [SignedLog];
             chains_the_platform_chains_key_is_never_the_stores_to_keep => cases::chains::the_platform_chains_key_is_never_the_stores_to_keep, [SignedLog, SecondHandle];
             chains_a_tenants_prune_leaves_the_other_chains => cases::chains::a_tenants_prune_leaves_the_other_chains, [SignedLog];
             chains_each_prune_anchor_is_owed_until_it_is_shipped => cases::chains::each_prune_anchor_is_owed_until_it_is_shipped, [SignedLog];
             chains_a_delivery_told_to_a_store_without_a_sink_changes_nothing => cases::chains::a_delivery_told_to_a_store_without_a_sink_changes_nothing, [SignedLog];
+            chains_the_newest_checkpoint_is_told_with_whether_it_verifies => cases::chains::the_newest_checkpoint_is_told_with_whether_it_verifies, [SignedLog];
             chains_a_tenants_export_never_yields_another_tenants_row => cases::chains::a_tenants_export_never_yields_another_tenants_row, [SignedLog];
             chains_a_tenants_export_cursors_are_its_own => cases::chains::a_tenants_export_cursors_are_its_own, [SignedLog];
             // The keys of the tenants' chains (multi-tenancy plan PR 7).
@@ -310,10 +312,8 @@ macro_rules! with_cases {
             quotas_a_unit_keeps_the_quota => cases::quotas::a_unit_keeps_the_quota, [];
             quotas_concurrent_writes_keep_the_cap => cases::quotas::concurrent_writes_keep_the_cap, [];
             quotas_the_check_before_a_write_reads_the_same_count => cases::quotas::the_check_before_a_write_reads_the_same_count, [];
-            // The console's sign-ins in progress and sessions (multi-tenancy plan PR 14,
+            // The console's sessions, and what ends a sign-in in progress (multi-tenancy plan PR 14,
             // schema 12): platform rows, the same on every tenant's run.
-            console_logins_are_taken_once => cases::console::logins_are_taken_once, [];
-            console_one_client_keeps_its_share => cases::console::one_client_keeps_its_share_and_a_full_table_makes_room, [];
             console_sessions_end_by_idle_absolute_and_a_clock_step => cases::console::sessions_end_by_idle_absolute_and_a_clock_step, [];
             console_a_peek_writes_nothing => cases::console::a_peek_writes_nothing, [];
             console_account_and_total_caps => cases::console::the_account_cap_ends_the_least_recently_used_and_the_total_cap_refuses, [];
@@ -328,9 +328,9 @@ macro_rules! with_cases {
             // A step-up takes the role of its ID token; a revocation cancels the sign-ins in
             // progress, so a callback held back from before it makes no session.
             console_a_step_up_takes_the_new_claims_and_no_role_ends_the_session => cases::console::a_step_up_takes_the_new_claims_and_no_role_ends_the_session, [];
-            console_a_callback_finishes_only_with_its_taken_sign_in => cases::console::a_callback_finishes_only_with_its_taken_sign_in, [];
+            console_a_callback_finishes_a_sign_in_once => cases::console::a_callback_finishes_a_sign_in_once, [];
+            console_what_cancels_the_sign_ins_in_progress => cases::console::what_cancels_the_sign_ins_in_progress, [];
             console_a_callback_racing_a_revocation_leaves_no_session => cases::console::a_callback_racing_a_revocation_leaves_no_session, [];
-            console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
             console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];
             console_a_step_up_is_undone_only_while_the_session_holds_it => cases::console::a_step_up_is_undone_only_while_the_session_holds_it, [];
             // The accounts and groups of console operators (ADR-0045).
@@ -395,6 +395,7 @@ macro_rules! with_cases {
             names_a_retired_name_is_served_again_only_where_the_store_may => cases::names::a_retired_name_is_served_again_only_where_the_store_may, [];
             names_a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows => cases::names::a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows, [SignedLog];
             names_the_record_of_a_retire_is_written_at_the_bound => cases::names::the_record_of_a_retire_is_written_at_the_bound, [SignedLog];
+            names_how_far_a_chain_is_signed_is_read_without_its_key => cases::names::how_far_a_chain_is_signed_is_read_without_its_key, [SignedLog];
             // The key rows of customer-held encryption keys (ADR-0040 plan PR 4, schema 21).
             key_rows_insert_and_read_back => cases::key_rows::insert_and_read_back, [];
             key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];

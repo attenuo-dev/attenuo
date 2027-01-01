@@ -338,6 +338,92 @@ pub fn tenant_chains_are_signed_on_their_own(f: &dyn Factory) {
     }
 }
 
+/// The heads of the chains named are signed in one call, for chains about to lose their keys, and
+/// each has its own answer, in the order of the names: signed, or with no key, or refused by its
+/// signer. A chain with no record is signed at seq 0. A chain not named gets nothing, and one that
+/// is refused holds up none of the others.
+pub fn the_heads_of_the_chains_named_are_signed(f: &dyn Factory) {
+    let (_switch, _issuer, db) = signed(f, 100);
+    let log = db.raw_audit();
+    log.chains_require_own_keys();
+    let name = f.name();
+    let [a, b, down, keyless, empty] = [
+        "chain-a",
+        "chain-b",
+        "chain-down",
+        "chain-none",
+        "chain-empty",
+    ]
+    .map(tenant);
+    let (off, refuses) = switched_issuer();
+    for (t, own) in [
+        (&a, &switched_issuer().1),
+        (&b, &switched_issuer().1),
+        (&down, &refuses),
+        (&empty, &switched_issuer().1),
+    ] {
+        log.chain_set_signer(t, Some(own.detached_signer()))
+            .unwrap();
+    }
+    for t in [&a, &a, &b, &down, &keyless] {
+        log.chain_append(t, record(1), PLAIN).unwrap();
+    }
+    off.set_down(true);
+    let signed_through = |t: &TenantId| log.tenant_chain_signed(t).unwrap().signed_through;
+    let named = [keyless.clone(), a.clone(), empty.clone(), down.clone()];
+    for _ in 0..2 {
+        let answers = log.chains_checkpoint_heads(&named, now()).unwrap();
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [
+                    Err(AuditError::NoCheckpointSigner),
+                    Ok(()),
+                    Ok(()),
+                    Err(AuditError::Signer(_)),
+                ]
+            ),
+            "{name}: {answers:?}"
+        );
+        assert_eq!(signed_through(&a), Some(2), "{name}");
+        assert_eq!(signed_through(&empty), Some(0), "{name}: its genesis hash");
+        for t in [&b, &down, &keyless] {
+            assert_eq!(signed_through(t), None, "{name}: {t}");
+        }
+    }
+    for t in [&a, &empty] {
+        let all = log.chain_checkpoints_before(t, u64::MAX, 9).unwrap();
+        assert_eq!(all.len(), 1, "{name}: {t}: the second call signs nothing");
+    }
+    // An empty chain with no key is signed by nothing, whether the store knows it or not.
+    log.chain_set_signer(&empty, None).unwrap();
+    let no_key = [empty, tenant("chain-new")];
+    let answers = log.chains_checkpoint_heads(&no_key, now()).unwrap();
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [
+                Err(AuditError::NoCheckpointSigner),
+                Err(AuditError::NoCheckpointSigner)
+            ]
+        ),
+        "{name}: {answers:?}"
+    );
+
+    // Signed, and then without its key: nobody can tell any more.
+    log.chain_set_signer(&a, None).unwrap();
+    let answers = log.chains_checkpoint_heads(&[a], now()).unwrap();
+    assert!(matches!(
+        answers.as_slice(),
+        [Err(AuditError::NoCheckpointSigner)]
+    ));
+    assert!(log.chains_checkpoint_heads(&[], now()).unwrap().is_empty());
+    let default = [b, TenantId::default_tenant()];
+    let e = log.chains_checkpoint_heads(&default, now()).unwrap_err();
+    assert!(matches!(e, AuditError::ChainNotServed(_)), "{name}: {e:?}");
+    assert_eq!(signed_through(&default[0]), None, "{name}");
+}
+
 /// The platform chain is one more chain to the signer: the timer signs its head when it
 /// moved, beside the tenants' chains, with the platform's own key, and signs nothing for it
 /// when it did not. While the platform has no key its chain is not signed, and the chains
@@ -1463,4 +1549,67 @@ pub fn a_delivery_told_to_a_store_without_a_sink_changes_nothing(f: &dyn Factory
         log.chain_note_delivered(chain, *seq, hash, now()).unwrap();
     }
     assert_eq!(owed(), before, "{name}");
+}
+
+/// A start asks for the newest checkpoint of a chain and whether it verifies under the keys it
+/// read. SQLite answers for the default chain, a tenant's and the platform's, each as a
+/// checkpoint of its own chain; an unknown key is a refusal that names the key, not an error.
+/// Postgres gives no answer: there the keys are compared by the digests in force.
+pub fn the_newest_checkpoint_is_told_with_whether_it_verifies(f: &dyn Factory) {
+    let (_switch, issuer, db) = signed(f, 2);
+    let log = db.raw_audit();
+    let name = f.name();
+    let (a, empty, platform) = (tenant("chain-a"), tenant("chain-b"), TenantId::platform());
+    let default = TenantId::default_tenant();
+    let (_own_switch, own) = switched_issuer();
+    let (_platform_switch, of_platform) = switched_issuer();
+    for (t, key) in [(&a, &own), (&empty, &own), (&platform, &of_platform)] {
+        if *t != empty {
+            log.chain_set_signer(t, Some(key.detached_signer()))
+                .unwrap();
+        }
+    }
+    let newest = |t: &TenantId, i| log.chain_newest_checkpoint(t, &keys(i)).unwrap();
+    for t in [&default, &a, &platform, &empty] {
+        assert_eq!(newest(t, &issuer), None, "{name}: {t} has no checkpoint");
+    }
+
+    for i in 0..4 {
+        log.append(record(20 + i)).unwrap();
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+        // Settled each time: a signer that runs behind the appends signs the newest boundary only.
+        log.settle_checkpoints().unwrap();
+        log.chain_settle_checkpoints(&a).unwrap();
+    }
+    log.chain_append(&platform, record(1), PLAIN).unwrap();
+    log.chain_checkpoint_if_new(&platform, now())
+        .unwrap()
+        .unwrap();
+    let chains = [
+        (&default, &issuer, 4),
+        (&a, &own, 4),
+        (&platform, &of_platform, 1),
+    ];
+    for (t, key, seq) in chains {
+        for asked in [&issuer, &own, &of_platform] {
+            let answer = newest(t, asked);
+            if name == "postgres" {
+                assert_eq!(answer, None, "{name}: {t}");
+                continue;
+            }
+            let answer = answer.unwrap();
+            assert_eq!(
+                (answer.seq, answer.kid.clone()),
+                (seq, key.key_id()),
+                "{name}: {t}"
+            );
+            let verifies = asked.key_id() == key.key_id();
+            assert_eq!(
+                answer.refused.is_none(),
+                verifies,
+                "{name}: {t}: {answer:?}"
+            );
+        }
+    }
+    assert_eq!(newest(&empty, &own), None, "{name}: a chain with no record");
 }

@@ -33,7 +33,7 @@ $ attenuo token root --subject alice --agent shopper
 lease       a98277b4-a558-4ff7-a6bb-7f1cf5dbcf4a
 expires_in  900s
 token       eyJ0eXAiOiJhdHRlbnVvK2p3...
-$ attenuo token inspect "$SHOPPER" --verify
+$ printf "%s\n" "$SHOPPER" | attenuo token inspect - --verify
 user alice  (issuer https://idp.example)
   authenticated 2026-11-29T13:31:50Z
 └─ agent shopper  <- holds this token

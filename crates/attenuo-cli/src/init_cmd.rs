@@ -335,7 +335,7 @@ impl Mcp<'_> {
 /// Ask the MCP server at `url` for its tools: the raw entries of every `tools/list` page.
 pub(crate) async fn discover(url: &str) -> Result<Vec<Value>> {
     let mut mcp = Mcp {
-        http: http_client()?,
+        http: http_client(url)?,
         url,
         session: None,
         protocol: None,
@@ -757,6 +757,13 @@ pub(crate) async fn run(args: InitArgs) -> Result<()> {
     let discovered = if args.no_discover {
         None
     } else {
+        if crate::client::cleartext_to_remote(&url) {
+            errln!(
+                "warning: --upstream is http:// to a host that is not loopback, so the list of \
+                 tools that [policy.catalog] is written from crosses the network in cleartext and \
+                 can be changed on the way; use https://, or check the catalog before you use it"
+            );
+        }
         let entries = discover(&url).await.with_context(|| {
             "could not read the tools of the MCP server (start it first, or pass --no-discover to write the configuration without a catalog)"
         })?;

@@ -15,7 +15,10 @@
 # Publishing
 #   - PyPI: trusted publishing (OIDC), no token. The PyPI project must list this repository,
 #     workflow `release-packages.yml` and environment `pypi` as a trusted publisher. The
-#     upload job builds nothing: it uploads the files the check job built and checked.
+#     upload job builds nothing: it uploads the files `python-build` built and checked, and only
+#     those. `python-build` hands it their names and sha256 as a job output, and the upload job
+#     stops when the artifact it downloaded holds anything else. An artifact belongs to the
+#     whole run, a job output only to the job that set it.
 #   - npm: trusted publishing (OIDC), no token. The npm package must list this repository,
 #     workflow `release-packages.yml` and environment `npm` as a trusted publisher. npm takes
 #     the job's OIDC token (`id-token: write`) in place of a secret and signs the provenance
@@ -97,6 +100,8 @@ jobs:
     if: github.event_name == 'push' || inputs.package != 'typescript'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.sha256.outputs.files }}
     defaults:
       run:
         working-directory: sdk/python
@@ -142,6 +147,15 @@ jobs:
             echo "::error::files outside the package in the wheel (above)"
             exit 1
           fi
+      # One line `<sha256>  <file name>` for each file, for `python-publish` to compare with.
+      - name: The sha256 of each file
+        id: sha256
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          files=$(cd dist && sha256sum -- *)
+          echo "$files"
+          { echo "files<<END"; echo "$files"; echo END; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-dist
@@ -164,6 +178,21 @@ jobs:
         with:
           name: python-dist
           path: dist
+      # Everything in the artifact counts, hidden files too: one that is missing, new or
+      # changed stops the job before anything is uploaded.
+      - name: The files are the ones python-build built
+        env:
+          BUILT: ${{ needs.python-build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s dotglob
+          files=$(cd dist && sha256sum -- *)
+          if [ "$files" != "$BUILT" ]; then
+            echo "::error::the downloaded files are not the ones python-build built"
+            printf 'built:\n%s\ndownloaded:\n%s\n' "$BUILT" "$files"
+            exit 1
+          fi
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   typescript:
@@ -220,10 +249,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No npm cache here: what is published is built from a clean install of the lockfile.
+      # No npm cache here: what is published is built from a clean install of the lockfile. The
+      # action would turn one on by itself if package.json got a `packageManager` field.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          package-manager-cache: false
           registry-url: https://registry.npmjs.org
       # Trusted publishing needs npm 11.5.1 or newer. An older npm would fail at the upload
       # with an authentication error that does not say why, so fail here with the reason.

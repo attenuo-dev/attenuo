@@ -121,9 +121,9 @@
 //!
 //! Not authorized per call (forwarded after authentication and a lease check):
 //! `initialize`, `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
-//! `prompts/list`, `resources/unsubscribe`, `logging/setLevel`, and every `notifications/*`. A
-//! message with no `method` (a client response to a server request) is forwarded after the
-//! lease check. A failed lease check of any of them is recorded as a `deny` under the method's
+//! `prompts/list`, `resources/unsubscribe`, `logging/setLevel`, and every `notifications/*` (one
+//! with an `id` that is not `null` is refused as malformed). A message with no `method` (a client
+//! response to a server request) is forwarded after the lease check. A failed lease check of any of them is recorded as a `deny` under the method's
 //! name (or `http.POST`, `http.GET`, `http.DELETE`), at most once per delegation chain, name
 //! and reason per [`ProxyConfig::record_window`]; later refusals in the window are
 //! still refused, name the window's record, and are counted
@@ -150,8 +150,10 @@
 //!   `Last-Event-ID`) the proxy did not see the requests, so a response there whose `result`
 //!   holds a list array is filtered by its shape ([`filter::list_kinds_by_shape`]), answers to
 //!   allowed calls are labelled ([`label`]), and everything else is relayed event by event and
-//!   re-checked. A `GET` answered with anything but SSE is relayed as is (MCP allows only SSE
-//!   or `405`). The client's replies to server requests are forwarded after a lease check, not
+//!   re-checked. An error answer to a `GET` (such as `405`, from an upstream with no
+//!   listen stream) keeps its status; of its body only requests and notifications of the
+//!   upstream's own are relayed, once recorded. A success answer to a `GET` that is not SSE is
+//!   a `502`. The client's replies to server requests are forwarded after a lease check, not
 //!   authorized.
 //! - Authentication is performed per HTTP request; there is no caching of resolved chains.
 //!

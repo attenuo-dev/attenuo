@@ -8,6 +8,13 @@ describe("mcp helpers", () => {
     expect(() => mcpUrl("github", "x")).toThrow(/base URL/);
   });
 
+  it("takes the server name as one segment of the URL", () => {
+    const base = "http://127.0.0.1:8080";
+    expect(mcpUrl(base, "../token/renew")).toBe(`${base}/mcp/..%2Ftoken%2Frenew`);
+    expect(mcpUrl(base, "x?y#z")).toBe(`${base}/mcp/x%3Fy%23z`);
+    for (const name of ["", ".", ".."]) expect(() => mcpUrl(base, name)).toThrow(TypeError);
+  });
+
   it("produces just Authorization by default", () => {
     expect(mcpHeaders("abc")).toEqual({ Authorization: "Bearer abc" });
   });

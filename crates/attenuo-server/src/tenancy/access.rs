@@ -57,7 +57,7 @@
 
 use std::sync::Arc;
 
-use attenuo_core::display_text::is_invisible;
+pub(crate) use attenuo_core::display_text::{reason_problem, MAX_REASON};
 use attenuo_core::{Decision, TenantId};
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -72,9 +72,6 @@ use crate::state::AppState;
 /// The audit record's tool, in the tenant's chain and in the platform's.
 pub(crate) const TOOL: &str = "platform.access";
 
-/// Longest `reason`, in characters.
-pub(crate) const MAX_REASON: usize = 500;
-
 /// The reason of a follow-up `deny`.
 const NOT_AUDITED: &str = "admin_action_not_audited";
 
@@ -88,26 +85,23 @@ pub(crate) struct AccessBody {
     pub(crate) reason: String,
 }
 
-/// Why `reason` is refused, if it is: blank, longer than [`MAX_REASON`] characters, or holding
-/// a control character or a character that changes how text around it reads without showing
-/// ([`is_invisible`]: format characters such as bidirectional controls and isolates, zero-width
-/// characters, the word joiner, the byte order mark, the soft hyphen and tags; line and
-/// paragraph separators; fillers and variation selectors), so that a reason shown later reads
-/// as it was written.
-pub(crate) fn reason_problem(reason: &str) -> Option<&'static str> {
-    if reason.trim().is_empty() {
-        return Some("is blank");
+/// Refuse a reason that [`reason_problem`] finds a problem with: 400 `invalid_request`, saying the
+/// rule and, in `outcome`, that nothing was done.
+///
+/// # Errors
+///
+/// That refusal.
+pub(crate) fn check_reason(reason: &str, outcome: &str) -> Result<(), ApiError> {
+    match reason_problem(reason) {
+        None => Ok(()),
+        Some(problem) => Err(ApiError::bad_request(
+            "invalid_request",
+            format!(
+                "the reason {problem}: it must be 1 to {MAX_REASON} characters with no control \
+                 or invisible formatting character; {outcome}"
+            ),
+        )),
     }
-    if reason.chars().count() > MAX_REASON {
-        return Some("is too long");
-    }
-    if reason.chars().any(char::is_control) {
-        return Some("holds a control character");
-    }
-    if reason.chars().any(is_invisible) {
-        return Some("holds an invisible formatting character");
-    }
-    None
 }
 
 /// The tenant a path segment names for an access: any enabled tenant the registry routes, or
@@ -308,15 +302,7 @@ async fn access_of(
     let (tenant, mark) = tenant_of(&state, &segment)?;
     let parsed: AccessBody = crate::routes::parse_json(&body)?;
     let reason = parsed.reason;
-    if let Some(problem) = reason_problem(&reason) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!(
-                "the reason {problem}: it must be 1 to {MAX_REASON} characters with no control \
-                 or invisible formatting character; no access was granted"
-            ),
-        ));
-    }
+    check_reason(&reason, "no access was granted")?;
     let now = state.now();
     let until = now + ACCESS_LIFETIME;
     let until_text = until.format(&Rfc3339).map_err(ApiError::internal)?;

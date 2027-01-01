@@ -462,3 +462,104 @@ async fn a_lease_registered_before_subjects_has_a_null_subject() {
     assert_eq!(t["nodes"][0]["subject"], Value::Null);
     assert_eq!(t["nodes"][0]["chain_id"], "legacy-root");
 }
+
+/// A reason is 1 to 500 characters with no control or invisible character. Any other is refused
+/// before anything is written, so the lease and the log stay as they are.
+#[tokio::test]
+async fn a_refused_reason_revokes_nothing() {
+    let h = Harness::start().await;
+    let root = h.mint_root("coder").await;
+    let before = h.rows(&[&root.lease]);
+    let records = h.state.unscoped_audit().head().unwrap().map(|e| e.seq);
+    let revoke = |reason: Value| {
+        h.client
+            .post(
+                h.server
+                    .url(&format!("/admin/leases/{}/revoke", root.lease)),
+            )
+            .bearer_auth(ADMIN)
+            .json(&json!({ "reason": reason }))
+            .send()
+    };
+    for (reason, why) in [
+        ("x".repeat(501), "is too long"),
+        ("é".repeat(501), "is too long"),
+        (" ".into(), "is blank"),
+        (String::new(), "is blank"),
+        ("one\ntwo".into(), "holds a control character"),
+        (
+            "case\u{202e}21".into(),
+            "holds an invisible formatting character",
+        ),
+    ] {
+        let resp = revoke(json!(reason)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{why}");
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["code"], "invalid_request", "{v}");
+        let text = v.to_string();
+        assert!(
+            text.contains(&format!("the reason {why}")) && text.contains("nothing was revoked"),
+            "{text}"
+        );
+    }
+    assert_eq!(h.rows(&[&root.lease]), before);
+    assert_eq!(
+        h.state.unscoped_audit().head().unwrap().map(|e| e.seq),
+        records,
+        "a refused reason wrote a record"
+    );
+    // The longest one is taken, counted in characters, and shown whole.
+    let longest = "é".repeat(500);
+    let resp = revoke(json!(longest)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!((&v["revoked"], &v["reason"]), (&json!(1), &json!(longest)));
+    let lease: Value = h
+        .get(&format!("/admin/leases/{}", root.lease))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lease["revoke_reason"], longest);
+}
+
+/// A row that holds a longer reason, as an earlier version could store one, is shown with 500
+/// characters of it wherever a lease is shown.
+#[tokio::test]
+async fn a_longer_stored_reason_is_cut_when_shown() {
+    let h = Harness::start().await;
+    let root = h.mint_root("coder").await;
+    let child = h.exchange(&root, "reviewer").await;
+    let stored = "é".repeat(3_000);
+    h.state
+        .tenants()
+        .default_tenant()
+        .stores
+        .leases
+        .revoke(&LeaseId::new(root.lease.clone()), &stored, h.state.now())
+        .unwrap();
+    let shown = format!("{}…", "é".repeat(499));
+    let lease: Value = h
+        .get(&format!("/admin/leases/{}", child.lease))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lease["revoke_reason"], shown);
+    let tree = h.tree(&child.lease, "").await;
+    assert_eq!(tree["ancestors"][0]["revoke_reason"], shown);
+    assert_eq!(tree["nodes"][0]["revoke_reason"], shown);
+    // The entry that issued the child names both leases, with their state now.
+    let seq = tree["nodes"][0]["issued_seq"].as_u64().unwrap();
+    let entry: Value = h
+        .get(&format!("/admin/audit/entries/{seq}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let states = entry["lease_states"].as_array().unwrap();
+    assert_eq!(states.len(), 2, "{entry}");
+    for s in states {
+        assert_eq!(s["revoke_reason"], shown);
+    }
+}

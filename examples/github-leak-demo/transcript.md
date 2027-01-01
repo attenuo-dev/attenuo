@@ -41,7 +41,7 @@ expires_in  899s
 token       eyJ0eXAiOiJhdHRlbnVvK2p3...
 
 == 3. What the coder's token says
-$ attenuo token inspect "$CODER" --verify
+$ printf "%s\n" "$CODER" | attenuo token inspect - --verify
 user alice  (issuer https://idp.example)
   authenticated 2026-10-24T16:20:29Z
 └─ agent assistant

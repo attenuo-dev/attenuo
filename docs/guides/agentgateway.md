@@ -90,7 +90,7 @@ What each part is for, and what to keep:
 
 ## What agents change
 
-Nothing but the URL: the agent sends its MCP requests to the gateway with its attenuo token as the bearer, as it would to attenuo's proxy. A DPoP-bound token needs `dpop_url` set to the URL the agent calls, and proofs made for that URL; without `dpop_url` attenuo refuses any request that carries a proof (`ext_authz_dpop_url_unset`).
+Nothing but the URL: the agent sends its MCP requests to the gateway with its attenuo token as the bearer, as it would to attenuo's proxy. A DPoP-bound token goes as `Authorization: DPoP`, and needs `dpop_url` set to the URL the agent calls and proofs made for that URL; without `dpop_url` attenuo refuses any request that carries a proof (`ext_authz_dpop_url_unset`).
 
 ## What you lose compared with attenuo's proxy
 

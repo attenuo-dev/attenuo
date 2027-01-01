@@ -124,7 +124,7 @@ def verify_approval_token(
     ``cnf`` must hold exactly one of ``jkt`` and ``x5t#S256``. Raises
     :class:`~attenuo.VerificationError` for every token it refuses, :class:`ValueError` when both
     ``jkt`` and ``x5t_s256`` are given or ``algorithms`` names none or an unknown one, and
-    :class:`TypeError` for a ``now`` that is no number.
+    :class:`TypeError` for a ``now`` that is not a finite number.
     Needs the ``verify`` extra.
     """
     if not isinstance(jkt, EllipsisType) and not isinstance(x5t_s256, EllipsisType):

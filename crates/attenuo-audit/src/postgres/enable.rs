@@ -478,6 +478,13 @@ impl AuditTenancy for PostgresAudit {
     ) -> Result<crate::names::NameCounts, AuditError> {
         self.name_counts(tenant, now)
     }
+
+    fn tenant_chain_signed(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Result<crate::names::ChainSigned, AuditError> {
+        self.chain_signed(tenant)
+    }
 }
 
 /// `attenuo store enable-tenancy` on the Postgres schema of `config`, logged in as the

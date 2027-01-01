@@ -14,10 +14,10 @@
 use attenuo_core::TenantId;
 use time::OffsetDateTime;
 
-use super::log::PostgresAudit;
+use super::log::{seq_of, PostgresAudit};
 use super::{fmt_time, get, parse_time, Scope, Tx};
 use crate::error::AuditError;
-use crate::names::{check_name, not_served, NameCounts, NameState, TenantName};
+use crate::names::{check_name, not_served, ChainSigned, NameCounts, NameState, TenantName};
 
 /// Every row, by name; one more than the cap, to see a store past it.
 const NAMES_READ: &str = "SELECT tenant, state, to_char(changed_at AT TIME ZONE 'UTC', \
@@ -176,6 +176,22 @@ impl PostgresAudit {
         self.inner.store.platform_write_with(|tx| {
             retire_in(tx, tenant, record_id, now, Scope::Platform)?;
             Ok(super::End::Commit(()))
+        })
+    }
+
+    pub(super) fn chain_signed(&self, tenant: &TenantId) -> Result<ChainSigned, AuditError> {
+        check_name(tenant)?;
+        self.inner.store.tenant_snapshot(tenant, |tx| {
+            // As in `name_counts`: a chain that was ever written has a head row.
+            let head = tx.query_opt(
+                "SELECT seq FROM tenant_audit_heads WHERE tenant = $1",
+                &[&tenant.as_str()],
+            )?;
+            let head = head.map_or(Ok(0), |r| get(&r, 0))?;
+            Ok(ChainSigned {
+                head_seq: seq_of(head)?,
+                signed_through: super::trust::tenant_signed_through(tx, tenant)?,
+            })
         })
     }
 

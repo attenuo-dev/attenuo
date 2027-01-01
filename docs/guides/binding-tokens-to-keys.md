@@ -133,13 +133,13 @@ A proof is a JWS with header `{"typ": "dpop+jwt", "alg": "EdDSA" or "ES256", "jw
 | `jti` | Unique per proof. A repeated `jti` for the same key is refused |
 | `ath` | base64url(SHA-256(token)), whenever a bound token goes with the request |
 
-Send it as the `DPoP` header (exactly one). For an exchange whose child is bound to a different key than its parent, add `subject_token_dpop` to the request body: the sign-off, a proof by the parent's key for `POST` and the `/token` URL, with `ath` of the parent token and two more claims, `child_jkt` (the thumbprint of the key in the `DPoP` header) and `child_actor` (the request's `actor`). The server refuses a sign-off whose `child_jkt` or `child_actor` does not match the request.
+Send it as the `DPoP` header (exactly one), next to `Authorization: DPoP <token>` when a bound token goes with the request. For an exchange whose child is bound to a different key than its parent, add `subject_token_dpop` to the request body: the sign-off, a proof by the parent's key for `POST` and the `/token` URL, with `ath` of the parent token and two more claims, `child_jkt` (the thumbprint of the key in the `DPoP` header) and `child_actor` (the request's `actor`). The server refuses a sign-off whose `child_jkt` or `child_actor` does not match the request.
 
 ## What the server refuses
 
 | Situation | Answer |
 | --- | --- |
-| A bound token without a proof | 401 `dpop_required` (MCP: `-32001`, `data.reason` `dpop_required`) |
+| A bound token without a proof, or sent as `Authorization: Bearer` with or without one | 401 `dpop_required` (MCP: `-32001`, `data.reason` `dpop_required`) |
 | A proof by another key, for another method or URL, too old or too far ahead, replayed, made before a quick restart, badly signed, or several `DPoP` headers | 401 `invalid_dpop_proof` |
 | Exchanging a bound parent without binding the child | 401 `dpop_required` |
 | Binding the child to a new key without `subject_token_dpop` | 401 `dpop_required` |

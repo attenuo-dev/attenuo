@@ -1,30 +1,44 @@
 //! The path rule of a tenant's files (ADR-0039 section 2, "File paths").
 //!
 //! A team may own its tenant's directory, so a path in a `tenant.toml` is input from that
-//! tenant (A10). Every path it names must be relative, must not contain `..`, and must still
-//! be inside the tenant's own directory once symbolic links are resolved: the path and the
-//! tenant directory are both made canonical (`std::fs::canonicalize`) and the first must be
-//! under the second. Any failure (a missing file, a loop, a permission error) refuses the
-//! path. Without the rule a tenant could name another tenant's file, or any file the server
-//! can read, as its policy file and read it back.
+//! tenant (A10). Every path it names must be relative, must not contain `..`, and must lead to a
+//! file inside the tenant's own directory once symbolic links are resolved. Any failure (a
+//! missing file, a loop, a permission error) refuses the path. Without the rule a tenant could
+//! name another tenant's file, or any file the server can read, as its policy file and read it
+//! back.
 //!
 //! The tenant directory itself, and its `tenant.toml`, must not be symbolic links at all
 //! ([`TenantDir::open`]).
 //!
-//! **Time of check and time of use.** A path is replaced in the loaded config by the canonical
-//! path checked here, so every later read goes to the file that was checked, not through the
-//! link the tenant wrote. Files are read with `O_NOFOLLOW` on Unix where this module reads them
-//! ([`TenantDir::read`]). After a tenant's files are loaded, every path is made canonical again
-//! and compared ([`TenantDir::recheck`]): a change refuses the tenant. What stays possible for
-//! someone who can write the tenant directory while a reload runs: replacing a directory on the
-//! checked path with a link between the check and a reader's open, and back again before the
-//! recheck. A reader (the policy loader, the CA file reader) could then read a file outside the
-//! directory once. The checks of each section never echo a file's contents, and only digests
-//! of the files read here (with `O_NOFOLLOW` and the recheck) are published.
+//! **The team can change its directory at any time**, also between two steps of the server. So
+//! where a path leads is never decided once and trusted later:
+//!
+//! - The tenant's directory is opened once for each operation: a load, a build of the tenant's
+//!   state, one write of a state file. Everything in it is reached beneath that open handle, one
+//!   component at a time (`tenancy::beneath`).
+//! - A path is resolved to its *place*, a path below the directory with no link in it. The
+//!   loaded config holds the place, under the directory's own path, as the file's name.
+//! - A file is opened by its place, and a link met there at any component is refused. Its bytes,
+//!   its owner, its mode and its digest are those of the one open handle
+//!   ([`TenantDir::read_file`]), and what is made of the file later is made of those bytes
+//!   (`tenancy::files`).
+//! - A file the server writes is written the same way: its directory is opened by its place for
+//!   each write, and the file is made and renamed in the open directory (`WrittenPlace`).
+//!
+//! What a change of the tree can do is give another file of the same tenant, or an error.
+//! [`TenantDir::recheck`] and the digests then say whether the files belong together: every path
+//! is resolved again after a tenant's files are loaded, and one that leads elsewhere refuses the
+//! tenant.
+//!
+//! All of this rests on the tenants directory (`[tenancy] directory`) being the platform's: who
+//! can write there can put any directory in the place of a tenant's.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use attenuo_core::TenantId;
+
+use crate::tenancy::beneath::{Dir, FileId, Kind, Look, NotBeneath, Root};
 
 /// Largest file this module reads: 16 MiB.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -39,38 +53,27 @@ pub struct ReadFile {
     pub mode: u32,
 }
 
-/// One tenant's directory, canonical, with every path checked in it so far.
+/// One tenant's directory, open, with every path checked in it so far.
 #[derive(Debug)]
 pub struct TenantDir {
     tenant: TenantId,
-    root: PathBuf,
+    parent: PathBuf,
+    root: Root,
     checked: Vec<(PathBuf, PathBuf)>,
 }
 
 impl TenantDir {
     /// The directory `name` of `parent` (canonical): it must be a directory and not a
-    /// symbolic link, so its canonical path is `parent/name` itself.
+    /// symbolic link. It is held open for as long as this value lives.
     ///
     /// # Errors
     ///
     /// Why not, as text.
     pub fn open(parent: &Path, tenant: TenantId) -> Result<Self, String> {
-        let path = parent.join(tenant.as_str());
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("its directory cannot be read: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("its directory is a symbolic link, which is refused".into());
-        }
-        if !meta.is_dir() {
-            return Err("it is not a directory".into());
-        }
-        let root = std::fs::canonicalize(&path)
-            .map_err(|e| format!("its directory cannot be resolved: {e}"))?;
-        if root != path {
-            return Err("its directory does not resolve to itself".into());
-        }
+        let root = Root::open(parent, tenant.as_str())?;
         Ok(Self {
             tenant,
+            parent: parent.to_path_buf(),
             root,
             checked: Vec::new(),
         })
@@ -81,9 +84,9 @@ impl TenantDir {
         &self.tenant
     }
 
-    /// The canonical directory.
+    /// The canonical path of the directory.
     pub fn root(&self) -> &Path {
-        &self.root
+        self.root.path()
     }
 
     /// Every file path checked so far: as the tenant's file wrote it, and canonical.
@@ -99,26 +102,29 @@ impl TenantDir {
     ///
     /// Why the path is refused; the message names the field and the path as written.
     pub fn file(&mut self, field: &str, path: &Path) -> Result<PathBuf, String> {
-        let canonical = self.inside(field, path, true)?;
+        relative(field, path)?;
+        let (place, kind) = self.root.resolve(path).map_err(|e| match e {
+            NotBeneath::Outside => outside(field, path),
+            e => format!("{field} `{}` cannot be resolved: {e}", path.display()),
+        })?;
+        if place.as_os_str().is_empty() {
+            return Err(outside(field, path));
+        }
         // The place is shown as text (an error, a log line), which is that of one file only while
         // no byte of it had to be replaced.
-        if canonical
-            .strip_prefix(&self.root)
-            .is_ok_and(|name| name.to_str().is_none())
-        {
+        if place.to_str().is_none() {
             return Err(format!(
                 "{field} `{}` resolves to a name that is not UTF-8, which is refused",
                 path.display()
             ));
         }
-        let meta = std::fs::metadata(&canonical)
-            .map_err(|e| format!("{field} `{}` cannot be read: {e}", path.display()))?;
-        if !meta.is_file() {
+        if kind != Kind::File {
             return Err(format!(
                 "{field} `{}` is not a regular file",
                 path.display()
             ));
         }
+        let canonical = self.root().join(place);
         self.checked.push((path.to_path_buf(), canonical.clone()));
         Ok(canonical)
     }
@@ -132,64 +138,121 @@ impl TenantDir {
     /// As [`file`](Self::file).
     pub fn written_file(&mut self, field: &str, path: &Path) -> Result<PathBuf, String> {
         relative(field, path)?;
-        let joined = self.root.join(path);
-        let name = joined
+        let name = path
             .file_name()
-            .ok_or_else(|| format!("{field} `{}` does not name a file", path.display()))?
-            .to_owned();
-        let parent = joined.parent().unwrap_or(&self.root);
-        let parent = std::fs::canonicalize(parent).map_err(|e| {
+            .ok_or_else(|| format!("{field} `{}` does not name a file", path.display()))?;
+        let no_dir = |e: &dyn std::fmt::Display| {
             format!(
                 "{field} `{}`: its directory cannot be resolved: {e}",
                 path.display()
             )
+        };
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let (place, kind) = self.root.resolve(parent).map_err(|e| match e {
+            NotBeneath::Outside => outside(field, path),
+            e => no_dir(&e),
         })?;
-        if !parent.starts_with(&self.root) {
-            return Err(outside(field, path));
+        if kind != Kind::Dir {
+            return Err(no_dir(&"it is not a directory"));
         }
-        let target = parent.join(name);
-        match std::fs::symlink_metadata(&target) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "{field} `{}` is a symbolic link, which is refused",
-                    path.display()
-                ));
-            }
-            Ok(m) if !m.is_file() => {
-                return Err(format!(
-                    "{field} `{}` is not a regular file",
-                    path.display()
-                ));
-            }
-            _ => {}
+        let dir = self.root.open_dir(&place).map_err(|e| no_dir(&e))?;
+        match dir.kind(name).map_err(|e| no_dir(&e))? {
+            None | Some(Kind::File) => Ok(self.root().join(place).join(name)),
+            Some(Kind::Link) => Err(format!(
+                "{field} `{}` is a symbolic link, which is refused",
+                path.display()
+            )),
+            Some(_) => Err(format!(
+                "{field} `{}` is not a regular file",
+                path.display()
+            )),
         }
-        Ok(target)
     }
 
-    /// `path` relative to the tenant directory and canonical, when it is inside it.
-    fn inside(&self, field: &str, path: &Path, must_exist: bool) -> Result<PathBuf, String> {
-        relative(field, path)?;
-        let joined = self.root.join(path);
-        let canonical = std::fs::canonicalize(&joined).map_err(|e| {
-            if must_exist {
-                format!("{field} `{}` cannot be resolved: {e}", path.display())
-            } else {
-                format!("{field} `{}`: {e}", path.display())
-            }
-        })?;
-        // After the links are resolved, never before: `a/../../b` and a link out of the
-        // directory both end outside.
-        if !canonical.starts_with(&self.root) || canonical == self.root {
-            return Err(outside(field, path));
+    /// The place of the file at `canonical`, a path of [`file`](Self::file) or
+    /// [`written_file`](Self::written_file), or the `tenant.toml`.
+    fn place<'a>(&self, canonical: &'a Path) -> Result<&'a Path, String> {
+        canonical
+            .strip_prefix(self.root())
+            .map_err(|_| "is not inside the tenant's directory".to_owned())
+    }
+
+    /// The file at `canonical` ([`file`](Self::file)), open for reading. A link at any component
+    /// is refused, and so is anything but a regular file, as the open handle shows it.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read.
+    pub(crate) fn open_file(&self, canonical: &Path) -> Result<std::fs::File, String> {
+        let unreadable = |e: std::io::Error| format!("cannot be read: {e}");
+        let place = self.place(canonical)?;
+        let file = self.root.open_file(place).map_err(unreadable)?;
+        if !file.metadata().map_err(unreadable)?.is_file() {
+            return Err("is not a regular file".into());
         }
-        Ok(canonical)
+        Ok(file)
+    }
+
+    /// [`open_file`](Self::open_file), with the file's directory held open and its name there, to
+    /// ask whether the file is [`its_own`].
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read.
+    pub(crate) fn open_named<'a>(
+        &self,
+        canonical: &'a Path,
+    ) -> Result<(std::fs::File, Dir, &'a OsStr), String> {
+        let place = self.place(canonical)?;
+        let name = place.file_name().ok_or("does not name a file")?;
+        let file = self.open_file(canonical)?;
+        let dir = self.root.open_dir(place.parent().unwrap_or(Path::new("")));
+        Ok((file, dir.map_err(|e| format!("cannot be read: {e}"))?, name))
+    }
+
+    /// The device and inode of the file at `canonical`: none when there is no file yet, or it
+    /// cannot be reached.
+    pub(crate) fn file_id(&self, canonical: &Path) -> Option<FileId> {
+        self.root.id(self.place(canonical).ok()?)
+    }
+
+    /// Whether the entry `name` of the directory is a symbolic link now.
+    pub(crate) fn is_link(&self, name: &str) -> bool {
+        let dir = self.root.open_dir(Path::new(""));
+        dir.and_then(|d| d.kind(OsStr::new(name)))
+            .is_ok_and(|kind| kind == Some(Kind::Link))
+    }
+
+    /// Where the server writes the file at `canonical`
+    /// ([`written_file`](Self::written_file)), for each write later.
+    ///
+    /// # Errors
+    ///
+    /// When it is no file of this directory.
+    pub(crate) fn written_place(&self, canonical: &Path) -> Result<WrittenPlace, String> {
+        let place = self.place(canonical)?;
+        let name = place.file_name().ok_or("does not name a file")?;
+        Ok(WrittenPlace {
+            parent: self.parent.clone(),
+            tenant: self.tenant.clone(),
+            dir: place.parent().unwrap_or(Path::new("")).to_path_buf(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// The directory of `written`, a place of this directory, held open.
+    ///
+    /// # Errors
+    ///
+    /// The system's, a link at any component included.
+    pub(crate) fn dir_of(&self, written: &WrittenPlace) -> std::io::Result<Dir> {
+        self.root.open_dir(&written.dir)
     }
 
     /// Read the file at `canonical` (a path [`file`](Self::file) returned, or the
-    /// `tenant.toml`), without following a symbolic link at its last component, at most
+    /// `tenant.toml`) by its place, with no symbolic link followed at any component, at most
     /// [`MAX_FILE_BYTES`]: its bytes, and the owner and mode of the open handle they came from.
-    /// A file with more than one name (a hard link, which may be a file outside the tenant's
-    /// directory) is refused, as the open handle shows it.
+    /// A file that is not the tenant's own (`its_own`) before and after the read is refused.
     ///
     /// The bytes are read into room for the whole file, sized from the open handle, so the
     /// buffer is never grown and no copy of its first bytes is left behind in freed memory; it
@@ -201,27 +264,12 @@ impl TenantDir {
     /// Why it cannot be read.
     pub fn read_file(&self, canonical: &Path) -> Result<ReadFile, String> {
         use std::io::Read as _;
-        let file = open_no_follow(canonical).map_err(|e| format!("cannot be read: {e}"))?;
+        let (mut file, dir, name) = self.open_named(canonical)?;
+        let own = |file: &std::fs::File| its_own(&dir, name, file).map_err(|e| e.to_string());
+        own(&file)?;
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot be read: {e}"))?;
-        if !meta.is_file() {
-            return Err("is not a regular file".into());
-        }
-        // A hard link names a file that may be outside the tenant's directory (a secret of
-        // the platform's, or another tenant's), which no path check can see: refused, on the
-        // open handle.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if meta.nlink() > 1 {
-                return Err(
-                    "has more than one name (a hard link), which is refused: a tenant's file \
-                     must be its own"
-                        .into(),
-                );
-            }
-        }
         if meta.len() > MAX_FILE_BYTES {
             return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
         }
@@ -230,12 +278,14 @@ impl TenantDir {
         let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
             usize::try_from(room).map_err(|_| "is too large for this platform".to_owned())?,
         ));
-        file.take(room)
+        (&mut file)
+            .take(room)
             .read_to_end(&mut out)
             .map_err(|e| format!("cannot be read: {e}"))?;
         if out.len() as u64 > meta.len() {
             return Err("grew while it was read".into());
         }
+        own(&file)?;
         #[cfg(unix)]
         let (uid, mode) = {
             use std::os::unix::fs::MetadataExt as _;
@@ -267,8 +317,8 @@ impl TenantDir {
     /// The first path that changed.
     pub fn recheck(&self) -> Result<(), String> {
         for (written, canonical) in &self.checked {
-            let now = std::fs::canonicalize(self.root.join(written)).ok();
-            if now.as_deref() != Some(canonical.as_path()) {
+            let now = self.root.resolve(written).ok();
+            if now.map(|(place, _)| self.root().join(place)).as_ref() != Some(canonical) {
                 return Err(format!(
                     "`{}` changed while the tenant was loaded",
                     written.display()
@@ -283,6 +333,87 @@ impl TenantDir {
         let named =
             |(written, canonical): &(PathBuf, PathBuf)| (name_of(written), canonical.clone());
         FileNames(self.checked.iter().map(named).collect())
+    }
+}
+
+/// Where the server writes a file of a tenant ([`TenantDir::written_file`]): the names that lead
+/// to it from the tenants directory on, none of them a link when it was checked. No directory is
+/// held open between two writes: a tenant may name many such files.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenPlace {
+    parent: PathBuf,
+    tenant: TenantId,
+    dir: PathBuf,
+    name: OsString,
+}
+
+impl WrittenPlace {
+    /// The file's name in [`open_dir`](Self::open_dir).
+    pub(crate) fn name(&self) -> &OsStr {
+        &self.name
+    }
+
+    /// The file's directory as it is now, held open: the tenant's directory is opened again, and
+    /// this one beneath it. A link at any component is refused, also one put there since the
+    /// tenant was loaded.
+    ///
+    /// # Errors
+    ///
+    /// When it is not reached.
+    pub(crate) fn open_dir(&self) -> std::io::Result<Dir> {
+        Root::open(&self.parent, self.tenant.as_str())
+            .map_err(std::io::Error::other)?
+            .open_dir(&self.dir)
+    }
+}
+
+/// Why a file that was opened by a name in a tenant's directory is not taken for the tenant's
+/// own ([`its_own`]).
+#[derive(Debug)]
+pub(crate) enum NotOwn {
+    /// It has another name (a hard link), which may be outside the tenant's directory.
+    MoreNames,
+    /// The name is gone or of another file since.
+    Replaced,
+    /// It is no regular file.
+    NoFile,
+    /// The system's answer.
+    Unreadable(std::io::Error),
+}
+
+impl std::fmt::Display for NotOwn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MoreNames => f.write_str(
+                "has more than one name (a hard link), which is refused: a tenant's file must be \
+                 its own",
+            ),
+            Self::Replaced => f.write_str("changed while it was read"),
+            Self::NoFile => f.write_str("is not a regular file"),
+            Self::Unreadable(e) => write!(f, "cannot be read: {e}"),
+        }
+    }
+}
+
+/// Whether `file`, opened by `name` in the open directory `dir`, is the tenant's own: the name is
+/// still of that file, and is its only one. A file with a second name (a hard link) may be one
+/// outside the tenant's directory (a secret of the platform's, or another tenant's), which no
+/// path check can see.
+///
+/// It is asked after the file is opened and again after it is read, and the bytes are used only
+/// when it holds both times. The names can still change between two looks. What keeps a file of
+/// the platform's from getting a second name in a tenant's directory at all is the system
+/// ([`crate::tenancy::hardlinks`]).
+///
+/// # Errors
+///
+/// [`NotOwn`].
+pub(crate) fn its_own(dir: &Dir, name: &OsStr, file: &std::fs::File) -> Result<(), NotOwn> {
+    match dir.look(name, file).map_err(NotOwn::Unreadable)? {
+        Look::OnlyName => Ok(()),
+        Look::MoreNames => Err(NotOwn::MoreNames),
+        Look::Elsewhere => Err(NotOwn::Replaced),
+        Look::NoFile => Err(NotOwn::NoFile),
     }
 }
 
@@ -342,8 +473,9 @@ fn relative(field: &str, path: &Path) -> Result<(), String> {
 
 fn outside(field: &str, path: &Path) -> String {
     format!(
-        "{field} `{}` resolves outside the tenant's directory (symbolic links included): a \
-         tenant file names only files inside its own directory",
+        "{field} `{}` resolves outside the tenant's directory (symbolic links included; an \
+         absolute one must start with the directory's own resolved path): a tenant file names \
+         only files inside its own directory",
         path.display()
     )
 }
@@ -586,6 +718,23 @@ mod tests {
         std::fs::write(parent.join("file"), "").unwrap();
         let e = TenantDir::open(&parent, TenantId::parse("file").unwrap()).unwrap_err();
         assert!(e.contains("not a directory"), "{e}");
+    }
+
+    /// What is opened is judged by the open handle: a FIFO that took the file's place after the
+    /// path was checked is refused, and the read does not wait for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_the_place_of_a_checked_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = tenant(tmp.path(), "acme");
+        let at = t.root().join("p.cedar");
+        std::fs::write(&at, "").unwrap();
+        let found = t.file("f", Path::new("p.cedar")).unwrap();
+        t.read(&found).unwrap();
+        std::fs::remove_file(&at).unwrap();
+        crate::test_mkfifo(&at);
+        let e = t.read(&found).unwrap_err();
+        assert!(e.contains("is not a regular file"), "{e}");
     }
 
     /// A path that resolves elsewhere after it was checked refuses the tenant at the recheck.

@@ -43,6 +43,8 @@ impl Fixture {
              [audit]\ncheckpoint_every = 4\n"
         ))
         .unwrap();
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),
@@ -1358,7 +1360,7 @@ async fn a_keys_reload_with_the_same_key_gives_the_chain_the_new_signer() {
     next.insert("alpha".to_owned(), entry);
     {
         let _keyring = state.tenants().lock_keyring();
-        crate::tenancy::put_keyring_in_force(&state, &before, next, |_| {}).unwrap();
+        crate::tenancy::put_keyring_in_force(&state, &before, next, |_| {}, || {}).unwrap();
     }
     let lifetime = |ttl: i64| {
         std::fs::write(
@@ -2224,6 +2226,7 @@ impl FakeIdp {
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: Default::default(),
+            id_token_required_claims: Vec::new(),
             user_key_claim: None,
         }
     }

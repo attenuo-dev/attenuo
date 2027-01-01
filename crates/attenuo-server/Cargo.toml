@@ -63,6 +63,7 @@ attenuo-encryption = { workspace = true }
 attenuo-proxy = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
@@ -73,7 +74,6 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "server", "http1", "client-legacy"] }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
-aws-lc-rs = { workspace = true }
 # `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions
 # reqwest already brings in; the provider is attenuo-tls's.
 rustls = { workspace = true }

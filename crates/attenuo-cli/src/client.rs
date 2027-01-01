@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use attenuo_core::media::{media_of, Media};
+use attenuo_kms::net::url_host_is_loopback;
 use attenuo_token::dpop::{DPOP_NONCE_HEADER, USE_DPOP_NONCE};
 use attenuo_token::DpopKey;
 use reqwest::header::HeaderMap;
@@ -80,6 +81,8 @@ pub(crate) struct Client {
     /// certificate. Requests are also built with it, so a request sent from its builder
     /// directly carries no certificate either.
     plain_http: reqwest::Client,
+    /// As `plain_http`, for a loopback host: never through a proxy ([`direct_if_loopback`]).
+    loopback_http: reqwest::Client,
     base: String,
     /// Where `/admin/*` goes: `--admin-server` when given, else `base`.
     admin_base: String,
@@ -92,6 +95,9 @@ pub(crate) struct Client {
     /// [`Tls::check_targets`]'s warning, printed before the first request.
     tls_warning: Option<String>,
     tls_warned: std::sync::atomic::AtomicBool,
+    /// The flags whose [`cleartext_warning`] was given: one line for each, however many
+    /// requests follow.
+    cleartext_warned: Mutex<Vec<&'static str>>,
 }
 
 impl Client {
@@ -120,8 +126,9 @@ impl Client {
         let tls_warning =
             tls.check_targets(&base, admin_base_given.then_some(admin_base.as_str()))?;
         Ok(Self {
-            http: tls.build(Target::Server, client_builder())?,
+            http: tls.build(Target::Server, client_builder_for(&base))?,
             plain_http: tls.build(Target::Admin, client_builder())?,
+            loopback_http: tls.build(Target::Admin, client_builder().no_proxy())?,
             base,
             admin_base,
             admin_base_given,
@@ -129,6 +136,7 @@ impl Client {
             nonce: Mutex::new(None),
             tls_warning,
             tls_warned: std::sync::atomic::AtomicBool::new(false),
+            cleartext_warned: Mutex::new(Vec::new()),
         })
     }
 
@@ -201,10 +209,12 @@ impl Client {
     /// has the origin (scheme, host and port) of `--server`, the client without the
     /// certificate for every other URL. So `--admin-server` on another origin never gets the
     /// certificate, whatever prefix either base URL has. One on the same origin as
-    /// `--server` is the same host, and does.
+    /// `--server` is the same host, and does. A request to a loopback host never goes through a
+    /// proxy, whichever client it gets.
     fn client_for(&self, url: &reqwest::Url) -> &reqwest::Client {
         match (origin(url.as_str()), origin(&self.base)) {
             (Some(a), Some(b)) if a == b => &self.http,
+            _ if url_host_is_loopback(url.as_str()) => &self.loopback_http,
             _ => &self.plain_http,
         }
     }
@@ -228,6 +238,9 @@ impl Client {
                 errln!("{warning}");
             }
         }
+        if let Some(warning) = self.new_cleartext_warning(path) {
+            errln!("{warning}");
+        }
         let req = req.build()?;
         let resp = self
             .client_for(req.url())
@@ -236,6 +249,24 @@ impl Client {
             .with_context(|| format!("could not reach the server at {}", self.base_for(path)))?;
         refuse_redirect(&resp, self.flag_for(path))?;
         Ok(resp)
+    }
+
+    /// The [`cleartext_warning`] to print before a request for `path`: the first time a URL it
+    /// is due for is used, `None` after that.
+    fn new_cleartext_warning(&self, path: &str) -> Option<String> {
+        if !cleartext_to_remote(self.base_for(path)) {
+            return None;
+        }
+        let flag = self.flag_for(path);
+        let mut warned = self
+            .cleartext_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.contains(&flag) {
+            return None;
+        }
+        warned.push(flag);
+        Some(cleartext_warning(flag))
     }
 
     /// The flag that sets the base URL serving `path`, for [`refuse_redirect`]'s message.
@@ -290,6 +321,22 @@ impl Client {
     pub(crate) async fn get(&self, path: &str) -> Result<Value> {
         self.send_json(path, self.plain_http.get(self.url(path)))
             .await
+    }
+
+    /// `GET` the published keys at `path`, for an admin path with the admin token. As
+    /// [`Self::get`], and no other success than `200` counts.
+    pub(crate) async fn get_keys(&self, path: &str, admin: bool) -> Result<Value> {
+        let req = self.plain_http.get(self.url(path));
+        let mut req = Some(if admin { self.admin(req)? } else { req });
+        let reply = self
+            .send_dpop(path, false, |_| Ok(req.take().expect("sent once")))
+            .await?;
+        let status = reply.status;
+        let keys = json_reply(reply)?;
+        if status != StatusCode::OK {
+            bail!("the server answered {status} to GET {path}, not 200");
+        }
+        Ok(keys)
     }
 
     pub(crate) async fn admin_get(&self, path: &str) -> Result<Value> {
@@ -496,6 +543,23 @@ fn origin(url: &str) -> Option<(String, String, Option<u16>)> {
     ))
 }
 
+/// Whether `url` is `http://` to a host that is not loopback, so that what is sent there and
+/// what is answered cross the network in cleartext.
+pub(crate) fn cleartext_to_remote(url: &str) -> bool {
+    let http = reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "http" && u.has_host());
+    http && !url_host_is_loopback(url)
+}
+
+/// The warning about a URL that [`cleartext_to_remote`] holds for; `flag` is the option that
+/// gave it.
+pub(crate) fn cleartext_warning(flag: &str) -> String {
+    format!(
+        "warning: {flag} is http:// to a host that is not loopback, so what this command sends, \
+         tokens and secrets included, and what it is answered, keys included, cross the network \
+         in cleartext and can be changed on the way; use https://"
+    )
+}
+
 /// Whether `path` is `/admin` or under it, which `--admin-server` serves.
 fn is_admin_path(path: &str) -> bool {
     let rest = path.strip_prefix("/admin").unwrap_or("x");
@@ -586,13 +650,35 @@ pub(crate) fn stable_code(body: &Value) -> Option<&str> {
 ///
 /// This one trusts the built-in roots and presents no client certificate: it is for `init`,
 /// which talks to an MCP server, not to attenuo. [`Client`] and `approval verify --jwks` add
-/// the `--tls-*` options to [`client_builder`] themselves.
-pub(crate) fn http_client() -> Result<reqwest::Client> {
-    Ok(client_builder().build()?)
+/// the `--tls-*` options to [`client_builder_for`] themselves.
+///
+/// `url` is the one the client is for: see [`direct_if_loopback`].
+pub(crate) fn http_client(url: &str) -> Result<reqwest::Client> {
+    Ok(client_builder_for(url).build()?)
+}
+
+/// `builder` for a client that sends to `url`: to a loopback host it connects directly, never
+/// through a proxy that `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` names. A proxy
+/// on another machine would look for the server on its own loopback address, and any proxy sees
+/// the token of an `http://` request.
+pub(crate) fn direct_if_loopback(
+    builder: reqwest::ClientBuilder,
+    url: &str,
+) -> reqwest::ClientBuilder {
+    if url_host_is_loopback(url) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
 }
 
 /// The settings of [`http_client`], before it is built.
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn client_builder_for(url: &str) -> reqwest::ClientBuilder {
+    direct_if_loopback(client_builder(), url)
+}
+
+/// The settings every client shares; which hosts it sends to is not known here.
+fn client_builder() -> reqwest::ClientBuilder {
     attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -672,7 +758,8 @@ const MCP_REQUEST_ID: i64 = 1;
 /// Is `v` the answer to request `id`? It must be an object with a `result` or an `error`
 /// and no `method`, and its id must be that number, as the proxy matches it (`1.0` is `1`;
 /// `true` and `"1"` are not), or it is an error with a null or no id (the proxy's own
-/// refusals, and a REST refusal such as `{"error": "no_root_grant"}`). An MCP server can
+/// refusals, a REST refusal such as `{"error": "no_root_grant"}`, and an MCP server's error,
+/// which the proxy records as a message of that server before it relays it). An MCP server can
 /// answer under another id, and the proxy does not record or label such a message as the
 /// call's result.
 fn answers(v: &Value, id: i64) -> bool {
@@ -748,6 +835,60 @@ pub(crate) fn query_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleartext_to_a_remote_host_is_noticed() {
+        for remote in [
+            "http://attenuo.example",
+            "http://10.0.0.5:8080",
+            "http://[2001:db8::1]:8080",
+            // Names that a resolver may send anywhere.
+            "http://a.localhost",
+            "http://127.0.0.1.test",
+        ] {
+            assert!(cleartext_to_remote(remote), "{remote}");
+        }
+        for fine in [
+            "https://attenuo.example",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "not a url",
+        ] {
+            assert!(!cleartext_to_remote(fine), "{fine}");
+        }
+    }
+
+    /// One line for each flag, before the first request it is about, and none for a URL that is
+    /// `https://` or loopback.
+    #[test]
+    fn a_cleartext_server_is_warned_of_once_for_each_flag() {
+        let client = |server, admin| Client::new(server, admin, None, &Tls::default()).unwrap();
+        let one = client("http://main.test:8080", None);
+        let w = one.new_cleartext_warning("/token").unwrap();
+        assert!(w.starts_with("warning: --server is http://"), "{w}");
+        assert!(w.contains("https://") && !w.contains('\n'), "{w}");
+        assert_eq!(one.new_cleartext_warning("/token"), None);
+        // Without --admin-server, `/admin/*` goes to the URL that was warned about.
+        assert_eq!(one.new_cleartext_warning("/admin/leases/x"), None);
+
+        let both = client("http://main.test", Some("http://adm.test"));
+        let w = both.new_cleartext_warning("/admin/audit").unwrap();
+        assert!(w.starts_with("warning: --admin-server is http://"), "{w}");
+        assert_eq!(both.new_cleartext_warning("/admin/audit"), None);
+        let w = both.new_cleartext_warning("/healthz").unwrap();
+        assert!(w.starts_with("warning: --server is http://"), "{w}");
+
+        // Each URL is judged by itself.
+        let split = client("https://main.test", Some("http://adm.test"));
+        assert_eq!(split.new_cleartext_warning("/token"), None);
+        assert!(split.new_cleartext_warning("/admin/audit").is_some());
+        let split = client("http://main.test", Some("http://127.0.0.1:9102"));
+        assert_eq!(split.new_cleartext_warning("/admin/audit"), None);
+        assert!(split.new_cleartext_warning("/token").is_some());
+    }
 
     /// An answer is read as an export is: the anchor of a prune comes in one, and is checked
     /// against its signature.

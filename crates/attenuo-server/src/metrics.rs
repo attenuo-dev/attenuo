@@ -231,6 +231,34 @@ pub enum TimeoutKind {
     Handler = 1,
 }
 
+/// What the look-up of the session of a request's cookie came to (`result` of
+/// `console_session_lookups_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleLookup {
+    /// A live session.
+    Live,
+    /// No live session has this id.
+    None,
+    /// The look-up got no turn: too many others ran and waited.
+    Overloaded,
+    /// The store did not answer, or what it holds cannot be read.
+    Failed,
+}
+
+impl ConsoleLookup {
+    /// In the order of the variants, which index the counters.
+    const ALL: [Self; 4] = [Self::Live, Self::None, Self::Overloaded, Self::Failed];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::None => "none",
+            Self::Overloaded => "overloaded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// The steps on the way to a new delegated token key ([`Metrics`]' `delegated_key_failures`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DelegatedKeyStep {
@@ -595,6 +623,11 @@ pub struct Metrics {
     /// Console sign-ins refused because sessions whose roles all come from tenant files had
     /// their share of the session cap (tenancy on).
     console_tenant_share_refusals: AtomicU64,
+    /// Look-ups of the session of a request's cookie, by [`ConsoleLookup`].
+    console_session_lookups: [AtomicU64; ConsoleLookup::ALL.len()],
+    /// The callbacks of console sign-ins that ask the identity provider, or wait to.
+    /// Those of the open places, and those of the kept ones.
+    sign_in_callbacks: [std::sync::Arc<SignInCallbacks>; 2],
     /// How the last signature of each class asked of the external signer went: 0 none yet,
     /// 1 it verified, 2 it failed (for `/readyz`), by [`attenuo_token::SignatureClass::ALL`].
     signer_last: [std::sync::atomic::AtomicU8; 2],
@@ -750,9 +783,71 @@ impl Default for Metrics {
             console_sso: std::sync::atomic::AtomicBool::new(false),
             console_token_logins: AtomicU64::new(0),
             console_tenant_share_refusals: AtomicU64::new(0),
+            console_session_lookups: Default::default(),
+            sign_in_callbacks: Default::default(),
             signer_last: Default::default(),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
             signer_credentials: Mutex::default(),
+        }
+    }
+}
+
+/// The callbacks of console sign-ins that ask the identity provider, or wait to.
+#[derive(Debug, Default)]
+pub(crate) struct SignInCallbacks {
+    asking: AtomicU64,
+    waiting: AtomicU64,
+    refused: AtomicU64,
+}
+
+impl SignInCallbacks {
+    /// As many ask the provider now, and as many wait.
+    pub(crate) fn show(&self, asking: usize, waiting: usize) {
+        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        self.asking.store(n(asking), Ordering::Relaxed);
+        self.waiting.store(n(waiting), Ordering::Relaxed);
+    }
+
+    /// Count one that got no place in time.
+    pub(crate) fn refused(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The series of the open and of the kept places.
+    fn render(both: &[std::sync::Arc<Self>; 2], out: &mut String) {
+        let both = [("open", &both[0]), ("kept", &both[1])];
+        header_lines(
+            out,
+            "console_sign_in_callbacks",
+            "Callbacks of console sign-ins ([admin_ui.oidc]) by the places they use (open, or \
+             kept for known browsers and step-ups) and state: asking the identity provider, or \
+             waiting for a place to ask from. Written only when sign-in is on.",
+            "gauge",
+        );
+        for (places, of) in both {
+            for (state, n) in [("asking", &of.asking), ("waiting", &of.waiting)] {
+                let n = n.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_console_sign_in_callbacks{{places=\"{places}\",state=\"{state}\"}} \
+                     {n}"
+                );
+            }
+        }
+        header_lines(
+            out,
+            "console_sign_ins_refused_total",
+            "Console sign-ins refused because no place to ask the identity provider from came \
+             free in time (console_sign_ins_full), by the places they waited for. Written only \
+             when sign-in is on.",
+            "counter",
+        );
+        for (places, of) in both {
+            let n = of.refused.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_console_sign_ins_refused_total{{places=\"{places}\"}} {n}"
+            );
         }
     }
 }
@@ -1319,6 +1414,16 @@ impl Metrics {
     /// Count one console login with an admin token while sign-in is on.
     pub fn console_token_login(&self) {
         self.console_token_logins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The session of a request's cookie was looked up on the console.
+    pub(crate) fn console_session_lookup(&self, found: ConsoleLookup) {
+        self.console_session_lookups[found as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The numbers of the callbacks of console sign-ins.
+    pub(crate) fn sign_in_callbacks(&self, kept: bool) -> &std::sync::Arc<SignInCallbacks> {
+        &self.sign_in_callbacks[usize::from(kept)]
     }
 
     /// Count one console sign-in refused at the tenant sessions' share of the cap.
@@ -2533,6 +2638,23 @@ impl Metrics {
             );
             let n = self.console_token_logins.load(Ordering::Relaxed);
             let _ = writeln!(out, "{PREFIX}_console_token_logins_total {n}");
+            header_lines(
+                &mut out,
+                "console_session_lookups_total",
+                "Look-ups of the session of a request's cookie, by result: live, none (no live \
+                 session has this id), overloaded (too many look-ups were waiting, answered 503) \
+                 or failed (the store). Written only when sign-in is on.",
+                "counter",
+            );
+            for (result, n) in ConsoleLookup::ALL.iter().zip(&self.console_session_lookups) {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_console_session_lookups_total{{result=\"{}\"}} {}",
+                    result.as_str(),
+                    n.load(Ordering::Relaxed)
+                );
+            }
+            SignInCallbacks::render(&self.sign_in_callbacks, &mut out);
             // Only from the first refusal on: a server that never refused one (tenancy off
             // among them) writes the series it always wrote.
             let n = self.console_tenant_share_refusals.load(Ordering::Relaxed);
@@ -2621,6 +2743,8 @@ impl Metrics {
                     true
                 } else if *set == crate::cluster_status::CONSOLE_ROLES {
                     console
+                } else if *set == crate::cluster_status::CONFIG {
+                    true
                 } else {
                     tenancy
                 }
@@ -2633,7 +2757,11 @@ impl Metrics {
              the last leader recorded (Postgres), by set. Always 0 on SQLite.",
             "counter",
         );
-        for &(i, set) in &sets {
+        // `config` refuses no takeover: it is in the drift only.
+        let refusing = sets
+            .iter()
+            .filter(|(_, set)| *set != crate::cluster_status::CONFIG);
+        for &(i, set) in refusing {
             let n = counters.map_or(0, |c| {
                 c.takeover_digest_mismatches[i].load(Ordering::Relaxed)
             });
@@ -2647,7 +2775,8 @@ impl Metrics {
             "cluster_digest_drift",
             "1 when this node's files of a set differ from the digests in force at its last \
              check (its report every 5 s, or a refused takeover), 0 otherwise (Postgres), by \
-             set. Always 0 on SQLite.",
+             set. `config`, the settings only a start reads, refuses no takeover. Always 0 on \
+             SQLite.",
             "gauge",
         );
         for &(i, set) in &sets {
@@ -2720,13 +2849,31 @@ impl Metrics {
             "Tenant chains a full rollback check could not judge against the sink, counted once \
              per chain and run (Postgres): the sink holds a checkpoint of the chain and this \
              node holds no key of it (whether or not the database holds the chain), or, at a \
-             start or a takeover, the checkpoint does not verify under the tenant's keys. The \
+             start, a takeover or a reconnect, the checkpoint does not verify under the tenant's keys. The \
              tenant is held with no keys, and its chain is judged under its keys before they go \
-             in force. A required reference changes nothing here. Always 0 on SQLite.",
+             in force. A required reference changes nothing here. A tenant that this node knows \
+             as disabled, removed or retired counts in cluster_rollback_unserved_total when the \
+             database holds the record that this checkpoint is of, or a prune anchor that names \
+             it. A chain with no key also counts \
+             here while the sink shows no checkpoint to go by: its answer cannot be read, or is \
+             older than a recorded delivery, or empty while there is one. Always 0 on SQLite.",
             "counter",
         );
         let n = counters.map_or(0, |c| c.rollback_unjudged.load(Ordering::Relaxed));
         let _ = writeln!(out, "{PREFIX}_cluster_rollback_unjudged_total {n}");
+        header_lines(
+            out,
+            "cluster_rollback_unserved_total",
+            "Chains of tenants that this node knows as disabled, removed or retired, which a full \
+             rollback check did not judge, counted once per chain and run (Postgres): the sink \
+             holds a checkpoint of the chain, the database holds the record it is of (or a prune \
+             anchor that names that record), and this node has no keys of a tenant that is not \
+             served. The chain is judged under its keys before \
+             the tenant is served again. Always 0 on SQLite.",
+            "counter",
+        );
+        let n = counters.map_or(0, |c| c.rollback_unserved.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{PREFIX}_cluster_rollback_unserved_total {n}");
         header_lines(
             out,
             "cluster_rollback_late_total",
@@ -3838,8 +3985,9 @@ impl Metrics {
         header_lines(
             out,
             "proxy_upstream_messages_withheld_total",
-            "Requests and notifications an upstream sent on its own that the proxy withheld \
-             because the run's budget of recorded messages for that upstream was used up for \
+            "Requests and notifications an upstream sent on its own, and errors it sent with a \
+             null or missing id or in answer to a request that got no decision, that the proxy \
+             withheld because the run's budget of recorded messages for that upstream was used up for \
              the minute ([limits] upstream_messages_per_minute). Neither recorded nor relayed.",
             "counter",
         );
@@ -4317,8 +4465,11 @@ mod tests {
             "cluster_takeover_digest_mismatches_total",
         ] {
             let got = samples(&out, name);
+            // `config` refuses no takeover, so no refusal counts it.
+            let config = (name == "cluster_digest_drift").then_some("config");
             let want: Vec<String> = crate::cluster_status::SETS
-                .iter()
+                .into_iter()
+                .chain(config)
                 .map(|set| format!("{PREFIX}_{name}{{set=\"{set}\"}} 0"))
                 .collect();
             assert_eq!(got, want, "{name}");
@@ -4328,7 +4479,7 @@ mod tests {
         m.show_tenancy_digest_sets();
         let out = m.render();
         let drift = samples(&out, "cluster_digest_drift");
-        assert_eq!(drift.len(), 9, "{drift:?}");
+        assert_eq!(drift.len(), 10, "{drift:?}");
         assert!(drift.contains(&format!(
             "{PREFIX}_cluster_digest_drift{{set=\"tenant_keys\"}} 1"
         )));

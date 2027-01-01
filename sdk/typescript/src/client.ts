@@ -153,15 +153,35 @@ interface RetryBound {
   waiting?: (ms: number) => void;
 }
 
+/** The `format` of `/.well-known/attenuo-audit-keys.json`. */
+const AUDIT_KEYS_FORMAT = "attenuo-audit-keys-v1";
+
 /**
- * `value` as one percent-encoded URL path segment; `.` and `..` are refused because URL
- * normalization removes them even when encoded (SR-31).
+ * What `auditKeys` returns: the audit keys document, or the JWK Set of a server from before it,
+ * which has `keys` only.
  */
-function pathSegment(value: string, what: string): string {
-  if (value === "" || value === "." || value === "..") {
-    throw new TypeError(`${what} must be a non-empty name, got ${JSON.stringify(value)}`);
+export interface AuditKeys extends Jwks {
+  /** The keys that verify the audit log, the one that signs it now first. */
+  keys: NonNullable<Jwks["keys"]>;
+  format?: string;
+  /** Who certified the delegated token keys in use. They verify no checkpoint. */
+  authorities?: NonNullable<Jwks["keys"]>;
+}
+
+async function auditKeysOf(
+  res: Response,
+  what: "audit keys document" | "JWKS",
+): Promise<AuditKeys> {
+  const b = w.asObject(await w.keysBody(res, what), what);
+  if (!Array.isArray(b.keys)) {
+    throw new AttenuoError(`server sent no ${what}: it has no \`keys\` list`);
   }
-  return encodeURIComponent(value);
+  if (what !== "JWKS" && b.format !== AUDIT_KEYS_FORMAT) {
+    throw new AttenuoError(
+      `server sent no ${what}: its \`format\` is not \`${AUDIT_KEYS_FORMAT}\``,
+    );
+  }
+  return b as unknown as AuditKeys;
 }
 
 export class AttenuoClient {
@@ -324,7 +344,7 @@ export class AttenuoClient {
     params: Record<string, unknown>,
     sessionId?: string,
   ): Promise<{ result: Record<string, unknown>; decisionId?: string; response: Response }> {
-    const path = `/mcp/${encodeURIComponent(server)}`;
+    const path = `/mcp/${w.pathSegment(server, "server")}`;
     const jwt = bearer(token, this.token);
     const headers = mcpHeaders(jwt, sessionId, { contentHeaders: true });
     delete headers.Authorization; // replaced by `auth` (lowercase), with a proof when keyed
@@ -394,7 +414,7 @@ export class AttenuoClient {
     args: Record<string, unknown> = {},
     opts: CallToolStreamOptions = {},
   ): AsyncIterable<StreamEvent> {
-    const path = `/mcp/${encodeURIComponent(server)}`;
+    const path = `/mcp/${w.pathSegment(server, "server")}`;
     const jwt = bearer(token, this.token);
     const maxEventBytes = opts.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;
     if (!(maxEventBytes > 0)) throw new TypeError("maxEventBytes must be positive");
@@ -506,7 +526,7 @@ export class AttenuoClient {
     if (typeof sessionId !== "string" || sessionId === "") {
       throw new TypeError("sessionId must be the Mcp-Session-Id to close");
     }
-    const path = `/mcp/${pathSegment(server, "server")}`;
+    const path = `/mcp/${w.pathSegment(server, "server")}`;
     const auth = this.auth(bearer(token, this.token), path, "DELETE");
     const headers = { accept: w.MCP_ACCEPT, [w.SESSION_HEADER]: sessionId };
     const res = await this.post(
@@ -533,10 +553,7 @@ export class AttenuoClient {
    * has a key). Anyone else gets a 404 `ApiError`.
    */
   async getApproval(approvalId: string, token?: Token | string): Promise<w.Approval> {
-    if (approvalId === "" || approvalId === "." || approvalId === "..") {
-      throw new TypeError(`approvalId must be a non-empty name, got ${JSON.stringify(approvalId)}`);
-    }
-    const path = `/approvals/${encodeURIComponent(approvalId)}`;
+    const path = `/approvals/${w.pathSegment(approvalId, "approvalId")}`;
     const res = await this.post(
       path,
       this.auth(bearer(token, this.token), path, "GET"),
@@ -619,7 +636,7 @@ export class AttenuoClient {
     idToken: string,
     decision: "grant" | "decline",
   ): Promise<w.Approval> {
-    const path = `/approvals/${pathSegment(approvalId, "approvalId")}`;
+    const path = `/approvals/${w.pathSegment(approvalId, "approvalId")}`;
     const headers = w.idTokenHeaders(idToken);
     const json = w.approvalDecisionBody(decision);
     const res = await this.retrying(() => this.http.post(path, { headers, json }));
@@ -742,9 +759,36 @@ export class AttenuoClient {
         );
       }
     } else {
-      endpoint = `${this.serverUrl}/mcp/${pathSegment(serverOrEndpoint, "server")}`;
+      endpoint = `${this.serverUrl}/mcp/${w.pathSegment(serverOrEndpoint, "server")}`;
     }
     return discoverResource(endpoint, { ...rest, fetch: this.http.fetcher });
+  }
+
+  /**
+   * The public keys that verify the audit log's checkpoints and prune anchors, for
+   * `checkpointPublicKeys` of `verifyExport`.
+   *
+   * This is `GET /.well-known/attenuo-audit-keys.json`, whole: `format`, `keys` and
+   * `authorities`. It has keys that the JWKS does not, those of
+   * `[issuer] previous_audit_key_paths`; they verify no token. Its `authorities` verify no
+   * checkpoint, and no verifier here reads them. A server from before the document answers
+   * `404`, and then, and only then, its JWKS is returned. Any other answer that is not the
+   * document throws. For a tenant's chain, make the client with the tenant's URL
+   * (`https://host/t/<tenant>`).
+   *
+   * A proxy that answers `404` for the document in front of a newer server leads to the JWKS
+   * too. The result then has no `format`, and no key that is listed for the audit log only, so
+   * entries that such a key signed do not verify with it.
+   *
+   * Keys fetched from the server only show that an export is consistent with what the server
+   * publishes. Save the document with each export to have a stronger check later.
+   */
+  async auditKeys(): Promise<AuditKeys> {
+    const get = (path: string) => this.retrying(() => this.http.get(path));
+    const res = await get("/.well-known/attenuo-audit-keys.json");
+    if (res.status !== 404) return auditKeysOf(res, "audit keys document");
+    await res.body?.cancel().catch(() => undefined);
+    return auditKeysOf(await get("/.well-known/jwks.json"), "JWKS");
   }
 
   /** `GET /.well-known/jwks.json`. */

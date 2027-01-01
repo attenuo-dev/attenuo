@@ -1,6 +1,6 @@
 //! The parts of a sign-in at an OpenID Connect provider that do not depend on who signs in: the
 //! provider's discovery document with its checks, the authorization URL, the redemption of a
-//! code, random values, the values made from the login secret, cookies, and the bounded log
+//! code, random values, cookies, and the bounded log
 //! lines about a provider that fails. The console's sign-in ([`crate::console_oidc`]) uses them.
 //! The refusals and their codes, the labels and the names of the cookies are the caller's.
 
@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use attenuo_core::log_limit::LogLimit;
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -22,6 +23,8 @@ use crate::idp::jwks;
 const LOG_TARGET: &str = "attenuo_server::console_oidc";
 /// How long the discovery document is kept.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+/// How long a failed fetch of the discovery document is the answer before the next one.
+const DISCOVERY_FAILURE_STANDS: Duration = Duration::from_secs(5);
 /// Largest token endpoint answer read.
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -33,6 +36,17 @@ pub(crate) struct Discovery {
     pub(crate) end_session_endpoint: Option<String>,
 }
 
+/// How a fetch of the discovery document ended, and when.
+type Fetched = (Result<Arc<Discovery>, ProviderFault>, Instant);
+
+/// How long `outcome` is the answer, from the end of its fetch.
+fn stands(outcome: &Result<Arc<Discovery>, ProviderFault>) -> Duration {
+    match outcome {
+        Ok(_) => DISCOVERY_TTL,
+        Err(_) => DISCOVERY_FAILURE_STANDS,
+    }
+}
+
 /// Why the provider gave no answer that can be used. The log says what was wrong; the caller
 /// answers with a refusal of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +55,36 @@ pub(crate) enum ProviderFault {
     Unavailable,
     /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
     CodeRefused,
+    /// The token endpoint refused this client (HTTP 401 or `invalid_client`), whatever the code.
+    ClientRefused,
+    /// The token endpoint is asked too often (HTTP 429) or failed (HTTP 5xx): ask nothing for
+    /// this long.
+    AskLess(Duration),
+}
+
+/// How long a token endpoint is left alone that answered 429 without saying how long.
+const PAUSE_TOO_OFTEN: Duration = Duration::from_secs(5);
+/// How long it is left alone after an error of its own, without saying how long. Short, since
+/// some providers answer a made-up code with one.
+const PAUSE_FAILED: Duration = Duration::from_secs(1);
+/// The longest pause taken from a `Retry-After`.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// How long the answer with `status` and `headers` asks to leave the token endpoint alone: its
+/// `Retry-After` in seconds, 1 to [`LONGEST_PAUSE`], or a time of our own. `None` for an answer
+/// that is about the code.
+fn pause_of(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    let own = match status {
+        StatusCode::TOO_MANY_REQUESTS => PAUSE_TOO_OFTEN,
+        s if s.is_server_error() => PAUSE_FAILED,
+        _ => return None,
+    };
+    let asked = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .map(|s| Duration::from_secs(s).clamp(Duration::from_secs(1), LONGEST_PAUSE));
+    Some(asked.unwrap_or(own))
 }
 
 /// What the provider and its client agreed on in advance, without the client's secret.
@@ -63,9 +107,10 @@ pub(crate) struct OidcClient {
     client_secret: Zeroizing<String>,
     redirect_uri: String,
     scopes: Vec<String>,
-    http: reqwest::Client,
-    /// The discovery document as last fetched, `None` before the first sign-in.
-    discovery: Mutex<Option<(Arc<Discovery>, Instant)>>,
+    http: jwks::FetchClient,
+    /// The last fetch of the discovery document, running or ended; `None` before the first
+    /// sign-in.
+    discovery: Mutex<Option<Shared<BoxFuture<'static, Fetched>>>>,
 }
 
 impl OidcClient {
@@ -76,7 +121,7 @@ impl OidcClient {
         log: &'static LogLimit,
         registration: Registration,
         client_secret: Zeroizing<String>,
-        http: reqwest::Client,
+        http: jwks::FetchClient,
     ) -> Self {
         let Registration {
             issuer,
@@ -97,17 +142,52 @@ impl OidcClient {
         }
     }
 
-    pub(crate) async fn discovery(&self) -> Result<Arc<Discovery>, ProviderFault> {
-        if let Some((d, at)) = self
-            .discovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            if at.elapsed() < DISCOVERY_TTL {
-                return Ok(d.clone());
+    /// The provider's discovery document, at most [`DISCOVERY_TTL`] old.
+    ///
+    /// One fetch runs at a time, and all who need the document wait for its end. It runs in a
+    /// task of its own, so it goes on when those who wait go away. A failed one is the answer
+    /// for [`DISCOVERY_FAILURE_STANDS`]. So the number of requests that need the document does
+    /// not decide how often the provider is asked for it.
+    pub(crate) async fn discovery(self: &Arc<Self>) -> Result<Arc<Discovery>, ProviderFault> {
+        loop {
+            let fetch = {
+                let mut last = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+                let ended = last.as_ref().and_then(|fetch| fetch.peek());
+                match (&*last, ended) {
+                    (_, Some((outcome, at))) if at.elapsed() < stands(outcome) => {
+                        return outcome.clone();
+                    }
+                    (Some(running), None) => running.clone(),
+                    _ => last.insert(self.start_fetch()).clone(),
+                }
+            };
+            // A fetch that ended with nobody waiting for it is read here for the first time, so
+            // its time may be over.
+            let (outcome, at) = fetch.await;
+            if at.elapsed() < stands(&outcome) {
+                return outcome;
             }
         }
+    }
+
+    /// Fetch the discovery document in a task of its own, and give what waits for its end. A
+    /// task that stopped without an outcome counts as a failed fetch. It takes no place of the
+    /// request along: there is one such task at a time, and it ends at the client's timeout.
+    fn start_fetch(self: &Arc<Self>) -> Shared<BoxFuture<'static, Fetched>> {
+        let client = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let outcome = client.fetch_discovery().await;
+            (outcome, Instant::now())
+        });
+        async move {
+            task.await
+                .unwrap_or_else(|_| (Err(ProviderFault::Unavailable), Instant::now()))
+        }
+        .boxed()
+        .shared()
+    }
+
+    async fn fetch_discovery(&self) -> Result<Arc<Discovery>, ProviderFault> {
         let url = format!(
             "{}/.well-known/openid-configuration",
             self.issuer.trim_end_matches('/')
@@ -118,13 +198,10 @@ impl OidcClient {
                 self.warn("discovery", &e, "the provider's discovery failed");
                 ProviderFault::Unavailable
             })?;
-        let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
+        self.read_discovery(&doc).map(Arc::new).map_err(|e| {
             self.warn("discovery_refused", &e, "the discovery document is refused");
             ProviderFault::Unavailable
-        })?);
-        *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((d.clone(), Instant::now()));
-        Ok(d)
+        })
     }
 
     /// The discovery document's endpoints, if it names the configured issuer exactly and
@@ -218,8 +295,17 @@ impl OidcClient {
                 resp.status()
             )));
         }
-        let ok = resp.status().is_success();
+        if let Some(pause) = pause_of(resp.status(), resp.headers()) {
+            self.warn(
+                "token_endpoint",
+                &format!("answered HTTP {}", resp.status()),
+                "the token endpoint asks for less or failed",
+            );
+            return Err(ProviderFault::AskLess(pause));
+        }
+        // RFC 6749 section 5.1: a successful answer has the status 200, and no other one.
         let status = resp.status();
+        let ok = status == reqwest::StatusCode::OK;
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -242,6 +328,10 @@ impl OidcClient {
                 .take(64)
                 .collect();
             tracing::info!(target: LOG_TARGET, %status, error = ?error, "{}: the token endpoint refused the code", self.flow);
+            // RFC 6749 section 5.2.
+            if status == StatusCode::UNAUTHORIZED || error == "invalid_client" {
+                return Err(ProviderFault::ClientRefused);
+            }
             return Err(ProviderFault::CodeRefused);
         }
         doc.get("id_token")
@@ -283,16 +373,6 @@ pub(crate) fn b64(b: &[u8]) -> String {
 
 pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
-}
-
-/// A value of a sign-in made from its `login_secret`: the SHA-256 of `label` and the secret,
-/// base64url (43 characters). One way, and another value under each label; the caller gives a
-/// label of its own to each value it needs.
-pub(crate) fn derived_value(label: &[u8], login_secret: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(label);
-    h.update(login_secret.as_bytes());
-    b64(&h.finalize())
 }
 
 /// `Set-Cookie` of the cookie `name`: `HttpOnly; Secure; Path=/` with this `SameSite`, and no

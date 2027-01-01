@@ -126,7 +126,7 @@ note "(The dev mint stands in for alice's login, an OIDC ID token at POST /token
 step 0 'attenuo token root --subject alice --agent shopper'
 SHOPPER="$(field token)"; RUN="$(field lease)"
 [ -n "$SHOPPER" ] && [ -n "$RUN" ] || { echo "!! no token or lease in the output" >&2; exit 1; }
-step 0 'attenuo token inspect "$SHOPPER" --verify'
+step 0 'printf "%s\n" "$SHOPPER" | attenuo token inspect - --verify'
 expect 'sum(amount) <= 10000'
 note "The run's lease is its budget account. Nothing spent yet:"
 step 0 'attenuo lease tree "$RUN"'

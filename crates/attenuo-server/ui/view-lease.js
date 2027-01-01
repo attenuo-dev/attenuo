@@ -302,7 +302,7 @@ function openRevoke(leaseId, tree, done) {
   const tail = leaseId.slice(-CONFIRM_CHARS);
   const activeAgents = [...new Set(tree.nodes.filter((n) => n.active).map((n) => n.agent || (agentSealed(n, tree) ? 'an agent whose name is sealed' : 'unknown agent')))];
   const confirmInput = h('input', { id: 'revoke-confirm', autocomplete: 'off', spellcheck: 'false', maxlength: 64, required: true });
-  const reasonInput = h('input', { id: 'revoke-reason', autocomplete: 'off', required: true, placeholder: 'agent session compromised' });
+  const reasonInput = h('input', { id: 'revoke-reason', autocomplete: 'off', required: true, maxlength: 500, placeholder: 'agent session compromised' });
   const go = h('button', { type: 'submit', class: 'danger', disabled: true }, 'Revoke');
   const err = h('p', { class: 'callout bad', role: 'alert' });
   err.hidden = true;

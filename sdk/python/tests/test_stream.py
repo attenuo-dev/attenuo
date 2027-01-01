@@ -708,3 +708,63 @@ async def test_plain_answer_under_a_boolean_id_is_refused(make: Any) -> None:  #
     client, _ = make(lambda r: httpx.Response(200, json={**result("same number"), "id": 1.0}))
     events = await collect(client.call_tool_stream("TOK", "github", "read_file"))
     assert events[-1].result is not None and events[-1].result.text == "same number"
+
+
+# An error that names no request. The proxy records it as text of the upstream before it relays
+# it, or sends a ``label_error`` in its place (JSON) or nothing (an event).
+_NO_ID: dict[str, Any] = {"jsonrpc": "2.0", "error": {"code": -32000, "message": "stray"}}
+_NULL_ID = {**_NO_ID, "id": None}
+
+
+@pytest.mark.parametrize("stray", [_NULL_ID, _NO_ID], ids=["null id", "no id"])
+async def test_an_error_without_an_id_is_raised_as_the_upstreams(
+    make: Any,  # noqa: F811
+    stray: dict[str, Any],
+) -> None:
+    answers = {
+        "json": httpx.Response(200, json=stray),
+        "sse": httpx.Response(200, text=event(stray), headers=SSE),
+        "sse with the result": httpx.Response(
+            200, text=event(stray) + event(result("mine")), headers=SSE
+        ),
+    }
+    for name, answer in answers.items():
+        client, _ = make(lambda r, a=answer: a)
+        with pytest.raises(RpcError, match="stray") as caught:
+            await call(client, "call_tool", "TOK", "github", "read_file")
+        assert caught.value.code == -32000, name
+
+
+@pytest.mark.parametrize("stray", [_NULL_ID, _NO_ID], ids=["null id", "no id"])
+async def test_an_error_without_an_id_does_not_end_a_stream(
+    make: Any,  # noqa: F811
+    stray: dict[str, Any],
+) -> None:
+    body = event(stray) + event(result("mine"))
+    client, _ = make(lambda r: httpx.Response(200, text=body, headers=SSE))
+    events = await collect(client.call_tool_stream("TOK", "github", "read_file"))
+    assert [e.is_final for e in events] == [False, True]
+    assert events[0].message["error"]["message"] == "stray"
+    assert events[1].result is not None and events[1].result.text == "mine"
+
+
+async def test_what_stands_in_for_a_withheld_error_without_an_id_is_an_error(
+    make: Any,  # noqa: F811
+) -> None:
+    denial = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+            "code": -32003,
+            "message": "attenuo: denied: label_error",
+            "data": {"reason": "label_error", "decision_id": CUT_ID},
+        },
+    }
+    headers = {"x-attenuo-decision-id": CUT_ID}
+    client, _ = make(lambda r: httpx.Response(200, json=denial, headers=headers))
+    with pytest.raises(Denied) as caught:
+        await call(client, "call_tool", "TOK", "github", "read_file")
+    assert caught.value.reason == "label_error"
+    client, _ = make(lambda r: httpx.Response(200, text="", headers=SSE))
+    with pytest.raises(AttenuoError, match="no JSON-RPC response"):
+        await call(client, "call_tool", "TOK", "github", "read_file")

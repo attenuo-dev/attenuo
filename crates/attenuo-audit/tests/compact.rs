@@ -1440,8 +1440,6 @@ fn a_compaction_and_a_backup_carry_the_accounts_and_groups() {
         clock_step_seconds: 60,
         max_sessions: 4,
         max_sessions_per_subject: 2,
-        max_pending_logins: 4,
-        max_pending_logins_per_client: 2,
     };
     let bounds = AccountBounds {
         sessions: limits,
@@ -1507,7 +1505,7 @@ fn a_compaction_and_a_backup_carry_the_accounts_and_groups() {
              ORDER BY id",
             "SELECT id || display_name || external_id || incomplete FROM console_groups",
             "SELECT group_id || account_id FROM console_group_members ORDER BY account_id",
-            "SELECT id || change_counter || unknown_change || issuer || client_id || join_claim \
+            "SELECT id || change_counter || unknown_change || cancel_counter || issuer || client_id || join_claim \
              || unknown_accounts FROM console_scim_state",
         ]
         .iter()

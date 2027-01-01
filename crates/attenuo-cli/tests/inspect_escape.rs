@@ -330,7 +330,12 @@ fn a_decoding_error_that_quotes_the_token_is_escaped() {
     let out = run(&["token", "inspect", &join(&header, &claims, &sig)]);
     assert!(!out.status.success());
     let stderr = text(&out.stderr);
-    assert_safe("decode error", &stderr, Some(1), 0);
+    // One line for the error, after the one that says the token is on the command line.
+    assert!(
+        stderr.starts_with("warning: a token as an argument of `token inspect`"),
+        "{stderr}"
+    );
+    assert_safe("decode error", &stderr, Some(2), 0);
     assert!(stderr.contains(MARK), "{stderr}");
 }
 

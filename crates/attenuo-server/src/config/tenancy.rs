@@ -73,6 +73,13 @@ pub struct TenancySection {
     /// waived by `{"allow_empty": true}` in its body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guard_allow_empty: bool,
+    /// Start on a system that lets an account give another account's file a second name (Linux
+    /// with `fs.protected_hardlinks` not at 1, or not readable). Default `false`: that refuses
+    /// the start and a tenants reload (`crate::tenancy::hardlinks`). `true` says that the
+    /// host has it at 1, checked as root, or that nobody but the platform can write in the
+    /// tenants' directories.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unprotected_hardlinks: bool,
     /// The directory that holds one subdirectory of signing keys per tenant, outside
     /// `directory` (ADR-0039 section 2, "Keys are not in the tenant's directory"):
     /// `<keys_directory>/<tenant>/signing.pem`, made at the tenant's first load when missing,
@@ -161,6 +168,11 @@ pub struct TenancySection {
     /// own files.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub imports: std::collections::BTreeMap<String, PinnedImport>,
+    /// Keys that signed a tenant's audit chain and must not be trusted any more, by `kid`: what
+    /// `[issuer] dropped_audit_kids` is for the default tenant's. Read at start, on SQLite. A
+    /// tenant whose keys hold one of them is held with no keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_audit_kids: Vec<String>,
 }
 
 /// `[tenancy.imports.<tenant>]`.
@@ -244,6 +256,7 @@ impl Default for TenancySection {
             directory: None,
             guard_policies: None,
             guard_allow_empty: false,
+            allow_unprotected_hardlinks: false,
             keys_directory: None,
             vault: None,
             egress_allow: Vec::new(),
@@ -260,6 +273,7 @@ impl Default for TenancySection {
             overrides: std::collections::BTreeMap::new(),
             reuse_names: Vec::new(),
             imports: std::collections::BTreeMap::new(),
+            dropped_audit_kids: Vec::new(),
         }
     }
 }
@@ -899,8 +913,9 @@ impl TenancySection {
     }
 
     /// The checks of a section with tenancy on, made by a start before it opens the store:
-    /// `directory` an existing directory; `[issuer] issuer` not under the tenants' issuer URLs
-    /// (`check_platform_issuer`); `egress_allow` set and valid; exactly one of
+    /// `directory` an existing directory; on Linux the kernel's setting on hard links on, or
+    /// allowed not to be (`crate::tenancy::hardlinks`); `[issuer] issuer` not under the tenants'
+    /// issuer URLs (`check_platform_issuer`); `egress_allow` set and valid; exactly one of
     /// `keys_directory` and `[tenancy.vault]`; `keys_directory` and `guard_policies` outside
     /// `directory`; the caps within the platform's limits. Returns the canonical `directory`.
     ///
@@ -908,11 +923,20 @@ impl TenancySection {
     ///
     /// The first rule broken; the message names the key.
     pub fn check_enabled(&self, platform: &super::Config) -> anyhow::Result<PathBuf> {
+        // A tenant's files are reached through open directories (`crate::tenancy::beneath`).
+        if cfg!(not(unix)) {
+            anyhow::bail!(
+                "[tenancy] enabled = true needs a Unix system (Linux or macOS): elsewhere the \
+                 server cannot hold a tenant's files to the tenant's own directory"
+            );
+        }
         let dir = self
             .directory
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("[tenancy] directory is required when tenancy is on"))?;
         let dir = canonical_dir("directory", dir)?;
+        crate::tenancy::hardlinks::check(self.allow_unprotected_hardlinks)
+            .map_err(|why| anyhow::anyhow!("[tenancy] enabled = true: {why}"))?;
         if platform.server.public_url.is_none() {
             anyhow::bail!(
                 "[tenancy] needs [server] public_url: each tenant's issuer URL is the public URL \
@@ -920,6 +944,7 @@ impl TenancySection {
             );
         }
         check_platform_issuer(platform)?;
+        check_idp_skews(&platform.idps)?;
         let least = attenuo_audit::chain_share::smallest_pool(true);
         if platform.store.is_postgres() && platform.store.pool_size < least {
             anyhow::bail!(
@@ -1047,6 +1072,11 @@ impl TenancySection {
         }
         self.check_reuse_names()?;
         self.import_pins()?;
+        crate::external_signer::check_kids(
+            crate::key_change::TENANTS_DROPPED,
+            &self.dropped_audit_kids,
+            crate::external_signer::MAX_KIDS_OF_TENANTS,
+        )?;
         Ok(dir)
     }
 
@@ -1137,6 +1167,25 @@ fn check_platform_issuer(platform: &super::Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No entry of `idps` has a `clock_skew_seconds` over [`crate::replay::MAX_SKEW_SECONDS`]. With
+/// tenancy on, for the platform's entries and those of each tenant: two tenants may accept one
+/// ID token, and the marker with which it is used once is kept for this skew, whichever took it.
+///
+/// # Errors
+///
+/// When one has; the message names it.
+pub(crate) fn check_idp_skews(idps: &[super::IdpConfig]) -> anyhow::Result<()> {
+    let most = crate::replay::MAX_SKEW_SECONDS;
+    match idps.iter().find(|i| i.clock_skew_seconds > most) {
+        None => Ok(()),
+        Some(idp) => anyhow::bail!(
+            "[[idps]] `{}`: clock_skew_seconds must be at most {most} when tenancy is on, not {}",
+            crate::idp::jwks::url_for_log(&idp.issuer),
+            idp.clock_skew_seconds
+        ),
+    }
+}
+
 /// `path` canonical, when it is an existing directory.
 fn canonical_dir(key: &str, path: &Path) -> anyhow::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)
@@ -1166,6 +1215,7 @@ fn check_key_prefix(prefix: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::tenancy::hardlinks;
 
     fn section(dir: &Path) -> TenancySection {
         TenancySection {
@@ -1183,7 +1233,45 @@ mod tests {
     fn platform() -> Config {
         let mut c = Config::default();
         c.server.public_url = Some("https://attenuo.example".into());
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        c.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         c
+    }
+
+    #[test]
+    fn a_long_clock_skew_of_an_idp_is_refused_with_tenancy_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = section(tmp.path());
+        let check = |skews: [u64; 2]| {
+            let mut c = platform();
+            c.idps = (skews.iter().enumerate())
+                .map(|(i, skew)| {
+                    let entry = format!(
+                        "issuer = \"https://idp{i}.example\"\nclock_skew_seconds = {skew}\n"
+                    );
+                    toml::from_str(&entry).unwrap()
+                })
+                .collect();
+            s.check_enabled(&c).map(drop).map_err(|e| e.to_string())
+        };
+        assert_eq!(check([600, 0]), Ok(()));
+        for skew in [601, u64::try_from(i64::MAX).unwrap()] {
+            let e = check([60, skew]).unwrap_err();
+            let says = format!(
+                "[[idps]] `https://idp1.example`: clock_skew_seconds must be at most 600 when \
+                 tenancy is on, not {skew}"
+            );
+            assert_eq!(e, says);
+        }
+        // The message shows no password of an issuer that is a URL with user info.
+        let entry = "issuer = \"https://u:s3cret@idp.example\"\nclock_skew_seconds = 601\n";
+        let e = check_idp_skews(&[toml::from_str(entry).unwrap()]).unwrap_err();
+        let e = e.to_string();
+        assert!(
+            e.contains("@idp.example") && e.contains("at most 600"),
+            "{e}"
+        );
+        assert!(!e.contains("s3cret"), "{e}");
     }
 
     #[test]
@@ -1266,6 +1354,16 @@ mod tests {
             s.check_enabled(&platform).unwrap(),
             std::fs::canonicalize(tmp.path()).unwrap()
         );
+        // The kernel's setting on hard links must be on, or allowed not to be.
+        for said in [hardlinks::fake::off(), hardlinks::fake::unread()] {
+            let _said = hardlinks::fake::system_says(said);
+            let e = s.check_enabled(&platform).unwrap_err().to_string();
+            assert!(e.contains("fs.protected_hardlinks"), "{e}");
+            assert!(e.contains("[tenancy] allow_unprotected_hardlinks"), "{e}");
+            s.allow_unprotected_hardlinks = true;
+            s.check_enabled(&platform).unwrap();
+            s.allow_unprotected_hardlinks = false;
+        }
         // The tenants' issuer URLs need the public URL.
         let e = s.check_enabled(&Config::default()).unwrap_err().to_string();
         assert!(e.contains("needs [server] public_url"), "{e}");

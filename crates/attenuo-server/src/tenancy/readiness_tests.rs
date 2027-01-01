@@ -530,6 +530,46 @@ async fn a_head_read_runs_under_the_scope_of_the_request_that_started_it() {
     *tenancy.before_head_read.lock().unwrap() = None;
 }
 
+/// The read of a chain head keeps the place of the request that started it, also when that
+/// request is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_read_keeps_the_place_of_the_request_that_started_it() {
+    let (_f, _app, state, _hook) = setup().await;
+    let tenancy = state.tenancy().unwrap();
+    let (began, mut begins) = tokio::sync::mpsc::unbounded_channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    *tenancy.before_head_read.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        began.send(()).unwrap();
+        // Until the test lets it go: the sender dropped.
+        let _ = wait.lock().unwrap().recv();
+        Ok(())
+    }));
+    let audit = state
+        .stores_of(attenuo_core::TenantId::parse("alpha").unwrap())
+        .audit;
+    let place = Arc::new(());
+    let request = {
+        let state = Arc::clone(&state);
+        let read =
+            async move { crate::tenancy::readiness::read_head(&state, "alpha", audit).await };
+        tokio::spawn(crate::place::holding(Arc::clone(&place), read))
+    };
+    begins.recv().await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(Arc::strong_count(&place), 2);
+    drop(go);
+    let given_back = async {
+        while Arc::strong_count(&place) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let in_time = std::time::Duration::from_secs(20);
+    tokio::time::timeout(in_time, given_back).await.unwrap();
+    *tenancy.before_head_read.lock().unwrap() = None;
+}
+
 /// A head read whose task is dropped unrun (a runtime that shuts down drops at once what is
 /// spawned then) answers its caller and leaves the reads in flight: the read is started once
 /// the lock on them is released, so the guard that takes the lock again when dropped does not

@@ -21,6 +21,7 @@ import { b64urlDecode } from "./b64.js";
 import { VerificationError } from "./errors.js";
 import { canonicalize } from "./jcs.js";
 import { checkSignature, type Jwks, type TokenAlgorithm } from "./jws.js";
+import { clock } from "./token.js";
 
 /** Header `typ` of an approval token. */
 export const APPROVAL_TOKEN_TYPE = "attenuo-approval+jwt";
@@ -71,7 +72,7 @@ export interface ApprovalVerifyOptions {
   x5tS256?: string | null;
   issuer?: string;
   audience?: string;
-  /** Seconds since the epoch (default: the clock). */
+  /** Seconds since the epoch, a finite number (default: the clock). */
   now?: number;
   /** The signature algorithms to accept, as for `verifyToken`. */
   algorithms?: readonly TokenAlgorithm[];
@@ -117,7 +118,7 @@ function seconds(v: unknown, claim: string): Date {
  * signature (the key and `algorithms` are as in `verifyToken`), header `typ`, `exp` against
  * `now`, and each option that is given. `cnf` must hold exactly one of `jkt` and `x5t#S256`.
  * Throws `VerificationError` on any failure, and `TypeError` when both `jkt` and `x5tS256` are
- * given or `algorithms` is not one or both of the two.
+ * given, `now` is not a finite number or `algorithms` is not one or both of the two.
  */
 export async function verifyApprovalToken(
   token: string,
@@ -127,6 +128,7 @@ export async function verifyApprovalToken(
   if (opts.jkt !== undefined && opts.x5tS256 !== undefined) {
     throw new TypeError("pass at most one of jkt and x5tS256");
   }
+  const now = clock(opts.now);
   const jwt = token.trim();
   const parts = jwt.split(".");
   if (parts.length !== 3) {
@@ -141,7 +143,7 @@ export async function verifyApprovalToken(
     );
   }
   const expiresAt = seconds(claims.exp, "exp");
-  if (expiresAt.getTime() / 1000 <= (opts.now ?? Date.now() / 1000)) {
+  if (expiresAt.getTime() / 1000 <= now) {
     throw new VerificationError("approval token expired");
   }
   const s: Record<string, string> = {};
