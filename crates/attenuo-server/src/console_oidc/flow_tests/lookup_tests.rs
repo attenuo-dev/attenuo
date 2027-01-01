@@ -124,7 +124,7 @@ async fn a_look_up_waits_for_its_turn_on_every_route() {
 
 /// `path`, asked with `session` while every turn is taken: when it waits, `meanwhile` runs, and
 /// then the turns are given back.
-async fn waited(
+pub(super) async fn waited(
     h: &H,
     (method, path): (&str, &str),
     session: &str,

@@ -147,6 +147,12 @@ impl AccountTurns {
         self.lane.hold(room)
     }
 
+    /// Tests: how many look-ups wait with the tenants' accounts, and how many with the others.
+    #[cfg(test)]
+    pub(crate) fn waiting_by_group(&self) -> (usize, usize) {
+        self.lane.waiting_by_group()
+    }
+
     /// Tests: how many turns are free, and how many more look-ups may wait.
     #[cfg(test)]
     pub(crate) fn free(&self) -> (usize, usize) {

@@ -1,7 +1,7 @@
 //! The session cookie ([`super::super::sign_in_cookie`]), route by route: one that this server
 //! did not make is refused without the store, and the store says what becomes of the others.
 
-use super::lookup_tests::{answer, counted, LOOKED_UP};
+use super::lookup_tests::{answer, counted, waited, LOOKED_UP};
 use super::*;
 use crate::console_oidc::{SessionCookie, BROWSER_COOKIE, SESSION_COOKIE};
 
@@ -84,6 +84,37 @@ async fn a_cookie_of_another_make_is_refused_without_the_store() {
     assert_eq!(v["code"], "console_login_state_invalid", "{v}");
     assert!(h.oidc.sign_ins.known(&session).is_none());
     assert_eq!(h.whoami(&session).await.0, StatusCode::OK);
+}
+
+/// A cookie whose mark says the other kind of account waits with that kind, and gets the answers
+/// of the one with the right mark.
+#[tokio::test]
+async fn the_mark_says_only_with_whom_a_look_up_waits() {
+    let h = tenant_views_tests::start("alpha-op-of-the-mark-tests").await;
+    for (claim, value, of_tenant) in [("groups", "staff", false), ("team", "alpha-ops", true)] {
+        h.idp.claims(move |c| {
+            c.retain(|k, _| k != "groups" && k != "team");
+            c.insert(claim.into(), json!([value]));
+        });
+        let session = h.sign_in().await;
+        let made = said(&h, &session);
+        assert_eq!(made.waits_with_tenants, of_tenant);
+        let other = h.oidc.sign_ins.session(&SessionCookie {
+            waits_with_tenants: !of_tenant,
+            ..made
+        });
+        for path in ["/admin/whoami", "/admin/audit", "/t/alpha/admin/audit"] {
+            let mut answers = Vec::new();
+            for (cookie, with_tenants) in [(&session, of_tenant), (&other, !of_tenant)] {
+                let mut waits = (0, 0);
+                let see = || waits = h.oidc.sessions().lookups().waiting_by_group();
+                answers.push(waited(&h, ("GET", path), cookie, see).await);
+                let expected = if with_tenants { (1, 0) } else { (0, 1) };
+                assert_eq!(waits, expected, "{claim} {path}");
+            }
+            assert_eq!(answers[0], answers[1], "{claim} {path}");
+        }
+    }
 }
 
 /// The time in the cookie only refuses early; the store has the answer. After it has passed the

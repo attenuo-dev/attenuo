@@ -368,6 +368,20 @@ impl Lane {
         of(false) + of(true)
     }
 
+    /// How many wait in the group of the tenants' accounts, and in the other, for a test.
+    #[cfg(test)]
+    pub(super) fn waiting_by_group(&self) -> (usize, usize) {
+        let state = self.state();
+        let of = |tenants| {
+            let keys = state
+                .waiting
+                .iter()
+                .filter(|(key, _)| key.tenants == tenants);
+            keys.map(|(_, waiting)| waiting.len()).sum()
+        };
+        (of(true), of(false))
+    }
+
     /// Every place that is free now, and with `room` every place in the room too, for a test.
     #[cfg(test)]
     pub(super) fn hold(self: &Arc<Self>, room: bool) -> HeldPlaces {
