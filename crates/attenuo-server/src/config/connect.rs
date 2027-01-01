@@ -244,10 +244,11 @@ impl Config {
             }
         }
         if connect.sign_in.len() > MAX_SIGN_INS {
-            anyhow::bail!(
-                "[[connect.sign_in]]: there are {} entries, and the most is {MAX_SIGN_INS}",
-                connect.sign_in.len()
-            );
+            anyhow::bail!(crate::tenancy::bounds::refusal(
+                "[[connect.sign_in]]",
+                connect.sign_in.len(),
+                MAX_SIGN_INS
+            ));
         }
         // How the ID-JAGs of a provider name attenuo: their `aud`.
         let issuer = match (tenant, self.server.public_url.as_deref()) {

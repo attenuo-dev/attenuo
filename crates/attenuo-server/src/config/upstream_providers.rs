@@ -386,10 +386,11 @@ impl Config {
     /// files.
     pub(super) fn check_providers(&self, own: &OwnNames) -> anyhow::Result<()> {
         if self.upstream_providers.len() > MAX_PROVIDERS {
-            anyhow::bail!(
-                "[[upstream_providers]]: there are {} entries, and the most is {MAX_PROVIDERS}",
-                self.upstream_providers.len()
-            );
+            anyhow::bail!(crate::tenancy::bounds::refusal(
+                "[[upstream_providers]]",
+                self.upstream_providers.len(),
+                MAX_PROVIDERS
+            ));
         }
         let mut names = BTreeSet::new();
         for (i, p) in self.upstream_providers.iter().enumerate() {

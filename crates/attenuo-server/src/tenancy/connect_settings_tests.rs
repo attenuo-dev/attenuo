@@ -678,13 +678,18 @@ fn names_and_numbers_of_entries_are_checked() {
             .collect()
     };
     s.passes(&[("", &sign_ins(31)), ("", &tools(31))]);
-    s.refused(
-        &[("", &sign_ins(32))],
-        "[[connect.sign_in]]: there are 33 entries, and the most is 32",
-    );
+    // A tenant's file is refused by the bounds of its lists, which name a list after its table.
+    let many = changed(SECTIONS, &[("", &sign_ins(32))]);
+    for (error, list) in [
+        (s.start(&format!("{SERVER}{many}")), "[[connect.sign_in]]"),
+        (s.load(&many), "[connect] sign_in"),
+    ] {
+        let want = format!("{list} has 33 entries; at most 32 are allowed");
+        assert!(error.contains(&want), "{want}: {error}");
+    }
     s.refused(
         &[("", &tools(32))],
-        "[[upstream_providers]]: there are 33 entries, and the most is 32",
+        "[[upstream_providers]] has 33 entries; at most 32 are allowed",
     );
     let name = format!("name = {:?}", "a".repeat(65));
     for bad in [
