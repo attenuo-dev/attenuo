@@ -34,7 +34,7 @@ async fn a_cookie_of_another_make_is_refused_without_the_store() {
         // The right form, and no signature of this server.
         format!(
             "v1.{}",
-            super::super::b64(&[&signed[..56], &super::super::random32()].concat())
+            super::super::b64(&[&signed[..57], &super::super::random32()].concat())
         ),
         s.login_cookie.clone(),
         browser,
@@ -42,8 +42,8 @@ async fn a_cookie_of_another_make_is_refused_without_the_store() {
         String::new(),
         "A".repeat(4_000),
     ];
-    // A change of the id, the end, the account and the signature.
-    for at in [0, 31, 32, 39, 40, 55, 56, 87] {
+    // A change of the id, the end, the account, the mark and the signature.
+    for at in [0, 31, 32, 39, 40, 55, 56, 57, 88] {
         let mut changed = signed.clone();
         changed[at] ^= 1;
         foreign.push(format!("v1.{}", super::super::b64(&changed)));
@@ -219,24 +219,35 @@ fn one_function_reads_the_session_cookie() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent();
         sources(&crates.unwrap().join(dir).join("src"), &mut files);
     }
-    let mut used = Vec::new();
-    for file in files {
-        for line in std::fs::read_to_string(&file).unwrap().lines() {
-            let line = line.trim();
-            let named = line.contains("SESSION_COOKIE") || line.contains("attenuo-session");
-            if named && !line.starts_with("//") {
-                let name = file.file_name().unwrap().to_str().unwrap();
-                used.push(format!("{name}: {line}"));
+    let lines_with = |names: &[&str]| {
+        let mut used = Vec::new();
+        for file in &files {
+            for line in std::fs::read_to_string(file).unwrap().lines() {
+                let line = line.trim();
+                if names.iter().any(|n| line.contains(n)) && !line.starts_with("//") {
+                    let name = file.file_name().unwrap().to_str().unwrap();
+                    used.push(format!("{name}: {line}"));
+                }
             }
         }
-    }
+        used
+    };
     assert_eq!(
-        used,
+        lines_with(&["SESSION_COOKIE", "attenuo-session"]),
         [
             "mod.rs: pub const SESSION_COOKIE: &str = \"__Host-attenuo-session\";",
             "mod.rs: set_cookie(SESSION_COOKIE, value, \"Strict\")",
             "mod.rs: clear_cookie(SESSION_COOKIE, \"Strict\")",
             "mod.rs: match cookie(headers, SESSION_COOKIE) {",
         ]
+    );
+    // The mark says where a look-up waits and decides nothing else, so nothing else reads it.
+    let marks = lines_with(&["waits_with_tenants"]);
+    assert_eq!(
+        marks
+            .iter()
+            .filter(|l| !l.starts_with("sign_in_cookie.rs"))
+            .collect::<Vec<_>>(),
+        ["mod.rs: waits_with_tenants: tenant_only,"]
     );
 }

@@ -602,6 +602,7 @@ impl H {
             id,
             ends_at: self.state.now().unix_timestamp() + 36_000,
             account: cookies.session_account(&self.idp.issuer, "alice-0001"),
+            waits_with_tenants: false,
         })
     }
 

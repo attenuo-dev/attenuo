@@ -21,7 +21,8 @@
 //! sign-ins in progress. The two kinds have labels of their own, so neither opens as the other.
 //!
 //! The session cookie hides nothing from its browser, so it is not sealed: `v1.` and base64url
-//! of the session's id, when the session ends at the latest, whose it is ([`SessionCookie`]) and
+//! of the session's id, when the session ends at the latest, whose it is, a mark for the line of its
+//! look-ups that nothing reads yet ([`SessionCookie`]) and
 //! an HMAC over these and the same associated data, under a label of its own. It says that a
 //! server with this key and these settings made it, and no more: whether the session lives is
 //! for the store to say.
@@ -48,9 +49,9 @@ const LOGIN: usize = 3 * 8 + 32 + ACCOUNT;
 const BROWSER: usize = 8 + ACCOUNT;
 /// The tag of AES-256-GCM.
 const TAG: usize = 16;
-/// What a session cookie signs: the 32 bytes of the id, the end, 8 bytes, big-endian, and the
-/// tag of the account.
-const SESSION: usize = 32 + 8 + 16;
+/// What a session cookie signs: the 32 bytes of the id, the end, 8 bytes, big-endian, the tag of
+/// the account, and one byte for `waits_with_tenants`.
+const SESSION: usize = 32 + 8 + 16 + 1;
 /// The HMAC of a session cookie.
 const MAC: usize = 32;
 /// The characters of a session cookie.
@@ -161,6 +162,10 @@ pub(crate) struct SessionCookie {
     pub(crate) ends_at: i64,
     /// Whose session it is ([`SignInCookies::session_account`]).
     pub(crate) account: [u8; 16],
+    /// Whether all roles of the account came from tenants' files at the sign-in: for the line in
+    /// which its look-ups wait, which does not read it yet, and for nothing else. What the account may do is worked out from the store's
+    /// row at each request.
+    pub(crate) waits_with_tenants: bool,
 }
 
 /// What a step-up is for.
@@ -279,8 +284,10 @@ impl SignInCookies {
             id,
             ends_at,
             account,
+            waits_with_tenants,
         } = session;
-        let said = [&id[..], &ends_at.to_be_bytes(), account].concat();
+        let mark = [u8::from(*waits_with_tenants)];
+        let said = [&id[..], &ends_at.to_be_bytes(), account, &mark].concat();
         let mac = self.session_mac(&said).sign();
         format!("{VERSION}{}", b64(&[&said, mac.as_ref()].concat()))
     }
@@ -298,11 +305,17 @@ impl SignInCookies {
             return None;
         }
         let (id, rest) = said.split_first_chunk::<32>()?;
-        let (ends_at, account) = rest.split_first_chunk::<8>()?;
+        let (ends_at, rest) = rest.split_first_chunk::<8>()?;
+        let (account, mark) = rest.split_first_chunk::<16>()?;
         Some(SessionCookie {
             id: *id,
             ends_at: i64::from_be_bytes(*ends_at),
-            account: account.try_into().ok()?,
+            account: *account,
+            waits_with_tenants: match mark {
+                [0] => false,
+                [1] => true,
+                _ => return None,
+            },
         })
     }
 
@@ -589,6 +602,7 @@ mod tests {
                 id: [7; 32],
                 ends_at: 1_800_000_000,
                 account: [9; 16],
+                waits_with_tenants: false,
             };
             assert!(ours.open_session(&other.session(&session)).is_none());
             assert!(ours.open_session(&ours.session(&session)).is_some());
@@ -608,11 +622,28 @@ mod tests {
             id: std::array::from_fn(|i| u8::try_from(i).unwrap()),
             ends_at: 1_800_000_000,
             account: c.session_account("https://idp.example", "alice"),
+            waits_with_tenants: true,
         };
         let value = c.session(&session);
-        assert_eq!(value, "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8AAAAAa0nSAGPmMrcclgtsy94BbjVceS5zDRY5lZ3SXehG6uD7YWK1z7cqcWfmdsItow_ORmXhzQ");
+        assert_eq!(value, "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8AAAAAa0nSAGPmMrcclgtsy94BbjVceS4BHDUz1T3l_yVXW4YcUDEoTXcqOm0jLKTbxgzPlzZSTfI");
         assert_eq!(value.len(), SESSION_CHARS);
         assert_eq!(c.open_session(&value), Some(session));
+        let of_platform = SessionCookie {
+            waits_with_tenants: false,
+            ..session
+        };
+        let other = "v1.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8AAAAAa0nSAGPmMrcclgtsy94BbjVceS4AqbFEk59Bsq6MeVfNSIKleUPu3EfQMM52QduwKiNW6ic";
+        assert_eq!(c.session(&of_platform), other);
+        assert_eq!(c.open_session(other), Some(of_platform));
+        // No other value of the last byte, whoever signed it.
+        for mark in 0..=u8::MAX {
+            let mut said = URL_SAFE_NO_PAD.decode(&value[3..]).unwrap();
+            said.truncate(SESSION);
+            said[SESSION - 1] = mark;
+            let mac = c.session_mac(&said).sign();
+            let signed = format!("{VERSION}{}", b64(&[&said, mac.as_ref()].concat()));
+            assert_eq!(c.open_session(&signed).is_some(), mark < 2, "{mark}");
+        }
         for at in 0..value.len() {
             let mut other = value.clone().into_bytes();
             other[at] = if other[at] == b'A' { b'B' } else { b'A' };

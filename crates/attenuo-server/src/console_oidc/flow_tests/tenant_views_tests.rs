@@ -1415,9 +1415,8 @@ async fn the_providers_token_is_no_tenant_operators_token() {
     }
 }
 
-/// The browser cookie and the login cookie of a step-up say that an account has all its roles
-/// from tenants, which bounds their kept places; one with a role on the platform is not among
-/// them.
+/// The browser cookie, the session cookie and the login cookie of a step-up say that an account
+/// has all its roles from tenants; one with a role on the platform is not among them.
 #[tokio::test]
 async fn the_cookies_say_whose_roles_are_all_from_tenants() {
     let h = start(&"c".repeat(64)).await;
@@ -1445,6 +1444,8 @@ async fn the_cookies_say_whose_roles_are_all_from_tenants() {
             let (start, _) = h.oidc.sign_ins.open(&up.login_cookie).unwrap();
             let of_step_up = start.step_up.unwrap().account;
             assert_eq!(of_step_up.tag, account.tag);
+            let of_session = h.oidc.sign_ins.open_session(&session).unwrap();
+            assert_eq!(of_session.waits_with_tenants, account.tenants_only);
             (account.tenants_only, of_step_up.tenants_only)
         }
     };

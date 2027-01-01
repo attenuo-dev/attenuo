@@ -1771,6 +1771,7 @@ async fn finish_verified(
         account: oidc
             .sign_ins
             .session_account(&session.issuer, &session.subject),
+        waits_with_tenants: tenant_only,
     });
     // With the mark of the sign-in, in one transaction: a second callback, or a revocation since
     // the start, makes no session.
