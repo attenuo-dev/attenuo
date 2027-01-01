@@ -88,7 +88,7 @@ PR 1 --> PR 2 --> PR 3 --> PR 4 --> PR 5 --> PR 6 --> PR 8
 
 ### PR 8. The guide
 
-- **Scope.** A runbook: before disabling (exports, SIEM), telling the customer, the wait, the confirmation by another admin and the setting for a team with one, the handover to the customer, `audit compact` or `VACUUM`, backups, keys, files, and what to do after a restore. The list of what stays. Threat model lines, config and HTTP reference, CHANGELOG, and a script that runs a removal and a restore on SQLite.
+- **Scope.** A runbook: before disabling (exports, SIEM), telling the customer, the wait, the confirmation by another admin and the setting for a team with one, the handover to the customer, `audit compact` on SQLite or `VACUUM (FULL, ANALYZE)` of each table on Postgres, backups, keys, files, and what to do after a restore. The list of what stays. Threat model lines, config and HTTP reference, CHANGELOG, and a script that runs a removal and a restore on SQLite.
 - **Tests.** The script runs in CI. The link check passes.
 - **Must not break.** The guide must not say that old backups are clean when encryption was off.
 
