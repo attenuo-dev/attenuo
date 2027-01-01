@@ -353,7 +353,7 @@ async fn stored(h: &H, cookie: &str) -> Option<attenuo_audit::ConsoleSession> {
     let id = session_id(cookie);
     h.oidc
         .sessions()
-        .peek(super::super::sha256(&id), now(h))
+        .peek(super::super::sha256(&id), ANYONE, now(h))
         .await
         .unwrap()
 }

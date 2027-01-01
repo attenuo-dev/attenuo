@@ -39,27 +39,33 @@ pub(super) const REFUSED_CODES_IN_A_ROW: u32 = 3;
 /// How long an account counts as unknown after that.
 pub(super) const UNKNOWN_FOR: Duration = Duration::from_secs(600);
 
-/// The bounds of a lane.
+/// The bounds of a lane. The look-ups of sessions take their turns in one too
+/// ([`super::lookups`]).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LaneLimits {
     /// Most calls at once.
     pub(super) places: usize,
-    /// Calls that may start in a second, once the burst is used up.
-    pub(super) per_second: u32,
+    /// Calls that may start in a second, once the burst is used up. `None`: as many as have a
+    /// place.
+    pub(super) per_second: Option<u32>,
     /// Calls that may start at once after a quiet time.
     pub(super) burst: u32,
     /// Most callbacks that wait.
     pub(super) room: usize,
+    /// How long one waits at most.
+    pub(super) wait: Duration,
     /// Most calls at once of one key.
     pub(super) per_key: usize,
-    /// Most calls at once of all [`Group::Tenants`] together, who have half of the room too.
+    /// Most calls at once of all [`Group::Tenants`] together. In a full room they give way while
+    /// they have more than half of it.
     pub(super) tenants: usize,
 }
 
 impl LaneLimits {
     /// The time in which the rate gives one more call.
     fn interval(&self) -> Duration {
-        Duration::from_secs(1) / self.per_second.max(1)
+        self.per_second
+            .map_or(Duration::ZERO, |n| Duration::from_secs(1) / n.max(1))
     }
 }
 
@@ -106,7 +112,8 @@ impl NoPlace {
 pub(super) struct Lane {
     limits: LaneLimits,
     state: Mutex<LaneState>,
-    counts: Arc<SignInCallbacks>,
+    /// Where the numbers of the metrics go, for a lane that has some.
+    counts: Option<Arc<SignInCallbacks>>,
 }
 
 #[derive(Default)]
@@ -134,6 +141,9 @@ struct LaneState {
     wait: Option<Duration>,
     #[cfg(test)]
     given: u64,
+    /// Places in the room that a test holds ([`Lane::hold`]).
+    #[cfg(test)]
+    held_room: usize,
 }
 
 struct Waiter {
@@ -143,7 +153,10 @@ struct Waiter {
 
 impl LaneState {
     fn room_used(&self) -> usize {
-        self.waiting.values().map(VecDeque::len).sum()
+        let waiting: usize = self.waiting.values().map(VecDeque::len).sum();
+        #[cfg(test)]
+        let waiting = self.held_room + waiting;
+        waiting
     }
 
     /// When the next call may start: now, or later for the rate or a pause.
@@ -217,7 +230,7 @@ impl LaneState {
 
 impl Lane {
     /// A lane with every place free and the whole burst to use.
-    pub(super) fn new(limits: LaneLimits, counts: Arc<SignInCallbacks>) -> Arc<Self> {
+    pub(super) fn new(limits: LaneLimits, counts: Option<Arc<SignInCallbacks>>) -> Arc<Self> {
         Arc::new(Self {
             limits,
             state: Mutex::default(),
@@ -227,15 +240,14 @@ impl Lane {
 
     /// How long a callback waits for a place at most.
     #[cfg(not(test))]
-    #[allow(clippy::unused_self)]
     fn wait(&self) -> Duration {
-        WAIT
+        self.limits.wait
     }
 
-    /// [`WAIT`], or what the test set with [`Lane::wait_for`].
+    /// [`LaneLimits::wait`], or what the test set with [`Lane::wait_for`].
     #[cfg(test)]
     fn wait(&self) -> Duration {
-        self.state().wait.unwrap_or(WAIT)
+        self.state().wait.unwrap_or(self.limits.wait)
     }
 
     /// Let callbacks wait for `wait`: for a test that fills the room, on a machine of any speed.
@@ -252,7 +264,7 @@ impl Lane {
     ///
     /// # Errors
     ///
-    /// [`NoPlace`] after [`WAIT`], or at once for the one that gives way in a full room and for
+    /// [`NoPlace`] after [`LaneLimits::wait`], or at once for the one that gives way in a full room and for
     /// those that [`send_away`](Self::send_away) takes out.
     pub(super) async fn place(
         self: &Arc<Self>,
@@ -294,14 +306,19 @@ impl Lane {
             number,
         };
         loop {
-            let look = {
+            let look = if self.limits.per_second.is_some() {
                 let state = self.state();
                 state.may_start(&self.limits, Instant::now()).min(until)
+            } else {
+                // Only a place can be missing, and that is handed over when it comes free.
+                until
             };
             tokio::select! {
                 biased;
                 answer = &mut mine => {
-                    return answer.unwrap_or(Err(NoPlace { retry_after: WAIT.as_secs() }));
+                    return answer.unwrap_or(Err(NoPlace {
+                        retry_after: self.limits.wait.as_secs(),
+                    }));
                 }
                 () = tokio::time::sleep_until(look.max(Instant::now() + LOOK_EVERY)) => {}
             }
@@ -338,6 +355,42 @@ impl Lane {
             let _ = waiter.answer.send(Err(NoPlace::now()));
         }
         // Each of them shows the numbers when it leaves ([`Turn`]).
+    }
+
+    /// How many of `name` wait, in both groups together.
+    pub(super) fn waiting(&self, name: &str) -> usize {
+        let state = self.state();
+        let of = |tenants| {
+            let name = name.to_owned();
+            let queue = state.waiting.get(&Key { tenants, name });
+            queue.map_or(0, VecDeque::len)
+        };
+        of(false) + of(true)
+    }
+
+    /// Every place that is free now, and with `room` every place in the room too, for a test.
+    #[cfg(test)]
+    pub(super) fn hold(self: &Arc<Self>, room: bool) -> HeldPlaces {
+        let mut state = self.state();
+        let places = self.limits.places - state.used;
+        let room = usize::from(room) * (self.limits.room - state.room_used());
+        state.used += places;
+        state.held_room += room;
+        HeldPlaces {
+            lane: self.clone(),
+            places,
+            room,
+        }
+    }
+
+    /// How many places are free, and how many more may wait, for a test.
+    #[cfg(test)]
+    pub(super) fn free(&self) -> (usize, usize) {
+        let state = self.state();
+        (
+            self.limits.places - state.used,
+            self.limits.room - state.room_used(),
+        )
     }
 
     /// How many places it gave, for a test.
@@ -393,13 +446,33 @@ impl Lane {
             .paused_until
             .map_or(0, |t| (t - Instant::now()).as_secs() + 1);
         NoPlace {
-            retry_after: paused.max(WAIT.as_secs()),
+            retry_after: paused.max(self.limits.wait.as_secs()),
         }
     }
 
     /// The numbers of the metrics.
     fn show(&self, state: &LaneState) {
-        self.counts.show(state.used, state.room_used());
+        if let Some(counts) = &self.counts {
+            counts.show(state.used, state.room_used());
+        }
+    }
+}
+
+/// What [`Lane::hold`] holds; dropped, it is given back.
+#[cfg(test)]
+pub(crate) struct HeldPlaces {
+    lane: Arc<Lane>,
+    places: usize,
+    room: usize,
+}
+
+#[cfg(test)]
+impl Drop for HeldPlaces {
+    fn drop(&mut self) {
+        let mut state = self.lane.state();
+        state.used -= self.places;
+        state.held_room -= self.room;
+        self.lane.serve(&mut state);
     }
 }
 
@@ -542,26 +615,28 @@ mod tests {
     fn lane(places: usize, per_second: u32, burst: u32, room: usize) -> Arc<Lane> {
         let limits = LaneLimits {
             places,
-            per_second,
+            per_second: Some(per_second),
             burst,
             room,
+            wait: WAIT,
             per_key: places,
             tenants: places,
         };
-        Lane::new(limits, Arc::default())
+        Lane::new(limits, Some(Arc::default()))
     }
 
     /// A lane where a key has at most 2 places, and the keys of tenants 3 together.
     fn shared(places: usize, room: usize) -> Arc<Lane> {
         let limits = LaneLimits {
             places,
-            per_second: MANY,
+            per_second: Some(MANY),
             burst: MANY,
             room,
+            wait: WAIT,
             per_key: 2,
             tenants: 3,
         };
-        Lane::new(limits, Arc::default())
+        Lane::new(limits, Some(Arc::default()))
     }
 
     /// As many places and as much rate as nobody needs.

@@ -199,6 +199,64 @@ async fn servers_with_one_issuer_key_take_each_others_sessions() {
     }
 }
 
+/// The tag that the log gives an account with many look-ups waiting is the one in the line of its
+/// sign-in, beside the issuer and the subject. The look-ups of a cookie wait as its account's.
+#[tokio::test]
+async fn the_log_joins_the_tag_of_an_account_with_its_sign_in() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    let buf = Buf::default();
+    let w = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .finish();
+    // The server of the test runs on this thread.
+    let _here = tracing::subscriber::set_default(sub);
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let tag = hex::encode(said(&h, &session).account);
+    let lines = |what: &str| {
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let found = text.lines().filter(|l| l.contains(what));
+        found.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let signed_in = lines("console sign-in account=");
+    assert_eq!(signed_in.len(), 1, "{signed_in:?}");
+    for part in [
+        &format!("session_account={tag}"),
+        &h.idp.issuer,
+        "alice-0001",
+    ] {
+        assert!(signed_in[0].contains(part), "{part}: {signed_in:?}");
+    }
+    let lookups = h.oidc.sessions().lookups();
+    let taken = lookups.take_all(false);
+    let many = super::super::lookups::MANY_WAITING + 2;
+    let asked = (0..many).map(|_| h.whoami(&session));
+    let (answers, ()) = tokio::join!(futures_util::future::join_all(asked), async {
+        while lookups.free().1 > super::super::lookups::WAITING - many {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(taken);
+    });
+    assert!(answers.iter().all(|a| a.0 == StatusCode::OK));
+    let warned = lines("many look-ups of the console sessions of one account");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains(" WARN ") && warned[0].contains(&tag));
+}
+
 /// One function reads the session cookie: outside the tests its name is used to set it, to clear
 /// it and there, and written out once.
 #[test]
@@ -241,7 +299,8 @@ fn one_function_reads_the_session_cookie() {
             "mod.rs: match cookie(headers, SESSION_COOKIE) {",
         ]
     );
-    // The mark says where a look-up waits and decides nothing else, so nothing else reads it.
+    // The mark says in whose turns a look-up waits and decides nothing else: outside of the
+    // cookie's own file one line sets it, and the turns take it from `asks`.
     let marks = lines_with(&["waits_with_tenants"]);
     assert_eq!(
         marks
@@ -249,5 +308,16 @@ fn one_function_reads_the_session_cookie() {
             .filter(|l| !l.starts_with("sign_in_cookie.rs"))
             .collect::<Vec<_>>(),
         ["mod.rs: waits_with_tenants: tenant_only,"]
+    );
+    let mut asked = lines_with(&["sent.asks()", "asks.of_tenants", "self.waits_with_tenants"]);
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "lookups.rs: let group = if asks.of_tenants {",
+            "mod.rs: .touch(sha256(&sent.id), sent.asks(), now)",
+            "mod.rs: LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), sent.asks(), now).await,",
+            "sign_in_cookie.rs: of_tenants: self.waits_with_tenants,",
+        ]
     );
 }

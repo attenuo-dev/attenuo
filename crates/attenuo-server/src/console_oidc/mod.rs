@@ -406,24 +406,26 @@ impl ConsoleOidc {
         let places = Lane::new(
             LaneLimits {
                 places: CALLBACK_PLACES,
-                per_second: section.sign_in_calls_per_second,
+                per_second: Some(section.sign_in_calls_per_second),
                 burst: CALLBACK_BURST,
                 room: MAX_WAITING_CALLBACKS,
+                wait: places::WAIT,
                 per_key: CALLBACK_PLACES,
                 tenants: CALLBACK_PLACES,
             },
-            metrics.sign_in_callbacks(false).clone(),
+            Some(metrics.sign_in_callbacks(false).clone()),
         );
         let kept = Lane::new(
             LaneLimits {
                 places: KEPT_PLACES,
-                per_second: 1,
+                per_second: Some(1),
                 burst: KEPT_BURST,
                 room: MAX_WAITING_KNOWN,
+                wait: places::WAIT,
                 per_key: KEPT_PLACES_PER_ACCOUNT,
                 tenants: KEPT_PLACES_OF_TENANTS,
             },
-            metrics.sign_in_callbacks(true).clone(),
+            Some(metrics.sign_in_callbacks(true).clone()),
         );
         tracing::warn!(
             issuer = %section.issuer,
@@ -1844,8 +1846,12 @@ async fn finish_verified(
     let account = oidc
         .sign_ins
         .account(&verified.issuer, &verified.subject, tenant_only);
+    let in_session = oidc
+        .sign_ins
+        .session_account(&verified.issuer, &verified.subject);
     tracing::info!(
         account = %hex::encode(account.tag),
+        session_account = %hex::encode(in_session),
         issuer = %verified.issuer,
         sub = ?verified.subject,
         display = ?who.name,
@@ -2547,8 +2553,12 @@ async fn look_up(
         return Ok(None);
     }
     let found = match how {
-        LookUp::Touch => oidc.sessions.touch(sha256(&sent.id), now).await,
-        LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), now).await,
+        LookUp::Touch => {
+            oidc.sessions
+                .touch(sha256(&sent.id), sent.asks(), now)
+                .await
+        }
+        LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), sent.asks(), now).await,
     };
     let whose = |s: &ConsoleSession| oidc.sign_ins.session_account(&s.issuer, &s.subject);
     match found.map(|s| s.filter(|s| whose(s) == sent.account)) {

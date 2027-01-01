@@ -680,7 +680,7 @@ async fn a_tenant_the_session_does_not_reach_answers_as_unknown_before_any_write
     let before = h
         .oidc
         .sessions
-        .peek(session_key(&session), now())
+        .peek(session_key(&session), ANYONE, now())
         .await
         .unwrap()
         .unwrap();
@@ -846,7 +846,7 @@ async fn a_tenant_the_session_does_not_reach_answers_as_unknown_before_any_write
     let after = h
         .oidc
         .sessions
-        .peek(session_key(&session), now())
+        .peek(session_key(&session), ANYONE, now())
         .await
         .unwrap()
         .unwrap();
@@ -1132,7 +1132,13 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
     assert_eq!(r.status(), StatusCode::OK, "{:?}", r.text().await);
     let key = session_key(&session);
     let now = h.state.now().unix_timestamp();
-    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_some());
+    assert!(h
+        .oidc
+        .sessions
+        .peek(key, ANYONE, now)
+        .await
+        .unwrap()
+        .is_some());
     // Under a tenant's prefix, a session with no role anywhere answers as an unknown tenant,
     // and that request writes nothing: the session is still there.
     let r = h
@@ -1142,11 +1148,23 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(r.json::<Value>().await.unwrap()["code"], "tenant_unknown");
-    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_some());
+    assert!(h
+        .oidc
+        .sessions
+        .peek(key, ANYONE, now)
+        .await
+        .unwrap()
+        .is_some());
     let (st, who) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{who}");
     assert_eq!(who["code"], "console_session_invalid");
-    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_none());
+    assert!(h
+        .oidc
+        .sessions
+        .peek(key, ANYONE, now)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// An operators reload that would give the identity provider the token of a tenant's operator
@@ -1446,6 +1464,7 @@ async fn the_cookies_say_whose_roles_are_all_from_tenants() {
             assert_eq!(of_step_up.tag, account.tag);
             let of_session = h.oidc.sign_ins.open_session(&session).unwrap();
             assert_eq!(of_session.waits_with_tenants, account.tenants_only);
+            assert_eq!(of_session.asks().of_tenants, account.tenants_only);
             (account.tenants_only, of_step_up.tenants_only)
         }
     };

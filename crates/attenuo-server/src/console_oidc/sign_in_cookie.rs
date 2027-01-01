@@ -21,8 +21,8 @@
 //! sign-ins in progress. The two kinds have labels of their own, so neither opens as the other.
 //!
 //! The session cookie hides nothing from its browser, so it is not sealed: `v1.` and base64url
-//! of the session's id, when the session ends at the latest, whose it is, a mark for the line of its
-//! look-ups that nothing reads yet ([`SessionCookie`]) and
+//! of the session's id, when the session ends at the latest, whose it is, whose turns its look-ups wait
+//! in ([`SessionCookie`]) and
 //! an HMAC over these and the same associated data, under a label of its own. It says that a
 //! server with this key and these settings made it, and no more: whether the session lives is
 //! for the store to say.
@@ -34,6 +34,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use zeroize::Zeroizing;
 
+use super::lookups::Asks;
 use crate::oidc_client::{b64, random32};
 
 /// Begins every value: the version of the form.
@@ -163,9 +164,19 @@ pub(crate) struct SessionCookie {
     /// Whose session it is ([`SignInCookies::session_account`]).
     pub(crate) account: [u8; 16],
     /// Whether all roles of the account came from tenants' files at the sign-in: for the line in
-    /// which its look-ups wait, which does not read it yet, and for nothing else. What the account may do is worked out from the store's
+    /// which its look-ups wait ([`SessionCookie::asks`]), and for nothing else. What the account may do is worked out from the store's
     /// row at each request.
     pub(crate) waits_with_tenants: bool,
+}
+
+impl SessionCookie {
+    /// In whose turns a look-up of this session waits.
+    pub(crate) fn asks(&self) -> Asks {
+        Asks {
+            account: self.account,
+            of_tenants: self.waits_with_tenants,
+        }
+    }
 }
 
 /// What a step-up is for.

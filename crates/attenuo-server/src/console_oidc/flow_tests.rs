@@ -28,6 +28,11 @@ const ADMIN: &str = "console-flow-admin-0123456789abcdef";
 const CLIENT_ID: &str = "attenuo-console";
 const ADMINS: &str = "attenuo-admins";
 const VIEWERS: &str = "attenuo-viewers";
+/// Whose look-up it is, for a test that asks the store itself.
+const ANYONE: super::lookups::Asks = super::lookups::Asks {
+    account: [0; 16],
+    of_tenants: false,
+};
 
 // ---------------------------------------------------------------------------------------------
 // The test identity provider.
