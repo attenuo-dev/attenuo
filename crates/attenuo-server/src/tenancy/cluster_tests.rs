@@ -5607,6 +5607,7 @@ async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
                 .open(&second)
                 .unwrap(),
         );
+        crate::test_end_fifo_reads(&second);
         std::fs::remove_file(&second).unwrap();
         std::fs::write(&second, held).unwrap();
         assert_eq!(kids(again(When::Reconnect).await.unwrap()), both);

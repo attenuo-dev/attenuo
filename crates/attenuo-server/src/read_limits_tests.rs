@@ -781,12 +781,7 @@ struct EndOfFile(std::path::PathBuf);
 #[cfg(unix)]
 impl Drop for EndOfFile {
     fn drop(&mut self) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // An error when none waits.
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-            .open(&self.0);
+        crate::test_end_fifo_reads(&self.0);
     }
 }
 

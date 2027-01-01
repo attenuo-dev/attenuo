@@ -1811,11 +1811,9 @@ struct EndsReads(PathBuf);
 #[cfg(unix)]
 impl Drop for EndsReads {
     fn drop(&mut self) {
-        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::FileTypeExt as _;
         if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_fifo()) {
-            let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
-            let mut writer = std::fs::OpenOptions::new();
-            let _ = writer.write(true).custom_flags(flags).open(&self.0);
+            crate::test_end_fifo_reads(&self.0);
         }
     }
 }

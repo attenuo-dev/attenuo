@@ -4535,8 +4535,7 @@ async fn a_platform_reload_whose_term_ended_in_line_reads_nothing() {
         let (status, body) = tokio::time::timeout(in_time, sent).await.unwrap().unwrap();
         let files_read = state.reload_reads.unended(&file);
         // Ends the read there may be, so that the test can end.
-        let mut both = std::fs::OpenOptions::new();
-        drop(both.read(true).write(true).open(&config).unwrap());
+        crate::test_end_fifo_reads(&config);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
         assert_eq!(body["code"], "not_leader", "{path}: {body}");
         let read = (files_read, keys_read.load(Ordering::SeqCst));
