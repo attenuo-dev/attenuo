@@ -304,9 +304,11 @@ pub async fn evaluate_policies(
         Some((s, args)) => (s, args, "request"),
         None => {
             let mut s = tenant.pipeline.run_labels(&chain).session;
-            let args = tenant.pipeline.arg_taint(engine, &chain, &call, &s);
-            s.index_incomplete |= args.index_incomplete;
-            (s, args.context, "store")
+            let args = tenant
+                .pipeline
+                .arg_taint(engine, &chain, &call, &mut s)
+                .context;
+            (s, args, "store")
         }
     };
     // Run limits (ADR-0010): the counters as they are now, or as the request states them.

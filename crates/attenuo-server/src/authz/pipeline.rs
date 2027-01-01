@@ -731,9 +731,8 @@ impl Pipeline {
                 call.tool = (*tool).to_string();
                 let mut budget = self.budget_view(engine, chain, &call);
                 self.add_user_windows(engine, &mut budget, chain, &call, now);
-                let args = self.arg_taint(engine, chain, &call, &run.session);
                 let mut session = run.session.clone();
-                session.index_incomplete |= args.index_incomplete;
+                let args = self.arg_taint(engine, chain, &call, &mut session);
                 let labels = CallLabels {
                     session,
                     args: args.context,
@@ -796,9 +795,8 @@ impl Pipeline {
                         let mut run = self.run_labels(chain);
                         budget = self.budget_view(engine, chain, call);
                         self.add_user_windows(engine, &mut budget, chain, call, now);
-                        let args = self.arg_taint(engine, chain, call, &run.session);
-                        run.session.index_incomplete |= args.index_incomplete;
-                        run.record.index_incomplete |= args.index_incomplete;
+                        let args = self.arg_taint(engine, chain, call, &mut run.session);
+                        run.record.index_incomplete = run.session.index_incomplete;
                         (run, args)
                     });
                 tracing::Span::current().record("attenuo.tainted", run.session.tainted);
@@ -1978,6 +1976,9 @@ impl Pipeline {
     /// `seq`. When the index cannot be read, every unpinned argument that has a fingerprint
     /// counts so. The diagnostics say why.
     ///
+    /// After a look-up, `session.index_incomplete` is read again: a result recorded since
+    /// `session` was read can have taken an older one out of the index before the look-up.
+    ///
     /// Empty for a call that has a name over [`attenuo_policy::MAX_ARGUMENT_NAME_BYTES`], which
     /// the engine denies for that alone.
     ///
@@ -1987,7 +1988,7 @@ impl Pipeline {
         engine: &PolicyEngine,
         chain: &DelegationChain,
         call: &ToolCall,
-        session: &SessionLabels,
+        session: &mut SessionLabels,
     ) -> ArgTaint {
         if !session.tainted || !matches_arguments(engine, call) {
             return ArgTaint::default();
@@ -2019,7 +2020,6 @@ impl Pipeline {
         };
         let mut found = unreadable(&too_large);
         let mut error = None;
-        let mut index_incomplete = session.index_incomplete;
         if !too_large.is_empty() {
             tracing::warn!(
                 arguments = too_large.len(),
@@ -2051,11 +2051,9 @@ impl Pipeline {
                     ));
                 }
             }
-            // Read after the index: a result recorded since `session` was read may have taken
-            // an older one out before the look-up.
-            if !index_incomplete {
+            if !session.index_incomplete {
                 let now = self.run_labels(chain);
-                index_incomplete = now.session.index_incomplete;
+                session.index_incomplete = now.session.index_incomplete;
                 error = error.or(now.error);
             }
         }
@@ -2065,7 +2063,6 @@ impl Pipeline {
             context,
             record,
             left_out,
-            index_incomplete,
             error,
         }
     }

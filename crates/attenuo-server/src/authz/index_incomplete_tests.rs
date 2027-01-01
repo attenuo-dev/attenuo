@@ -392,16 +392,21 @@ fn a_refusal_without_a_record_says_it_too() {
 }
 
 /// A result recorded while a call is decided takes the oldest one out of the index before the
-/// call's arguments are looked up: the decision and its record say so.
+/// call's arguments are looked up: the decision, its record and an action search say so.
 #[test]
 fn a_result_recorded_during_a_decision_is_not_missed() {
     let now = OffsetDateTime::now_utc();
     let leases = Arc::new(super::run_lock_tests::Rendezvous::plain());
     let audit = Arc::new(MemoryAudit::new());
     let p = pipeline(leases.clone(), audit.clone());
-    let c = chain(leases.as_ref(), "run", now);
-    let run = LeaseId::new("run");
-    let host = json!("see host-1.example now");
+    let n = MAX_FINGERPRINTS_PER_VALUE;
+    let leaves = |from: usize| -> Vec<attenuo_core::fingerprint::Fingerprint> {
+        let list: Vec<Value> = (from..from + n)
+            .map(|i| json!(format!("leaf {:04}-{:04}", i / 10_000, i % 10_000)))
+            .collect();
+        fingerprints(&list.into()).list
+    };
+    // Two runs whose index is full but for a few places, the oldest result with a host in it.
     let label = RunLabel {
         source: "web/fetch".into(),
         decision_id: "d".into(),
@@ -409,29 +414,30 @@ fn a_result_recorded_during_a_decision_is_not_missed() {
         at: now,
         left_out: false,
     };
-    let n = MAX_FINGERPRINTS_PER_VALUE;
-    let fill = |from: usize| -> Vec<Value> {
-        (from..from + n)
-            .map(|i| json!(format!("leaf {:04}-{:04}", i / 10_000, i % 10_000)))
-            .collect()
+    let host = fingerprints(&json!("see host-1.example now")).list;
+    let full = |id: &str| {
+        let (c, run) = (chain(leases.as_ref(), id, now), LeaseId::new(id));
+        leases.add_label(&run, &label).unwrap();
+        leases.add_spans(&run, 1, &host).unwrap();
+        for i in 0..MAX_SPANS_PER_RUN / n - 1 {
+            leases
+                .add_spans(&run, 2 + i as u64, &leaves(i * n))
+                .unwrap();
+        }
+        c
     };
-    leases.add_label(&run, &label).unwrap();
-    leases
-        .add_spans(&run, 1, &fingerprints(&host).list)
-        .unwrap();
-    for i in 0..MAX_SPANS_PER_RUN / n - 1 {
-        let taken = fingerprints(&fill(i * n).into());
-        leases.add_spans(&run, 2 + i as u64, &taken.list).unwrap();
-    }
+    // The next look-up finds the index as it is after one more result of `id`.
+    let one_more = |id: &str| {
+        let (run, more) = (LeaseId::new(id), leaves(MAX_SPANS_PER_RUN));
+        *leases.before_find_spans.lock().unwrap() =
+            Some(Box::new(move |s| s.add_spans(&run, 99, &more).unwrap()));
+    };
+    let c = full("run");
     let call = fetch("https://host-1.example/");
     let d = p.decide(&c, &call, now);
     assert!(!d.index_incomplete && !d.untrusted_args.is_empty(), "{d:?}");
 
-    let last = fingerprints(&fill(MAX_SPANS_PER_RUN).into()).list;
-    let (at, late) = (run.clone(), last);
-    *leases.before_find_spans.lock().unwrap() = Some(Box::new(move |inner| {
-        inner.add_spans(&at, 99, &late).unwrap();
-    }));
+    one_more("run");
     let d = p.decide(&c, &call, now);
     assert!(d.untrusted_args.is_empty(), "the match is gone");
     assert!(d.index_incomplete);
@@ -440,4 +446,12 @@ fn a_result_recorded_during_a_decision_is_not_missed() {
     let entry = entries.iter().find(|e| e.record.id == d.decision_id);
     let labels = entry.unwrap().record.labels.clone().unwrap();
     assert!(labels.index_incomplete);
+
+    // An action search reads it the same way: it does not offer the call as allowed.
+    let c = full("search");
+    let allowed = |call: &ToolCall| p.would_allow(&p.policy_snapshot(), &c, call, &["fetch"], now);
+    assert_eq!(allowed(&fetch("https://host-2.example/")), [true]);
+    one_more("search");
+    assert_eq!(allowed(&call), [false]);
+    assert!(leases.before_find_spans.lock().unwrap().is_none());
 }

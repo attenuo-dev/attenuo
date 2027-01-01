@@ -716,17 +716,17 @@ fn bench_decide(c: &mut Criterion) {
                 store.audit.clone(),
             );
             let engine = p.policy_snapshot();
-            let session = p.run_labels(&chain).session;
+            let mut session = p.run_labels(&chain).session;
             assert!(session.tainted);
-            let clean = p.arg_taint(&engine, &chain, &call, &session);
+            let clean = p.arg_taint(&engine, &chain, &call, &mut session);
             assert!(clean.record.is_empty() && clean.error.is_none());
-            let hit = p.arg_taint(&engine, &chain, &url_read, &session);
+            let hit = p.arg_taint(&engine, &chain, &url_read, &mut session);
             assert_eq!(hit.record.is_empty(), !reads, "{hit:?}");
             group.bench_function(format!("arg_taint_{s}/read_clean_{mode}"), |b| {
-                b.iter(|| p.arg_taint(&engine, black_box(&chain), &call, &session))
+                b.iter(|| p.arg_taint(&engine, black_box(&chain), &call, &mut session))
             });
             group.bench_function(format!("arg_taint_{s}/read_url_{mode}"), |b| {
-                b.iter(|| p.arg_taint(&engine, black_box(&chain), &url_read, &session))
+                b.iter(|| p.arg_taint(&engine, black_box(&chain), &url_read, &mut session))
             });
         }
         assert!(store.audit.verify_chain().unwrap().ok);

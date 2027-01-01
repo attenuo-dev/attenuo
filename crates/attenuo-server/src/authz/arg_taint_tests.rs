@@ -438,8 +438,8 @@ fn a_call_looks_up_no_more_than_the_bound_sr91() {
         assert!(named.iter().all(|u| u.seq.is_none()), "{name}");
 
         // Cedar sees every one of them.
-        let run = p.run_labels(&c);
-        let taint = p.arg_taint(&p.policy_snapshot(), &c, &call, &run.session);
+        let mut run = p.run_labels(&c);
+        let taint = p.arg_taint(&p.policy_snapshot(), &c, &call, &mut run.session);
         let probes = super::pipeline::arg_probes(&call, &Default::default());
         assert_eq!(probes.too_large.len(), too_large, "{name}");
         for arg in &probes.too_large {
