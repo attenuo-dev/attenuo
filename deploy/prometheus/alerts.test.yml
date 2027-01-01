@@ -25,6 +25,7 @@ tests:
         exp_alerts:
           - exp_labels: {job: att, instance: a, cluster: active}
             exp_annotations:
+              runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuocheckpointstale
               summary: Decisions continue without a recent signed checkpoint. Check the signer.
       - eval_time: 23m
         alertname: AttenuoCheckpointStale
@@ -34,6 +35,7 @@ tests:
         exp_alerts:
           - exp_labels: {job: att, instance: a, cluster: idle}
             exp_annotations:
+              runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuowalcheckpointstale
               summary: No recent complete SQLite WAL checkpoint. Check disk latency and long reads.
       - eval_time: 23m
         alertname: AttenuoWalCheckpointStale
@@ -60,12 +62,14 @@ tests:
         exp_alerts:
           - exp_labels: {instance: a}
             exp_annotations:
+              runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuoauditappendfailed
               summary: Audit append failed. Check storage errors and available disk space.
       - eval_time: 2m
         alertname: AttenuoAuditSinkDropped
         exp_alerts:
           - exp_labels: {instance: b}
             exp_annotations:
+              runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuoauditsinkdropped
               summary: Audit delivery dropped records. Check the sink and its backlog.
       - eval_time: 5m
         alertname: AttenuoAuditAppendFailed
@@ -88,10 +92,12 @@ tests:
         exp_alerts:
           - exp_labels: {instance: busy}
             exp_annotations:
+              runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuobudgetexhaustedspike
               summary: Budget refusals spiked. Check for repeated calls or low limits.
       - eval_time: 11m
         alertname: AttenuoRunLockWaitHigh
         exp_alerts:
           - exp_labels: {instance: busy}
             exp_annotations:
+              runbook_url: https://github.com/attenuo-dev/attenuo/blob/main/docs/guides/deploying.md#attenuorunlockwaithigh
               summary: Run lock wait p99 exceeds 50 ms. Check concurrent calls in the same run.

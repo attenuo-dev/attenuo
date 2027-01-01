@@ -897,7 +897,7 @@ impl PostgresAudit {
                                 break;
                             }
                         }
-                        page.push_back(entry_of(row));
+                        page.push_back(super::log::entry_to_verify(row));
                     }
                     if i64::try_from(n).unwrap_or(i64::MAX) < VERIFY_PAGE || next > upper {
                         done = true;

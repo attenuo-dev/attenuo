@@ -1296,10 +1296,74 @@ From the audit log (`GET /admin/audit`, `attenuo audit tail`):
 - Any `audit_error`, `lease_error` or `policy_error`. These are internal failures and every one denied a call.
 - Any `chain_not_issued`. The token's signature is good and its leases are live, but the lease store has another chain on record for them. The server records the chain before it hands out a token, so its own tokens do not get this answer. The reason means that the signing key was used somewhere else, or that the lease store was changed by something other than attenuo. The `warn` line `a chain is not the one this server issued for its leases` names the tenant, the run (`chain_id`), the hop and its lease; an action search and `GET /approvals/{id}` write that line and no `deny` record. If you cannot explain it, treat the key as known to someone else and follow the emergency steps at the end of [Key rotation](#key-rotation). An enforcement point that sends chains without a token gets a 403 with the same code, which says only that the chain it sent is not one this server issued.
 - `token.root` rows per user and agent. Root mints are the entry point of every chain.
-- `audit verify` on a schedule. It exits 2 on a broken chain or an invalid checkpoint, and 1 when it could not check (server unreachable, bad admin token).
+- `audit verify` on a schedule. It exits 2 on a broken chain or an invalid checkpoint, 3 when the log holds [records of a later version](../reference/cli.md#records-of-a-later-version) and nothing else is wrong, and 1 when it could not check (server unreachable, bad admin token). Alert on every status but 0.
 - The checkpoint `seq` should only grow. Compare each reading with the last.
 
 If you run a second system that needs to react to revocations, such as an AuthZEN PEP, it learns of a revocation when it asks. To tell it sooner, set [`[leases.notify]`](../reference/config.md#leasesnotify): the server then `POST`s a signed `lease.revoked` notice to a webhook after each revocation. Give it its own secret in `ATTENUO_LEASE_NOTIFY_SECRET`. The notice is a hint. It can be late or lost, so the PEP should still ask, or cache an allow only briefly. See [Revocation notices](../reference/authzen.md#revocation-notices).
+
+### Responding to an alert
+
+Map the example owners below to your own on-call rotation before enabling the
+rules. Route by alert name and the target's environment and cluster labels.
+The sample `runbook_url` links follow the main branch. For a pinned deployment,
+point them at the matching revision of this guide.
+
+Record the affected target, the UTC interval and any recent deployment or
+configuration change. Keep tokens, raw arguments and private keys out of incident
+tickets. Confirm scrapes still arrive before treating a quiet graph as recovery.
+
+#### AttenuoAuditAppendFailed
+
+The service operator should check `/readyz`, storage errors, free space and
+database connectivity on the affected node. An append failure can deny a call.
+Escalate persistent failures to the database operator. If verification fails,
+preserve the files and involve the security responder before any repair. Check
+that new entries appear, `attenuo audit verify` succeeds and the error counter
+stops increasing under traffic.
+
+#### AttenuoAuditSinkDropped
+
+The operator of the checkpoint destination should check delivery errors,
+credentials and the age of the oldest undelivered checkpoint. This counter
+tracks dropped queued checkpoints, not deleted audit rows. Escalate to the
+audit owner if the destination cannot confirm receipt. Check the queue drains,
+the drop counter stops growing and a newer checkpoint arrives off the host for
+each affected chain.
+
+#### AttenuoCheckpointStale
+
+The signing service operator should compare the signed sequence and timestamp
+with recent decisions on this target, the unsigned tail and
+`attenuo_audit_checkpoint_signer_failing`. Check access to the configured signer.
+If the log reports an inconsistent row, follow
+[the bad audit row procedure](#when-the-checkpoint-signer-finds-a-bad-audit-row)
+and involve the security responder. Confirm a new signed checkpoint verifies
+and the unsigned tail falls while decisions continue.
+
+#### AttenuoWalCheckpointStale
+
+The SQLite host operator should check disk latency, free space and long-running
+read transactions. Escalate to the storage owner if the WAL keeps growing or
+space runs low. Never remove a live WAL. Confirm the last complete checkpoint
+timestamp advances and WAL growth settles. This check concerns SQLite writes,
+separate from signing the audit log.
+
+#### AttenuoBudgetExhaustedSpike
+
+The calling application's owner should break down
+`attenuo_budget_exhausted_total` by `kind` and `at`, then compare retries and
+recent changes to delegation limits. Stop a retry loop at the caller. Escalate
+unexpected activity to the security responder before considering any limit
+increase. Check that the refusal rate returns to its usual range under
+comparable traffic and intended limits still hold.
+
+#### AttenuoRunLockWaitHigh
+
+The application owner should compare concurrency within a run with request
+latency and the rate of calls. Reduce unnecessary parallel work on that run.
+If unrelated runs slow down too, involve the service operator to check CPU
+and storage contention. Confirm the p99 wait falls below the configured
+threshold at comparable load.
 
 ## Upgrades
 

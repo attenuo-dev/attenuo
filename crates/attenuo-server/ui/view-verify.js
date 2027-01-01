@@ -82,10 +82,15 @@ async function runVerify(btn, out, first) {
     // Span counts are lease-store state, not part of the chain: their own verdict, never the
     // chain's pill. A server from before span counts sends neither member.
     const wrongCounts = Array.isArray(r.span_count_mismatches) ? r.span_count_mismatches : [];
+    // Records with members this server does not know: not a pass, and not a broken chain when
+    // nothing else is wrong.
+    const newer = r.newer_records || null;
+    const noBreak = r.first_bad_seq === null || r.first_bad_seq === undefined;
+    const onlyNewer = newer !== null && newer.entries > 0 && noBreak && !bad.length && !badAnchors.length;
     const countsOk = r.span_counts_ok !== false && !wrongCounts.length;
     replace(out,
       h('div', { class: 'row' },
-        pill(r.ok ? 'chain ok' : 'chain broken', r.ok ? 'ok' : 'bad', true),
+        pill(r.ok ? 'chain ok' : onlyNewer ? 'newer records' : 'chain broken', r.ok ? 'ok' : 'bad', true),
         countsOk ? null : pill('span counts wrong', 'bad', true),
         h('span', { class: 'small muted' }, `checked at ${new Date().toLocaleTimeString()}`)),
       kv([
@@ -127,6 +132,9 @@ async function runVerify(btn, out, first) {
         : null,
       unverified
         ? h('p', { class: 'callout bad' }, 'The log does not start at seq 1, but no prune anchor verified, so the walk started at the first retained entry with nothing to vouch for the entries before it. Check the bad anchors above, and the archives with ', h('span', { class: 'mono' }, 'attenuo audit verify --file'), '.')
+        : null,
+      newer
+        ? h('p', { class: 'callout bad', id: 'newer-records' }, `The log holds records with members this server does not know (${(newer.members || []).join(', ')}), the first at seq ${newer.first_seq ?? newer.unsigned_seq}. What they say was not checked. Verify with a newer version of attenuo.`)
         : null,
       r.unsigned_tail > 0
         ? h('p', { class: 'callout warn' }, `${r.unsigned_tail} newest entr${r.unsigned_tail === 1 ? 'y is' : 'ies are'} not covered by a signature yet.`)

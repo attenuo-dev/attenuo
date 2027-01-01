@@ -606,6 +606,19 @@ pub struct ExportReport {
     pub empty_rejected: bool,
 }
 
+impl ExportReport {
+    /// Whether the one thing that keeps the export from `ok` is that it holds records with
+    /// members this version does not know ([`SignedVerifyReport::only_newer`]). It is not a
+    /// pass.
+    pub fn only_newer(&self) -> bool {
+        self.report.only_newer()
+            && !self.truncated
+            && self.outside_range == 0
+            && !self.unsigned_tail_rejected
+            && !self.empty_rejected
+    }
+}
+
 /// How strict [`verify_export_with`] is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VerifyOptions {
