@@ -4114,6 +4114,7 @@ fn the_step_of_the_left_out_marks_every_run_there_is() {
         .filter(|o| !objects_before.contains(o))
         .collect();
     assert_eq!(added, KEY_HISTORY_OBJECTS, "the step after it ran too");
+    assert!(objects_kept(&objects_before, &objects(&path)));
     assert_rows_kept(&rows, &dump(&path));
     assert!(store.labels(&old).unwrap()[0].left_out);
     let read = store.approval(&pending.id).unwrap().unwrap();

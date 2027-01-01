@@ -1649,6 +1649,7 @@ pub fn undo_key_history_sql() -> &'static str {
     undo_key_history!()
 }
 
+/// Tests only (`testing` feature): SQL that takes a current file back to the version before the
 /// step that says what a span index lacks: its three columns dropped. The other `undo_` SQL of
 /// this module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]

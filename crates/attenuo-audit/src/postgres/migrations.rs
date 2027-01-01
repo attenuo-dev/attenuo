@@ -3840,9 +3840,9 @@ mod tests {
     }
 
     /// A build of the version before does not run on version 22, where it would let a person
-    /// sign in whose account is blocked, nor on a later one, which holds a table or an index it
-    /// does not know or misses one it uses: it refuses the schema (`SchemaTooNew`), at open and
-    /// at a takeover. This build runs on each.
+    /// sign in whose account is blocked, nor on a later one, which holds a table, an index or a
+    /// column it does not know, misses one it uses, or has the number alone: it refuses the
+    /// schema (`SchemaTooNew`), at open and at a takeover. This build runs on each.
     #[test]
     fn a_build_of_the_version_before_does_not_run_on_version_22_or_a_later_one() {
         for version in 22..=POSTGRES_SCHEMA_VERSION {
