@@ -169,8 +169,12 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
     report_shape(&real, "enabled", true);
     assert_eq!(codes(&real, "checks_passed"), CHECKS);
     let steps = real.json["next_steps"].as_array().unwrap();
+    let vacuum = format!(
+        "run `VACUUM \"{}\".budget_meta` in the ",
+        db.s.config.schema
+    );
     let order = [
-        "run `VACUUM` in the database as the owner of the schema ",
+        vacuum.as_str(),
         "the write-ahead log, its archive and ",
         "keep a copy of the key file",
         "have the [encryption] section in the config of every server",
@@ -196,7 +200,7 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
         let again = db.run(more);
         report_shape(&again, "enabled", false);
         assert_eq!(codes(&again, "checks_passed"), ["not_owner", "in_use"]);
-        assert!(text(&again).contains("run `VACUUM` in the database"));
+        assert!(text(&again).contains(&vacuum));
     }
     assert_eq!(db.all(), enabled);
     db.a_server_goes_on();
@@ -433,8 +437,29 @@ fn a_database_that_does_not_answer_is_an_error() {
     );
 }
 
+/// The statement names the schema as an identifier, so it is that schema's table whatever the
+/// name has in it.
+#[test]
+fn the_vacuum_names_one_table_whatever_the_schema_is_called() {
+    let Some(s) = stopped("the_vacuum_names_one_table", 0, false) else {
+        return;
+    };
+    assert_eq!(vacuum_of("attenuo"), "VACUUM \"attenuo\".budget_meta");
+    for part in ["Order", "a.b", "a\"b"] {
+        let schema = format!("{}{part}", s.config.schema);
+        let statement = vacuum_of(&schema);
+        let quoted = statement["VACUUM ".len()..].trim_end_matches(".budget_meta");
+        s.sql(&format!(
+            "CREATE SCHEMA {quoted}; CREATE TABLE {quoted}.budget_meta (a int)"
+        ));
+        s.sql(&statement);
+        s.sql(&format!("DROP SCHEMA {quoted} CASCADE"));
+    }
+}
+
 /// Right after the step the file of `budget_meta` still holds the old rows, with the keys of the
-/// run limits in the clear. The report says which statement takes them away, and it does.
+/// run limits in the clear. The report says which statement takes them away, and it does, for a
+/// login with no other right and while tables that are not attenuo's are dropped beside it.
 #[test]
 fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     let test = "the_vacuum_of_the_report_takes_the_clear_keys_away";
@@ -459,7 +484,31 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     assert_eq!(held(), 3, "the step leaves them");
     let step = real.json["next_steps"][0].as_str().unwrap();
     let statement = step.split('`').nth(1).unwrap();
-    db.s.sql(statement);
-    assert_eq!(held(), 0, "after {statement}");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let other = format!("{}_other", owner.admin.config.schema);
+        let (admin, done) = (&owner.admin, &done);
+        s.spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                admin.sql(&format!(
+                    "CREATE SCHEMA {other}; CREATE TABLE {other}.t (a int)"
+                ));
+                admin.sql(&format!("DROP SCHEMA {other} CASCADE"));
+            }
+        });
+        let handle = db.s.handle.as_ref().unwrap();
+        let ran: Vec<_> = (0..50).map(|_| handle.execute_batch(statement)).collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for answer in ran {
+            answer.unwrap();
+        }
+    });
+    // A transaction of another test that is older than the step keeps the old rows until it ends.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while held() != 0 {
+        assert!(std::time::Instant::now() < until, "after {statement}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        db.s.sql(statement);
+    }
     db.a_server_goes_on();
 }

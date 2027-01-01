@@ -186,7 +186,7 @@ You need a stop of the server. The command itself writes a few records and rows.
 
    On Postgres use `--url`, `--schema` and the password options in place of `--db` ([reference](../reference/cli.md#store-enable-encryption)). `--operator` is your name for the audit log. The dry run makes every check, writes nothing, and lists all that has to be put right.
 7. **Put right what it refused** ([table below](#when-it-is-refused)), and do the dry run again until it passes.
-8. **Run it**, with `--acknowledge-no-way-back` in place of `--dry-run`. Do what its report lists under `next:`. On Postgres that is a `VACUUM` as the owner of the schema: until then the tables' files hold the old rows, with the keys of the run limits in the clear.
+8. **Run it**, with `--acknowledge-no-way-back` in place of `--dry-run`. Do what its report lists under `next:`. On Postgres that is `VACUUM "<schema>".budget_meta` as the owner of the schema: until then the file of that table holds its old rows, with the keys of the run limits in the clear.
 9. **Take another backup now**, before a server starts, and keep it. The step makes the key that the three secret keys of the run limits are sealed under, and nothing makes it again. If its row is ever damaged, only a backup made after the step brings it back ([what happens without one](lost-encryption-key.md#when-it-is-the-key-of-the-run-limits)). This backup does not hold those three keys in the clear.
 10. **Start one server.** On Postgres, wait until it leads (`GET /leaderz` answers 200). Then start the others.
 11. **Check.** `GET /readyz` shows `"encryption": "ok"` under `checks`. Make a call, then run `attenuo audit verify`. It reports how many entries are sealed.
@@ -230,7 +230,7 @@ The step seals what is stored **from now on**. It does not touch what is there. 
 | Database backups | Keep the last one until you trust the new state. Then destroy the old ones, as your retention rules allow. |
 | SQLite: free pages of the file | They can hold rows that were deleted earlier. Run [`attenuo audit compact`](../reference/cli.md#audit-compact---db-path) on the stopped server **before** the step, or after it if you did not. |
 | SQLite's write-ahead log | Nothing, as a rule: the step empties it. When another process reads the file at that moment it cannot, and the report says so: stop that process and run the command again. |
-| Postgres: old row versions | Run `VACUUM` as the owner of the schema after the step. The old rows with the keys of the run limits are in `budget_meta`. |
+| Postgres: old row versions | Run `VACUUM "<schema>".budget_meta` as the owner of the schema after the step. The old rows with the keys of the run limits are in that table. A transaction in the same database that is older than the step keeps them: end it first. |
 | Postgres: the write-ahead log, its archive and replicas | They hold the old rows for as long as you keep them. Shorten the retention, or wait it out. |
 | Audit exports, archives and SIEM copies | attenuo cannot reach them. Treat them as clear text. |
 | Disk and volume snapshots | As backups. |

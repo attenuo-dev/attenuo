@@ -697,11 +697,12 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
              before, and they stay readable without the key",
             name(store)
         )],
-        AnyStore::Postgres(_) => vec![
+        AnyStore::Postgres(pg) => vec![
             format!(
-                "run `VACUUM` in the database as the owner of {}: until then the files of its \
-                 tables hold the old versions of the rows, and those of `budget_meta` are the \
-                 keys of the run limits in the clear",
+                "run `{}` in the database as the owner of {}: until then the \
+                 file of that table holds the old versions of its rows, which are the keys of \
+                 the run limits in the clear",
+                crate::render::escape_controls(&vacuum_of(&pg.schema)),
                 name(store)
             ),
             "the write-ahead log, its archive and what a standby or a tool made of them hold the \
@@ -710,6 +711,14 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
                 .to_owned(),
         ],
     }
+}
+
+/// The statement that takes the old rows of `budget_meta` in `schema` away. It names the table:
+/// without a name, and for a login that is no superuser, `VACUUM` looks up the rights on every
+/// table of the database. It ends with an error when one of them is dropped in that moment, also
+/// one that is not attenuo's.
+fn vacuum_of(schema: &str) -> String {
+    format!("VACUUM \"{}\".budget_meta", schema.replace('"', "\"\""))
 }
 
 /// The step after a run that found a program reading the file.
