@@ -668,12 +668,13 @@ async fn prepare(
             Some(through),
             Some(format!(
                 "the entries up to seq {through} do not verify: first_bad_seq {:?}, \
-                 last_signed_seq {:?}, {} bad checkpoints, {} bad anchors, pruned_through {:?}; \
-                 run `attenuo audit verify`",
+                 last_signed_seq {:?}, {} bad checkpoints, {} bad anchors, {} records newer than \
+                 this version, pruned_through {:?}; run `attenuo audit verify`",
                 report.first_bad_seq,
                 report.last_signed_seq,
                 report.bad_checkpoints.len(),
                 report.bad_anchors.len(),
+                report.newer_records.as_ref().map_or(0, |n| n.entries),
                 report.pruned_through
             )),
         ));

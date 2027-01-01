@@ -76,6 +76,9 @@ async fn start_tweaked(dir: &Path, text: &str, tweak: impl FnOnce(&mut Config)) 
     ];
     cfg.admin.token = Some(ADMIN.into());
     cfg.dev.allow_root_mint = true;
+    // `public_url` is not loopback, and the tests ask for both on the main listener.
+    cfg.dev.allow_root_mint_off_loopback = true;
+    cfg.admin.serve_on_main_listener = true;
     cfg.agents = common::agent_configs(&["coder", "reviewer", "tester"], secret);
     cfg.ext_authz = ["github", "files", "notes"]
         .iter()
@@ -697,6 +700,7 @@ fn an_audience_that_is_an_endpoint_url_does_not_start_adr0032() {
     let build = |audience: &str| {
         let mut cfg = Config::from_toml(&ON.replace("attenuo-test", audience)).unwrap();
         cfg.admin.token = Some(ADMIN.into());
+        cfg.admin.serve_on_main_listener = true;
         cfg.audit.sqlite_path = ":memory:".into();
         cfg.upstreams = vec![
             UpstreamConfig::new("files", "http://127.0.0.1:9/mcp"),

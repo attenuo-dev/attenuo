@@ -368,7 +368,7 @@ These codes are stable; `detail` is prose and may change.
 
 ### The dev root mint
 
-`POST /admin/root-token` (module `routes::dev_root`) mints a root token for a user the admin asserts; nothing about the user is verified. It is mounted only when `[dev] allow_root_mint = true` (default `false`, so the route answers 404), the server logs a warning at startup when it is and refuses to start with it when `[server] listen` is not loopback unless the demo-only `[dev] allow_root_mint_off_loopback` is set (audit S-3), and it still needs the admin bearer and, when `[[root_grants]]` is non-empty, a matching grant. It exists for local trials and for the end-to-end tests of later hops.
+`POST /admin/root-token` (module `routes::dev_root`) mints a root token for a user the admin asserts; nothing about the user is verified. It is mounted only when `[dev] allow_root_mint = true` (default `false`, so the route answers 404), the server logs a warning at startup when it is and refuses to start with it when [another host reaches](../reference/config.md#what-counts-as-reachable-from-another-host) the listener that serves it (`[admin] listen`, else `[server] listen` or the host of `[server] public_url`) unless the demo-only `[dev] allow_root_mint_off_loopback` is set (audit S-3), and it still needs the admin bearer and, when `[[root_grants]]` is non-empty, a matching grant. It exists for local trials and for the end-to-end tests of later hops.
 
 ## Lease renewal
 

@@ -106,6 +106,8 @@ async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSe
     std::fs::create_dir_all(keys.join("nokey").join("signing.pem")).unwrap();
     let mut with = cfg.clone();
     with.server.public_url = Some("https://attenuo.example".into());
+    with.admin.serve_on_main_listener = true;
+    with.dev.allow_root_mint_off_loopback = true;
     with.tenancy = Some(crate::config::TenancySection {
         enabled: true,
         directory: Some(tenants),

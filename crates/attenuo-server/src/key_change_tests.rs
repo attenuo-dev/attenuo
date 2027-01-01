@@ -123,7 +123,8 @@ impl Bed {
         });
         let text = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{}\"\n[audit]\nsqlite_path = {:?}\ncheckpoint_every = {}\n\
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n\
+             [audit]\nsqlite_path = {:?}\ncheckpoint_every = {}\n\
              [issuer]\nissuer = \"https://attenuo.example\"\n{}\n{tenancy}",
             self.admin,
             self.at("store/audit.db"),

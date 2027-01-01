@@ -175,6 +175,10 @@ pub(crate) fn check_client_secrets(
 
 /// The key of the admin API's own listener, as an [`Exposure`] names it.
 const ADMIN_LISTEN: &str = "[admin] listen";
+/// The key of the main listener, as an [`Exposure`] names it.
+const SERVER_LISTEN: &str = "[server] listen";
+/// The key of the public URL, as an [`Exposure`] names it.
+const PUBLIC_URL: &str = "[server] public_url";
 /// The key of the console listener, as an [`Exposure`] names it.
 const ADMIN_UI_LISTEN: &str = "[admin_ui] listen";
 /// The key of the console's address in a browser, as an [`Exposure`] names it.
@@ -2888,20 +2892,22 @@ pub struct AdminSection {
     pub token: Option<String>,
     /// Serve the admin API (`/admin/*`) on a listener of its own at this address, and not on
     /// `[server] listen` (S-1). Unset by default: the admin API is then served on the main
-    /// listener, which the server accepts only when `[server] listen` is a loopback address or
-    /// [`serve_on_main_listener`](Self::serve_on_main_listener) is set. With `listen` set, the
+    /// listener, which the server accepts only when `[server] listen` and the host of `[server]
+    /// public_url`, when it is set, are loopback, or with
+    /// [`serve_on_main_listener`](Self::serve_on_main_listener). With `listen` set, the
     /// main listener answers `/admin/*` as it answers any unknown path. The listener has the
     /// same admin bearer, request logging and shutdown as the main one; `/healthz` and
     /// `/readyz` stay on the main listener. Suggested: `127.0.0.1:9102`.
     #[serde(default)]
     pub listen: Option<SocketAddr>,
-    /// Serve the admin API on `[server] listen` although that address is not loopback. Default
-    /// `false`: without `listen` and without this, the server refuses to start off loopback, so
-    /// that revoke, reload, approve, export and the dev root mint are not reachable on the port
-    /// agents use unless an operator said so. Set it only when something in front of the
-    /// server keeps `/admin/*` away from agents and the internet (a reverse proxy that does not
-    /// forward `/admin/`, or a demo container that binds `0.0.0.0` behind a loopback-only
-    /// published port); a warning is logged at startup. Cannot be combined with `listen`.
+    /// Serve the admin API on `[server] listen` although that address, or the host of `[server]
+    /// public_url`, is not loopback. Default `false`: without `listen` and without this, the
+    /// server then refuses to start, so that revoke, reload, approve, export and the dev root
+    /// mint are not reachable on the port agents use unless an operator said so. Set it only
+    /// when something in front of the server keeps `/admin/*` away from agents and the internet
+    /// (a reverse proxy that does not forward `/admin/`, or a demo container that binds
+    /// `0.0.0.0` behind a loopback-only published port); a warning is logged at startup. Cannot
+    /// be combined with `listen`.
     #[serde(default)]
     pub serve_on_main_listener: bool,
     /// `[[admin.operators]]`: named admin credentials with a role (ADR-0016), next to
@@ -3002,27 +3008,27 @@ mod rfc3339_option {
 }
 
 impl AdminSection {
-    /// Where the admin API is served: `listen` when set, else `server_listen`.
-    pub fn api_listen(&self, server_listen: SocketAddr) -> SocketAddr {
-        self.listen.unwrap_or(server_listen)
-    }
-
     /// Whether `/admin/*` is mounted on the main listener (`listen` unset).
     pub fn on_main_listener(&self) -> bool {
         self.listen.is_none()
     }
 
-    /// Startup check (S-1): the admin API is served off a loopback `[server] listen` only with
+    /// Startup check (S-1): the admin API is served on a main listener that is reached from
+    /// another host (`exposure`, what [`Config::admin_api_exposed`] finds) only with
     /// `serve_on_main_listener = true`; `listen` and `serve_on_main_listener` exclude each
     /// other, and `listen` must differ from `server_listen`. Logs the startup warnings.
     ///
     /// # Errors
     ///
-    /// When `listen` is unset, `server_listen` is not loopback and `serve_on_main_listener` is
-    /// not set; when both `listen` and `serve_on_main_listener` are set; or when `listen` is
+    /// When `listen` is unset, there is an `exposure` and `serve_on_main_listener` is not set;
+    /// when both `listen` and `serve_on_main_listener` are set; or when `listen` is
     /// `server_listen` (a fixed port, not 0).
-    pub fn check_listen(&self, server_listen: SocketAddr) -> anyhow::Result<()> {
-        match self.listen {
+    pub(crate) fn check_listen(
+        &self,
+        server_listen: SocketAddr,
+        exposure: Option<&Exposure>,
+    ) -> anyhow::Result<()> {
+        let exposure = match self.listen {
             Some(listen) => {
                 if self.serve_on_main_listener {
                     anyhow::bail!(
@@ -3044,23 +3050,26 @@ impl AdminSection {
                          to the hosts operators use"
                     );
                 }
-                Ok(())
+                return Ok(());
             }
-            None if server_listen.ip().is_loopback() => Ok(()),
-            None if self.serve_on_main_listener => {
+            None => exposure,
+        };
+        match exposure {
+            None => Ok(()),
+            Some(exposure) if self.serve_on_main_listener => {
                 tracing::warn!(
                     listen = %server_listen,
                     "!!! [admin] serve_on_main_listener = true: /admin/* (revoke, reload, \
-                     approve, export) is served on [server] listen, which is not loopback. \
-                     Keep /admin/ away from agents and the internet in front of the server, or \
-                     set [admin] listen. !!!"
+                     approve, export) is served on [server] listen, and {exposure} is not \
+                     loopback. Keep /admin/ away from agents and the internet in front of the \
+                     server, or set [admin] listen. !!!"
                 );
                 Ok(())
             }
-            None => anyhow::bail!(
-                "[server] listen = {server_listen} is not a loopback address and the admin API \
-                 (/admin/*: revoke, reload, approve, export) would be served on it, next to the \
-                 agent-facing routes. Set [admin] listen to an address of its own (for example \
+            Some(exposure) => anyhow::bail!(
+                "{exposure} is not loopback, and the admin API (/admin/*: revoke, reload, \
+                 approve, export) would be served on [server] listen, next to the agent-facing \
+                 routes. Set [admin] listen to an address of its own (for example \
                  127.0.0.1:9102) and point the CLI's --server, or the SDKs' AdminClient, at it \
                  for admin commands. To keep the admin API on the main listener (only when \
                  something in front of the server keeps /admin/ away from agents), set [admin] \
@@ -3076,30 +3085,30 @@ impl AdminSection {
 pub struct DevSection {
     /// Mount `POST /admin/root-token`, which mints hop-0 tokens for a user nobody verified.
     /// Default `false`; when `true` the server logs a warning at startup, and refuses to start
-    /// when the admin API's listener (`[admin] listen` when set, else `[server] listen`) is not
-    /// a loopback address (S-3) unless
+    /// when the admin API's listener (`[admin] listen` when set, else the main one, whose
+    /// `[server] public_url` counts as well) is reached from another host (S-3), unless
     /// [`allow_root_mint_off_loopback`](Self::allow_root_mint_off_loopback) is also set.
     #[serde(default)]
     pub allow_root_mint: bool,
-    /// Demo containers only: accept `allow_root_mint` although the admin API's listener is not
-    /// a loopback address. Meant for a container that must bind `0.0.0.0` inside its own network
-    /// namespace while the host publishes the port on loopback only (the docker-compose demo).
-    /// Never set it in a deployment. Default `false`.
+    /// Demo containers only: accept `allow_root_mint` although the admin API's listener is
+    /// reached from another host. Meant for a container that must bind `0.0.0.0` inside its own
+    /// network namespace while the host publishes the port on loopback only (the docker-compose
+    /// demo). Never set it in a deployment. Default `false`.
     #[serde(default)]
     pub allow_root_mint_off_loopback: bool,
 }
 
 impl DevSection {
-    /// Startup check (S-3): the dev root mint is refused when `listen` (the listener the admin
-    /// API, and so the route, is mounted on: `[admin] listen` when set, else `[server] listen`,
-    /// see [`AdminSection::api_listen`]) is not a loopback address, unless
-    /// `allow_root_mint_off_loopback` is set. Logs the startup warnings.
+    /// Startup check (S-3): the dev root mint is refused when the listener the admin API, and
+    /// so the route, is mounted on is reached from another host (`exposure`, what
+    /// [`Config::admin_api_exposed`] finds), unless `allow_root_mint_off_loopback` is set. Logs
+    /// the startup warnings.
     ///
     /// # Errors
     ///
-    /// When `allow_root_mint` is set, `listen` is not loopback and
-    /// `allow_root_mint_off_loopback` is not set.
-    pub fn check(&self, listen: SocketAddr) -> anyhow::Result<()> {
+    /// When `allow_root_mint` is set, there is an `exposure` and `allow_root_mint_off_loopback`
+    /// is not set.
+    pub(crate) fn check(&self, exposure: Option<&Exposure>) -> anyhow::Result<()> {
         if !self.allow_root_mint {
             if self.allow_root_mint_off_loopback {
                 tracing::warn!(
@@ -3109,23 +3118,22 @@ impl DevSection {
             }
             return Ok(());
         }
-        if !listen.ip().is_loopback() {
+        if let Some(exposure) = exposure {
             if !self.allow_root_mint_off_loopback {
                 anyhow::bail!(
-                    "[dev] allow_root_mint = true and the admin API's listener ({listen}: \
-                     [admin] listen when set, else [server] listen) is not a loopback address. \
-                     POST /admin/root-token mints root tokens for users nobody \
-                     has verified, so it is refused off loopback. Mint root tokens from an OIDC \
-                     ID token or ID-JAG instead ([[idps]]), or bind that listener to 127.0.0.1 \
-                     for local development. (A demo container that binds 0.0.0.0 behind a \
-                     loopback-only published port may set [dev] \
+                    "[dev] allow_root_mint = true and {exposure} is not loopback, which says \
+                     that another host reaches the admin API's listener. POST \
+                     /admin/root-token mints root tokens for users nobody has verified, so it \
+                     is refused there. Mint root tokens from an OIDC ID token or ID-JAG instead \
+                     ([[idps]]), or, for local development, keep that setting or an [admin] \
+                     listen of its own on loopback. (A demo container that binds 0.0.0.0 \
+                     behind a loopback-only published port may set [dev] \
                      allow_root_mint_off_loopback = true; never in a deployment.)"
                 );
             }
             tracing::warn!(
-                %listen,
                 "!!! [dev] allow_root_mint_off_loopback = true: the unverified root mint is \
-                 served on a listener that is not loopback. Demo containers only. !!!"
+                 served although {exposure} is not loopback. Demo containers only. !!!"
             );
         }
         tracing::warn!(
@@ -5191,11 +5199,35 @@ impl Config {
         self.exposures().next()
     }
 
+    /// Startup checks of where the admin API is served ([`AdminSection::check_listen`]) and of
+    /// the dev root mint, a route of it ([`DevSection::check`]).
+    ///
+    /// # Errors
+    ///
+    /// As those two.
+    pub(crate) fn check_admin_api(&self) -> anyhow::Result<()> {
+        let exposure = self.admin_api_exposed();
+        self.admin
+            .check_listen(self.server.listen, exposure.as_ref())?;
+        self.dev.check(exposure.as_ref())
+    }
+
     /// [`exposed`](Self::exposed) without the admin listeners and the console's address, where
     /// neither `/token` nor the approval route (`POST /approvals/{id}`) is served.
     pub(crate) fn clients_exposed(&self) -> Option<Exposure> {
         self.exposures()
             .find(|e| !matches!(e.key, ADMIN_LISTEN | ADMIN_UI_LISTEN | ADMIN_UI_REDIRECT))
+    }
+
+    /// [`exposed`](Self::exposed) for the listener the admin API is served on: its own address
+    /// with `[admin] listen`, else that of the main listener or a `public_url`, which names what
+    /// is in front of the main listener. The console has checks of its own.
+    pub(crate) fn admin_api_exposed(&self) -> Option<Exposure> {
+        let on_main = self.admin.on_main_listener();
+        self.exposures().find(|e| match e.key {
+            SERVER_LISTEN | PUBLIC_URL => on_main,
+            key => key == ADMIN_LISTEN,
+        })
     }
 
     /// Every setting that says the server is reached from another host: a listener of the API, of
@@ -5225,10 +5257,10 @@ impl Config {
             .as_ref()
             .filter(|_| self.admin_ui.enabled);
         let urls = [
-            ("[server] public_url", public_url),
+            (PUBLIC_URL, public_url),
             (ADMIN_UI_REDIRECT, sign_in.map(|o| o.redirect_uri.as_str())),
         ];
-        std::iter::once(("[server] listen", self.server.listen))
+        std::iter::once((SERVER_LISTEN, self.server.listen))
             .chain(admin)
             .chain(console)
             .chain(forwarded)
@@ -7829,82 +7861,133 @@ mod tests {
         }
     }
 
-    /// S-1: off a loopback `[server] listen`, the admin API needs a listener of its own or the
-    /// explicit `serve_on_main_listener`; on loopback nothing changes. The two keys exclude each
-    /// other, and the admin listener cannot be the main one.
+    /// A config with these listeners and, when given, this `public_url`.
+    fn served(main: &str, own: Option<&str>, public_url: Option<&str>) -> Config {
+        let mut cfg = Config::default();
+        cfg.server.listen = main.parse().unwrap();
+        cfg.server.public_url = public_url.map(Into::into);
+        cfg.admin.listen = own.map(|a| a.parse().unwrap());
+        cfg
+    }
+
+    /// A server off loopback, and one on loopback with a `public_url` in front of it: what each
+    /// refusal names.
+    const REACHED: [(&str, Option<&str>, &str); 5] = [
+        ("0.0.0.0:8080", None, "[server] listen = 0.0.0.0:8080"),
+        ("10.1.2.3:8080", None, "[server] listen = 10.1.2.3:8080"),
+        ("[::]:8080", None, "[server] listen = [::]:8080"),
+        (
+            "127.0.0.1:8080",
+            Some("https://attenuo.example.com"),
+            "[server] public_url = \"https://attenuo.example.com\"",
+        ),
+        (
+            "[::1]:8080",
+            Some("https://10.0.0.5:8443/a"),
+            "[server] public_url = \"https://10.0.0.5:8443/a\"",
+        ),
+    ];
+
+    /// A server that only its own host reaches.
+    const LOCAL: [(&str, Option<&str>); 4] = [
+        ("127.0.0.1:8080", None),
+        ("[::1]:8080", None),
+        ("127.0.0.1:8080", Some("http://localhost:8080")),
+        ("127.0.0.1:8080", Some("https://127.0.0.1:8443")),
+    ];
+
+    /// Every shipped config: the loopback ones start as they are, the container ones through
+    /// the keys they set (the chart sets those of `kind-config.toml` in the environment).
+    const SHIPPED: [&str; 9] = [
+        include_str!("../../../examples/github-leak-demo/config.toml"),
+        include_str!("../../../examples/multi-hop-demo/config.toml"),
+        include_str!("../../../examples/idp-exchange-demo/config.toml"),
+        include_str!("../../../examples/spend-limit-demo/config.toml"),
+        include_str!("../../../examples/wag-demo/config.toml"),
+        include_str!("../../../examples/github-leak-demo/config.docker.toml"),
+        include_str!("../../../config/example.toml"),
+        include_str!("../../../deploy/compose-ha/attenuo.toml"),
+        include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
+    ];
+
+    /// S-1: on a main listener that another host reaches, by its own address or through what
+    /// `public_url` names, the admin API needs a listener of its own or the explicit
+    /// `serve_on_main_listener`; on loopback nothing changes. The two keys exclude each other,
+    /// and the admin listener cannot be the main one.
     #[test]
     fn admin_api_off_loopback_needs_its_own_listener_or_the_opt_in_s1() {
-        let addr = |a: &str| a.parse::<SocketAddr>().unwrap();
-        let admin = |listen: Option<&str>, on_main: bool| AdminSection {
-            token: None,
-            listen: listen.map(addr),
-            serve_on_main_listener: on_main,
-            operators: Vec::new(),
-        };
-        // Loopback, nothing configured: on the main listener, as before.
-        for main in ["127.0.0.1:8080", "[::1]:8080"] {
-            let a = admin(None, false);
-            a.check_listen(addr(main)).unwrap();
-            assert!(a.on_main_listener());
-            assert_eq!(a.api_listen(addr(main)), addr(main));
-            admin(None, true).check_listen(addr(main)).unwrap();
+        // Loopback, nothing configured: on the main listener.
+        for (main, url) in LOCAL {
+            let mut cfg = served(main, None, url);
+            cfg.check_admin_api().unwrap();
+            assert!(cfg.admin.on_main_listener());
+            cfg.admin.serve_on_main_listener = true;
+            cfg.check_admin_api().unwrap();
         }
-        for main in ["0.0.0.0:8080", "10.1.2.3:8080", "[::]:8080"] {
-            let err = admin(None, false)
-                .check_listen(addr(main))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("not a loopback address"), "{err}");
-            assert!(err.contains("[admin] listen"), "{err}");
+        for (main, url, named) in REACHED {
+            let mut cfg = served(main, None, url);
+            let err = cfg.check_admin_api().unwrap_err().to_string();
+            assert!(err.contains(&format!("{named} is not loopback")), "{err}");
+            assert!(err.contains("Set [admin] listen"), "{err}");
             assert!(err.contains("serve_on_main_listener = true"), "{err}");
-            admin(None, true).check_listen(addr(main)).unwrap();
+            cfg.admin.serve_on_main_listener = true;
+            cfg.check_admin_api().unwrap();
             for own in ["127.0.0.1:9102", "10.0.0.7:9102", "0.0.0.0:9102"] {
-                let a = admin(Some(own), false);
-                a.check_listen(addr(main)).unwrap();
-                assert!(!a.on_main_listener());
-                assert_eq!(a.api_listen(addr(main)), addr(own));
-                let err = admin(Some(own), true)
-                    .check_listen(addr(main))
-                    .unwrap_err()
-                    .to_string();
+                let mut cfg = served(main, Some(own), url);
+                cfg.check_admin_api().unwrap();
+                assert!(!cfg.admin.on_main_listener());
+                cfg.admin.serve_on_main_listener = true;
+                let err = cfg.check_admin_api().unwrap_err().to_string();
                 assert!(err.contains("contradict"), "{err}");
             }
         }
-        let err = admin(Some("127.0.0.1:8080"), false)
-            .check_listen(addr("127.0.0.1:8080"))
+        let err = served("127.0.0.1:8080", Some("127.0.0.1:8080"), None)
+            .check_admin_api()
             .unwrap_err()
             .to_string();
         assert!(err.contains("port of its own"), "{err}");
         // Port 0 (tests): two different ports once bound.
-        admin(Some("127.0.0.1:0"), false)
-            .check_listen(addr("127.0.0.1:0"))
+        served("127.0.0.1:0", Some("127.0.0.1:0"), None)
+            .check_admin_api()
             .unwrap();
         // From TOML: absent by default, both keys read.
         let cfg = Config::from_toml("").unwrap();
         assert_eq!(cfg.admin.listen, None);
         assert!(!cfg.admin.serve_on_main_listener);
-        let cfg = Config::from_toml(
-            "[server]\nlisten = \"0.0.0.0:8080\"\n\n[admin]\nlisten = \"127.0.0.1:9102\"\n",
-        )
-        .unwrap();
-        assert_eq!(cfg.admin.listen, Some(addr("127.0.0.1:9102")));
-        cfg.admin.check_listen(cfg.server.listen).unwrap();
-        let cfg = Config::from_toml(
-            "[server]\nlisten = \"0.0.0.0:8080\"\n\n[admin]\nserve_on_main_listener = true\n",
-        )
-        .unwrap();
-        cfg.admin.check_listen(cfg.server.listen).unwrap();
-        // Every shipped config still starts: the loopback ones as they are, the docker demo
-        // through the opt-in (its port is published on the host's loopback only).
-        for text in [
-            include_str!("../../../examples/github-leak-demo/config.toml"),
-            include_str!("../../../examples/multi-hop-demo/config.toml"),
-            include_str!("../../../examples/github-leak-demo/config.docker.toml"),
-            include_str!("../../../config/example.toml"),
+        for key in [
+            "listen = \"127.0.0.1:9102\"",
+            "serve_on_main_listener = true",
         ] {
-            let cfg = Config::from_toml(text).unwrap();
-            cfg.admin.check_listen(cfg.server.listen).unwrap();
+            let toml = format!("[server]\nlisten = \"0.0.0.0:8080\"\n\n[admin]\n{key}\n");
+            Config::from_toml(&toml).unwrap().check_admin_api().unwrap();
         }
+        for text in SHIPPED {
+            Config::from_toml(text).unwrap().check_admin_api().unwrap();
+        }
+    }
+
+    /// The listener with the forwarded certificates and the console's addresses do not serve
+    /// the admin API of the main listener, so they ask for neither of its keys.
+    #[test]
+    fn listeners_without_the_admin_api_do_not_count_for_it() {
+        let far: SocketAddr = "10.0.0.5:9103".parse().unwrap();
+        let mut cfg = served("127.0.0.1:8080", None, Some("https://localhost:8443"));
+        cfg.dev.allow_root_mint = true;
+        cfg.server.forwarded_client_cert = Some(ForwardedClientCertSection {
+            listen: far,
+            trusted_peers: vec!["10.0.3.0/24".into()],
+        });
+        cfg.check_admin_api().unwrap();
+        cfg.server.forwarded_client_cert = None;
+        cfg.admin_ui = Config::from_toml(
+            "[admin_ui]\nenabled = true\n[admin_ui.oidc]\nissuer = \"https://idp.example\"\n\
+             client_id = \"console\"\nredirect_uri = \"https://a.example/admin/ui/callback\"\n",
+        )
+        .unwrap()
+        .admin_ui;
+        cfg.admin_ui.listen = far;
+        assert!(cfg.exposed().is_some());
+        cfg.check_admin_api().unwrap();
     }
 
     /// SR-15 with S-1: an `[admin] listen` off loopback is exposure, as `[server] listen` is.
@@ -7921,47 +8004,45 @@ mod tests {
         cfg.check_admin_token().unwrap();
     }
 
-    /// S-3: the dev root mint is refused when `[server] listen` is not loopback, unless the
-    /// demo-only `allow_root_mint_off_loopback` is set.
+    /// S-3: the dev root mint is refused when another host reaches the listener that has it, by
+    /// that listener's address or through what `public_url` names, unless the demo-only
+    /// `allow_root_mint_off_loopback` is set.
     #[test]
     fn dev_root_mint_is_refused_off_loopback_s3() {
-        let dev = |mint: bool, off: bool| DevSection {
-            allow_root_mint: mint,
-            allow_root_mint_off_loopback: off,
+        let check = |cfg: &Config, mint: bool, off: bool| {
+            let mut cfg = cfg.clone();
+            // What the check of the admin API itself asks for is not what is tested here.
+            cfg.admin.serve_on_main_listener = cfg.admin.on_main_listener();
+            cfg.dev.allow_root_mint = mint;
+            cfg.dev.allow_root_mint_off_loopback = off;
+            cfg.check_admin_api().map_err(|e| e.to_string())
         };
-        let addr = |a: &str| a.parse::<SocketAddr>().unwrap();
-        for listen in ["0.0.0.0:8080", "10.1.2.3:8080", "[::]:8080"] {
-            let err = dev(true, false)
-                .check(addr(listen))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("not a loopback address"), "{err}");
+        let refused = |cfg: &Config, named: &str| {
+            let err = check(cfg, true, false).unwrap_err();
+            assert!(err.contains("[dev] allow_root_mint = true"), "{err}");
+            assert!(err.contains(&format!("{named} is not loopback")), "{err}");
             assert!(err.contains("allow_root_mint_off_loopback"), "{err}");
-            dev(true, true).check(addr(listen)).unwrap();
-            dev(false, false).check(addr(listen)).unwrap();
-            dev(false, true).check(addr(listen)).unwrap();
+            for (mint, off) in [(true, true), (false, false), (false, true)] {
+                check(cfg, mint, off).unwrap();
+            }
+        };
+        for (main, url, named) in REACHED {
+            refused(&served(main, None, url), named);
+            // With a listener of its own only that address counts.
+            check(&served(main, Some("127.0.0.1:9102"), url), true, false).unwrap();
+            let own = served(main, Some("10.0.0.7:9102"), url);
+            refused(&own, "[admin] listen = 10.0.0.7:9102");
         }
-        for listen in ["127.0.0.1:8080", "[::1]:8080"] {
-            dev(true, false).check(addr(listen)).unwrap();
+        for (main, url) in LOCAL {
+            check(&served(main, None, url), true, false).unwrap();
+            let own = served(main, Some("0.0.0.0:9102"), url);
+            refused(&own, "[admin] listen = 0.0.0.0:9102");
         }
-        // Through the whole config: the same refusal, from TOML.
-        let mut cfg = Config::from_toml(
-            "[server]\nlisten = \"0.0.0.0:8080\"\n\n[dev]\nallow_root_mint = true\n",
-        )
-        .unwrap();
-        assert!(cfg.dev.check(cfg.server.listen).is_err());
-        cfg.server.listen = addr("127.0.0.1:8080");
-        cfg.dev.check(cfg.server.listen).unwrap();
         // Every shipped config that turns the mint on still loads: the loopback demos as they
         // are, the docker variant through the demo-only opt-in.
-        for text in [
-            include_str!("../../../examples/github-leak-demo/config.toml"),
-            include_str!("../../../examples/multi-hop-demo/config.toml"),
-            include_str!("../../../examples/github-leak-demo/config.docker.toml"),
-            include_str!("../../../config/example.toml"),
-        ] {
+        for text in SHIPPED {
             let cfg = Config::from_toml(text).unwrap();
-            cfg.dev.check(cfg.server.listen).unwrap();
+            cfg.check_admin_api().unwrap();
             cfg.server.check_public_url().unwrap();
         }
         let docker = Config::from_toml(include_str!(

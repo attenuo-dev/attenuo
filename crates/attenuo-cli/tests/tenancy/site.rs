@@ -178,6 +178,7 @@ impl Site {
              private_key_pem_path = {key:?}\n\
              [token]\ndpop = \"off\"\n\
              [audit]\n{db}checkpoint_every = 1\n\
+             [admin]\nserve_on_main_listener = true\n\
              [[admin.operators]]\nname = \"platform\"\nrole = \"admin\"\nscope = \"platform\"\n\
              token_sha256 = \"{platform}\"\n\
              [[admin.operators]]\nname = \"ops\"\nrole = \"admin\"\ntenant = \"default\"\n\

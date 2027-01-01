@@ -21,7 +21,7 @@ The full list of known gaps is at the end of [design/server.md](../design/server
 
 Go through this before pointing anything real at the server.
 
-- [ ] `[dev] allow_root_mint` is `false` or absent. With it on, anyone holding the admin token can mint a root token for any user. When the admin API's listener (`[admin] listen`, else `[server] listen`) is not loopback the server refuses to start with it; `[dev] allow_root_mint_off_loopback` exists only for the docker-compose demo and must not appear in your config.
+- [ ] `[dev] allow_root_mint` is `false` or absent. With it on, anyone holding the admin token can mint a root token for any user. When another host reaches the admin API's listener (`[admin] listen`, else `[server] listen` or the host of `[server] public_url`, is not loopback) the server refuses to start with it; `[dev] allow_root_mint_off_loopback` exists only for the docker-compose demo and must not appear in your config.
 - [ ] Root tokens come from a real identity provider: `[[idps]]`, `[[agents]]`, `[[root_grants]]`. See [Identity providers](identity-providers.md). An entry with `[idps.id_jag_ceiling]` also has `credentials = ["id-jag"]`, or an agent that can present the issuer's ID tokens gets past the ceiling (the server warns at start).
 - [ ] Each person who operates the server has an `[[admin.operators]]` entry of their own with the least role they need (`attenuo admin operator new --name <name> --role viewer|operator|admin`), so the audit log names who acted; see [admin operators](#admin-operators). If you keep `[admin] token` (or `ATTENUO_ADMIN_TOKEN`, which overrides it), it is a long random value that is not in any example, not in version control and not shared with agents. Generate it with `openssl rand -hex 32`. When the server is [reachable from another host](../reference/config.md#what-counts-as-reachable-from-another-host), also through a proxy, it refuses to start with no admin credential at all, or with an `[admin] token` shorter than 32 bytes or a known placeholder. The server cannot tell whether a token was leaked.
 - [ ] Every agent that receives a token is an `[[agents]]` entry with its own secret or, to keep no shared secret on the server, its own public key (`jwks`, or `jwks_url` for keys the agent publishes itself, [`private_key_jwt`](identity-providers.md#a-key-instead-of-a-secret)): token exchanges authenticate as their `actor` (`[token] require_actor_auth`, on by default). Each secret is a new random value (`openssl rand -hex 32`), not one from `config/example.toml` or a demo: a server that is [reachable from another host](../reference/config.md#what-counts-as-reachable-from-another-host) refuses the published ones, at start and on an agents reload.
@@ -53,7 +53,7 @@ The routes fall into three groups:
 | `/admin/*` | Operators only |
 | `GET /healthz` | Your health checker |
 
-Without `[admin] listen`, `/admin` is on the same listener as everything else. On `127.0.0.1` that is fine for local use. Off loopback the admin tokens would be the only thing between the agents' network and "revoke any lease, reload policy, read the audit log", so the server refuses to start that way. Give the admin API a listener of its own:
+Without `[admin] listen`, `/admin` is on the same listener as everything else. On `127.0.0.1` that is fine for local use. When other hosts reach that listener, by its own address or through a proxy or a tunnel that `[server] public_url` names, the admin tokens would be the only thing between the agents' network and "revoke any lease, reload policy, read the audit log", so the server refuses to start that way. Give the admin API a listener of its own:
 
 ```toml
 [server]
@@ -67,7 +67,7 @@ listen = "127.0.0.1:9102"
 
 Operators then reach it on the host or over an SSH tunnel (`ssh -L 9102:127.0.0.1:9102 host`), and point the CLI's admin requests at it with `--admin-server` or `ATTENUO_ADMIN_SERVER` (`export ATTENUO_ADMIN_SERVER=http://127.0.0.1:9102`, then `attenuo lease revoke ...`), or the SDKs' `AdminClient("http://127.0.0.1:9102", token)`. The CLI sends only `/admin/*` there; everything else (`token exchange`, `call`, `tools`, `health`, the JWKS) keeps going to `--server`, the main URL, so there is no URL to switch between commands. On a private operator network, `listen` can be that interface's address; the admin token must then be a strong one, as for any listener off loopback. The admin console (`[admin_ui]`) has its own listener and is not affected.
 
-If something in front of the server already keeps `/admin/` away from agents (the reverse proxy below, or a container whose port is published on the host's loopback only), `[admin] serve_on_main_listener = true` keeps the admin API on the main listener off loopback; the server logs a warning at startup. Prefer `[admin] listen`: it holds even when the proxy is bypassed.
+If something in front of the server already keeps `/admin/` away from agents (the reverse proxy below, or a container whose port is published on the host's loopback only), `[admin] serve_on_main_listener = true` keeps the admin API on the main listener all the same; the server logs a warning at startup. Prefer `[admin] listen`: it holds even when the proxy is bypassed.
 
 Two other exposure points to think about:
 
@@ -94,9 +94,9 @@ attenuo.example.com {
 }
 ```
 
-This hides `/admin` from the public name for a server that serves it on the main listener (loopback, or `serve_on_main_listener`). Operators reach it on `127.0.0.1:8080` directly. With `[admin] listen` the block is not needed, and harmless.
+Behind such a proxy `[server] public_url` is its `https://` URL, so the server asks for one of the two keys above although it listens on `127.0.0.1`. With `[admin] listen` (the better choice) the `/admin/*` block is not needed, and harmless. With `serve_on_main_listener = true` the block is what hides `/admin` from the public name, and operators reach it on `127.0.0.1:8080` directly. With tenancy on, the same listener serves each tenant's `/t/<tenant>/admin/*` too, so hide that as well, with `@admin path_regexp ^/(t/[^/]+/)?admin/` in place of the `@admin` line above. A `path` with `/t/*/admin/*` is not enough: a `*` there stops at the next `/`.
 
-For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block. Untested.
+For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block (with tenancy on also `location ~ ^/t/[^/]+/admin/ { return 404; }`). Untested.
 
 attenuo builds the AuthZEN discovery document from `[server] public_url`, which is required whenever `listen` is not a loopback address, so a forged `Host` header cannot put another host's URLs into a document a shared cache might keep. Only on a loopback listener without `public_url` does it fall back to `Host`, and then it accepts only `localhost`, `127.0.0.1` or `[::1]` (with an optional port) and answers 400 `invalid_host` to anything else. It does not use `X-Forwarded-*` headers. The OAuth discovery documents and the `resource_metadata` of the proxy's 401 answers have no fallback: they are built from `public_url` only, and are off without it.
 
@@ -260,6 +260,10 @@ When TLS ends at a reverse proxy, attenuo never sees the client's certificate. `
 [server]
 listen = "127.0.0.1:8080"
 public_url = "https://attenuo.example.com"
+
+[admin]
+# The admin API needs a listener of its own behind a public name (see above).
+listen = "127.0.0.1:9102"
 
 [server.forwarded_client_cert]
 # Plain HTTP. Bind it where only the proxy can reach it.
@@ -1296,7 +1300,7 @@ From the audit log (`GET /admin/audit`, `attenuo audit tail`):
 - Any `audit_error`, `lease_error` or `policy_error`. These are internal failures and every one denied a call.
 - Any `chain_not_issued`. The token's signature is good and its leases are live, but the lease store has another chain on record for them. The server records the chain before it hands out a token, so its own tokens do not get this answer. The reason means that the signing key was used somewhere else, or that the lease store was changed by something other than attenuo. The `warn` line `a chain is not the one this server issued for its leases` names the tenant, the run (`chain_id`), the hop and its lease; an action search and `GET /approvals/{id}` write that line and no `deny` record. If you cannot explain it, treat the key as known to someone else and follow the emergency steps at the end of [Key rotation](#key-rotation). An enforcement point that sends chains without a token gets a 403 with the same code, which says only that the chain it sent is not one this server issued.
 - `token.root` rows per user and agent. Root mints are the entry point of every chain.
-- `audit verify` on a schedule. It exits 2 on a broken chain or an invalid checkpoint, and 1 when it could not check (server unreachable, bad admin token).
+- `audit verify` on a schedule. It exits 2 on a broken chain or an invalid checkpoint, 3 when the log holds [records of a later version](../reference/cli.md#records-of-a-later-version) and nothing else is wrong, and 1 when it could not check (server unreachable, bad admin token). Alert on every status but 0.
 - The checkpoint `seq` should only grow. Compare each reading with the last.
 
 If you run a second system that needs to react to revocations, such as an AuthZEN PEP, it learns of a revocation when it asks. To tell it sooner, set [`[leases.notify]`](../reference/config.md#leasesnotify): the server then `POST`s a signed `lease.revoked` notice to a webhook after each revocation. Give it its own secret in `ATTENUO_LEASE_NOTIFY_SECRET`. The notice is a hint. It can be late or lost, so the PEP should still ask, or cache an allow only briefly. See [Revocation notices](../reference/authzen.md#revocation-notices).

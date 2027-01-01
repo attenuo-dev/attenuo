@@ -107,6 +107,7 @@ egress_allow = ["idp.example.com", "*.mcp.example.com", "10.20.0.0/16"]
 - **Operators:** give every `[[admin.operators]]` entry a `scope` or a `tenant`. An entry with neither stops the start.
 - **The guard, if you want one:** `guard_policies` names one file of `forbid` policies that holds for every tenant, `default` included ([the platform guard](writing-policies.md#the-platform-guard-tenancy)). It must be outside `directory`.
 - **Console sign-in, if you use it:** give every `[[admin_ui.oidc.roles]]` entry a `scope = "platform"` or a `tenant = "default"`. An entry with neither gives nobody a role.
+- **A public address asks for a place for the admin API.** With the `public_url` above the server refuses to start when `/admin/*` is on the main listener. If the `[admin]` section you have sets neither key, add `listen = "127.0.0.1:9102"` there and point the CLI at it with `ATTENUO_ADMIN_SERVER`. Or keep it on the main listener with `serve_on_main_listener = true`, when your proxy does not forward `/admin/` and `/t/<tenant>/admin/` ([network exposure](deploying.md#network-exposure)).
 - **A public address asks for real credentials.** With the `public_url` above the server refuses to start with a weak `[admin] token`, with a published example secret, or with policies that ask for approvals and neither `[approvals] client_id` nor `allow_unset_client_id = true` ([the rule](../reference/config.md#what-counts-as-reachable-from-another-host)). A tenant whose own policies ask for approvals needs one of the two in its `tenant.toml`, or it is refused.
 - On Postgres, `[store] pool_size` must be at least 2. Take 17 or more, so that background work keeps a connection of its own.
 
@@ -253,10 +254,10 @@ Check on each of them that `drift` in `GET /admin/cluster` is empty. It does not
    ```
 
 3. **On Postgres,** put the tenant's directory on every node, with the same bytes. Then go on at once: until the leader has reloaded, a node with the new directory cannot take the lead.
-4. Reload the tenants with a platform admin credential. On Postgres, ask the leader:
+4. Reload the tenants with a platform admin credential, at the address that serves the admin API: `[admin] listen`, or `[server] listen` with `serve_on_main_listener = true`. On Postgres, ask the leader:
 
    ```sh
-   curl -s -X POST -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" https://attenuo.example.com/admin/tenants/reload
+   curl -s -X POST -H "authorization: Bearer $ATTENUO_ADMIN_TOKEN" http://127.0.0.1:9102/admin/tenants/reload
    ```
 
 5. Read the answer. **A tenant that was refused still gives a 200.** `complete` must be `true`. If it is `false`, `changes.refused`, `held` and `without_keys` say which tenant and why ([reference](../reference/http-api.md#tenants)).

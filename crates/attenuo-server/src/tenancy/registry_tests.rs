@@ -36,7 +36,7 @@ impl Fixture {
         std::fs::create_dir(&keys).unwrap();
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{}\"\n",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n",
             admin_token()
         ))
         .unwrap();
@@ -1400,7 +1400,6 @@ async fn a_reload_refuses_a_published_example_secret_and_keeps_the_earlier_files
     for section in ["agents", "peps"] {
         let mut f = Fixture::new();
         f.config.server.listen = "0.0.0.0:0".parse().unwrap();
-        f.config.admin.serve_on_main_listener = true;
         full_tenant(&f, "acme");
         let (app, state) = server(&f);
         let spec = || {
@@ -1646,7 +1645,7 @@ async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
     let db = f.dir.with_file_name("audit.sqlite");
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-         [audit]\nsqlite_path = {:?}\n[admin]\ntoken = \"{}\"\n\
+         [audit]\nsqlite_path = {:?}\n[admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n\
          [tenancy]\nenabled = true\ndirectory = {:?}\nkeys_directory = {:?}\n\
          egress_allow = [\"10.0.0.0/8\"]\n",
         db.display().to_string(),

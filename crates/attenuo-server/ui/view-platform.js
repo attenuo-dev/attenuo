@@ -302,7 +302,9 @@ async function runVerify(btn, out) {
       h('div', { class: 'row' },
         verified ? pill('verified', 'ok', true) : pill('failed', 'bad', true),
         h('span', { class: 'small muted' }, `checked at ${new Date().toLocaleTimeString()}`)),
-      verified ? null : h('p', { class: 'callout bad', id: 'platform-verify-failed' }, 'The platform chain did not verify: a record or a checkpoint does not match. See the first bad seq and the bad checkpoints below.'),
+      verified ? null : h('p', { class: 'callout bad', id: 'platform-verify-failed' }, report.newer_records
+        ? 'The platform chain did not verify. It holds records with members this server does not know: verify with a newer version of attenuo. See also the first bad seq and the bad checkpoints below.'
+        : 'The platform chain did not verify: a record or a checkpoint does not match. See the first bad seq and the bad checkpoints below.'),
       kv([
         ['Entries', num(report.entries)],
         ['First bad seq', num(report.first_bad_seq)],

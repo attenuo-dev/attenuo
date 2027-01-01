@@ -1233,7 +1233,9 @@ mod tests {
     fn platform() -> Config {
         let mut c = Config::default();
         c.server.public_url = Some("https://attenuo.example".into());
-        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        c.admin.serve_on_main_listener = true;
+        // Reachable from another host by its `public_url`, so the start wants a strong token
+        // and `serve_on_main_listener`.
         c.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         c
     }
