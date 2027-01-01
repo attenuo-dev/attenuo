@@ -1584,15 +1584,9 @@ async fn a_guard_path_that_names_a_fifo_is_refused_without_blocking() {
     std::fs::remove_file(f.guard_file()).unwrap();
     std::os::unix::fs::symlink(&fifo, f.guard_file()).unwrap();
     let within = std::time::Duration::from_secs(10);
-    // When a read does block (the rule broken), open and close the FIFO's other end so the
-    // blocked thread ends and the test fails instead of hanging.
-    let unblock = |fifo: &std::path::Path| {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-            .open(fifo);
-    };
+    // When a read does block (the rule broken), its thread has to end, so that the test fails
+    // instead of hanging.
+    let unblock = crate::test_end_fifo_reads;
     let Ok(answer) = tokio::time::timeout(within, reload_guard(&state)).await else {
         unblock(&fifo);
         panic!("the reload waited on the FIFO");

@@ -114,7 +114,9 @@ impl Server {
             child,
             log: log.to_owned(),
             url: String::new(),
-            http: reqwest::Client::new(),
+            http: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         };
         let addr = server
             .waits(|said| {

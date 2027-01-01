@@ -85,7 +85,7 @@ pub fn newest_version(wrapper: &dyn KeyWrapper) -> anyhow::Result<u32> {
 /// wrapped with.
 fn gives_back(wrapper: &dyn KeyWrapper) -> anyhow::Result<u32> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut *key)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut *key)
         .map_err(|_| anyhow::anyhow!("the system random source failed"))?;
     let id = format!("probe-{}", uuid::Uuid::new_v4().simple());
     let ctx = WrapContext::new(DEFAULT_TENANT, &id, KeyPurpose::Dek)?;

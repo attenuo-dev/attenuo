@@ -16,7 +16,7 @@
 //! customer-held keys.
 
 use attenuo_core::TenantId;
-use ring::{hkdf, hmac};
+use aws_lc_rs::{hkdf, hmac};
 
 use crate::error::AuditError;
 

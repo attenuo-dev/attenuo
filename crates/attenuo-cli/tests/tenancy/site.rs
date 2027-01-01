@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::process::Output;
 
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 
 use crate::common::{attenuo, sha256_hex};

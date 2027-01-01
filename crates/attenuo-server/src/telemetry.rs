@@ -464,7 +464,7 @@ pub fn counters() -> &'static Arc<TelemetryCounters> {
 /// through the tracing backend. The key changes when the issuer key does, and with it every
 /// digest (design open question 5).
 #[derive(Clone)]
-pub struct SubjectDigest(ring::hmac::Key);
+pub struct SubjectDigest(aws_lc_rs::hmac::Key);
 
 impl SubjectDigest {
     /// Label of the key derivation, so the key is used for nothing else.
@@ -472,17 +472,17 @@ impl SubjectDigest {
 
     /// Derive the key from `secret` (the issuer's private key material).
     pub fn derive(secret: &[u8]) -> Self {
-        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-        let derived = ring::hmac::sign(&k, Self::LABEL);
-        Self(ring::hmac::Key::new(
-            ring::hmac::HMAC_SHA256,
+        let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+        let derived = aws_lc_rs::hmac::sign(&k, Self::LABEL);
+        Self(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
             derived.as_ref(),
         ))
     }
 
     /// The 16-hex-digit digest of `subject`.
     pub fn digest(&self, subject: &str) -> String {
-        hex::encode(&ring::hmac::sign(&self.0, subject.as_bytes()).as_ref()[..8])
+        hex::encode(&aws_lc_rs::hmac::sign(&self.0, subject.as_bytes()).as_ref()[..8])
     }
 }
 

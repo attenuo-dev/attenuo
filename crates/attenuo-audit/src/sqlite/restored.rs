@@ -61,9 +61,9 @@ const RESTORED_CANCEL_STEP: i64 = 1 << 32;
 /// The step of one restore: [`RESTORED_CANCEL_STEP`] and a random part of 32 bits, so that two
 /// restores of the same backup do not come to the same counter.
 fn restored_cancel_step() -> Result<i64, AuditError> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut random = [0u8; 4];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut random)
         .map_err(|_| AuditError::Storage("could not make the counter of a restore".into()))?;
     Ok(RESTORED_CANCEL_STEP + i64::from(u32::from_be_bytes(random)))

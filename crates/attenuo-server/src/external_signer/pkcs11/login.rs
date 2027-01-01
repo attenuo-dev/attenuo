@@ -27,8 +27,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use attenuo_token::{SignerError, SignerErrorKind};
+use aws_lc_rs::hmac;
 use cryptoki::error::RvError;
-use ring::hmac;
 use zeroize::Zeroizing;
 
 use super::fault::{clean, error, Fault};
@@ -213,7 +213,7 @@ struct Unclear {
 
 impl TokenLogin {
     pub(super) fn new(time: Arc<dyn Time>) -> Self {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         // Only when the system has no randomness. A key of zeroes still keeps the rules, and
         // the digests never leave the process.
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng)
