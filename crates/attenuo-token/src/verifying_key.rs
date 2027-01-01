@@ -10,13 +10,11 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::agreement;
-use ring::rand::SystemRandom;
-use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use serde_json::{Map, Value};
 
 use crate::error::TokenError;
 use crate::keys::{kid_of_spki, pem_decode, pem_encode, PublicKey};
+use crate::primitives::{is_on_p256, verify_p256, P256_POINT_LEN};
 
 /// The signature algorithm of a [`VerifyingKey`], fixed by the kind of the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,9 +48,6 @@ const SPKI_P256_PREFIX: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
-
-/// Length of an uncompressed P-256 point: `04`, then the coordinates of 32 bytes each.
-const P256_POINT_LEN: usize = 65;
 
 /// The highest `S` accepted: `(n - 1) / 2`, where `n` is the order of P-256.
 const P256_HALF_ORDER: [u8; 32] = [
@@ -189,14 +184,12 @@ impl VerifyingKey {
         match &self.0 {
             Kind::Ed25519(key) => key.verify(message, signature),
             Kind::P256(point) => {
-                // `ring` refuses any other length, and an `R` or `S` that is zero or not below
+                // The library refuses any other length, and an `R` or `S` that is zero or not below
                 // the order.
                 signature
                     .get(32..)
                     .is_some_and(|s| *s <= P256_HALF_ORDER[..])
-                    && UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
-                        .verify(message, signature)
-                        .is_ok()
+                    && verify_p256(point, message, signature)
             }
         }
     }
@@ -225,18 +218,6 @@ fn coordinate(jwk: &Map<String, Value>, name: &str) -> Result<[u8; 32], TokenErr
 
 fn p256_spki(point: &[u8; P256_POINT_LEN]) -> Vec<u8> {
     [&SPKI_P256_PREFIX[..], point].concat()
-}
-
-/// Whether `point` is an uncompressed point on P-256. `ring` checks a public key when it uses
-/// it and has no call that only checks, so this runs a key agreement with it and drops the
-/// result. It also fails when the system has no random numbers, which refuses the key.
-fn is_on_p256(point: &[u8; P256_POINT_LEN]) -> bool {
-    agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
-        .and_then(|own| {
-            let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, point);
-            agreement::agree_ephemeral(own, &peer, |_| ())
-        })
-        .is_ok()
 }
 
 #[cfg(test)]

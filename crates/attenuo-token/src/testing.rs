@@ -3,9 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ring::digest::{digest, Context, SHA512};
-use ring::rand::{SecureRandom as _, SystemRandom};
-use ring::signature::{
+use aws_lc_rs::digest::{digest, Context, SHA512};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use aws_lc_rs::signature::{
     EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 
@@ -36,7 +36,7 @@ impl Es256Key {
         let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).expect("random numbers");
         Self {
-            pair: EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref(), &rng).expect("a new key"),
+            pair: EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref()).expect("a new key"),
         }
     }
 
@@ -97,8 +97,8 @@ pub fn other_s(signature: &[u8]) -> Vec<u8> {
 }
 
 /// An Ed25519 signer in memory that takes a random nonce for each signature, as some hardware
-/// does ("hedged" signing): every signature verifies, and two of one message differ. `ring`
-/// signs deterministically only, so the signature is put together here from `ring`'s point
+/// does ("hedged" signing): every signature verifies, and two of one message differ. `aws-lc-rs`
+/// signs deterministically only, so the signature is put together here from its point
 /// multiplication (the public key of a random seed is the nonce's point) and a little
 /// arithmetic modulo the group order. It is slow and not constant time: for tests only.
 pub struct HedgedSigner {

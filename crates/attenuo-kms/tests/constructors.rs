@@ -12,9 +12,9 @@ fn building_a_wrapper_or_a_cache_leaves_the_process_as_it_was() {
     use attenuo_kms::process::is_dumpable;
     use attenuo_kms::testing::ManualClock;
     use attenuo_kms::{CacheConfig, FileWrapper, KeyCache, KEY_LEN};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    use ring::rand::{SecureRandom, SystemRandom};
 
     if is_dumpable() != Some(true) {
         eprintln!("skipped: this process started not dumpable, so nothing can be seen");

@@ -19,7 +19,7 @@
 //! window's end ([`window_prunable`]), never by the lease registry.
 
 use attenuo_core::{TenantId, WindowCharge, WindowKind};
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 use crate::error::AuditError;
 
@@ -64,7 +64,7 @@ impl UserKey {
 
     /// A fresh random key (the memory store's, which lives as long as its windows).
     pub(crate) fn random() -> Result<Self, AuditError> {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng)
             .map_err(|_| AuditError::Storage("could not generate a user window key".into()))?;
         Ok(Self(key))
