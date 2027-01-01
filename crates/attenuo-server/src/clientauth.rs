@@ -5272,6 +5272,10 @@ mod tests {
         assert_eq!(changes.removed, [id(8)]);
         assert_eq!(changes.changed.len(), 1);
         assert!(!clients.only_removes(&next));
+        let (fewer, _) = rules
+            .check(&agents[..N - 1], &[], OffsetDateTime::now_utc())
+            .unwrap();
+        assert!(clients.only_removes(&fewer));
 
         // Each entry names an endpoint, and no entry has its SPIFFE ID.
         let mut endpoints = agents;

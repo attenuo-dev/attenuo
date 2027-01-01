@@ -64,7 +64,9 @@ use crate::tenancy::beneath::FileId;
 use crate::tenancy::bounds::short;
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
-use crate::tenancy::paths::{name_of, FileNames, TenantDir, MAX_FILE_BYTES};
+use crate::tenancy::paths::{
+    larger_than, name_of, FileNames, TenantDir, MAX_FILE_BYTES, MAX_TENANT_BYTES,
+};
 
 /// The file of a tenant, in its directory.
 pub const TENANT_FILE: &str = "tenant.toml";
@@ -1788,6 +1790,11 @@ fn digest_files(
 }
 
 /// [`digest_files`], keeping each file's bytes, by canonical path, in `keep` when given.
+///
+/// The files have at most [`MAX_TENANT_BYTES`] together: one that would pass that is not read,
+/// and the tenant is refused. Every read of more of a tenant's files than its `tenant.toml`
+/// comes through here: a load, one of the tenant's own routes, the build of its state and the
+/// cluster report.
 fn digest_files_keeping(
     dir: &TenantDir,
     file_path: &Path,
@@ -1802,6 +1809,13 @@ fn digest_files_keeping(
         sha256,
         secret: marked.secret.contains(path),
     };
+    let mut left = MAX_TENANT_BYTES.saturating_sub(toml_bytes.len() as u64);
+    let too_much = |name: &str| {
+        format!(
+            "`{name}`: with it the tenant's files have more than {MAX_TENANT_BYTES} bytes together, \
+             which is the most for {TENANT_FILE} and all the files it names"
+        )
+    };
     for (written_as, canonical) in dir.checked() {
         if marked.written.contains(canonical) {
             continue;
@@ -1815,9 +1829,15 @@ fn digest_files_keeping(
                         h(&name_of(written_as));
                     }
                 });
-                let read = dir
-                    .read_file(canonical)
-                    .map_err(|e| format!("`{}` {e}", written_as.display()))?;
+                let most = left.min(MAX_FILE_BYTES);
+                let read = dir.read_file_of(canonical, most).map_err(|e| {
+                    if most < MAX_FILE_BYTES && e == larger_than(most) {
+                        too_much(&name_of(written_as))
+                    } else {
+                        format!("`{}` {e}", written_as.display())
+                    }
+                })?;
+                left -= read.bytes.len() as u64;
                 let sha256 = ContentSha256::of(&read.bytes);
                 if let Some(keep) = keep.as_deref_mut() {
                     keep.insert(canonical.clone(), read);
@@ -1830,10 +1850,17 @@ fn digest_files_keeping(
         named.insert(name.clone(), digest(name, canonical, sha256));
     }
     // The files the server writes, for the checks that read them: not in the digest, and one
-    // that cannot be read is theirs to refuse.
+    // that cannot be read is theirs to refuse. Each is small, and read before it is counted.
     if let Some(keep) = keep {
         for canonical in &marked.written {
             let now = crate::client_spiffe_endpoint::read_written(dir, canonical)?;
+            let bytes = now.file.as_ref().ok().and_then(Option::as_ref);
+            left = left
+                .checked_sub(bytes.map_or(0, |f| f.bytes.len() as u64))
+                .ok_or_else(|| {
+                    let name = canonical.strip_prefix(dir.root()).unwrap_or(canonical);
+                    too_much(&name.display().to_string())
+                })?;
             keep.insert_written(canonical.clone(), now);
         }
     }

@@ -2633,6 +2633,114 @@ fn a_reason_with_a_path_of_many_megabytes_is_short() {
     assert!(e.to_string().len() < 1_200);
 }
 
+/// The files of one tenant have at most 64 MiB together, `tenant.toml` included: with more, no
+/// byte of the file that would pass it is read, for a load, for the cluster report and for a
+/// build. The files here are sparse, as a file of a tenant may be. Each is counted once,
+/// whatever number of keys name it, and the other tenants load.
+#[test]
+fn the_files_of_a_tenant_have_a_bound_together() {
+    use crate::tenancy::paths::AFTER_SIZE;
+    const MIB: u64 = 1024 * 1024;
+    let f = Fixture::new();
+    full_tenant(&f, "beta");
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let sized = |name: &str, len: u64| {
+        let file = std::fs::File::create(f.root("acme").join(name)).unwrap();
+        file.set_len(len).unwrap();
+    };
+    let agents = |files: &[&str]| -> String {
+        let of = |(i, name): (usize, &&str)| {
+            format!("[[agents]]\nid = \"a{i}\"\nca_pem_path = \"{name}\"\n")
+        };
+        files.iter().enumerate().map(of).collect()
+    };
+    let report = || spec::files_state(&f.dir, &id).map(|s| s.files.iter().count());
+    // How many files were opened and found small enough to read.
+    let read = |run: &dyn Fn()| {
+        let n = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&n);
+        AFTER_SIZE
+            .with(|h| *h.borrow_mut() = Some(Box::new(move || counted.set(counted.get() + 1))));
+        run();
+        AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+        n.get()
+    };
+    let too_much = "with it the tenant's files have more than 67108864 bytes together, which is \
+                    the most for tenant.toml and all the files it names";
+
+    // Room to the last byte: three files of 16 MiB, one of them named twice, and the rest.
+    let toml = agents(&["a", "b", "a", "c", "d"]);
+    f.write("acme", &toml);
+    for name in ["a", "b", "c"] {
+        sized(name, 16 * MIB);
+    }
+    let rest = 16 * MIB - toml.len() as u64;
+    sized("d", rest);
+    assert_eq!(report(), Ok(5));
+
+    // One byte more.
+    sized("d", rest + 1);
+    let want = format!("tenant `acme`: `d`: {too_much}");
+    let reads = read(&|| assert_eq!(report(), Err(want.clone())));
+    assert_eq!(reads, 4, "tenant.toml, a, b and c");
+    let reads = read(&|| assert_eq!(f.load_here("acme").unwrap_err(), want));
+    assert_eq!(reads, 4, "tenant.toml, a, b and c");
+    f.load("beta").unwrap();
+
+    // A file that grows once its size was taken is not read on.
+    sized("d", rest);
+    let (d, calls) = (f.root("acme").join("d"), std::cell::Cell::new(0));
+    AFTER_SIZE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                let file = std::fs::File::options().write(true).open(&d).unwrap();
+                file.set_len(64 * MIB).unwrap();
+            }
+        }));
+    });
+    let grown = report();
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    assert_eq!(
+        grown,
+        Err("tenant `acme`: `d` grew while it was read".to_owned())
+    );
+
+    // A file that the server writes counts for a load, which reads it.
+    let toml =
+        format!("{toml}[[agents]]\nid = \"s\"\ntls_client_spiffe_bundle_state_path = \"state\"\n");
+    f.write("acme", &toml);
+    sized("d", 16 * MIB - toml.len() as u64 - 10);
+    f.secret("acme", "state", "0123456789");
+    let why = f.load_here("acme").unwrap_err();
+    assert!(!why.contains(too_much), "{why}");
+    f.secret("acme", "state", "0123456789a");
+    let want = format!("tenant `acme`: `state`: {too_much}");
+    assert_eq!(f.load_here("acme").unwrap_err(), want);
+
+    // The build of a tenant that was loaded, whose files grew since.
+    let upstream = |name: &str| {
+        f.secret("beta", name, "upstream-credential-value\n");
+        format!(
+            "[[upstreams]]\nname = \"{name}\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{name}\"\n"
+        )
+    };
+    let names = ["a", "b", "c", "d"];
+    f.write("beta", &names.map(upstream).concat());
+    let spec = f.load("beta").unwrap();
+    spec::read_checked(&f.dir, &spec).unwrap();
+    for name in names {
+        let mut file = std::fs::File::options();
+        let file = file.write(true).open(f.root("beta").join(name)).unwrap();
+        file.set_len(16 * MIB).unwrap();
+    }
+    match spec::read_checked(&f.dir, &spec) {
+        Err(spec::NotAsChecked::Refused(why)) => assert!(why.ends_with(too_much), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
 /// A file with the most entries of every list that is compared with another one loads in a few
 /// seconds, also in a build without optimisations. The bound is far above that, for a busy
 /// machine; a load that walks a list once for each entry of another takes longer than it.

@@ -1308,6 +1308,32 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// The list of the sources lets go of those that are gone while it grows, and not at each
+    /// one that is added: of many that come and go it holds fewer than 64, of many that stay all.
+    #[test]
+    fn the_list_of_the_sources_drops_those_that_are_gone() {
+        struct Usable;
+        impl BundleStatus for Usable {
+            fn status(&self) -> (Option<i64>, bool) {
+                (Some(7), true)
+            }
+        }
+        let list = StatusList::default();
+        let len = || list.0.lock().unwrap().len();
+        for _ in 0..1_000 {
+            let source: Arc<dyn BundleStatus> = Arc::new(Usable);
+            list.push(Arc::downgrade(&source));
+            assert!(len() < 64, "{}", len());
+        }
+        let stay: Vec<Arc<dyn BundleStatus>> = (0..1_000).map(|_| Arc::new(Usable) as _).collect();
+        for source in &stay {
+            list.push(Arc::downgrade(source));
+        }
+        assert!((1_000..1_064).contains(&len()), "{}", len());
+        assert_eq!(list.read(), (7, 0));
+        assert_eq!(len(), 1_000);
+    }
+
     /// A fixed time for [`Roots`]: the certificates the tests make are valid at it.
     const NOW: i64 = 1_900_000_000;
 
