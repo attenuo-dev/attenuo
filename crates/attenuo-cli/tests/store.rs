@@ -783,9 +783,10 @@ async fn an_import_whose_commit_was_not_confirmed_exits_4() {
     ];
     assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
     let h = handle(&pg).await;
-    // A checkpoint now, so that the timed one does not begin during the test.
+    // A checkpoint now, so that the timed one does not begin during the test. It only helps, so
+    // one that is not done in time is no fault.
     let checkpoint = h.clone();
-    tokio::task::spawn_blocking(move || checkpoint.execute_batch("CHECKPOINT").unwrap())
+    let _ = tokio::task::spawn_blocking(move || checkpoint.execute_batch("CHECKPOINT"))
         .await
         .unwrap();
     // The copy waits on the lock, after the marker committed; then every commit waits for
