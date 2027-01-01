@@ -3454,11 +3454,13 @@ mod tests {
         let report = json!({"entries": 9, "ok": false, "first_bad_seq": null, "checkpoints": 1,
                             "last_signed_seq": 9, "unsigned_tail": 0, "bad_checkpoints": [],
                             "bad_anchors": [], "span_counts_ok": true,
-                            "newer_records": {"entries": 1, "first_seq": 4, "members": ["a\u{1b}"]}});
+                            "newer_records": {"entries": 1, "first_seq": 4,
+                                              "members": ["a\u{1b}\u{202e}"]}});
         assert!(only_newer_records(&report) && !verify_passed(&report));
         let lines = verify_lines(&report);
         assert_eq!(lines[0], "audit chain links: 9 entries verified");
-        assert!(lines[1].contains("1, the first at seq 4") && !lines[1].contains('\u{1b}'));
+        assert!(lines[1].contains("1, the first at seq 4"), "{lines:?}");
+        assert!(!lines[1].contains(['\u{1b}', '\u{202e}']), "{lines:?}");
         for (member, value) in [
             ("first_bad_seq", json!(7)),
             (
