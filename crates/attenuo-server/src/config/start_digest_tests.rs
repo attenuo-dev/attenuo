@@ -105,6 +105,12 @@ broker = "corp"
 scope = "read"
 resource = "https://mail.example"
 audience = "mail"
+[[upstreams]]
+name = "issues"
+url = "https://issues.example/mcp"
+[upstreams.credential]
+kind = "user_connection"
+provider = "issues"
 
 [[ext_authz]]
 server = "gateway"
@@ -175,6 +181,41 @@ client_secret_path = "left-out/secret"
 max_cache_seconds = 51
 ca_pem_path = "left-out/ca.pem"
 subject_token_type = "urn:example:type"
+
+[connect]
+enabled = true
+max_connection_days = 52
+[[connect.sign_in]]
+name = "corp"
+idp = "https://idp.example"
+client_id = "pages"
+client_secret_path = "left-out/secret"
+scopes = ["openid"]
+
+[[upstream_providers]]
+name = "issues"
+kind = "oauth"
+client_id = "attenuo"
+client_secret_path = "left-out/secret"
+client_auth = "client_secret_post"
+authorize_url = "https://issues.example/authorize"
+token_url = "https://issues.example/token"
+revoke_url = "https://issues.example/revoke"
+issuer = "https://issues.example"
+iss_required = true
+resource = "https://issues.example/mcp"
+scopes = ["read"]
+pkce = false
+ca_pem_path = "left-out/ca.pem"
+allow_non_expiring = true
+[upstream_providers.extra_authorize_params]
+prompt = "left-out"
+[[upstream_providers]]
+name = "code"
+kind = "github"
+client_id = "attenuo"
+client_secret_path = "left-out/secret"
+base_url = "https://code.example"
 
 [[agents]]
 id = "left-out"
@@ -377,6 +418,18 @@ const FULL_CANONICAL: &str = r#"
     "sink": "set"
   },
   "authzen": {"allow_unsigned_chain": true, "diagnostics": "never", "max_batch": 111},
+  "connect": {
+    "enabled": true,
+    "max_connection_days": 52,
+    "sign_in": [
+      {
+        "client_id": "pages",
+        "idp": "https://idp.example",
+        "name": "corp",
+        "scopes": ["openid"]
+      }
+    ]
+  },
   "dev": {"allow_root_mint": true, "allow_root_mint_off_loopback": true},
   "ext_authz": [{"dpop_url": "https://gateway.example/mcp", "server": "gateway"}],
   "idps": [
@@ -539,6 +592,30 @@ const FULL_CANONICAL: &str = r#"
       "token_url": "https://broker.example/token"
     }
   ],
+  "upstream_providers": [
+    {
+      "allow_non_expiring": true,
+      "authorize_url": "https://issues.example/authorize",
+      "ca_pem_path": "set",
+      "client_auth": "client_secret_post",
+      "client_id": "attenuo",
+      "extra_authorize_params": ["prompt"],
+      "iss_required": true,
+      "issuer": "https://issues.example",
+      "name": "issues",
+      "pkce": false,
+      "resource": "https://issues.example/mcp",
+      "revoke_url": "https://issues.example/revoke",
+      "scopes": ["read"],
+      "token_url": "https://issues.example/token"
+    },
+    {
+      "base_url": "https://code.example",
+      "client_id": "attenuo",
+      "kind": "github",
+      "name": "code"
+    }
+  ],
   "upstreams": [
     {
       "allow_elicitation": true,
@@ -562,6 +639,11 @@ const FULL_CANONICAL: &str = r#"
       },
       "name": "mail",
       "url": "https://mail.example/mcp"
+    },
+    {
+      "credential": {"kind": "user_connection", "provider": "issues"},
+      "name": "issues",
+      "url": "https://issues.example/mcp"
     }
   ],
   "wag_issuers": [
@@ -592,7 +674,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "51cb58b8aa88ceecc1b50cd9ffb327e9914dde269e68f39d8877620749765535";
+const FULL_DIGEST: &str = "21c8f5a21553e7f70e150863f2be72047f917d1e46a3c92bd8328dd21981b666";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is
@@ -681,6 +763,18 @@ fn a_secret_shows_only_that_it_is_set() {
     let route = |digest: &str| {
         format!("[[ext_authz]]\nserver = \"gateway\"\nsecret_sha256 = \"{digest}\"\n")
     };
+    let provider = |more: &str| {
+        format!(
+            "[[upstream_providers]]\nname = \"issues\"\nclient_id = \"attenuo\"\n\
+             client_secret_path = \"secret\"\n{more}"
+        )
+    };
+    let sign_in = |idp: &str| {
+        format!(
+            "[[connect.sign_in]]\nname = \"company\"\nidp = \"{idp}\"\nclient_id = \"pages\"\n\
+             client_secret_path = \"secret\"\n"
+        )
+    };
     let notify = |section: &str, value: &str| {
         format!(
             "[{section}.notify]\nurl = \"https://hook.example/{value}\"\n\
@@ -705,6 +799,16 @@ fn a_secret_shows_only_that_it_is_set() {
             Some(url("https://files.example/mcp")),
         ),
         (
+            provider("token_url = \"https://one:x@issues.example/token\"\n"),
+            provider("token_url = \"https://two:y@issues.example/token\"\n"),
+            Some(provider("token_url = \"https://issues.example/token\"\n")),
+        ),
+        (
+            sign_in("https://idp.example/?key=one"),
+            sign_in("https://idp.example/?key=two"),
+            Some(sign_in("https://idp.example/")),
+        ),
+        (
             url("https://files.example/mcp?key=one"),
             url("https://files.example/mcp?key=two"),
             Some(url("https://files.example/mcp")),
@@ -713,6 +817,11 @@ fn a_secret_shows_only_that_it_is_set() {
             sink("bearer_token = \"one\"\n"),
             sink("bearer_token = \"two\"\n"),
             Some(String::new()),
+        ),
+        (
+            provider("extra_authorize_params = { prompt = \"one\" }\n"),
+            provider("extra_authorize_params = { prompt = \"two\" }\n"),
+            Some(provider("")),
         ),
         // Always set, so there is no config with none.
         (route("one"), route("two"), None),
@@ -820,6 +929,50 @@ fn a_default_written_out_is_no_difference() {
     let written = toml::to_string(&config(idp)).unwrap();
     assert!(written.contains("clock_skew_seconds"), "{written}");
     assert_eq!(digest(&written), digest(idp));
+    let provider = |kind: &str, more: &str| {
+        digest(&format!(
+            "[[upstream_providers]]\nname = \"issues\"\nclient_id = \"attenuo\"\n\
+             client_secret_path = \"secret\"\nkind = \"{kind}\"\n{more}"
+        ))
+    };
+    for (kind, written, other) in [
+        (
+            "oauth",
+            "client_auth = \"client_secret_basic\"\n",
+            "client_auth = \"client_secret_post\"\n",
+        ),
+        ("oauth", "pkce = true\n", "pkce = false\n"),
+        ("slack", "pkce = false\n", "pkce = true\n"),
+        (
+            "github",
+            "base_url = \"https://github.com\"\n",
+            "base_url = \"https://code.example\"\n",
+        ),
+    ] {
+        assert_eq!(provider(kind, written), provider(kind, ""), "{written}");
+        assert_ne!(provider(kind, other), provider(kind, ""), "{other}");
+    }
+    let sign_in = |more: &str| {
+        digest(&format!(
+            "[[connect.sign_in]]\nname = \"company\"\nidp = \"https://idp.example\"\n\
+             client_id = \"pages\"\nclient_secret_path = \"secret\"\n{more}"
+        ))
+    };
+    let scopes = super::super::connect::default_scopes();
+    assert_eq!(sign_in(&format!("scopes = {scopes:?}\n")), sign_in(""));
+    assert_ne!(sign_in("scopes = [\"openid\", \"more\"]\n"), sign_in(""));
+}
+
+/// `[connect] max_connection_days`: no value is not the default written out, since a connection
+/// that is there already then ends on another day.
+#[test]
+fn the_default_days_of_a_connection_written_out_are_a_difference() {
+    let days = |more: &str| format!("[connect]\nenabled = true\n{more}");
+    let default = crate::config::DEFAULT_MAX_CONNECTION_DAYS;
+    let written = days(&format!("max_connection_days = {default}\n"));
+    shown(&written, &days(""));
+    shown(&written, &days("max_connection_days = 181\n"));
+    assert_eq!(digest("[connect]\nenabled = false\n"), digest(""));
 }
 
 /// The files `[policy]` names count by their content, and not by their path.

@@ -36,10 +36,11 @@ use serde_json::{json, Value};
 
 use super::{
     ActorTrustConfig, AdminSection, AdminUiSection, ApprovalsSection, AuditSection, AuthzenSection,
-    Config, DevSection, IdJagCeilingConfig, IdpConfig, IssuerSection, LeasesSection, LimitsSection,
-    OAuthDiscoverySection, PolicySection, ProxySection, RetentionSection, RootGrant, ServerSection,
-    StoreRollbackReference, StoreSection, TenancySection, TenantOverride, TokenBroker,
-    TokenSection, WagIssuerConfig,
+    BrokerClientAuth, Config, ConnectSection, ConnectSignIn, DevSection, IdJagCeilingConfig,
+    IdpConfig, IssuerSection, LeasesSection, LimitsSection, OAuthDiscoverySection, PolicySection,
+    ProxySection, RetentionSection, RootGrant, ServerSection, StoreRollbackReference, StoreSection,
+    TenancySection, TenantOverride, TokenBroker, TokenSection, UpstreamProvider,
+    UpstreamProviderKind, WagIssuerConfig,
 };
 
 /// The texts of the files `[policy]` names, as the policy engine of the start was built from
@@ -137,6 +138,8 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
         idps,
         wag_issuers,
         token_brokers,
+        connect,
+        upstream_providers,
         root_grants,
         dev,
         admin_ui,
@@ -175,6 +178,14 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
     t.entries("idps", idps, idp_table);
     t.entries("wag_issuers", wag_issuers, wag_issuer_table);
     t.entries("token_brokers", token_brokers, token_broker_table);
+    if let Some(connect) = connect {
+        t.section("connect", connect_table(connect));
+    }
+    t.entries(
+        "upstream_providers",
+        upstream_providers,
+        upstream_provider_table,
+    );
     t.entries("root_grants", root_grants, root_grant_table);
     t.section("dev", dev_table(dev));
     t.section("admin_ui", admin_ui_table(admin_ui));
@@ -497,6 +508,7 @@ fn credential_table(entry: &CredentialConfig) -> Table {
         scope,
         resource,
         audience,
+        provider,
     } = entry;
     let mut t = Table::default();
     t.always("kind", kind);
@@ -508,6 +520,7 @@ fn credential_table(entry: &CredentialConfig) -> Table {
     t.opt("scope", scope.as_ref());
     t.opt("resource", resource.as_deref().map(place).as_ref());
     t.opt("audience", audience.as_deref().map(place).as_ref());
+    t.opt("provider", provider.as_ref());
     t
 }
 
@@ -717,6 +730,90 @@ fn token_broker_table(entry: &TokenBroker) -> Table {
     );
     t.set("ca_pem_path", ca_pem_path.is_some());
     t.opt("subject_token_type", subject_token_type.as_ref());
+    t
+}
+
+fn connect_table(section: &ConnectSection) -> Table {
+    let ConnectSection {
+        enabled,
+        max_connection_days,
+        sign_in,
+    } = section;
+    let mut t = Table::default();
+    t.put("enabled", enabled, &false);
+    // Without a value an older connection keeps the day that is stored with it, so the default
+    // written out is not the same as no value.
+    t.opt("max_connection_days", max_connection_days.as_ref());
+    t.entries("sign_in", sign_in, connect_sign_in_table);
+    t
+}
+
+fn connect_sign_in_table(entry: &ConnectSignIn) -> Table {
+    let ConnectSignIn {
+        name,
+        idp,
+        client_id,
+        scopes,
+        // The path of a secret, and always set.
+        client_secret_path: _,
+    } = entry;
+    let mut t = Table::default();
+    t.always("name", name);
+    t.always("idp", &place(idp));
+    t.always("client_id", client_id);
+    t.put("scopes", scopes, &super::connect::default_scopes());
+    t
+}
+
+fn upstream_provider_table(entry: &UpstreamProvider) -> Table {
+    let UpstreamProvider {
+        name,
+        kind,
+        client_id,
+        client_auth,
+        authorize_url,
+        token_url,
+        revoke_url,
+        base_url,
+        issuer,
+        iss_required,
+        resource,
+        scopes,
+        extra_authorize_params,
+        pkce,
+        ca_pem_path,
+        allow_non_expiring,
+        // The path of a secret, and always set.
+        client_secret_path: _,
+    } = entry;
+    let url = |url: &Option<String>| url.as_deref().map(place);
+    let mut t = Table::default();
+    t.always("name", name);
+    t.put("kind", kind, &UpstreamProviderKind::default());
+    t.always("client_id", client_id);
+    // Unset is HTTP Basic.
+    let basic = BrokerClientAuth::ClientSecretBasic;
+    t.put("client_auth", &client_auth.unwrap_or(basic), &basic);
+    t.opt("authorize_url", url(authorize_url).as_ref());
+    t.opt("token_url", url(token_url).as_ref());
+    t.opt("revoke_url", url(revoke_url).as_ref());
+    // Unset is github.com.
+    let base_url = base_url.as_ref().filter(|_| {
+        let origin = entry.github_origin();
+        origin.as_deref() != Some(super::upstream_providers::GITHUB)
+    });
+    t.opt("base_url", base_url.map(|base| place(base)).as_ref());
+    t.opt("issuer", url(issuer).as_ref());
+    t.put("iss_required", iss_required, &false);
+    t.opt("resource", url(resource).as_ref());
+    t.put("scopes", scopes, &Vec::new());
+    // The names only: a value is shown nowhere, since a secret may stand in it by mistake.
+    let params: Vec<&String> = extra_authorize_params.keys().collect();
+    t.put("extra_authorize_params", &params, &Vec::new());
+    let default_pkce = kind.sends_pkce();
+    t.put("pkce", &pkce.unwrap_or(default_pkce), &default_pkce);
+    t.set("ca_pem_path", ca_pem_path.is_some());
+    t.put("allow_non_expiring", allow_non_expiring, &false);
     t
 }
 

@@ -20,7 +20,7 @@ use attenuo_core::TenantId;
 use attenuo_proxy::credential::{
     name_for_debug, url_for_debug, MAX_SECRET_BYTES, MIN_SECRET_BYTES,
 };
-use attenuo_proxy::{CredentialConfig, CredentialKind};
+use attenuo_proxy::{CredentialConfig, CredentialKind, UpstreamConfig};
 use attenuo_token::{UserKeyClaim, JWT_TOKEN_TYPE_URN};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -36,12 +36,13 @@ pub const DEFAULT_MAX_CACHE_SECONDS: u64 = 300;
 pub const MAX_CACHE_SECONDS_RANGE: (u64, u64) = (30, 3_600);
 /// The longest `client_id`, `assertion_audience`, `scope`, `resource`, `audience` or
 /// `subject_token_type`, in bytes.
-const MAX_VALUE_BYTES: usize = 2_048;
+pub(super) const MAX_VALUE_BYTES: usize = 2_048;
 /// Most `[[token_brokers]]` entries of one file: each has its own places for requests.
 pub(crate) const MAX_BROKERS: usize = 32;
-/// Most upstreams with `kind = "user_exchange"` in one file: each has metric series of its own,
-/// and a tenant's file is written by the tenant.
-const MAX_USER_EXCHANGE_UPSTREAMS: usize = 128;
+/// Most upstreams with `kind = "user_exchange"` in one file, and most with `kind =
+/// "user_connection"`: each has metric series of its own, and a tenant's file is written by the
+/// tenant.
+const MAX_PER_USER_UPSTREAMS: usize = 128;
 
 /// The OAuth grant a broker takes the statement in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +54,8 @@ pub enum BrokerGrant {
     TokenExchange,
 }
 
-/// How attenuo authenticates at a broker's token endpoint (RFC 6749 section 2.3.1).
+/// How attenuo authenticates at a token endpoint, that of a `[[token_brokers]]` or of an
+/// `[[upstream_providers]]` entry (RFC 6749 section 2.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokerClientAuth {
@@ -235,15 +237,20 @@ fn percent_decoded(text: &str) -> String {
 
 /// The names under which attenuo's own tokens are made: what a statement's `aud` and a
 /// client id at a broker must not be. In [`normal_form`].
-struct OwnNames {
+pub(super) struct OwnNames {
     audiences: Vec<String>,
     issuers: Vec<String>,
     public_url: Option<String>,
 }
 
 impl OwnNames {
-    /// The names of the deployment, and for a tenant its own beside them.
-    fn of(config: &Config, tenant: Option<&TenantId>) -> anyhow::Result<Self> {
+    /// The names of the deployment, and for a tenant its own beside them. `section` is the one
+    /// whose check asks.
+    pub(super) fn of(
+        config: &Config,
+        tenant: Option<&TenantId>,
+        section: &str,
+    ) -> anyhow::Result<Self> {
         let mut names = Self {
             audiences: vec![normal_form(&config.issuer.audience)],
             issuers: vec![normal_form(&config.issuer.issuer)],
@@ -251,7 +258,7 @@ impl OwnNames {
         };
         if let Some(tenant) = tenant {
             let public = config.server.public_url.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("[[token_brokers]] of a tenant needs [server] public_url")
+                anyhow::anyhow!("{section} of a tenant needs [server] public_url")
             })?;
             let own = normal_form(&crate::tenancy::keys::issuer_url(public, tenant));
             names.audiences.push(own.clone());
@@ -263,7 +270,7 @@ impl OwnNames {
     /// The key whose value `value` is, when a token of attenuo may have it as an `aud`: the
     /// audience, or an MCP endpoint, of the platform or of any tenant. Every name counts as an
     /// endpoint's, because an upstream may be added later.
-    fn token_audience(&self, value: &str) -> Option<&'static str> {
+    pub(super) fn token_audience(&self, value: &str) -> Option<&'static str> {
         let value = normal_form(value);
         if self.audiences.contains(&value) {
             return Some("[issuer] audience");
@@ -291,29 +298,32 @@ impl OwnNames {
 }
 
 /// Is `value` 1 to [`MAX_VALUE_BYTES`] bytes of ASCII with no space or control character?
-fn plain(value: &str) -> bool {
+pub(super) fn plain(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_VALUE_BYTES
         && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// What [`plain`] asks for, in messages.
-const PLAIN: &str = "1 to 2048 characters of ASCII with no space";
+pub(super) const PLAIN: &str = "1 to 2048 characters of ASCII with no space";
 
 /// The scopes of `scope`, or `None` when it is not a scope (RFC 6749 section 3.3): one or more
 /// tokens, one space between two.
 fn scopes(scope: &str) -> Option<BTreeSet<&str>> {
-    let token = |t: &str| {
-        !t.is_empty()
-            && t.bytes()
-                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
-    };
-    (scope.len() <= MAX_VALUE_BYTES && scope.split(' ').all(token))
+    (scope.len() <= MAX_VALUE_BYTES && scope.split(' ').all(scope_token))
         .then(|| scope.split(' ').collect())
 }
 
+/// Is `text` one scope (RFC 6749 section 3.3)?
+pub(super) fn scope_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+
 /// Is `value` an absolute URI with no fragment (RFC 8707 section 2)?
-fn absolute_uri(value: &str) -> bool {
+pub(super) fn absolute_uri(value: &str) -> bool {
     plain(value) && reqwest::Url::parse(value).is_ok_and(|u| u.fragment().is_none())
 }
 
@@ -379,7 +389,7 @@ pub(crate) fn check_exchange_keys(at: &str, url: &str, c: &CredentialConfig) -> 
 }
 
 /// The URL rule of a user's credential: `https://`, or `http://` to a loopback host.
-fn check_upstream_url(at: &str, url: &str) -> anyhow::Result<()> {
+pub(super) fn check_upstream_url(at: &str, url: &str) -> anyhow::Result<()> {
     if reqwest::Url::parse(url).is_ok_and(|u| has_user_info(&u)) {
         anyhow::bail!(
             "{at}: the upstream url carries user info, a second credential; remove it from the \
@@ -432,25 +442,14 @@ impl Config {
         tenant: Option<&TenantId>,
         quiet: bool,
     ) -> anyhow::Result<BrokerSecrets> {
-        for idp in &self.idps {
-            let oid = UserKeyClaim::Oid.as_str();
-            if idp.user_key_claim == Some(UserKeyClaim::Oid)
-                && !idp.attribute_claims.iter().any(|c| c == oid)
-            {
-                anyhow::bail!(
-                    "[[idps]] `{}`: user_key_claim = \"oid\" needs \"oid\" in attribute_claims: \
-                     attenuo reads it from the attributes a token carries",
-                    crate::idp::jwks::url_for_log(&idp.issuer)
-                );
-            }
-        }
+        self.check_user_key_claims()?;
         if self.token_brokers.len() > MAX_BROKERS {
             anyhow::bail!(
                 "[[token_brokers]]: there are {} entries, and the most is {MAX_BROKERS}",
                 self.token_brokers.len()
             );
         }
-        let own = OwnNames::of(self, tenant)?;
+        let own = OwnNames::of(self, tenant, "[[token_brokers]]")?;
         let mut names = BTreeSet::new();
         for (i, b) in self.token_brokers.iter().enumerate() {
             if !crate::audit_export::config::name_ok(&b.name) {
@@ -473,6 +472,46 @@ impl Config {
         let secrets: anyhow::Result<_> =
             self.token_brokers.iter().map(check_broker_files).collect();
         Ok(BrokerSecrets(secrets?))
+    }
+
+    /// `[[idps]] user_key_claim`: the claim is one that the tokens carry.
+    pub(super) fn check_user_key_claims(&self) -> anyhow::Result<()> {
+        for idp in &self.idps {
+            let oid = UserKeyClaim::Oid.as_str();
+            if idp.user_key_claim == Some(UserKeyClaim::Oid)
+                && !idp.attribute_claims.iter().any(|c| c == oid)
+            {
+                anyhow::bail!(
+                    "[[idps]] `{}`: user_key_claim = \"oid\" needs \"oid\" in attribute_claims: \
+                     attenuo reads it from the attributes a token carries",
+                    crate::idp::jwks::url_for_log(&idp.issuer)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The `idp` of the entry `at`: the issuer of an `[[idps]]` entry, and of no
+    /// `[[wag_issuers]]` entry.
+    pub(super) fn check_idp_of_people(&self, at: &str, idp: &str) -> anyhow::Result<()> {
+        if !self.idps.iter().any(|i| i.issuer == idp) {
+            anyhow::bail!(
+                "{at}: idp is not the issuer of an [[idps]] entry (compared byte for byte)"
+            );
+        }
+        let idp = normal_form(idp);
+        if self
+            .wag_issuers
+            .iter()
+            .any(|w| normal_form(&w.issuer) == idp)
+        {
+            anyhow::bail!(
+                "{at}: idp is also the issuer of a [[wag_issuers]] entry. A workload is not a \
+                 person and has no account to act with, and the issuer alone does not tell it \
+                 from a user"
+            );
+        }
+        Ok(())
     }
 
     /// The rules of one entry, without its files.
@@ -526,23 +565,7 @@ impl Config {
                  client id"
             );
         }
-        if !self.idps.iter().any(|i| i.issuer == b.idp) {
-            anyhow::bail!(
-                "{at}: idp is not the issuer of an [[idps]] entry (compared byte for byte)"
-            );
-        }
-        let idp = normal_form(&b.idp);
-        if self
-            .wag_issuers
-            .iter()
-            .any(|w| normal_form(&w.issuer) == idp)
-        {
-            anyhow::bail!(
-                "{at}: idp is also the issuer of a [[wag_issuers]] entry. A workload is not a \
-                 person and has no account to act with, and the issuer alone does not tell it \
-                 from a user"
-            );
-        }
+        self.check_idp_of_people(&at, &b.idp)?;
         let (lo, hi) = MAX_CACHE_SECONDS_RANGE;
         if !(lo..=hi).contains(&b.max_cache_seconds) {
             anyhow::bail!("{at}: max_cache_seconds must be from {lo} to {hi}");
@@ -558,16 +581,22 @@ impl Config {
         Ok(())
     }
 
-    /// The rules of the upstreams with a user credential that need the brokers.
-    fn check_user_exchange_upstreams(&self) -> anyhow::Result<()> {
-        let of_this_kind = self.upstreams.iter().filter(|u| u.takes_user_credentials());
-        let count = of_this_kind.count();
-        if count > MAX_USER_EXCHANGE_UPSTREAMS {
+    /// Not too many upstreams have a credential of `kind`, which is one of the user's own.
+    pub(super) fn check_number_of_upstreams(&self, kind: CredentialKind) -> anyhow::Result<()> {
+        let credentials = self.upstreams.iter().filter_map(|u| u.credential.as_ref());
+        let count = credentials.filter(|c| c.kind == kind).count();
+        if count > MAX_PER_USER_UPSTREAMS {
             anyhow::bail!(
-                "[[upstreams]]: {count} entries have a credential of kind = \"user_exchange\", \
-                 and the most is {MAX_USER_EXCHANGE_UPSTREAMS}"
+                "[[upstreams]]: {count} entries have a credential of kind = \"{kind}\", and the \
+                 most is {MAX_PER_USER_UPSTREAMS}"
             );
         }
+        Ok(())
+    }
+
+    /// The rules of the upstreams with a user credential that need the brokers.
+    fn check_user_exchange_upstreams(&self) -> anyhow::Result<()> {
+        self.check_number_of_upstreams(CredentialKind::UserExchange)?;
         // The upstream of each target, by token endpoint, audience, resource and scopes.
         let mut targets = BTreeMap::new();
         for u in &self.upstreams {
@@ -624,7 +653,7 @@ impl Config {
         let used: BTreeSet<&str> = self
             .upstreams
             .iter()
-            .filter(|u| u.takes_user_credentials())
+            .filter(|u| exchanges(u))
             .filter_map(|u| u.credential.as_ref()?.broker.as_deref())
             .collect();
         for b in self.token_brokers.iter() {
@@ -642,7 +671,7 @@ impl Config {
     /// `[[token_brokers]]` entry, an upstream with `kind = "user_exchange"`, or an `[[idps]]
     /// user_key_claim`. `None` when it has none.
     fn user_credential_setting(&self) -> Option<&'static str> {
-        let upstream = || self.upstreams.iter().any(|u| u.takes_user_credentials());
+        let upstream = || self.upstreams.iter().any(exchanges);
         let claim = || self.idps.iter().any(|i| i.user_key_claim.is_some());
         if !self.token_brokers.is_empty() {
             Some("[[token_brokers]]")
@@ -691,19 +720,35 @@ fn check_one_idp_per_broker(brokers: &[TokenBroker]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The files of one entry: the client secret, by the rules of `[upstreams.credential]
-/// secret_path`, and the CA certificates. Gives the secret, without its line end.
+/// Is the upstream called with a token that a `[[token_brokers]]` entry gives?
+pub(crate) fn exchanges(u: &UpstreamConfig) -> bool {
+    u.credential
+        .as_ref()
+        .is_some_and(|c| c.kind == CredentialKind::UserExchange)
+}
+
+/// The files of one entry ([`read_client_files`]).
 fn check_broker_files(b: &TokenBroker) -> anyhow::Result<Zeroizing<String>> {
-    let at = b.at();
+    read_client_files(&b.at(), &b.client_secret_path, b.ca_pem_path.as_deref())
+}
+
+/// The files of an entry (`at`) at whose token endpoint attenuo is a client: the client secret,
+/// by the rules of `[upstreams.credential] secret_path`, and the CA certificates. Gives the
+/// secret, without its line end.
+pub(super) fn read_client_files(
+    at: &str,
+    client_secret_path: &Path,
+    ca_pem_path: Option<&Path>,
+) -> anyhow::Result<Zeroizing<String>> {
     let no_file = |p: &Path| p.as_os_str().is_empty();
-    if no_file(&b.client_secret_path) {
+    if no_file(client_secret_path) {
         anyhow::bail!("{at}: client_secret_path must name a file");
     }
     let (source, secret) = crate::upstream_credentials::read_secret(
-        &at,
+        at,
         "client_secret",
         None,
-        Some(&b.client_secret_path),
+        Some(client_secret_path),
         &|_: &str| None,
     )?;
     let secret = Zeroizing::new(crate::upstream_credentials::strip_one_newline(&secret).to_owned());
@@ -717,7 +762,7 @@ fn check_broker_files(b: &TokenBroker) -> anyhow::Result<Zeroizing<String>> {
              characters of printable ASCII with no space at either end"
         );
     }
-    if let Some(path) = &b.ca_pem_path {
+    if let Some(path) = ca_pem_path {
         if no_file(path) {
             anyhow::bail!("{at}: ca_pem_path must name a file");
         }

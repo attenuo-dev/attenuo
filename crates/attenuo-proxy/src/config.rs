@@ -63,13 +63,13 @@ impl UpstreamConfig {
         self
     }
 
-    /// Is the entry of kind [`CredentialKind::UserExchange`](crate::CredentialKind::UserExchange),
-    /// so that its requests carry the credential of their user, from a source
+    /// Is the entry of a kind that [is per user](crate::CredentialKind::is_per_user), so that
+    /// its requests carry the credential of their user, from a source
     /// ([`ProxyConfig::with_user_credential_source`])?
     pub fn takes_user_credentials(&self) -> bool {
         self.credential
             .as_ref()
-            .is_some_and(|c| c.kind == crate::CredentialKind::UserExchange)
+            .is_some_and(|c| c.kind.is_per_user())
     }
 
     /// Set [`UpstreamConfig::allow_sampling`].
@@ -198,8 +198,8 @@ pub struct ProxyConfig {
     /// The sources of the upstreams that take the user's own credential, by upstream name
     /// (ADR-0046, [`crate::user_credential`]). Set through
     /// [`ProxyConfig::with_user_credential_source`]. The server sets one for each upstream with
-    /// `[upstreams.credential] kind = "user_exchange"`; one of that kind without a source is not
-    /// mounted. An upstream has a shared credential or a source, never both: one with both is
+    /// `[upstreams.credential] kind = "user_exchange"`; one of a kind that is per user without a
+    /// source is not mounted. An upstream has a shared credential or a source, never both: one with both is
     /// not mounted. A source counts only for the name and URL its upstream had when it was set.
     /// When no upstream has them any more, no upstream without a credential of its own is
     /// mounted. Never serialized. Default: none.

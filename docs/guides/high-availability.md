@@ -226,6 +226,7 @@ With tenancy on, another setting can refuse a takeover all the same, by way of a
 
 - `[policy]` but for `policies_path` (a set of its own), with the content of the files at `catalog_path` and `schema_path`;
 - `[token]`, `[authzen]`, `[proxy]`, `[limits]`, `[dev]`, `[oauth_discovery]`, `[[idps]]`, `[[wag_issuers]]`, `[[actor_trust]]`, `[[root_grants]]`, `[[upstreams]]`, `[[token_brokers]]`, `[[ext_authz]]`;
+- `[connect]` and `[[upstream_providers]]`, which a start refuses today. Of `extra_authorize_params` the digest has the names and not the values;
 - `[approvals]` and `[leases]`, and whether each has a `notify` section;
 - of `[issuer]`: `issuer`, `audience`, `max_depth`, `default_ttl_seconds`, `max_ttl_seconds` and `lease_interval_seconds`;
 - of `[audit]`: `checkpoint_every`, `checkpoint_interval_seconds`, `[audit.retention]`, whether there is a `[audit.sink]`, and the names of the `[[audit.export]]` entries;
@@ -242,6 +243,7 @@ With tenancy on, another setting can refuse a takeover all the same, by way of a
 - **What another digest has, where a difference refuses the takeover:** `policies_path`, `[[agents]]`, `[[peps]]`, `[[admin.operators]]` and the token of `[admin]` itself (the set `operators`), `client_certificates` and `key_exchange` of `[server.tls]` and `[outgoing_tls]` (the set `tls`), the [sign-in settings](../reference/http-api.md#cluster-status) of `[admin_ui.oidc]` and `[admin_ui.scim]` (the set `console_roles`), the files of `guard_policies` and of `[tenancy] directory` (`guard` and one set per tenant, there only with `[tenancy] enabled = true`), and the keys. The digests of the keys are of the keys themselves, so where a node reads them from does not count: the key paths, `[issuer.vault]`, `[issuer.gcp_kms]`, `[issuer.pkcs11]`, `keys_directory` and `[tenancy.vault]`.
 - **`[[tenancy.imports]]`:** the report compares [the import pins](../reference/http-api.md#import-pins-of-the-nodes) by itself.
 - **`[encryption]`:** a start refuses the section today.
+- **The values of `extra_authorize_params`** of an [`[[upstream_providers]]`](../reference/config.md#upstreamproviders) entry. The digest has the names only, so two nodes that differ in a value show no difference: compare the values yourself.
 - **The content of a CA file** (`ca_pem_path`). The digest has only whether one is set, so two nodes that trust different CAs there show no difference.
 - **Secrets, and the paths of files.** Nodes may keep the same file in different places. Of the paths and secrets in the sections above the digest has only whether one is set. That holds for `secret_sha256` of an `[[ext_authz]]` entry too, which each entry has. Of a URL with user info, a query or a fragment (`#`), it has the rest of the URL and which of the three is there. The path of a URL is in the digest: do not put a secret in it.
 - **Where the checkpoint sink and the export sinks send to, and their other settings.** Each region may have a sink of its own, and these sections hold secrets.

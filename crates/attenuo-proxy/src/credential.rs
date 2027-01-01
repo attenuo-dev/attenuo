@@ -88,16 +88,31 @@ pub enum CredentialKind {
     /// ([`CredentialError::NotShared`]). An upstream with it is mounted only with a source
     /// ([`crate::ProxyConfig::with_user_credential_source`]).
     UserExchange,
+    /// A token of the user of each request, got with a login that the user gave by signing in
+    /// at the tool (ADR-0046 section 8). As [`UserExchange`](Self::UserExchange), it has no
+    /// secret in the configuration and is mounted only with a source. The server refuses it at
+    /// start until a later release accepts it.
+    UserConnection,
 }
 
 impl CredentialKind {
-    /// The kind as the configuration and the audit record write it: `bearer`, `header` or
-    /// `user_exchange`.
+    /// The kind as the configuration and the audit record write it: `bearer`, `header`,
+    /// `user_exchange` or `user_connection`.
     pub fn as_str(self) -> &'static str {
         match self {
             CredentialKind::Bearer => "bearer",
             CredentialKind::Header => "header",
             CredentialKind::UserExchange => "user_exchange",
+            CredentialKind::UserConnection => "user_connection",
+        }
+    }
+
+    /// Is the credential the user's own, given by a source for each request, and not one secret
+    /// that all users share?
+    pub fn is_per_user(self) -> bool {
+        match self {
+            CredentialKind::Bearer | CredentialKind::Header => false,
+            CredentialKind::UserExchange | CredentialKind::UserConnection => true,
         }
     }
 }
@@ -111,19 +126,19 @@ impl std::fmt::Display for CredentialKind {
 /// `[upstreams.credential]`: where the secret of one upstream is and how it is sent. Holds no
 /// secret, so it can be serialized, compared and printed like the rest of the configuration.
 /// For `bearer` and `header` exactly one of `secret_env` and `secret_path` must be set, and
-/// for `user_exchange` neither; the server checks the rest at start
+/// for `user_exchange` and `user_connection` neither; the server checks the rest at start
 /// (`Config::check_upstream_credentials`).
 ///
 /// `secret_env` should be a variable's name, but an operator may write the secret there by
 /// mistake, and a token can look like a name (`ghp_` and 36 letters and digits). So it is
 /// never shown: `Debug` prints `[redacted]` for it, and serialization writes
 /// `sha256:<hex>` of it, which still changes when the name does (the reload routes compare
-/// sections by their serialized digests) but does not hold it. `Debug` shows `resource` and
-/// `audience` as [`url_for_debug`] and [`name_for_debug`] do.
+/// sections by their serialized digests) but does not hold it. `Debug` shows `resource` as
+/// [`url_for_debug`] does, and `audience`, `broker` and `provider` as [`name_for_debug`] does.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
-    /// `bearer`, `header` or `user_exchange`.
+    /// `bearer`, `header`, `user_exchange` or `user_connection`.
     pub kind: CredentialKind,
     /// For `kind = "header"`: the header name. Not for the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +157,7 @@ pub struct CredentialConfig {
     /// Send the credential to a plain `http://` upstream whose host is not loopback. Default
     /// `false`: such an upstream refuses to start, because the secret would cross the network
     /// in cleartext.
-    /// Refused with `kind = "user_exchange"`.
+    /// Refused with `kind = "user_exchange"` and `kind = "user_connection"`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_http: bool,
     /// For `kind = "user_exchange"`, as the three below: the name of the `[[token_brokers]]`
@@ -159,6 +174,10 @@ pub struct CredentialConfig {
     /// The `audience` (RFC 8693) to ask the broker for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
+    /// For `kind = "user_connection"`: the name of the `[[upstream_providers]]` entry the users
+    /// sign in at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// How `Debug` shows a URL of the configuration, in which a secret may stand by mistake: as it
@@ -214,10 +233,11 @@ impl std::fmt::Debug for CredentialConfig {
             )
             .field("secret_path", &self.secret_path)
             .field("allow_insecure_http", &self.allow_insecure_http)
-            .field("broker", &self.broker)
+            .field("broker", &self.broker.as_deref().map(name_for_debug))
             .field("scope", &self.scope)
             .field("resource", &self.resource.as_deref().map(url_for_debug))
             .field("audience", &self.audience.as_deref().map(name_for_debug))
+            .field("provider", &self.provider.as_deref().map(name_for_debug))
             .finish()
     }
 }
@@ -235,6 +255,7 @@ impl CredentialConfig {
             scope: None,
             resource: None,
             audience: None,
+            provider: None,
         }
     }
 
@@ -287,7 +308,7 @@ pub enum CredentialError {
         "the header {0:?} is set by the proxy or by HTTP itself and cannot carry a credential"
     )]
     ReservedHeader(String),
-    /// [`CredentialKind::UserExchange`] has no secret that all users share.
+    /// A kind that [is per user](CredentialKind::is_per_user) has no secret that all users share.
     #[error("a user's own credential is made for each request and has no shared secret")]
     NotShared,
 }
@@ -330,14 +351,15 @@ impl UpstreamCredential {
     /// # Errors
     ///
     /// [`CredentialError`]: an empty, too long or unprintable secret, a space where none may be,
-    /// a header name [`credential_header`] refuses, or [`CredentialKind::UserExchange`].
+    /// a header name [`credential_header`] refuses, or a kind that
+    /// [is per user](CredentialKind::is_per_user).
     pub fn new(
         kind: CredentialKind,
         header: Option<&str>,
         secret: &str,
         url: impl Into<String>,
     ) -> Result<Self, CredentialError> {
-        if kind == CredentialKind::UserExchange {
+        if kind.is_per_user() {
             return Err(CredentialError::NotShared);
         }
         check_secret(kind, secret)?;
@@ -397,7 +419,9 @@ impl UpstreamCredential {
     pub(crate) fn secret(&self) -> &[u8] {
         let value = self.value.as_bytes();
         match self.kind {
-            CredentialKind::Bearer | CredentialKind::UserExchange => {
+            CredentialKind::Bearer
+            | CredentialKind::UserExchange
+            | CredentialKind::UserConnection => {
                 value.get(BEARER_PREFIX.len()..).unwrap_or_default()
             }
             CredentialKind::Header => value,
@@ -652,19 +676,23 @@ mod tests {
     /// A user's credential is never made from a secret of the configuration, whatever the
     /// secret.
     #[test]
-    fn a_user_exchange_has_no_shared_secret() {
-        assert_eq!(CredentialKind::UserExchange.as_str(), "user_exchange");
-        for secret in [SECRET, ""] {
-            let error = UpstreamCredential::new(
-                CredentialKind::UserExchange,
-                Some("x-api-key"),
-                secret,
-                "https://u/mcp",
-            )
-            .unwrap_err();
-            assert_eq!(error, CredentialError::NotShared);
-            assert!(!error.to_string().contains(SECRET));
+    fn a_users_own_credential_has_no_shared_secret() {
+        for (kind, name) in [
+            (CredentialKind::UserExchange, "user_exchange"),
+            (CredentialKind::UserConnection, "user_connection"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert!(kind.is_per_user());
+            for secret in [SECRET, ""] {
+                let error =
+                    UpstreamCredential::new(kind, Some("x-api-key"), secret, "https://u/mcp")
+                        .unwrap_err();
+                assert_eq!(error, CredentialError::NotShared);
+                assert!(!error.to_string().contains(SECRET));
+            }
         }
+        assert!(!CredentialKind::Bearer.is_per_user());
+        assert!(!CredentialKind::Header.is_per_user());
     }
 
     #[test]

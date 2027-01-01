@@ -585,6 +585,10 @@ impl AppState {
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();
+        // `[connect]` and what goes with it are refused until a later release turns them on
+        // (ADR-0046 section 8, plan PR 7c). Before `[encryption]`, which they need, so that the
+        // message is about them.
+        config.refuse_user_connections_at_start()?;
         // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
         // PR 7): it is built and tested, but no config reaches it.
         let place = storage.place(&config.audit.sqlite_path);
@@ -1030,7 +1034,7 @@ impl AppState {
                 config
                     .upstreams
                     .iter()
-                    .filter(|u| u.takes_user_credentials())
+                    .filter(|u| crate::config::exchanges(u))
                     .map(|u| u.name.as_str()),
             ),
         )?;

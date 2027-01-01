@@ -336,6 +336,8 @@ mod tests {
         ),
         ("upstream_credentials.rs", 0, ""),
         ("config/token_brokers.rs", 0, ""),
+        ("config/connect.rs", 0, ""),
+        ("config/upstream_providers.rs", 0, ""),
         ("user_exchange/source.rs", 0, ""),
         ("user_exchange/settings.rs", 0, ""),
         ("user_exchange/broker.rs", 0, ""),

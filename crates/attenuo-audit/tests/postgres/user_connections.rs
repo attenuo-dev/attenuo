@@ -67,8 +67,9 @@ fn every_check_of_a_connection_holds() {
         let stmt = insert_sql(&[(column, &value)]);
         let err = sql(&schema, &stmt).expect_err(column);
         let code = sqlstate(&err).unwrap_or_default();
+        // 22021: in a database with the encoding SQL_ASCII a character is refused before the check.
         assert!(
-            ["23514", "23502", "P0001"].contains(&code.as_str()),
+            ["23514", "23502", "P0001", "22021"].contains(&code.as_str()),
             "{column}: {err}"
         );
     }
@@ -244,6 +245,10 @@ fn a_runtime_login_has_what_connections_need_and_no_more() {
     for (grant, held) in [
         ("TRUNCATE", "TRUNCATE user_connections"),
         ("UPDATE (tenant)", "UPDATE user_connections(tenant)"),
+        ("UPDATE (id)", "UPDATE user_connections(id)"),
+        ("UPDATE (provider)", "UPDATE user_connections(provider)"),
+        ("UPDATE (user_info)", "UPDATE user_connections(user_info)"),
+        ("UPDATE (created_at)", "UPDATE user_connections(created_at)"),
         ("UPDATE (user_tag)", "UPDATE user_connections(user_tag)"),
         ("UPDATE (position)", "UPDATE user_connections(position)"),
         ("INSERT (position)", "INSERT user_connections(position)"),

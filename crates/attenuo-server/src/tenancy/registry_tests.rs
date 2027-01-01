@@ -10,6 +10,9 @@ use serde_json::Value;
 use super::*;
 use crate::config::{Config, TenancySection};
 
+#[path = "connect_settings_tests.rs"]
+mod connect_settings_tests;
+
 /// A tenants directory, a platform config with tenancy on over it, and helpers.
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -2268,6 +2271,24 @@ pub(super) fn files_beside_the_policies() -> Vec<(String, String)> {
                  token_url = \"https://idp.example.com/token\"\nclient_id = \"attenuo\"\n\
                  grant = \"token_exchange\"\nclient_auth = \"client_secret_basic\"\n\
                  assertion_audience = \"https://idp.example.com\"\n{other}{key} = \"{{}}\""
+            ),
+        ));
+    }
+    all.push((
+        "[[connect.sign_in]] `company` client_secret_path".to_owned(),
+        "[[connect.sign_in]]\nname = \"company\"\nidp = \"https://idp.example.com\"\n\
+         client_id = \"attenuo\"\nclient_secret_path = \"{}\""
+            .to_owned(),
+    ));
+    for (key, other) in [
+        ("client_secret_path", ""),
+        ("ca_pem_path", "client_secret_path = \"other\"\n"),
+    ] {
+        all.push((
+            format!("[[upstream_providers]] `tracker` {key}"),
+            format!(
+                "[[upstream_providers]]\nname = \"tracker\"\nclient_id = \"attenuo\"\n\
+                 {other}{key} = \"{{}}\""
             ),
         ));
     }

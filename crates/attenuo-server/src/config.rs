@@ -18,6 +18,7 @@ use attenuo_token::{MayAct, UserKeyClaim};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod connect;
 mod console_oidc;
 mod console_scim;
 mod gcp_kms;
@@ -28,11 +29,16 @@ mod store;
 mod tenancy;
 mod token_brokers;
 mod token_signing;
+mod upstream_providers;
 
 pub use attenuo_encryption::section::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
     DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEFAULT_MAX_UNWRAPS_PER_REQUEST, DEK_MAX_AGE_RANGE,
     INDEX_KEY_MAX_AGE_RANGE, MAX_UNWRAPS_PER_REQUEST_RANGE, MIN_CACHED_KEYS,
+};
+pub(crate) use connect::MAX_SIGN_INS as MAX_CONNECT_SIGN_INS;
+pub use connect::{
+    ConnectSection, ConnectSignIn, DEFAULT_MAX_CONNECTION_DAYS, MAX_CONNECTION_DAYS_RANGE,
 };
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
@@ -58,8 +64,8 @@ pub use tenancy::{
     TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_MAX_POLICY_CHECKS,
     DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
 };
-pub(crate) use token_brokers::check_exchange_keys;
 pub(crate) use token_brokers::MAX_BROKERS as MAX_TOKEN_BROKERS;
+pub(crate) use token_brokers::{check_exchange_keys, exchanges};
 pub use token_brokers::{
     BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
     MAX_CACHE_SECONDS_RANGE,
@@ -68,6 +74,10 @@ pub use token_signing::{
     DelegatedKeyTimes, TokenSigning, TokenSigningKeys, DEFAULT_DELEGATED_KEY_LIFETIME,
     DEFAULT_PUBLISH_AHEAD, DELEGATED_KEY_LIFETIME_RANGE, MIN_PUBLISH_AHEAD,
 };
+pub(crate) use upstream_providers::{
+    check_connection_keys, MAX_PROVIDERS as MAX_UPSTREAM_PROVIDERS,
+};
+pub use upstream_providers::{UpstreamProvider, UpstreamProviderKind};
 
 /// Environment variable that names the config file when `--config` is not given.
 pub const CONFIG_ENV: &str = "ATTENUO_CONFIG";
@@ -253,6 +263,17 @@ pub struct Config {
     /// the section digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_brokers: Vec<TokenBroker>,
+    /// `[connect]`: the pages on which users sign in once at each tool (ADR-0046 section 8).
+    /// Absent by default, and then nothing changes; any `[connect]` section is refused at start
+    /// until a later release accepts it. Never serialized when absent, so the section digests of
+    /// a config without it are as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectSection>,
+    /// `[[upstream_providers]]`: the tools at which users sign in on those pages. See
+    /// [`UpstreamProvider`]. Refused at start as [`connect`](Self::connect), and never serialized
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_providers: Vec<UpstreamProvider>,
     /// Agents (OAuth clients) that may present user credentials at `POST /token`. When empty,
     /// every IdP intake request is rejected with `invalid_client`.
     #[serde(default)]
