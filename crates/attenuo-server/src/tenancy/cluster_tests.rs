@@ -8412,7 +8412,17 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
         return;
     };
     let url = String::new();
-    db.write_tenant("acme", "enabled = false\n");
+    // Its policy file is in a directory that a link names.
+    let policy = "[policy]\npolicies_path = \"policy/policy.cedar\"\n";
+    db.write_tenant("acme", &format!("enabled = false\n{policy}"));
+    let of_acme = db.tenants().join("acme");
+    let volume = |name: &str| {
+        std::fs::create_dir(of_acme.join(name)).unwrap();
+        std::fs::write(of_acme.join(name).join("policy.cedar"), "").unwrap();
+        let _ = std::fs::remove_file(of_acme.join("policy"));
+        std::os::unix::fs::symlink(name, of_acme.join("policy")).unwrap();
+    };
+    volume("one");
     db.write_tenant("beta", "display_name = \"Beta\"\n");
     db.write_key("acme", &new_key());
     db.write_key("beta", &new_key());
@@ -8422,7 +8432,8 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
     let b = db.start_with("b", &url, false).await.expect("b starts");
     assert_eq!(b.tick().await, Role::Standby);
     retire_unsigned_on(&a, "acme").await.unwrap();
-    assert!(db.tenants().join("acme").join("tenant.toml").exists());
+    assert!(of_acme.join("tenant.toml").exists());
+    volume("two");
     let c = db.start_with("c", &url, false).await.expect("c starts");
     assert_eq!(c.tick().await, Role::Standby);
     let gauge = |node: &Node| -> u64 {
@@ -8440,6 +8451,7 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
         assert_eq!(body["drift"], json!([]), "{name}: {body}");
         let files = &body["files"];
         assert_eq!(files["retired_directories"], json!(["acme"]), "{name}");
+        assert!(files.get("tenants_moved").is_none(), "{name}: {files}");
         let digests = files["digests"].as_object().unwrap();
         let of_acme = |k: &String| k.ends_with(":acme");
         assert!(!digests.keys().any(of_acme), "{name}: {body}");

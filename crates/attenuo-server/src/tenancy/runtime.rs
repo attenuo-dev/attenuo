@@ -42,7 +42,8 @@
 //! the digest of those bytes must be the spec's (`crate::tenancy::spec::read_checked`): the
 //! build then reads those bytes only (`crate::tenancy::files`), so a file changed after the
 //! tenants reload checked it is never served. Changed files fail the build until a tenants
-//! reload checks them.
+//! reload checks them. The same files at another place (a mounted volume written again) are taken
+//! there, and the spec stays as it is: each build looks for them anew.
 //!
 //! **Holds.** The pipeline takes the tenant's holds from the registry
 //! (`crate::tenant::TenantRegistry::quarantine_of`), which keeps them for the process's

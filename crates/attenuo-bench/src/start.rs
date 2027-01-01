@@ -9,8 +9,8 @@
 //! whether its port is held by another process.
 //!
 //! The ports come from [`super::free_port`], which closes its listener before the child
-//! binds the port, so another process can take the port in between (and two calls in a row
-//! can even return the same port). A start that fails because a port was taken is tried
+//! binds the port, so another process can take the port in between (no two starts of this
+//! process get the same one). A start that fails because a port was taken is tried
 //! again with fresh ports by [`with_fresh_ports`], a few times at most, and says so on stderr.
 
 use std::fmt;

@@ -139,7 +139,7 @@ impl ReportChecks {
 pub(crate) fn changed(found: &FilesStates, held: &Tenants) -> BTreeMap<String, FileDigests> {
     let read = found
         .iter()
-        .filter_map(|(name, files)| Some((name, &files.as_ref().ok()?.0)));
+        .filter_map(|(name, files)| Some((name, &files.as_ref().ok()?.files)));
     read.filter(|(name, files)| {
         let held = held.entries.get(*name).and_then(|e| e.spec.as_ref());
         held.is_none_or(|spec| spec.files != **files)

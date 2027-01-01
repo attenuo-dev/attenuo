@@ -706,7 +706,7 @@ fn check_key_mode(meta: &std::fs::Metadata) -> Result<(), String> {
 /// On Unix, the rule of [`key_mode_ok`] for a file owned by `uid` with `mode` (as an open
 /// handle reported them) and this process.
 #[cfg(unix)]
-fn check_key_mode_of(uid: u32, mode: u32) -> Result<(), String> {
+pub(crate) fn check_key_mode_of(uid: u32, mode: u32) -> Result<(), String> {
     key_mode_ok(uid, mode, rustix::process::geteuid().as_raw())
 }
 
@@ -765,7 +765,7 @@ fn check_key_mode(_meta: &std::fs::Metadata) -> Result<(), String> {
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn check_key_mode_of(_uid: u32, _mode: u32) -> Result<(), String> {
+pub(crate) fn check_key_mode_of(_uid: u32, _mode: u32) -> Result<(), String> {
     Ok(())
 }
 
