@@ -128,13 +128,13 @@ impl crate::AuditTenancy for MemoryAudit {
     }
 
     fn tenant_file_key(&self) -> Result<crate::TenantFileKey, AuditError> {
-        use ring::rand::SecureRandom;
+        use aws_lc_rs::rand::SecureRandom;
         let mut key = self.file_key.lock()?;
         if let Some(key) = &*key {
             return Ok(key.clone());
         }
         let mut random = zeroize::Zeroizing::new([0u8; 32]);
-        ring::rand::SystemRandom::new()
+        aws_lc_rs::rand::SystemRandom::new()
             .fill(&mut *random)
             .map_err(|_| AuditError::Storage("could not make the key of the files".into()))?;
         Ok(key.insert(crate::TenantFileKey::derive(&random)?).clone())

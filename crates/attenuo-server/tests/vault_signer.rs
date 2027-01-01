@@ -307,7 +307,7 @@ fn kid(raw: [u8; 32]) -> String {
 fn verify_jws(token: &str, raw: [u8; 32]) -> Value {
     let (input, sig) = token.rsplit_once('.').unwrap();
     let sig = URL_SAFE_NO_PAD.decode(sig).unwrap();
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, raw)
         .verify(input.as_bytes(), &sig)
         .expect("the token is signed by this Vault key version");
     let header = input.split('.').next().unwrap();

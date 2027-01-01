@@ -11,7 +11,7 @@
 //!
 //! Both need `X-Vault-Token` to be the fake's token, else `403` with the words Vault has for a
 //! token it does not know ([`wrap::WrapState::dead_token`]), and `X-Vault-Request: true`, else
-//! `412`, as a Vault Agent listener with `require_request_header` answers. The keys are made at start with `ring`, and the token is random: nothing
+//! `412`, as a Vault Agent listener with `require_request_header` answers. The keys are made at start with `aws-lc-rs`, and the token is random: nothing
 //! secret is written in the source. [`Mode`] makes it fail in the ways the tests need. It runs
 //! on a thread and runtime of its own, so a test that blocks its own runtime (a server built
 //! inside an async test) cannot stall it.
@@ -24,9 +24,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -144,7 +144,7 @@ impl Drop for FakeVault {
 }
 
 fn new_pair() -> Ed25519KeyPair {
-    let rng = ring::rand::SystemRandom::new();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
     let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
 }

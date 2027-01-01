@@ -155,6 +155,6 @@ Five minutes from an empty corpus is a smoke run: it shows that nothing shallow 
 ## Limits
 
 - Two minutes per target on a busy machine is a smoke test, not a campaign, and ten minutes (second campaign) is a short one. The corpora are not kept in the repository; a long run should start from `seed_corpus` and keep its corpus.
-- `-s none` skips AddressSanitizer, which matters only for the C and assembly in `ring` and `aws-lc-rs`.
+- `-s none` skips AddressSanitizer, which matters only for the C and assembly in `aws-lc-rs`.
 - The proxy target models one JavaScript behaviour of upstreams (number ids). Other upstream quirks (case-insensitive tool names, SR-25) are covered by the integration tests, not here.
 - The server's HTTP routes beyond DPoP (token exchange, AuthZEN over HTTP, admin) are not fuzzed; `policy_context` covers the AuthZEN request shape through `PolicyEngine::evaluate`.

@@ -113,8 +113,8 @@ pub struct SigV4Request<'a> {
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    ring::hmac::sign(&k, data).as_ref().to_vec()
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    aws_lc_rs::hmac::sign(&k, data).as_ref().to_vec()
 }
 
 /// The SigV4 canonical request of `r` and its signed-header list: headers lowercased, values

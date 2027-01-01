@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::blocking::blocking;
 use crate::clock::{Clock, ClockReading};
-use ring::digest;
+use aws_lc_rs::digest;
 use subtle::ConstantTimeEq;
 
 use crate::wrapper::{

@@ -96,9 +96,9 @@ impl Keys {
 
     /// Put another random key in the file.
     fn new_key(&self) {
-        use ring::rand::SecureRandom as _;
+        use aws_lc_rs::rand::SecureRandom as _;
         let mut key = [0u8; 32];
-        ring::rand::SystemRandom::new().fill(&mut key).unwrap();
+        aws_lc_rs::rand::SystemRandom::new().fill(&mut key).unwrap();
         let text = base64::engine::general_purpose::STANDARD.encode(key);
         write_key(&self.key(), &text);
     }

@@ -12,7 +12,7 @@ use base64::Engine;
 use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
 use attenuo_token::testing::Es256Key;
 use attenuo_token::{Issuer, IssuerConfig, Verifier};
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Map, Number, Value};
 use time::{Duration, OffsetDateTime};
 
