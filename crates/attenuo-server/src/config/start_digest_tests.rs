@@ -82,6 +82,9 @@ url = "https://left-out.example/export"
 
 [store]
 backend = "postgres"
+replication = "synchronous"
+rollback_reference = "none_attested"
+node_name = "left-out"
 
 [[upstreams]]
 name = "files"
@@ -508,6 +511,7 @@ const FULL_CANONICAL: &str = r#"
     "rate_limit_max_keys": 182,
     "replay_capacity": 183
   },
+  "store": {"replication": "synchronous", "rollback_reference": "none_attested"},
   "token": {
     "actor_auth": "secret",
     "client_assertion_clock_skew_seconds": 125,
@@ -588,7 +592,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "4650d1a2ff336209c79a39d8b90eb0c854aeffce7ee523149eca6c5b6c3abafc";
+const FULL_DIGEST: &str = "51cb58b8aa88ceecc1b50cd9ffb327e9914dde269e68f39d8877620749765535";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is
@@ -620,6 +624,17 @@ fn what_is_left_out_makes_no_difference() {
     let url = |url: &str| format!("[server]\npublic_url = \"{url}\"\n");
     shown(&url("https://a.example"), &url("https://b.example"));
     shown(&url("https://a.example"), "");
+    let store = |more: &str| format!("[store]\nbackend = \"postgres\"\n{more}");
+    let modes = ["synchronous", "storage", "async_accepted"];
+    for (i, mode) in modes.iter().enumerate() {
+        let mode = store(&format!("replication = \"{mode}\"\n"));
+        shown(&mode, &store(""));
+        let next = modes[(i + 1) % modes.len()];
+        shown(&mode, &store(&format!("replication = \"{next}\"\n")));
+    }
+    let reference = |is: &str| store(&format!("rollback_reference = \"{is}\"\n"));
+    shown(&reference("none_attested"), &store(""));
+    assert_eq!(digest(&reference("required")), digest(&store("")));
     for own in [
         "[server]\nlisten = \"127.0.0.1:9000\"\n",
         "[outgoing_tls]\nkey_exchange = \"require_post_quantum\"\n",
@@ -627,6 +642,7 @@ fn what_is_left_out_makes_no_difference() {
         "[policy]\npolicies_path = \"p.cedar\"\n",
         "[audit]\nappend_queue_max = 14\nappend_timeout_seconds = 15\n",
         "[store]\nbackend = \"postgres\"\n",
+        "[store]\nurl = \"postgres://a@db.example/a\"\npool_size = 15\nleader_ttl_seconds = 16\n",
         "[metrics]\nenabled = true\n",
         "[logging]\nformat = \"json\"\n",
         "[admin]\nlisten = \"127.0.0.1:9002\"\n",
@@ -739,27 +755,47 @@ fn a_url_is_shown_without_what_may_be_a_secret() {
         ("not a url", json!("not a url")),
         (
             "https://u:p@a.example:8443/x#f",
-            json!({"place": "https://a.example:8443/x", "user_info": true, "query": false}),
+            json!({"place": "https://a.example:8443/x", "user_info": true, "query": false, "fragment": true}),
         ),
         (
             "https://u@a.example/x",
-            json!({"place": "https://a.example/x", "user_info": true, "query": false}),
+            json!({"place": "https://a.example/x", "user_info": true, "query": false, "fragment": false}),
         ),
         (
             "https://a.example/x?q=1#f",
-            json!({"place": "https://a.example/x", "user_info": false, "query": true}),
+            json!({"place": "https://a.example/x", "user_info": false, "query": true, "fragment": true}),
+        ),
+        (
+            "https://a.example/x#f",
+            json!({"place": "https://a.example/x", "user_info": false, "query": false, "fragment": true}),
+        ),
+        // An empty one is one.
+        (
+            "https://a.example/x#",
+            json!({"place": "https://a.example/x", "user_info": false, "query": false, "fragment": true}),
+        ),
+        // Names, and no secret is in them.
+        ("urn:tools#files", json!("urn:tools#files")),
+        ("tools#files", json!("tools#files")),
+        (
+            "u:p@a.example#f",
+            json!({"place": "", "user_info": true, "query": false, "fragment": true}),
+        ),
+        (
+            "//u:p@a.example#f",
+            json!({"place": "", "user_info": true, "query": false, "fragment": true}),
         ),
         (
             "//u:p@a.example",
-            json!({"place": "", "user_info": true, "query": false}),
+            json!({"place": "", "user_info": true, "query": false, "fragment": false}),
         ),
         (
             "10.0.0.1:80/x?q=1",
-            json!({"place": "", "user_info": false, "query": true}),
+            json!({"place": "", "user_info": false, "query": true, "fragment": false}),
         ),
         (
             "u:p@a.example/x",
-            json!({"place": "", "user_info": true, "query": false}),
+            json!({"place": "", "user_info": true, "query": false, "fragment": false}),
         ),
     ] {
         assert_eq!(place(text), want, "{text}");
