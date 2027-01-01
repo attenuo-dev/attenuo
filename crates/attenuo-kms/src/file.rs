@@ -9,11 +9,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use aws_lc_rs::aead;
+use aws_lc_rs::hkdf;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use ring::aead;
-use ring::hkdf;
-use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -288,7 +288,7 @@ impl KeyWrapper for FileWrapper {
     }
 }
 
-/// An HKDF output length for `ring`'s `expand`.
+/// An HKDF output length for `aws-lc-rs`'s `expand`.
 struct Len(usize);
 
 impl hkdf::KeyType for Len {

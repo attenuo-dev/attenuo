@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use attenuo_audit::{Anchor, ChainRef, Checkpoint};
 use attenuo_core::TenantId;
 use attenuo_token::{DetachedSigner, ExternalSigner, Issuer, IssuerConfig, SignerError};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 

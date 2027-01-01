@@ -4,9 +4,9 @@
 //! the operators from its config file ([`reload_output`] prints its answer).
 
 use anyhow::{bail, Result};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 

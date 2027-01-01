@@ -151,7 +151,12 @@ pub(crate) async fn proxy() -> Server {
         std::env::remove_var(v);
     }
     let url = "http://127.0.0.1:9/control";
-    let _ = reqwest::Client::new().get(url).send().await;
+    let _ = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await;
     assert_eq!(proxy.seen(), [format!("GET {url}")], "the control");
     proxy
 }
