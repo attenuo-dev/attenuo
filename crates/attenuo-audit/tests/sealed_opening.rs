@@ -148,7 +148,7 @@ fn a_sealed_chain_grows_past_its_bound_of_unsigned_entries() {
 
 #[test]
 fn a_caller_is_answered_when_what_it_asked_for_is_signed() {
-    on_file_every(2, |s, _, _| a_caller_is_answered_when_its_part_is_signed(s));
+    on_file_every(4, |s, _, _| a_caller_is_answered_when_its_part_is_signed(s));
 }
 
 #[test]

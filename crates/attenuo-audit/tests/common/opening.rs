@@ -356,7 +356,7 @@ where
 
 /// A chain grows while its head is opened for a caller, and the keys of what came after cannot be
 /// had. The caller has its checkpoint, and the chain waits for the keys of the rest, up to the next
-/// boundary: a checkpoint is owed every second entry.
+/// boundary. A checkpoint is owed every fourth entry: none before the caller asks.
 pub fn a_caller_is_answered_when_its_part_is_signed<L>(s: &Sealed<L>)
 where
     L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,

@@ -98,7 +98,7 @@ fn a_sealed_chain_grows_past_its_bound_of_unsigned_entries() {
 #[test]
 fn a_caller_is_answered_when_what_it_asked_for_is_signed() {
     let test = "a_caller_is_answered_when_what_it_asked_for_is_signed";
-    check(test, 2, |_, _, s| {
+    check(test, 4, |_, _, s| {
         a_caller_is_answered_when_its_part_is_signed(s);
     });
 }
