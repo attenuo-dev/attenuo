@@ -34,7 +34,8 @@
 //!
 //! [`LeaseStore`] is the four tenant-taking traits and [`StoreRetention`] together; [`ServerStore`]
 //! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`],
-//! [`ConsoleSessionStore`] (the console's sign-ins and sessions, platform rows) and
+//! [`ConsoleSessionStore`] (the console's sessions and the marks of used
+//! sign-ins, platform rows) and
 //! [`ConsoleAccountStore`] (the accounts and groups of its operators, platform rows), and is
 //! what the server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
 //! [`SqliteLeaseStore`](crate::SqliteLeaseStore) and the Postgres store implement every trait.

@@ -1132,7 +1132,9 @@ async fn a_loopback_broker_is_never_behind_a_proxy() {
         std::env::remove_var(name);
     }
     // The variables count: a client as reqwest makes it goes to the proxy.
-    let plain = reqwest::Client::new();
+    let plain = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     plain.post(&endpoint.url).body("").send().await.unwrap();
     assert_eq!((proxy.requests(), endpoint.requests()), (1, 0));
     for url in [

@@ -57,6 +57,7 @@ use crate::config::{
     ActorTrustConfig, AgentConfig, ApprovalsSection, Config, IdpConfig, LeaseNotifySection,
     PepConfig, PolicySection, RootGrant, TenantCaps,
 };
+use crate::tenancy::beneath::FileId;
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
 use crate::tenancy::paths::{name_of, FileNames, TenantDir};
@@ -631,15 +632,11 @@ fn find(
 /// regular file, unreadable or not UTF-8.
 fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), String> {
     let file_path = dir.root().join(TENANT_FILE);
-    match std::fs::symlink_metadata(&file_path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(format!(
-                "{TENANT_FILE} is a symbolic link, which is refused"
-            ));
-        }
-        Ok(m) if !m.is_file() => return Err(format!("{TENANT_FILE} is not a regular file")),
-        Ok(_) => {}
-        Err(e) => return Err(format!("{TENANT_FILE} cannot be read: {e}")),
+    // First for the text of a refusal; the read itself follows no link either.
+    if dir.is_link(TENANT_FILE) {
+        return Err(format!(
+            "{TENANT_FILE} is a symbolic link, which is refused"
+        ));
     }
     let bytes = dir
         .read(&file_path)
@@ -886,6 +883,7 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                 "private_key_pem_path"
                 | "previous_key_paths"
                 | "previous_audit_key_paths"
+                | "dropped_audit_kids"
                 | "vault"
                 | "gcp_kms"
                 | "pkcs11" => {
@@ -1097,8 +1095,8 @@ enum Use {
     /// owner or mode may not be, and so does a build at another place ([`read_checked`]).
     Secret,
     /// A [`Secret`](Self::Secret) that no load reads as one: only the export sink does, when it
-    /// starts, and a sink that may not read it is left out with the tenant served
-    /// ([`crate::audit_export::check_tenant_tokens`] reads the tokens alone). A build leaves its
+    /// starts. With one that may not read it none of the tenant's sinks runs, and the tenant is
+    /// served ([`crate::audit_export::check_tenant_tokens`] reads the tokens alone). A build leaves its
     /// owner and mode to the sink too. A new field that holds a secret is a `Secret`, unless it is
     /// certain that a load takes the tenant whatever the owner and mode of the file are.
     SecretOfSink,
@@ -1123,7 +1121,10 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
     for idp in &mut file.idps {
         if let Some(v) = idp.ca_pem_path.as_mut() {
             out.push((
-                format!("[[idps]] `{}` ca_pem_path", idp.issuer),
+                format!(
+                    "[[idps]] `{}` ca_pem_path",
+                    crate::idp::jwks::url_for_log(&idp.issuer)
+                ),
                 v,
                 Use::NotSecret,
             ));
@@ -1176,11 +1177,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         }
     }
     for t in &mut file.actor_trust {
-        let label = t
-            .issuer
-            .clone()
-            .or_else(|| t.spiffe_trust_domain.clone())
-            .unwrap_or_default();
+        let label = actor_label(t);
         if let Some(v) = t.ca_pem_path.as_mut() {
             out.push((
                 format!("[[actor_trust]] `{label}` ca_pem_path"),
@@ -1254,25 +1251,6 @@ struct Named {
     id: Option<FileId>,
 }
 
-/// The device and inode of a file.
-type FileId = (u64, u64);
-
-/// The [`FileId`] of the file at `path`: none when there is no file yet, or on a system without
-/// inodes.
-fn file_id(path: &Path) -> Option<FileId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(path).ok()?;
-        Some((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 /// Apply the path rule to every path of `file`, replacing each with its canonical path, and
 /// refuse a policy file that is another file of the tenant too ([`policy_file_is_its_own`]).
 fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, String> {
@@ -1302,11 +1280,11 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
                 .strip_prefix(dir.root())
                 .unwrap_or(&canonical)
                 .to_owned(),
-            id: file_id(&canonical),
+            id: dir.file_id(&canonical),
         });
         *path = canonical;
     }
-    policy_file_is_its_own(&named, file_id(&dir.root().join(TENANT_FILE)))?;
+    policy_file_is_its_own(&named, dir.file_id(&dir.root().join(TENANT_FILE)))?;
     Ok(marked)
 }
 
@@ -1375,18 +1353,28 @@ fn policy_file_is_its_own(named: &[Named], tenant_toml: Option<FileId>) -> Resul
     })
 }
 
+/// How a refusal names an `[[actor_trust]]` entry: its issuer, without the user info of a URL,
+/// or its trust domain.
+fn actor_label(t: &ActorTrustConfig) -> String {
+    let name = t.issuer.as_ref().or(t.spiffe_trust_domain.as_ref());
+    name.map(|n| crate::idp::jwks::url_for_log(n))
+        .unwrap_or_default()
+}
+
 /// Every URL a tenant file names that the server fetches or calls, with its field. Not
 /// `[[ext_authz]] dpop_url` (compared with a proof's `htu`, never fetched), nor identifiers
 /// that are not fetched (`[idps.id_jag_ceiling] resources`, `tls_client_auth_san_uri`).
 pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for idp in &file.idps {
+        // The field is part of a refusal, and an issuer can be a URL with user info.
+        let shown = crate::idp::jwks::url_for_log(&idp.issuer);
         match &idp.jwks_url {
-            Some(u) => out.push((format!("[[idps]] `{}` jwks_url", idp.issuer), u.clone())),
+            Some(u) => out.push((format!("[[idps]] `{shown}` jwks_url"), u.clone())),
             // Without `jwks_url` the keys are found through the issuer's discovery document,
             // fetched from the issuer's own URL.
             None => out.push((
-                format!("[[idps]] `{}` issuer (its discovery document)", idp.issuer),
+                format!("[[idps]] `{shown}` issuer (its discovery document)"),
                 idp.issuer.clone(),
             )),
         }
@@ -1411,11 +1399,7 @@ pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
         }
     }
     for t in &file.actor_trust {
-        let label = t
-            .issuer
-            .clone()
-            .or_else(|| t.spiffe_trust_domain.clone())
-            .unwrap_or_default();
+        let label = actor_label(t);
         if let Some(u) = &t.jwks_url {
             out.push((format!("[[actor_trust]] `{label}` jwks_url"), u.clone()));
         }
@@ -1519,11 +1503,17 @@ fn check_sections(
             id.as_str(),
             &crate::state::PolicyBounds::of_caps(caps, cx.guard.clone()),
         )?;
-        if quiet_warnings {
-            cx.policies.check_quietly(policies)?;
+        let asks = if quiet_warnings {
+            cx.policies.check_quietly(policies)?
         } else {
-            cx.policies.check(policies)?;
+            cx.policies.check(policies)?
+        };
+        // `c` has the platform's own `[server]`: the tenant's approval route is on its listeners.
+        let exposed = c.clients_exposed().is_some();
+        if c.approvals.tenant_audience_check(asks, exposed)? && !quiet_warnings {
+            tracing::warn!(tenant = %id, "{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
         }
+        crate::config::check_idp_skews(&c.idps)?;
         let idps = crate::idp::IdpRegistry::load(&c.idps, &c.issuer.issuer, quiet_warnings)?;
         let actor_trust = crate::actor::ActorTrustRegistry::load(&c.actor_trust, quiet_warnings)?;
         #[cfg(test)]
@@ -1666,6 +1656,13 @@ pub(crate) fn read_checked(
                 .into(),
         )
     };
+    let changed = || {
+        NotAsChecked::OtherFiles(
+            "the tenant's files changed since the tenants reload checked them; a tenants reload \
+             checks them and puts them in force"
+                .into(),
+        )
+    };
     let (now, loaded) = (places(&fresh), places(&spec.file));
     let moved = now != loaded;
     // Before a file is read: with the same `tenant.toml` the two lists have the same fields.
@@ -1673,7 +1670,7 @@ pub(crate) fn read_checked(
         let same =
             spec.files.get(TENANT_FILE).map(|f| &f.sha256) == Some(&ContentSha256::of(&bytes));
         if !same {
-            return Err(others());
+            return Err(changed());
         }
         let mut of_both = now.iter().zip(&loaded);
         if of_both.any(|(n, l)| l.1 == Use::Written && n != l) {
@@ -1704,11 +1701,7 @@ pub(crate) fn read_checked(
             .ok_or_else(others);
     }
     if files != spec.files {
-        return Err(NotAsChecked::OtherFiles(
-            "the tenant's files changed since the tenants reload checked them; a \
-                    tenants reload checks them and puts them in force"
-                .into(),
-        ));
+        return Err(changed());
     }
     Ok(out)
 }
@@ -1772,7 +1765,7 @@ fn digest_files_keeping(
     // that cannot be read is theirs to refuse.
     if let Some(keep) = keep {
         for canonical in &marked.written {
-            let now = crate::client_spiffe_endpoint::read_written(canonical);
+            let now = crate::client_spiffe_endpoint::read_written(dir, canonical)?;
             keep.insert_written(canonical.clone(), now);
         }
     }

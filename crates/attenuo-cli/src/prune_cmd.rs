@@ -132,7 +132,7 @@ pub(crate) async fn audit_prune(client: &Client, args: &PruneArgs, json: bool) -
             archive.display()
         );
     }
-    // The keys first: a JWKS that cannot be read stops the prune before any export.
+    // The keys first: keys that cannot be read stop the prune before any export.
     let keys = issuer_keys(Ok(client), args.jwks.as_deref()).await?;
     let from = plan["from"].as_u64().context("the plan has no `from`")?;
     let Some(through_hash) = plan["checkpoint"]["head_hash"].as_str() else {

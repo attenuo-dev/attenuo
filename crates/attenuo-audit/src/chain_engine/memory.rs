@@ -536,6 +536,13 @@ mod held_to_no_bound_tests {
         .collect()
     }
 
+    /// The record of the retire of a tenant whose chain nothing signed, on the chain of acme.
+    fn retired_unsigned(i: u128) -> DecisionRecord {
+        let mut r = retired(i);
+        r.reason = crate::TENANT_RETIRED_UNSIGNED.into();
+        r
+    }
+
     /// The `deny` that follows the record of a retire that was not made, on the chain of acme.
     fn not_retired(i: u128) -> DecisionRecord {
         let mut r = retired(i);
@@ -551,8 +558,16 @@ mod held_to_no_bound_tests {
         r
     }
 
-    /// The default chain's record of turning tenancy on and a tenant chain's records of a retire,
-    /// of one not made and of a reuse are written at the bound of unsigned entries and far past
+    /// The record that a setting of the config file drops a key of the chain of `tenant`.
+    fn key_dropped(i: u128, tenant: Option<&str>) -> DecisionRecord {
+        let mut r = plain(i);
+        r.tool = crate::KEY_DROP_TOOL.into();
+        r.originating_subject = crate::CONFIG_SUBJECT.into();
+        on(tenant, r)
+    }
+
+    /// The default chain's record of turning tenancy on, a tenant chain's records of a retire,
+    /// of one not made and of a reuse, and the record of a dropped key on either are written at the bound of unsigned entries and far past
     /// it, with the slack asked for or not; an ordinary record is refused there before them and
     /// after them.
     #[test]
@@ -562,8 +577,11 @@ mod held_to_no_bound_tests {
             for record in [
                 turned_on(1, TenancyStep::DefaultMark),
                 retired(1),
+                retired_unsigned(1),
                 not_retired(1),
                 reused(1),
+                key_dropped(1, None),
+                key_dropped(1, Some("acme")),
             ] {
                 for slack in [false, true] {
                     let mut chain = unsigned(tail);
@@ -627,17 +645,38 @@ mod held_to_no_bound_tests {
             ("chain", |r| r.tenant = Some("acme".into())),
         ];
         // A `deny` of a reuse stays ordinary with the reason of a retire not made, too.
-        let denied_reuse: [(&str, Edit); 1] = [("a denied reuse", |r| {
-            r.decision = Decision::Deny;
-            r.reason = crate::TENANT_NOT_RETIRED.into();
-        })];
+        // So does a reuse with the reason of the retire of a chain nothing signed.
+        let other_reuses: [(&str, Edit); 2] = [
+            ("a denied reuse", |r| {
+                r.decision = Decision::Deny;
+                r.reason = crate::TENANT_NOT_RETIRED.into();
+            }),
+            ("a reuse of an unsigned chain", |r| {
+                r.reason = crate::TENANT_RETIRED_UNSIGNED.into();
+            }),
+        ];
+        // The same tool in a request of an operator, a keys reload, is an ordinary record.
+        let of_a_key: [(&str, Edit); 7] = [
+            ("the platform chain", |r| r.tenant = Some("platform".into())),
+            ("deny", |r| r.decision = Decision::Deny),
+            ("reason", |r| r.reason = "other".into()),
+            ("server", |r| r.server = "github".into()),
+            ("kind", |r| r.kind = RecordKind::Decision),
+            ("tool", |r| r.tool = "admin.keys.reload_other".into()),
+            ("an operator", |r| {
+                r.originating_subject = "urn:attenuo:admin:config".into();
+            }),
+        ];
         let step = turned_on(1, TenancyStep::DefaultMark);
         let cases = (of_a_tenant.map(|(what, edit)| (what, edit, retired(1))))
             .into_iter()
+            .chain(of_a_tenant.map(|(what, edit)| (what, edit, retired_unsigned(1))))
             .chain(of_a_tenant.map(|(what, edit)| (what, edit, not_retired(1))))
             .chain(of_a_tenant.map(|(what, edit)| (what, edit, reused(1))))
-            .chain(denied_reuse.map(|(what, edit)| (what, edit, reused(1))))
-            .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())));
+            .chain(other_reuses.map(|(what, edit)| (what, edit, reused(1))))
+            .chain(of_a_step.map(|(what, edit)| (what, edit, step.clone())))
+            .chain(of_a_key.map(|(what, edit)| (what, edit, key_dropped(1, None))))
+            .chain(of_a_key.map(|(what, edit)| (what, edit, key_dropped(1, Some("acme")))));
         let at = u128::from(crate::ordinary_tail_limit(4)) - 1;
         for (what, edit, mut record) in cases {
             assert!(crate::held_to_no_bound(&record));
@@ -668,7 +707,7 @@ mod held_to_no_bound_tests {
     #[test]
     fn each_form_of_a_platform_operator_may_retire_past_the_bound() {
         for who in ["", ":ops", ":t", ":oidc", ":oidc:unknown", ":oidc:0f3a"] {
-            for mut record in [retired(1), not_retired(1), reused(1)] {
+            for mut record in [retired(1), retired_unsigned(1), not_retired(1), reused(1)] {
                 record.originating_subject = format!("urn:attenuo:admin{who}");
                 assert!(crate::held_to_no_bound(&record), "{who}");
             }

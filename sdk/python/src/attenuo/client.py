@@ -648,6 +648,30 @@ class Client:
         )
 
     # -- inspection --
+    def audit_keys(self) -> dict[str, Any]:
+        """The public keys that verify the audit log's checkpoints and prune anchors, as a JWK
+        Set for ``checkpoint_public_keys`` of :func:`~attenuo.verify_export`.
+
+        This is ``GET /.well-known/attenuo-audit-keys.json``, whole: ``format``, ``keys`` and
+        ``authorities``. It has keys that the JWKS does not, those of
+        ``[issuer] previous_audit_key_paths``; they verify no token. Its ``authorities`` verify
+        no checkpoint, and no verifier here reads them. A server from before the document
+        answers ``404``, and then, and only then, its JWKS is returned. Any other answer that
+        is not the document raises. For a tenant's chain, make the client with the tenant's URL
+        (``https://host/t/<tenant>``).
+
+        A proxy that answers ``404`` for the document in front of a newer server leads to the
+        JWKS too. The result then has no ``format``, and no key that is listed for the audit log
+        only, so entries that such a key signed do not verify with it.
+
+        Keys fetched from the server only show that an export is consistent with what the
+        server publishes. Save the document with each export to have a stronger check later."""
+        resp = self._retrying(lambda: self._http.get("/.well-known/attenuo-audit-keys.json"))
+        if resp.status_code != 404:
+            return w.audit_keys_from_response(resp)
+        resp = self._retrying(lambda: self._http.get("/.well-known/jwks.json"))
+        return w.audit_keys_from_response(resp, jwks=True)
+
     def jwks(self) -> dict[str, Any]:
         """``GET /.well-known/jwks.json``."""
         body = w.json_body(self._retrying(lambda: self._http.get("/.well-known/jwks.json")))
@@ -1102,6 +1126,14 @@ class AsyncClient:
     async def authzen_configuration(self) -> w.AuthzenConfiguration:
         resp = await self._retrying(lambda: self._http.get("/.well-known/authzen-configuration"))
         return w.authzen_configuration_from_json(w.json_body(resp))
+
+    async def audit_keys(self) -> dict[str, Any]:
+        """:meth:`Client.audit_keys`."""
+        resp = await self._retrying(lambda: self._http.get("/.well-known/attenuo-audit-keys.json"))
+        if resp.status_code != 404:
+            return w.audit_keys_from_response(resp)
+        resp = await self._retrying(lambda: self._http.get("/.well-known/jwks.json"))
+        return w.audit_keys_from_response(resp, jwks=True)
 
     async def jwks(self) -> dict[str, Any]:
         resp = await self._retrying(lambda: self._http.get("/.well-known/jwks.json"))

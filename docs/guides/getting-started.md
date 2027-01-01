@@ -46,7 +46,7 @@ export CODER_SECRET_SHA256=$(printf %s "$CODER_SECRET" | openssl dgst -sha256 | 
 
 The issuer key is an Ed25519 key in PKCS#8 PEM form, which is what `openssl genpkey` writes. You can skip generating it. If the file named by `private_key_pem_path` does not exist, the server creates it with mode 0600 on first start. Generating it yourself just shows where it comes from.
 
-The admin token is a static bearer for everything under `/admin`. The server reads it from `[admin] token` in the config file, or from `ATTENUO_ADMIN_TOKEN`, which wins when both are set. The next step writes it into the file. Off a loopback address the server refuses to start with a token shorter than 32 bytes or one copied from an example; on `127.0.0.1` it only warns.
+The admin token is a static bearer for everything under `/admin`. The server reads it from `[admin] token` in the config file, or from `ATTENUO_ADMIN_TOKEN`, which wins when both are set. The next step writes it into the file. A server that is [reachable from another host](../reference/config.md#what-counts-as-reachable-from-another-host) refuses to start with a token shorter than 32 bytes or one copied from an example; the one of this guide listens on `127.0.0.1` and only warns.
 
 Every agent that receives a delegated token proves who it is with a client secret. The server keeps only the SHA-256 of the secret, so the config gets `CODER_SECRET_SHA256` and the agent keeps `CODER_SECRET`.
 

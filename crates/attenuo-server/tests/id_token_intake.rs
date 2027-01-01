@@ -15,14 +15,14 @@ use std::sync::Arc;
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_server::config::{AgentConfig, CapSpec, IdpConfig, RootGrant};
 use attenuo_server::Config;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -77,8 +77,8 @@ impl EcIdp {
     async fn start() -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let point = pair.public_key().as_ref().to_vec();
         assert_eq!(point.len(), 65, "uncompressed P-256 point");
         let jwk = json!({
@@ -150,6 +150,7 @@ fn config_trusting(idp: &EcIdp) -> Config {
         credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
         client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+        id_token_required_claims: Vec::new(),
         user_key_claim: None,
     }];
     cfg.agents = vec![AgentConfig::with_secret_sha256(
@@ -254,6 +255,7 @@ async fn server_with_two_clients(idp: &EcIdp) -> Spawned {
             ("planner".to_string(), "planner-app".to_string()),
             ("coder".to_string(), "coder-app".to_string()),
         ]),
+        id_token_required_claims: Vec::new(),
         user_key_claim: None,
     }];
     let secret = |id: &str| hex::encode(Sha256::digest(format!("{id}-secret").as_bytes()));

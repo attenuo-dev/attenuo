@@ -47,10 +47,13 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
         .unscoped_leases()
         .console_apply_join_settings(settings.as_ref(), &limits, now.unix_timestamp())
         .map_err(|e| format!("the settings of the console's accounts could not be applied: {e}"))?;
+    if let Some(oidc) = state.console_oidc() {
+        oidc.sessions().forget_counters();
+    }
     let Some(ended) = changed else {
         return Ok(());
     };
-    if ended.sessions == 0 && ended.sign_ins == 0 {
+    if ended.sessions == 0 {
         tracing::info!(
             accounts = settings.is_some(),
             issuer = settings.as_ref().map(|s| s.issuer.as_str()),
@@ -65,7 +68,6 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
     } else {
         tracing::warn!(
             sessions = ended.sessions,
-            sign_ins_cancelled = ended.sign_ins,
             accounts = settings.is_some(),
             issuer = settings.as_ref().map(|s| s.issuer.as_str()),
             client_id = settings.as_ref().map(|s| s.client_id.as_str()),
@@ -85,7 +87,6 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
     };
     let arguments = serde_json::json!({
         "sessions": ended.sessions,
-        "sign_ins_cancelled": ended.sign_ins,
         "accounts": settings.is_some(),
     });
     if let Err(e) = crate::routes::audit_platform(

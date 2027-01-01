@@ -394,6 +394,14 @@ impl Issuer {
         }
     }
 
+    /// A secret for `label` that only a holder of the issuer key's file can compute, the same on
+    /// every start and replica and for every PKCS#8 form of the file: HMAC-SHA256 of the label,
+    /// keyed by the key's seed. `None` when an external signer holds the key; its secret is
+    /// [`Issuer::secret_material`]. An audit key and delegated keys make no difference.
+    pub fn file_key_secret(&self, label: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        self.key.file().map(|k| k.secret_for(label))
+    }
+
     /// Also trust tokens signed by a retired key given as its raw 32-byte Ed25519 public key
     /// (an earlier version of an external signer's key). As [`Issuer::trust_previous_key`].
     ///
@@ -1214,7 +1222,7 @@ mod tests {
 
     /// Every key file that loads signs tokens, whichever of the forms in use it has: PKCS#8
     /// version 1, or version 2 with the public key under the tag of RFC 5958 or under the one
-    /// that older versions of `ring` wrote.
+    /// that early versions of the library `ring` wrote.
     #[test]
     fn every_form_of_key_file_signs_tokens() {
         let made = SigningKey::generate().unwrap();
@@ -1349,7 +1357,7 @@ mod tests {
     }
 
     /// A signer that names the identity point and answers every message with `R` = identity,
-    /// `s` = 0, which `ring` verifies for any message under that key.
+    /// `s` = 0, which `aws-lc-rs` verifies for any message under that key.
     struct IdentityProbe;
 
     impl ExternalSigner for IdentityProbe {

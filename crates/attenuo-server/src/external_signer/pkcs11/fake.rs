@@ -9,9 +9,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use attenuo_token::Issuer;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use cryptoki::context::Function;
 use cryptoki::error::RvError;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 use super::fault::Fault;
 use super::module::Module;
@@ -317,7 +317,7 @@ impl FakeHsm {
 
     /// One token, `attenuo`, with one good key pair, `issuer` with the id 01.
     pub(super) fn new() -> Self {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let point = [&[0x04, 0x20], key.public_key().as_ref()].concat();

@@ -803,6 +803,28 @@ fn two_upstreams_of_one_name_are_refused_at_load() {
     assert!(e.contains("the name `g` is listed twice"), "{e}");
 }
 
+/// The skew an `[[idps]]` entry of a tenant may have is bounded, as the platform's are.
+#[test]
+fn a_long_clock_skew_of_an_idp_is_refused_at_load() {
+    let f = Fixture::new();
+    let with = |skew: u64| {
+        f.file("acme", "policy.cedar", POLICY);
+        f.write(
+            "acme",
+            &format!(
+                "[policy]\npolicies_path = \"policy.cedar\"\n[[idps]]\n\
+                 issuer = \"https://idp.example.com\"\nclock_skew_seconds = {skew}\n"
+            ),
+        );
+    };
+    with(600);
+    assert!(f.load("acme").is_ok());
+    with(601);
+    let e = f.refused("acme");
+    let says = "[[idps]] `https://idp.example.com`: clock_skew_seconds must be at most 600";
+    assert!(e.contains(says), "{e}");
+}
+
 /// Every URL a tenant file names is checked against `egress_allow` at load.
 #[test]
 fn a_url_outside_egress_allow_is_refused_at_load() {
@@ -858,6 +880,130 @@ fn a_url_outside_egress_allow_is_refused_at_load() {
         "[[upstreams]]\nname = \"g\"\nurl = \"https://mcp.example.com/mcp\"\n\n[[upstreams]]\nname = \"h\"\nurl = \"http://10.1.2.3:8080/mcp\"\n",
     );
     f.load("acme").unwrap();
+}
+
+/// A key URL of a tenant holds no user info, as one of the platform's: the tenant does not
+/// load, and the message does not show what stood there.
+#[test]
+fn a_key_url_with_user_info_is_refused_at_load() {
+    let f = Fixture::new();
+    let url = "https://u:s3cret@idp.example.com/k";
+    let spiffe = "tls_client_auth_san_uri = \"spiffe://example.org/a\"";
+    for toml in [
+        format!("[[idps]]\nissuer = \"https://idp.example.com\"\njwks_url = \"{url}\"\n"),
+        "[[idps]]\nissuer = \"https://u:s3cret@idp.example.com\"\n".to_owned(),
+        format!("[[agents]]\nid = \"c\"\njwks_url = \"{url}\"\n"),
+        format!("[[peps]]\nid = \"p\"\njwks_url = \"{url}\"\n"),
+        format!("[[agents]]\nid = \"c\"\ntls_client_spiffe_bundle_url = \"{url}\"\n{spiffe}\n"),
+        format!(
+            "[[actor_trust]]\nissuer = \"https://idp.example.com\"\njwks_url = \"{url}\"\n\
+             audience = \"x\"\n"
+        ),
+        format!(
+            "[[actor_trust]]\nspiffe_trust_domain = \"example.org\"\n\
+             spiffe_bundle_url = \"{url}\"\naudience = \"x\"\n"
+        ),
+    ] {
+        f.write("acme", &toml);
+        let e = f.refused("acme");
+        assert!(e.contains("carries user info"), "{toml}: {e}");
+        assert!(!e.contains("s3cret"), "{toml}: {e}");
+    }
+}
+
+/// Whatever an `[[idps]]` entry of a tenant is refused for, the message does not show the user
+/// info of its issuer.
+#[test]
+fn a_refused_idps_entry_of_a_tenant_shows_no_user_info() {
+    let f = Fixture::new();
+    for (host, more, want) in [
+        (
+            "login.other.example",
+            "",
+            "issuer (its discovery document): the URL is refused",
+        ),
+        (
+            "idp.example.com",
+            "jwks_url = \"https://login.other.example/k\"",
+            "jwks_url: the URL is refused",
+        ),
+        (
+            "idp.example.com",
+            "ca_pem_path = \"/nowhere.pem\"",
+            "ca_pem_path",
+        ),
+        (
+            "idp.example.com",
+            "user_key_claim = \"oid\"",
+            "needs \"oid\"",
+        ),
+        (
+            "idp.example.com",
+            "allowed_algs = []",
+            "allowed_algs is empty",
+        ),
+    ] {
+        let toml = format!("[[idps]]\nissuer = \"https://u:s3cret@{host}\"\n{more}\n");
+        f.write("acme", &toml);
+        let e = f.refused("acme");
+        assert!(e.contains(want), "{toml}: {e}");
+        assert!(
+            e.contains("https://***@") && !e.contains("s3cret"),
+            "{toml}: {e}"
+        );
+    }
+    // Nor does a refusal of another entry that names the issuer.
+    let issuer = "issuer = \"https://u:s3cret@idp.example.com\"";
+    for (more, want) in [
+        (
+            format!("[[root_grants]]\n{issuer}\nagent = \"a\"\ncapabilities = [\"github\"]\n"),
+            "[[root_grants]] entry 0 (issuer \"https://***@idp.example.com/\"",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\njwks_url = \"https://login.other.example/k\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/` jwks_url: the URL is refused",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\nca_pem_path = \"/nowhere.pem\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/` ca_pem_path",
+        ),
+        (
+            format!("[[actor_trust]]\n{issuer}\naudience = \"x\"\n"),
+            "[[actor_trust]] `https://***@idp.example.com/`: set exactly one of",
+        ),
+    ] {
+        f.write("acme", &more);
+        let e = f.refused("acme");
+        assert!(e.contains(want) && !e.contains("s3cret"), "{more}: {e}");
+    }
+}
+
+/// A tenants reload refuses a key URL with user info: the tenant stays served as its earlier
+/// files say.
+#[tokio::test]
+async fn a_reload_refuses_a_key_url_with_user_info_and_keeps_the_earlier_files() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let (app, state) = server(&f);
+    let digests = || {
+        let tenants = state.tenants().others();
+        tenants.entries["acme"].spec.clone().unwrap().files.clone()
+    };
+    let before = digests();
+    f.write(
+        "acme",
+        "[[idps]]\nissuer = \"https://idp.example.com\"\n\
+         jwks_url = \"https://u:s3cret@idp.example.com/k\"\n",
+    );
+    let (status, body) = send(&app, "POST", "/admin/tenants/reload", &admin_token()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refused = &body["changes"]["refused"][0];
+    assert_eq!(refused["name"], "acme", "{body}");
+    assert_eq!(refused["kept_previous"], true, "{body}");
+    let why = refused["reason"].as_str().unwrap();
+    assert!(why.contains("carries user info"), "{why}");
+    assert!(!why.contains("s3cret"), "{why}");
+    assert_eq!(digests(), before);
 }
 
 /// A tenant's `[[actor_trust]]` entry sets `token_types` by the rules of the server's own
@@ -1028,6 +1174,66 @@ fn the_sections_are_checked_as_the_platform_checks_its_own() {
     assert!(f.refused("acme").contains("display_name"));
 }
 
+/// `at_rest`: which tenants with no keys are expected to have none, for what the full rollback
+/// check logs and counts. A mistake that answers yes for more of them hides a tenant that should
+/// be served.
+#[cfg(feature = "postgres")]
+#[test]
+fn only_a_tenant_that_is_not_to_be_served_is_at_rest() {
+    use attenuo_audit::NameState::{Retired, Served};
+    let f = Fixture::new();
+    f.write("off", "enabled = false\n");
+    f.write("on", "");
+    f.write("taken", "enabled = false\n");
+    f.write("unread", "[server]\n");
+    let now = time::OffsetDateTime::now_utc();
+    let named = |names: &[(&str, attenuo_audit::NameState)]| {
+        let names = names.iter().map(|(n, s)| ((*n).to_owned(), *s));
+        Arc::new(names.collect::<std::collections::BTreeMap<_, _>>())
+    };
+    let names = [
+        ("gone", Served),
+        ("off", Served),
+        ("on", Served),
+        ("retired", Retired),
+        ("taken", Retired),
+        ("unread", Served),
+    ];
+    let every = ["gone", "new", "off", "on", "retired", "taken", "unread"];
+    let at_rest = |tenants: &Tenants| {
+        let mut every = every.to_vec();
+        every.retain(|n| crate::tenancy::at_rest(tenants, n));
+        every.join(" ")
+    };
+    let (mut first, _) = merge(&Tenants::default(), f.compared(), now);
+    // As the name guard leaves a directory whose name is retired.
+    let taken = first.entries.get_mut("taken").unwrap();
+    taken.spec = None;
+    taken.last_error = Some("retired".to_owned());
+    assert_eq!(at_rest(&first), "off", "no name of the store is known");
+    first.names = named(&names);
+    assert_eq!(at_rest(&first), "gone off retired taken");
+
+    // A disabled tenant enabled again by files that are refused keeps its old spec, and is not
+    // at rest: it may be meant to be served. The names stay.
+    f.write("off", "enabled = true\n[server]\n");
+    f.write("on", "enabled = false\n");
+    let (second, _) = merge(&first, f.compared(), now);
+    let off = &second.entries["off"];
+    assert!(off.spec.as_ref().is_some_and(|s| !s.enabled));
+    assert!(!crate::tenancy::at_rest(&second, "off"));
+    assert!(crate::tenancy::at_rest(&second, "on"));
+    assert!(crate::tenancy::at_rest(&second, "gone"));
+
+    // A retire whose outcome is not known took a tenant that was not served.
+    let mut third = second.clone();
+    let off = third.entries.get_mut("off").unwrap();
+    off.spec = None;
+    let had_directory = true;
+    off.retire_unknown = Some(crate::tenancy::RetireUnknown { had_directory });
+    assert!(crate::tenancy::at_rest(&third, "off"));
+}
+
 /// `merge`: a tenant whose files are refused keeps its old spec; the others load; a removed
 /// directory removes the tenant; `enabled = false` is recorded.
 #[test]
@@ -1108,12 +1314,17 @@ fn with_a_published_secret(section: &str) -> String {
 }
 
 /// A tenant's `[[agents]]` or `[[peps]]` entry with a published example secret is refused
-/// while the server listens off loopback, as the platform's own entries are. On loopback it is
-/// taken, with a warning that names the tenant.
+/// while the server is reachable from another host, as the platform's own entries are. On
+/// loopback it is taken, with a warning that names the tenant.
 #[test]
 fn a_tenants_published_example_secret_is_refused_off_loopback() {
     for section in ["agents", "peps"] {
         let mut f = Fixture::new();
+        let public_url = f
+            .config
+            .server
+            .public_url
+            .replace("http://localhost:8080".into());
         f.write("acme", &with_a_published_secret(section));
         let (loaded, text) =
             crate::tenancy::platform::platform_tests::logged(|| f.load("acme").map(drop));
@@ -1138,6 +1349,11 @@ fn a_tenants_published_example_secret_is_refused_off_loopback() {
         f.config.admin.listen = Some("0.0.0.0:0".parse().unwrap());
         let why = f.refused("acme");
         assert!(why.contains("[admin] listen"), "{why}");
+        // So does a public URL there.
+        f.config.admin.listen = None;
+        f.config.server.public_url = public_url;
+        let why = f.refused("acme");
+        assert!(why.contains("[server] public_url"), "{why}");
     }
 }
 
@@ -1312,6 +1528,18 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
         .iter()
         .all(|t| t["name"] != "gamma"));
 
+    // A host that lets a file get a second name in a tenant's directory: no tenant is read and
+    // nothing changes.
+    for said in [hardlinks::fake::off(), hardlinks::fake::unread()] {
+        f.write("late", "");
+        let _said = hardlinks::fake::system_says(said);
+        let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "hardlinks_unprotected");
+        assert!(!state.tenants().others().entries.contains_key("late"));
+    }
+    std::fs::remove_dir_all(f.root("late")).unwrap();
+
     // The directory gone: nothing changes, and the answer says why.
     let before = state.tenants().others();
     std::fs::remove_dir_all(&f.dir).unwrap();
@@ -1388,6 +1616,7 @@ async fn without_tenancy_the_routes_are_absent() {
         .keys()
         .collect();
     let mut expected = crate::cluster_status::SETS.to_vec();
+    expected.push("config");
     expected.sort_unstable();
     assert_eq!(sets, expected);
     // No series of the name guard either.
@@ -2268,5 +2497,61 @@ fn another_spelling_of_the_policy_file_is_the_policy_file() {
         );
         let e = f.refused("acme");
         assert!(e.contains(OWN_FILE), "{policy}, {catalog}: {e}");
+    }
+}
+
+/// A start warns of a tenants directory, or one above it, that another account can change. A
+/// sticky directory above it is no concern: only the owner of an entry may rename it there.
+#[cfg(unix)]
+#[test]
+fn a_start_warns_of_who_can_change_the_tenants_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let above = f.dir.parent().unwrap().to_path_buf();
+    // Those above the fixture are not the test's.
+    let all = |config: &Config| {
+        let tenancy = crate::tenancy::Tenancy::from_config(config).unwrap();
+        tenancy.unwrap().start_warnings()
+    };
+    let warnings = |config: &Config| {
+        let mut all = all(config);
+        all.retain(|w| w.contains(above.to_str().unwrap()) || !w.contains("can change"));
+        all
+    };
+    let mode = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&above, 0o700);
+    mode(&f.dir, 0o755);
+    assert_eq!(warnings(&f.config), Vec::<String>::new());
+    for (dir, bits, warned) in [
+        (&f.dir, 0o775, true),
+        (&f.dir, 0o757, true),
+        (&f.dir, 0o1777, true),
+        (&above, 0o777, true),
+        (&above, 0o1777, false),
+    ] {
+        mode(dir, bits);
+        let told = warnings(&f.config);
+        assert_eq!(told.len(), usize::from(warned), "{bits:o} {told:?}");
+        let named = format!("can change {},", dir.display());
+        assert!(!warned || told[0].contains(&named), "{told:?}");
+        mode(dir, 0o755);
+    }
+    // The directories that hold a link of the path as the config writes it.
+    let linked = above.join("linked");
+    std::fs::create_dir(&linked).unwrap();
+    std::os::unix::fs::symlink(&f.dir, linked.join("tenants")).unwrap();
+    mode(&linked, 0o777);
+    let mut through = f.config.clone();
+    through.tenancy.as_mut().unwrap().directory = Some(linked.join("tenants"));
+    let told = warnings(&through);
+    let named = format!("can change {},", linked.display());
+    assert!(told.len() == 1 && told[0].contains(&named), "{told:?}");
+    // The owner: the server's account and root are the platform's, any other is not.
+    for (owner, others) in [(0, false), (7, false), (8, true)] {
+        for above in [false, true] {
+            assert_eq!(super::others_can_change(owner, 0o1755, 7, above), others);
+        }
     }
 }

@@ -21,7 +21,10 @@
 //!    ([`chain_engine::store_signed`]). Any failure rolls the whole transaction back.
 //! 4. With no lock held: the checkpoint hook, once for each checkpoint this pass inserted, in
 //!    seq order. So a checkpoint reaches the sink only once it and every entry it covers are
-//!    on disk.
+//!    on disk. No checkpoint at or past the record of a prune of its chain reaches the hook
+//!    before that prune's anchor: it waits until the prune has called its own hooks
+//!    ([`SignerState::hold_hooks`]). A checkpoint of the head stored just before the prune does
+//!    not wait, and can come after the anchor.
 //!
 //! **Wakes.** An append whose commit owes a checkpoint wakes the thread and does not wait. An
 //! append that finds the log at its bound, [`AuditLog::checkpoint_signed`], the timer, and a
@@ -249,6 +252,9 @@ struct Flags {
     trusted: u64,
     /// Hooks that panicked.
     hook_panics: u64,
+    /// The chain (`None`: the default one) and the prune record's seq of each prune whose own
+    /// hooks are still to be called ([`SignerState::hold_hooks`]).
+    held_hooks: Vec<(Option<TenantId>, u64)>,
     /// What the signer keeps for the tenants' chains (`chain_book.rs`).
     chains: ChainBook<PassError>,
 }
@@ -319,6 +325,24 @@ impl Drop for WantConn<'_> {
         w.woken = false;
         drop(w);
         self.0.yielded.notify_all();
+    }
+}
+
+/// A prune's hold on the checkpoint hook ([`SignerState::hold_hooks`]); dropping it lets
+/// what waits for it go on.
+pub(super) struct HooksHeld<'a> {
+    state: &'a SignerState,
+    held: (Option<TenantId>, u64),
+}
+
+impl Drop for HooksHeld<'_> {
+    fn drop(&mut self) {
+        let mut f = self.state.flags();
+        if let Some(i) = f.held_hooks.iter().position(|h| *h == self.held) {
+            f.held_hooks.swap_remove(i);
+        }
+        drop(f);
+        self.state.changed.notify_all();
     }
 }
 
@@ -460,6 +484,38 @@ impl SignerState {
         self.flags().chains.hand_off(tenant, head, boundary);
     }
 
+    /// A prune of `chain` is about to call its own hooks: keep the checkpoints of that chain at
+    /// or past its record at `prune_seq` from the hook until the returned hold is dropped, so
+    /// that none of them reaches the hook before the prune's anchor. Taken under
+    /// the connection's lock, before a pass can read the prune record.
+    ///
+    /// A hold orders the hooks of this handle only. It does not order a checkpoint below the
+    /// prune record that a pass stored before the prune and has not handed over yet: that one
+    /// can still come after the anchor.
+    pub(super) fn hold_hooks(&self, chain: &ChainRef, prune_seq: u64) -> HooksHeld<'_> {
+        // By the tenant alone: a pass and a prune can name one chain in two forms.
+        let held = (chain.tenant().cloned(), prune_seq);
+        self.flags().held_hooks.push(held.clone());
+        HooksHeld { state: self, held }
+    }
+
+    /// Wait while a prune of `chain` holds back what is at `seq` ([`Self::hold_hooks`]). A pass
+    /// calls this for a checkpoint that is about to go to the hook, with no lock held but
+    /// `pass`, which no prune takes while it has a hold. A prune calls it with the head it
+    /// began from before it calls its own hooks, with no lock held, so that the hooks of an
+    /// earlier prune of the chain go first.
+    ///
+    /// There is no cycle: a prune's own hold is at its record, one past the head it began
+    /// from, so it waits only for prunes of its chain whose records are at lower seqs, and
+    /// no prune waits for a pass while it has a hold.
+    pub(super) fn wait_for_prune_hooks(&self, chain: &ChainRef, seq: u64) {
+        let holds = |h: &(Option<TenantId>, u64)| h.0.as_ref() == chain.tenant() && h.1 <= seq;
+        let mut f = self.flags();
+        while f.held_hooks.iter().any(holds) {
+            f = self.changed.wait(f).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// The store holds a tenant's chain ([`Self::has_tenant_chains`]).
     fn note_tenant_chains(&self) {
         self.tenant_chains.store(true, Ordering::Release);
@@ -507,23 +563,23 @@ impl SignerState {
         self.flags().chains.answer(tenant, want)
     }
 
-    /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each
-    /// chain (with a checkpoint of its head when `head_request` is set) and wait until one
-    /// has served every one of them, or until `deadline`. A pass serves at most a few chains,
-    /// in turn, and asks for the next pass at once while a caller waits on a chain it left
-    /// out, so this waits at most one round.
+    /// [`Self::request_and_wait`] for the chains of `tenants`: ask for a pass that serves each chain
+    /// (with a checkpoint of its head when `head_request` is set) and wait until one has served
+    /// every one of them, or until `deadline`. A pass serves at most a few chains, in turn, and asks
+    /// for the next pass at once while a caller waits on a chain it left out, so this waits at most
+    /// one round. The answer for each of `tenants`, in their order: the error of its own pass, or
+    /// [`attenuo_token::SignerErrorKind::Timeout`] when it was not served by `deadline`.
     ///
     /// # Errors
     ///
-    /// The error of the pass for the first of `tenants` whose pass failed, or
-    /// [`attenuo_token::SignerErrorKind::Timeout`] when a chain was not served by `deadline`.
-    pub(super) fn request_and_wait_chains(
+    /// The signer's thread could not start.
+    pub(super) fn request_chains(
         &self,
         tenants: &[TenantId],
         deadline: Instant,
         head_request: Option<OffsetDateTime>,
         backend: &'static str,
-    ) -> Result<(), AuditError> {
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
         let mut f = self.flags();
         if f.start_failed {
             return Err(AuditError::Storage(
@@ -538,24 +594,16 @@ impl SignerState {
         }
         f.wake = true;
         self.changed.notify_all();
-        let answer = loop {
-            let answers: Option<Vec<Result<(), PassError>>> =
-                tenants.iter().map(|t| f.chains.answer(t, want)).collect();
-            if let Some(answers) = answers {
-                break answers
-                    .into_iter()
-                    .collect::<Result<(), PassError>>()
-                    .map_err(|e| e.to_audit());
+        let unanswered = loop {
+            if tenants.iter().all(|t| f.chains.is_answered(t, want)) {
+                break "";
             }
             if f.stop {
-                break Err(timeout(backend, "the audit log is stopping"));
+                break "the audit log is stopping";
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break Err(timeout(
-                    backend,
-                    "no checkpoint was signed within the signing budget",
-                ));
+                break "no checkpoint was signed within the signing budget";
             }
             f = self
                 .changed
@@ -563,8 +611,13 @@ impl SignerState {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         };
+        let answers = tenants.iter().map(|t| match f.chains.answer(t, want) {
+            Some(answer) => answer.map_err(|e| e.to_audit()),
+            None => Err(timeout(backend, unanswered)),
+        });
+        let answers = answers.collect();
         f.chains.leave(tenants, want);
-        answer
+        Ok(answers)
     }
 
     /// Tests: how many passes have ended.
@@ -1339,6 +1392,7 @@ impl Inner {
                         // 5c), so the sink files them under the chain's own prefix.
                         if let (Ok(created), Some(hook)) = (&r, &c.on_created) {
                             for cp in created {
+                                state.wait_for_prune_hooks(&ChainRef::of(&t), cp.seq);
                                 run_hook(state, "checkpoint", cp.seq, || hook(cp));
                             }
                         }
@@ -1569,6 +1623,7 @@ impl Inner {
         // checkpoint stored still reaches its hook.
         if let Some(hook) = &c.on_created {
             for cp in &created {
+                state.wait_for_prune_hooks(&chain, cp.seq);
                 run_hook(state, "checkpoint", cp.seq, || hook(cp));
             }
         }
@@ -2209,12 +2264,14 @@ mod tests {
     fn a_caller_of_chains_leaves_nothing_behind() {
         let state = SignerState::default();
         let both = ["a", "b"].map(|n| TenantId::parse(n).unwrap());
-        let late = state.request_and_wait_chains(&both, Instant::now(), None, "test");
-        assert!(matches!(late, Err(AuditError::Signer(_))), "{late:?}");
+        let late = state.request_chains(&both, Instant::now(), None, "test");
+        let late = late.unwrap();
+        let timed_out = |r: &_| matches!(r, Err(AuditError::Signer(_)));
+        assert!(late.len() == 2 && late.iter().all(timed_out), "{late:?}");
         assert!(!state.flags().chains.has_callers());
         let by = Instant::now() + Duration::from_secs(30);
         let answered = std::thread::scope(|s| {
-            let caller = s.spawn(|| state.request_and_wait_chains(&both, by, None, "test"));
+            let caller = s.spawn(|| state.request_chains(&both, by, None, "test"));
             while !state.flags().chains.has_callers() {
                 std::thread::yield_now();
             }
@@ -2224,7 +2281,7 @@ mod tests {
             state.changed.notify_all();
             caller.join().unwrap()
         });
-        answered.unwrap();
+        assert!(matches!(answered.unwrap()[..], [Ok(()), Ok(())]));
         assert!(!state.flags().chains.has_callers());
     }
 

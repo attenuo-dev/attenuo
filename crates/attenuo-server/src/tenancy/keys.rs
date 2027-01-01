@@ -184,8 +184,9 @@ pub enum KeyLoadError {
     /// another's).
     Import(&'static str, Unjudged),
     /// The tenant's keys were read and may be its own, but its audit chain did not take them:
-    /// the store failed or does not serve the chain (`tenant_chain_unkeyed`), or another chain
-    /// still holds one of them (`tenant_key_shared`). The tenant is held: with its keys in
+    /// the store failed or does not serve the chain (`tenant_chain_unkeyed`), another chain
+    /// still holds one of them (`tenant_key_shared`), or they are not the keys the chain was
+    /// signed with (`tenant_audit_key_replaced`). The tenant is held: with its keys in
     /// force it would be served with a chain nothing signs. The code, then why with the digest
     /// of the keys read.
     Chain(&'static str, Unjudged),

@@ -307,7 +307,7 @@ fn kid(raw: [u8; 32]) -> String {
 fn verify_jws(token: &str, raw: [u8; 32]) -> Value {
     let (input, sig) = token.rsplit_once('.').unwrap();
     let sig = URL_SAFE_NO_PAD.decode(sig).unwrap();
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, raw)
         .verify(input.as_bytes(), &sig)
         .expect("the token is signed by this Vault key version");
     let header = input.split('.').next().unwrap();
@@ -892,15 +892,16 @@ async fn a_version_that_signed_the_log_cannot_leave_without_notice() {
         )
         .unwrap();
     write_secret(&copy.path().join("vault-token"), &h.vault.token());
-    let path = write_config(
-        copy.path(),
-        &h.admin,
-        &Opts {
+    let config = |issuer_extra: &str| {
+        let opts = Opts {
             key_version: "2",
-            kids: pins,
+            kids: pins.clone(),
+            issuer_extra,
             ..Opts::of(&h.vault)
-        },
-    );
+        };
+        write_config(copy.path(), &h.admin, &opts)
+    };
+    let path = config("");
     let err = format!(
         "{:#}",
         attenuo_server::build(&Config::load(&path).unwrap())
@@ -911,6 +912,20 @@ async fn a_version_that_signed_the_log_cannot_leave_without_notice() {
         err.contains(&kid(pk1)) && err.contains("audit verify"),
         "{err}"
     );
+    // Listed as a key that must go, it is not asked for: the start passes, and its head is
+    // signed with version 2.
+    let path = config(&format!("dropped_audit_kids = [{:?}]", kid(pk1)));
+    let started = attenuo_server::build(&Config::load(&path).unwrap());
+    assert!(started.is_ok(), "{:#}", started.err().unwrap());
+    let newest: String = rusqlite::Connection::open(copy.path().join("audit.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT kid FROM checkpoints ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(newest, kid(pk2));
 }
 
 /// M-3: the deploying guide's order for retiring a version (its public key into a file of
@@ -1057,7 +1072,10 @@ async fn a_version_moves_to_the_audit_list_when_it_is_unpinned() {
         attenuo_server::build(&Config::load(&path).unwrap()).map(drop)
     };
     let e = format!("{:#}", start("").unwrap_err());
-    assert!(e.contains(&kid(pk1)) && e.contains("audit verify"), "{e}");
+    let list = "previous_audit_key_paths (previous_key_paths only if the tokens it signed must go on verifying)";
+    for part in [&kid(pk1), "audit verify", "[issuer.vault]", list] {
+        assert!(e.contains(part), "{e}");
+    }
     start(&audit).expect("the start goes through");
 }
 
@@ -1598,6 +1616,7 @@ async fn revocations_use_the_checkpoint_slack_and_the_log_verifies_across_the_ga
         &keys,
         attenuo_audit::VerifyOptions {
             allow_unsigned_tail: false,
+            ..Default::default()
         },
     )
     .unwrap();

@@ -464,7 +464,7 @@ pub fn counters() -> &'static Arc<TelemetryCounters> {
 /// through the tracing backend. The key changes when the issuer key does, and with it every
 /// digest (design open question 5).
 #[derive(Clone)]
-pub struct SubjectDigest(ring::hmac::Key);
+pub struct SubjectDigest(aws_lc_rs::hmac::Key);
 
 impl SubjectDigest {
     /// Label of the key derivation, so the key is used for nothing else.
@@ -472,17 +472,17 @@ impl SubjectDigest {
 
     /// Derive the key from `secret` (the issuer's private key material).
     pub fn derive(secret: &[u8]) -> Self {
-        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-        let derived = ring::hmac::sign(&k, Self::LABEL);
-        Self(ring::hmac::Key::new(
-            ring::hmac::HMAC_SHA256,
+        let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+        let derived = aws_lc_rs::hmac::sign(&k, Self::LABEL);
+        Self(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
             derived.as_ref(),
         ))
     }
 
     /// The 16-hex-digit digest of `subject`.
     pub fn digest(&self, subject: &str) -> String {
-        hex::encode(&ring::hmac::sign(&self.0, subject.as_bytes()).as_ref()[..8])
+        hex::encode(&aws_lc_rs::hmac::sign(&self.0, subject.as_bytes()).as_ref()[..8])
     }
 }
 
@@ -585,13 +585,16 @@ pub(crate) fn record_exhausted(kind: attenuo_core::LimitKind, at: crate::metrics
 
 /// What a blocking-pool closure needs to stay inside the request that queued it: the
 /// subscriber, the current span (the log context), the current trace context (the parent
-/// of the spans it opens), and the scope the work was admitted in
-/// ([`crate::cluster::Scope`], which the stores check). `spawn_blocking` carries none of them
-/// (design section 3.2, "Blocking pool").
+/// of the spans it opens), the scope the work was admitted in
+/// ([`crate::cluster::Scope`], which the stores check), and the request's place in what the
+/// server handles at once ([`crate::place`]), held until the closure ended, also when the
+/// request is gone by then. `spawn_blocking` carries none of them (design section 3.2,
+/// "Blocking pool").
 pub(crate) struct Carry {
     dispatch: tracing::Dispatch,
     span: tracing::Span,
     scope: Option<crate::cluster::Scope>,
+    place: Option<std::sync::Arc<crate::place::Place>>,
     #[cfg(feature = "otel")]
     cx: opentelemetry::Context,
 }
@@ -603,17 +606,20 @@ impl Carry {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::current(),
             scope: crate::cluster::Scope::current(),
+            place: crate::place::current(),
             #[cfg(feature = "otel")]
             cx: opentelemetry::Context::current(),
         }
     }
 
-    /// Run `f` under them, on whatever thread this is.
+    /// Run `f` under them, on whatever thread this is, and give the place back.
     pub(crate) fn run<R>(self, f: impl FnOnce() -> R) -> R {
         let Self {
             dispatch,
             span,
             scope,
+            // Dropped when `f` returned or panicked, not before.
+            place: _place,
             #[cfg(feature = "otel")]
             cx,
         } = self;
@@ -1012,11 +1018,11 @@ mod otel {
         settings: &TraceSettings,
         rt: tokio::runtime::Handle,
     ) -> anyhow::Result<opentelemetry_otlp::SpanExporter> {
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Telemetry)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(settings.timeout);
         let client = OtlpClient {
-            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Telemetry)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(settings.timeout)
-                .build()?,
+            client: crate::config::direct_to_loopback(client, &settings.endpoint).build()?,
             rt,
             timeout: settings.timeout,
         };

@@ -15,8 +15,13 @@
 //! - its records name no tenant, are of the first record format, decode to their bytes and
 //!   carry no two ids (`bad_record`); no record, checkpoint or anchor is timed more than five
 //!   minutes after now (`future_record`);
+//! - each lease id, in `leases` and in the columns of `LEASE_REFS`, is 1 to 64 letters, digits,
+//!   `-` and `_`, and the times of its leases read (`bad_record`); no lease was revoked more than
+//!   five minutes after now (`future_record`); the subjects follow the rules of a `sub` and the
+//!   reasons of revocations those of the HTTP API (`bad_lease`);
 //! - no lease is live now (`live_leases`), and
-//!   no approval is pending (`pending_approvals`);
+//!   no approval is pending (`pending_approvals`) or granted (`granted_approvals`) that has not
+//!   expired;
 //! - every key that signed a retained checkpoint or anchor is in `--jwks`, which holds public
 //!   keys only (`keys_missing`); the retained chain verifies under it, from its genesis or its
 //!   newest anchor, every checkpoint and anchor, with its head signed (`source_unverified`).
@@ -46,7 +51,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use attenuo_core::display_text::{reason_problem, MAX_REASON};
 use attenuo_core::TenantId;
+use attenuo_token::subject::check_subject;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -65,7 +72,7 @@ use crate::store_copy::{ImportError, TableSpec, AUDIT, TABLES};
 /// The rows a table of the source may give by default.
 pub const DEFAULT_MAX_ROWS: u64 = 50_000_000;
 
-/// How far ahead of now a record, checkpoint or anchor of the source may be timed.
+/// How far ahead of now a record, checkpoint, anchor or revocation of the source may be timed.
 pub const FUTURE_SLACK: time::Duration = time::Duration::minutes(5);
 
 /// The line printed after a dry run and after an import (the tenancy design, section 8).
@@ -92,10 +99,14 @@ pub mod codes {
     pub const TOO_LARGE: &str = "too_large";
     /// A record of the source is not one a single-tenant store writes.
     pub const BAD_RECORD: &str = "bad_record";
-    /// A record, checkpoint or anchor is timed in the future.
+    /// The subject of a lease, or the reason of its revocation, breaks the rules for one.
+    pub const BAD_LEASE: &str = "bad_lease";
+    /// A record, checkpoint, anchor or revocation is timed in the future.
     pub const FUTURE_RECORD: &str = "future_record";
     /// The source holds a pending approval.
     pub const PENDING_APPROVALS: &str = "pending_approvals";
+    /// The source holds a granted approval that has not expired: a call could still use it.
+    pub const GRANTED_APPROVALS: &str = "granted_approvals";
     /// The source's chain does not verify under the keys given.
     pub const SOURCE_UNVERIFIED: &str = "source_unverified";
     /// The target is not enabled for tenancy.
@@ -776,6 +787,8 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
             ),
         ));
     }
+    // Last, since the way out can be a long wait at the source.
+    check_leases(&source)?;
     Ok(Prepared {
         tenant,
         source,
@@ -977,21 +990,95 @@ fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, Tenan
     Ok(import)
 }
 
-/// Refuse a lease live at `now` (`live_leases`), and a pending approval
-/// (`pending_approvals`). The cutoff is the target's now, never a time the source gives: a
-/// source whose clock was set back cannot hide a live lease, and one whose records are timed
-/// ahead cannot make a live lease look ended. A lease's end and revocation must be RFC 3339
-/// times (`bad_record`).
+/// The most characters of a lease id: a UUID has 36.
+const MAX_LEASE_ID: usize = 64;
+
+/// Whether `id` can be a lease's: 1 to [`MAX_LEASE_ID`] letters, digits, `-` and `_`. attenuo
+/// makes UUIDs; the rule is wider, and what it takes is one segment of a path as it is written.
+fn lease_id_ok(id: &str) -> bool {
+    (1..=MAX_LEASE_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Check what the source's leases say of themselves: the subject by the rules of a `sub`
+/// ([`check_subject`]) and the reason of a revocation by those of the HTTP API
+/// ([`reason_problem`]) (`bad_lease`). An older attenuo and the dev mint took others, so such a
+/// store is no sign of a change by hand. A subject under the reserved prefix `urn:attenuo:` is
+/// taken, since the import makes no credential of it. The times are checked with the live leases
+/// ([`refuse_live`]), the ids where they are gathered ([`digest_copied`]).
+fn check_leases(source: &Source) -> Result<(), TenantImportError> {
+    let text = |v: &[Value], spec: &TableSpec, column: &str| {
+        let i = spec.columns.iter().position(|(c, _)| *c == column)?;
+        match &v[i] {
+            Value::Text(t) => Some(t.clone()),
+            _ => None,
+        }
+    };
+    let refused = |detail: String| {
+        Err(ImportError::Refused {
+            code: codes::BAD_LEASE,
+            detail,
+        })
+    };
+    let leases = spec("leases");
+    source.rows(leases, |v| {
+        match text(&v, leases, "revoke_reason").and_then(|r| reason_problem(&r)) {
+            Some(problem) => refused(format!(
+                "the reason of the revocation of lease {} {problem}: a reason is 1 to \
+                 {MAX_REASON} characters, not all white space, with no control character and no \
+                 invisible formatting character",
+                shown(&text(&v, leases, "id").unwrap_or_default())
+            )),
+            None => Ok(()),
+        }
+    })?;
+    let subjects = spec("lease_subjects");
+    source.rows(subjects, |v| {
+        let subject = text(&v, subjects, "subject").unwrap_or_default();
+        check_subject(&subject).or_else(|rule| {
+            refused(format!(
+                "the subject of lease {} is refused: {rule}",
+                shown(&text(&v, subjects, "id").unwrap_or_default())
+            ))
+        })
+    })?;
+    Ok(())
+}
+
+/// Refuse a lease live at `now` (`live_leases`), and an approval that has not expired and is
+/// pending (`pending_approvals`) or granted and not used (`granted_approvals`). The import
+/// brings history: nothing it copies can still be decided or used. The cutoff is the target's
+/// now, never a time the source gives: a source whose clock was set back cannot hide a live
+/// lease, and one whose records are timed ahead cannot make a live lease look ended. A lease's
+/// end and revocation must be RFC 3339 times (`bad_record`), the revocation at most
+/// [`FUTURE_SLACK`] after now (`future_record`); an approval whose end is none counts as not
+/// expired.
 fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImportError> {
     let leases = spec("leases");
     let at = |name: &str| leases.columns.iter().position(|(c, _)| *c == name);
     let (expires, revoked) = (at("expires_at"), at("revoked_at"));
     let mut live = 0u64;
     let mut unreadable = None;
+    let mut ahead = None;
     source.rows(leases, |v| {
         let revoked = match revoked.map(|i| &v[i]) {
             None | Some(Value::Null) => false,
-            Some(Value::Text(t)) if rfc3339(t).is_some() => true,
+            Some(Value::Text(t)) => match rfc3339(t) {
+                Some(t) if t > cutoff + FUTURE_SLACK => {
+                    ahead = at("id").map(|i| match &v[i] {
+                        Value::Text(id) => shown(id),
+                        _ => String::new(),
+                    });
+                    return Ok(());
+                }
+                Some(_) => true,
+                None => {
+                    unreadable = Some("a revocation");
+                    return Ok(());
+                }
+            },
             Some(_) => {
                 unreadable = Some("a revocation");
                 return Ok(());
@@ -1017,6 +1104,15 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
             format!("a lease of the source has {what} that is not an RFC 3339 time"),
         ));
     }
+    if let Some(id) = ahead {
+        return Err(TenantImportError::refused(
+            codes::FUTURE_RECORD,
+            format!(
+                "the revocation of lease {id} is timed more than five minutes after now: check \
+                 the clocks"
+            ),
+        ));
+    }
     if live > 0 {
         return Err(TenantImportError::refused(
             codes::LIVE_LEASES,
@@ -1029,21 +1125,19 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
     let approvals = spec("approvals");
     let col = |name: &str| approvals.columns.iter().position(|(c, _)| *c == name);
     let (state, ends) = (col("state"), col("expires_at"));
-    let mut pending = 0u64;
+    let (mut pending, mut granted) = (0u64, 0u64);
     let mut unknown = false;
     source.rows(approvals, |v| {
         let text = |i: Option<usize>| match i.map(|i| &v[i]) {
             Some(Value::Text(t)) => Some(t.as_str()),
             _ => None,
         };
+        // An approval counts until it ends, by the same cutoff as a lease.
+        let open = || text(ends).and_then(rfc3339).is_none_or(|t| t > cutoff);
         match text(state) {
-            Some("granted" | "declined" | "consumed") => {}
-            // A pending approval counts until it ends, by the same cutoff as a lease.
-            Some("pending") => {
-                if text(ends).and_then(rfc3339).is_none_or(|t| t > cutoff) {
-                    pending += 1;
-                }
-            }
+            Some("declined" | "consumed") => {}
+            Some("pending") => pending += u64::from(open()),
+            Some("granted") => granted += u64::from(open()),
             _ => unknown = true,
         }
         Ok(())
@@ -1063,12 +1157,24 @@ fn refuse_live(source: &Source, cutoff: OffsetDateTime) -> Result<(), TenantImpo
             ),
         ));
     }
+    if granted > 0 {
+        return Err(TenantImportError::refused(
+            codes::GRANTED_APPROVALS,
+            format!(
+                "the source holds {granted} granted approval(s) that no call has used and that \
+                 have not expired: let them expire, then import"
+            ),
+        ));
+    }
     Ok(())
 }
 
-/// The columns of the copied tables that name a lease, by table. Each value is checked
-/// against every lease of the target (any tenant's): a row that names another tenant's lease
-/// would share that lease's counters, so it is refused as a collision (`uuid_collision`).
+/// The columns of the copied tables that name a lease, by table (a `chain_id` is the lease of a
+/// run's first hop). Each value has the form of an id ([`lease_id_ok`]) and is checked against
+/// every lease of the target (any tenant's): a row that names another tenant's lease would share
+/// that lease's counters, so it is refused as a collision (`uuid_collision`). Not here: the
+/// `approval_id` of an open notice, which names an approval or a lease by the notice's kind, and
+/// the ids inside a JSON value (an approval's chain, a notice's body, a record).
 const LEASE_REFS: &[(&str, &str)] = &[
     ("leases", "parent"),
     ("lease_bindings", "id"),
@@ -1077,8 +1183,10 @@ const LEASE_REFS: &[(&str, &str)] = &[
     ("lease_cnf", "id"),
     ("hop_limits", "lease"),
     ("approvals", "lease"),
+    ("approvals", "chain_id"),
     ("budget_counters", "lease"),
     ("budget_charges", "lease"),
+    ("run_labels", "chain_id"),
 ];
 
 /// Refuse an export cursor past the head of the source's chain, in any of its positions
@@ -1109,8 +1217,9 @@ fn cursor_check(values: &[Value], head_seq: u64) -> Result<(), ImportError> {
     Ok(())
 }
 
-/// The digest of each copied table of the source, and the values of its unique column; the
-/// list of the leases table also holds every lease id another column names ([`LEASE_REFS`]).
+/// The digest of each copied table of the source, and the values of its unique column. The list
+/// of the leases table also holds every lease id another column names ([`LEASE_REFS`]). What is
+/// no lease id ([`lease_id_ok`]) is refused in both places (`bad_record`).
 #[allow(clippy::type_complexity)]
 fn digest_copied(
     source: &Source,
@@ -1129,17 +1238,35 @@ fn digest_copied(
             .filter(|(t, _)| *t == c.spec.name)
             .filter_map(|(_, col)| position(col))
             .collect();
+        let leases = c.spec.name == "leases";
         let cursors = c.spec.name == "audit_export_cursors";
+        let lease_id = |id: &str| {
+            if lease_id_ok(id) {
+                return Ok(());
+            }
+            Err(ImportError::Refused {
+                code: codes::BAD_RECORD,
+                detail: format!(
+                    "{} of the source names the lease {}: attenuo writes no such id",
+                    c.spec.name,
+                    shown(id)
+                ),
+            })
+        };
         source.rows_where(c.spec, c.filter, &[], |values| {
             crate::store_copy::row_check(c.spec, &values, head_seq)?;
             if cursors {
                 cursor_check(&values, head_seq)?;
             }
             if let Some(Value::Text(t)) = at.map(|i| &values[i]) {
+                if leases {
+                    lease_id(t)?;
+                }
                 ids.push(t.clone());
             }
             for i in &refs {
                 if let Value::Text(t) = &values[*i] {
+                    lease_id(t)?;
                     lease_refs.push(t.clone());
                 }
             }

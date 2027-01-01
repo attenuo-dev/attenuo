@@ -174,6 +174,7 @@ fn config(keys: &Keys, idp: &Idp) -> Config {
         id_jag_ceiling: None,
         credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
+        id_token_required_claims: Vec::new(),
         user_key_claim: None,
     }];
     cfg.root_grants = vec![RootGrant {
@@ -207,7 +208,9 @@ impl Harness {
             idp,
             server: spawn_router(router).await.unwrap(),
             state,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -638,7 +641,9 @@ async fn an_assertion_used_before_a_restart_is_refused_after_it() {
             state,
         )
     };
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let mint = |server: &common::Running| {
         let req = client
             .post(server.url("/admin/root-token"))

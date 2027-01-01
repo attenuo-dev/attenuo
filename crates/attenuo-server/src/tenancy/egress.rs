@@ -47,7 +47,7 @@
 //! of one tenant state learn theirs as they fetch, a key URL named by a discovery document
 //! included.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::sync::Arc;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -1006,16 +1006,23 @@ impl EgressCounters {
     }
 }
 
-/// The system resolver, as a [`Resolve`]: `getaddrinfo` on the blocking pool.
+/// The system resolver, as a [`Resolve`]: `getaddrinfo` on the blocking pool. A lookup goes on
+/// when its request is gone, so it keeps the request's place (`crate::place`) until it ends.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolver;
 
 impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let place = crate::place::current();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let look_up = move || {
+                let _place = place;
+                (host.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.collect::<Vec<SocketAddr>>())
+            };
+            let addrs = tokio::task::spawn_blocking(look_up).await??;
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
@@ -1443,6 +1450,36 @@ mod tests {
         EgressAllow::parse(&entries.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
     }
 
+    /// A lookup that waits or runs keeps the place of its request, also when that is gone.
+    #[test]
+    fn a_name_lookup_keeps_the_place_of_its_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let place = Arc::new(());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            // The one thread of the pool is busy, so the lookup waits for it.
+            let busy = tokio::task::spawn_blocking(move || wait.recv());
+            let mut request = Box::pin(crate::place::holding(Arc::clone(&place), async {
+                SystemResolver.resolve("127.0.0.1".parse().unwrap()).await
+            }));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            drop(request);
+            assert_eq!(Arc::strong_count(&place), 2);
+            go.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            // Runs after the lookup, on the same thread.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(Arc::strong_count(&place), 1);
+            let found = SystemResolver.resolve("127.0.0.1".parse().unwrap()).await;
+            let found: Vec<SocketAddr> = found.unwrap().collect();
+            assert_eq!(found, ["127.0.0.1:0".parse().unwrap()]);
+        });
+    }
+
     #[test]
     fn entries_parse_or_are_refused() {
         let a = allow(&[
@@ -1616,7 +1653,7 @@ mod tests {
     /// and the connect layer reach them with URLs the target check would refuse first).
     fn client(e: &Egress, url: &str) -> reqwest::Client {
         bound(e, &[url])
-            .apply(reqwest::Client::builder())
+            .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
             .build()
             .unwrap()
     }
@@ -2332,10 +2369,20 @@ mod tests {
         a.check_url("https://127.0.0.1/").unwrap();
     }
 
-    /// A listener on `addr` that answers every request with `response` and counts the TCP
-    /// connections it accepts.
-    async fn listener_at(addr: SocketAddr, response: &'static str) -> Arc<AtomicUsize> {
-        counting(tokio::net::TcpListener::bind(addr).await.unwrap(), response)
+    /// Two listeners at one port: on 127.0.0.2, and on 127.0.0.1. The system gives a port
+    /// that is free on the first address; another test of this process may hold the same
+    /// number on the second, so this asks again until both are free.
+    async fn listeners_at_one_port() -> (tokio::net::TcpListener, tokio::net::TcpListener) {
+        for _ in 0..100 {
+            let other = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let port = other.local_addr().unwrap().port();
+            match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
+                Ok(own) => return (other, own),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("127.0.0.1:{port} cannot be bound: {e}"),
+            }
+        }
+        panic!("no port was free on both 127.0.0.2 and 127.0.0.1");
     }
 
     /// `l`, answering every request with `response` and counting the connections it accepts.
@@ -2396,7 +2443,10 @@ mod tests {
             let checked = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap();
-            let c = checked.apply(reqwest::Client::builder()).build().unwrap();
+            let c = checked
+                .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
+                .build()
+                .unwrap();
             let err = c.get(&url).send().await.unwrap_err();
             let why = chain(&err);
             assert!(
@@ -2675,11 +2725,11 @@ mod tests {
         }
         // Another listener on 127.0.0.2, and the own one on 127.0.0.1 at the same port: the
         // URL's port is one, and only the address tells them apart.
-        let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let (l, own_listener) = listeners_at_one_port().await;
         let other = l.local_addr().unwrap();
         let port = other.port();
         let other_hits = counting(l, OK);
-        let own_hits = listener_at(SocketAddr::from(([127, 0, 0, 1], port)), OK).await;
+        let own_hits = counting(own_listener, OK);
         let own_ip = IpAddr::from([127, 0, 0, 1]);
         let own = OwnListeners::new([SocketAddr::new(own_ip, port)]);
         let url = format!("http://flip.test:{port}/");
@@ -2695,7 +2745,10 @@ mod tests {
             let c = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap()
-                .apply(reqwest::Client::builder().pool_max_idle_per_host(0))
+                .apply(
+                    attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                        .pool_max_idle_per_host(0),
+                )
                 .build()
                 .unwrap();
             let before = other_hits.load(Ordering::SeqCst);
@@ -2755,7 +2808,7 @@ mod tests {
             let r = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap()
-                .apply(reqwest::Client::builder())
+                .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
                 .build()
                 .unwrap()
                 .post(&url)

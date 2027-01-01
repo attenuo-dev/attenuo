@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ::ring::rand::SecureRandom as _;
 use attenuo_audit::open_check::KeyUnwrap as _;
 use attenuo_audit::seal::{Cell, KeyPart, SealingDek};
 use attenuo_audit::{AuditError, KeyRefusal, KeyRow, KeyRowPurpose, KeyRowState, MemoryLeaseStore};
@@ -34,6 +33,7 @@ use attenuo_server::encryption::ring::{
     ChainCommitments, ChainKey, CommittedKeys, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError,
     RingParts, SealedRecord, MAKE_BACKOFF,
 };
+use aws_lc_rs::rand::SecureRandom as _;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use fake_vault::wrap::{Fault, Op};
@@ -328,7 +328,9 @@ fn a_vault_that_answers_another_keys_ciphertext_opens_nothing() {
     let ring = fx.ring(ACME);
     let sealed = fx.seal(&ring).unwrap();
     let mut other = [0u8; 32];
-    ::ring::rand::SystemRandom::new().fill(&mut other).unwrap();
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut other)
+        .unwrap();
     let other = json!({"data": {"plaintext": STANDARD.encode(other)}});
     let other = Fault::Raw(200, other.to_string());
     drop(ring);

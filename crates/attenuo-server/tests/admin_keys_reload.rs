@@ -45,9 +45,9 @@ fn new_key() -> Issuer {
 
 /// A PKCS#8 `PRIVATE KEY` PEM of a P-256 key: a key of another curve.
 fn p256_pem() -> String {
-    let rng = ring::rand::SystemRandom::new();
-    let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let doc = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
         &rng,
     )
     .unwrap();
@@ -1524,6 +1524,7 @@ async fn a_key_for_the_audit_log_only_verifies_the_log_and_no_token() {
         let keys = CheckpointKeys::from_jwks(set).unwrap();
         let tail = VerifyOptions {
             allow_unsigned_tail: true,
+            allow_empty: false,
         };
         verify_export_with(&export, &keys, tail).unwrap().report
     };
@@ -1547,7 +1548,11 @@ async fn a_key_for_the_audit_log_only_verifies_the_log_and_no_token() {
     assert_eq!(v["code"], "keys_reload_drops_audit_key", "{v}");
     let detail = v["detail"].as_str().unwrap();
     assert!(
-        detail.contains(&k.k1) && detail.contains("previous_audit_key_paths"),
+        detail.contains(&k.k1)
+            && detail.contains(
+                "in [issuer] previous_audit_key_paths (previous_key_paths only if the tokens it \
+                 signed must go on verifying)"
+            ),
         "{detail}"
     );
     assert_eq!(kids_of(&h.get(AUDIT_KEYS).await), kids_of(&document));

@@ -616,6 +616,21 @@ async fn refund_is_admin_only_and_once_per_decision() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
+    // Not with a reason that is too long, blank, or holds a character that does not show:
+    // nothing is refunded, so the refund below is the first.
+    for reason in ["x".repeat(501), " ".into(), "a\u{2066}b".into()] {
+        let resp = h
+            .admin_post(
+                "/admin/budgets/refund",
+                json!({"decision_id": decision_id, "reason": reason}),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["code"], "invalid_request", "{v}");
+        assert!(v.to_string().contains("nothing was refunded"), "{v}");
+    }
+
     let resp = h
         .admin_post(
             "/admin/budgets/refund",

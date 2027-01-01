@@ -417,7 +417,7 @@ impl Trust {
     }
 
     fn verifies(&self, kid: &str, context: &str, payload: &[u8], signature: &str) -> bool {
-        let mut d = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut d = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         for part in [
             kid.as_bytes(),
             context.as_bytes(),
@@ -1890,6 +1890,31 @@ pub(super) fn tenant_newest_unsigned(
             through_seq: a.anchor.through_seq,
             kid: a.anchor.kid,
         }))
+}
+
+/// The newest seq that a checkpoint or an anchor stored for the chain of `tenant` covers, of the
+/// tenant's own part of it (an import's part is left out), 0 for the checkpoint of a chain that had
+/// no record; `None` for none. Nothing is verified: it
+/// is for a chain that may have no trust in force, and says how far the store holds signatures,
+/// never that they are good.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_signed_through(
+    tx: &mut Tx<'_>,
+    tenant: &TenantId,
+) -> Result<Option<u64>, AuditError> {
+    let row = tx.query_one(
+        "SELECT GREATEST((SELECT max(seq) FROM tenant_checkpoints \
+           WHERE tenant = $1 AND seq >= own.low), \
+           (SELECT max(through_seq) FROM tenant_audit_anchors \
+           WHERE tenant = $1 AND through_seq >= own.low)) \
+         FROM (SELECT COALESCE((SELECT v2_from_seq FROM chain_meta \
+           WHERE tenant = $1 AND genesis_version = 1), 0) AS low) own",
+        &[&tenant.as_str()],
+    )?;
+    get::<Option<i64>>(&row, 0)?.map(seq_of).transpose()
 }
 
 /// [`prune_blocker`] for the tenant chain `chain`.

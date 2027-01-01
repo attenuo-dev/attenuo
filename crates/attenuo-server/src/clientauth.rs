@@ -887,7 +887,7 @@ impl Clients {
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
         // One HTTP client for every entry with `jwks_url` and no `ca_pem_path`, made only
         // when there is one.
-        let mut shared_client: Option<reqwest::Client> = None;
+        let mut shared_client: Option<crate::idp::jwks::FetchClient> = None;
         let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
         let mut cert_index: HashMap<[u8; 32], usize> = HashMap::new();
         // The `jwks_url` of each entry with `tls_client_cert_from_jwks`, normalised.
@@ -2550,7 +2550,7 @@ fn client_spiffe_settings(
 fn remote_keys(
     section: &str,
     a: &AgentConfig,
-    shared: &mut Option<reqwest::Client>,
+    shared: &mut Option<crate::idp::jwks::FetchClient>,
 ) -> anyhow::Result<Option<(JwksCache<ClientKey>, Option<String>)>> {
     let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
     let Some(url) = &a.jwks_url else {
@@ -2568,7 +2568,12 @@ fn remote_keys(
                 .into(),
         ));
     }
-    crate::idp::jwks::check_fetch_url(url).map_err(|e| fail(format!("jwks_url {url:?}: {e}")))?;
+    crate::idp::jwks::check_fetch_url(url).map_err(|e| {
+        fail(format!(
+            "jwks_url {:?}: {e}",
+            crate::idp::jwks::url_for_log(url)
+        ))
+    })?;
     let ttl = a
         .jwks_ttl_seconds
         .unwrap_or(DEFAULT_CLIENT_JWKS_TTL_SECONDS);
@@ -2723,6 +2728,13 @@ impl ClientSets {
             .collect()
     }
 
+    /// The bundle source of the agent `id`.
+    #[cfg(test)]
+    pub(crate) fn bundle_source_for_tests(&self, id: &str) -> crate::client_spiffe::BundleSource {
+        let client = self.agents.find(id).unwrap();
+        client.spiffe.as_ref().unwrap().source.clone()
+    }
+
     /// The CRLs of every entry of both lists.
     pub(crate) fn crl_sets(&self) -> impl Iterator<Item = &crate::client_crl::CrlSet> + Clone {
         self.agents.crl_sets().chain(self.peps.crl_sets())
@@ -2844,12 +2856,12 @@ pub(crate) struct ClientRules {
     /// start, and its `platform_client`, which must stay an `[[agents]]` id (ADR-0042). Empty
     /// without the feature.
     wag: Vec<WagRule>,
-    /// The first listener off loopback, with its key (`Config::listener_off_loopback`), or
-    /// `None` when the server listens on loopback only: an entry holding a published example
+    /// What says that the server is reached from another host (`Config::exposed`), or `None`
+    /// when it is reached on loopback only: an entry holding a published example
     /// secret is refused when it is `Some`, and only warned about otherwise
     /// ([`crate::config::check_client_secrets`]). Listeners are not reloaded, so the value
     /// taken at startup is the one in force.
-    off_loopback: Option<(&'static str, std::net::SocketAddr)>,
+    exposure: Option<crate::config::Exposure>,
     /// Whether [`check`](Self::check) logs nothing of the SPIFFE bundle sources it makes.
     quiet: bool,
 }
@@ -2948,7 +2960,7 @@ impl ClientRules {
                         && config.token.tls_client_certificate_bound_access_tokens,
                 })
                 .collect(),
-            off_loopback: config.listener_off_loopback(),
+            exposure: config.exposed(),
             quiet: false,
         }
     }
@@ -3023,7 +3035,7 @@ impl ClientRules {
     /// # Errors
     ///
     /// As [`crate::config::check_reserved_client_ids`], [`crate::config::check_client_secrets`]
-    /// (a published example secret while a listener is off loopback) and
+    /// (a published example secret while the server is reachable from another host) and
     /// [`Clients::from_config`], when
     /// `[authzen] allow_unsigned_chain = true` and `peps` is empty, and when an entry has
     /// `tls_client_cert_sha256` or `tls_client_ca_pem_path` while no listener takes a client
@@ -3039,7 +3051,7 @@ impl ClientRules {
         crate::config::check_reserved_client_ids(agents, peps)?;
         check_endpoint_ids(&[("[[agents]]", agents), ("[[peps]]", peps)])?;
         self.check_wag(agents)?;
-        let published = crate::config::check_client_secrets(agents, peps, self.off_loopback)?;
+        let published = crate::config::check_client_secrets(agents, peps, self.exposure.as_ref())?;
         // One read of each CA file and each CRL file for both lists.
         let mut ca_files = Vec::new();
         let mut crls = crate::client_crl::Loading::new(now);
@@ -3106,7 +3118,7 @@ impl ClientRules {
                     "[[idps]] `{}`: client_ids has no entry for the agent `{1}`: its ID \
                      tokens must carry aud = `{1}` (the agent id). Set client_ids.{1} = \
                      \"<client id at the IdP>\" to bind ID tokens to the agent explicitly (SR-37)",
-                    shown(issuer),
+                    shown(&crate::idp::jwks::url_for_log(issuer)),
                     shown(&agent.id)
                 ));
             }
@@ -4499,6 +4511,12 @@ mod tests {
             "{e}"
         );
         assert!(refused(url("ftp://keys.example/jwks")).contains("must be https://"));
+        // No user info, and the message does not show it.
+        assert!(
+            refused(url("https://u:s3cret@keys.example/jwks")).starts_with(
+                "[[agents]] `coder`: jwks_url \"https://***@keys.example/jwks\": carries user info"
+            )
+        );
         let both = AgentConfig {
             jwks: Some(jwks(&[public(&ed_key(), None)])),
             ..url("https://keys.example/jwks")
@@ -5119,6 +5137,32 @@ mod tests {
             warnings.iter().any(|w| w.contains("tls_client_cert_sha256")
                 && w.contains("actor_auth = \"actor_token\"")),
             "{warnings:?}"
+        );
+    }
+
+    /// The warning about an agent with no client id at an identity provider names the provider's
+    /// issuer without the user info of a URL.
+    #[test]
+    fn the_client_id_warning_shows_no_user_info() {
+        let idp = serde_json::json!({
+            "issuer": "https://u:s3cret@idp.example",
+            "jwks_url": "https://idp.example/jwks",
+        });
+        let config = crate::config::Config {
+            idps: vec![serde_json::from_value(idp).unwrap()],
+            ..Default::default()
+        };
+        let agent = [AgentConfig::with_secret_sha256("coder", sha("c"))];
+        let (_, warnings) = ClientRules::from_config(&config)
+            .check(&agent, &[], OffsetDateTime::now_utc())
+            .unwrap();
+        let w = warnings
+            .iter()
+            .find(|w| w.contains("client_ids has no entry"))
+            .unwrap();
+        assert!(
+            w.contains("`https://***@idp.example/`") && !w.contains("s3cret"),
+            "{w}"
         );
     }
 
@@ -6841,17 +6885,17 @@ mod tests {
         assert_eq!(c.decoys.len(), CLIENT_ASSERTION_ALGS.len());
     }
 
-    /// A fresh P-256 key in the token crate's `DpopKey`, which signs ES256. `ring` makes the
+    /// A fresh P-256 key in the token crate's `DpopKey`, which signs ES256. `aws-lc-rs` makes the
     /// key; its private scalar is read out of the PKCS#8 document (the RFC 5915 ECPrivateKey:
     /// version 1, then the 32-byte key as an OCTET STRING) and `from_jwk` checks that it
     /// matches the public point.
     fn ec_key() -> DpopKey {
-        use ring::rand::SystemRandom;
-        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         let der = pkcs8.as_ref();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der).unwrap();
         let point = pair.public_key().as_ref();
         let at = der
             .windows(5)
@@ -8266,7 +8310,7 @@ mod tests {
             &[rustls::pki_types::CertificateDer::from(r2.der.clone())],
             Some(5),
         );
-        crate::client_spiffe_endpoint::write_state(&state, &doc).unwrap();
+        let _ = crate::client_spiffe_endpoint::write_state(&state, &doc).unwrap();
         // Checked only (a reload that is then refused): the file stays.
         let (new, _) = rules
             .check(std::slice::from_ref(&entry), &[], now())

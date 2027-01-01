@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use attenuo_audit::CheckpointKeys;
 use attenuo_core::{Decision, DecisionRecord, RecordKind, ToolCall};
 use attenuo_token::{ExternalSigner, Issuer, IssuerConfig, SignerError, SignerErrorKind};
+use aws_lc_rs::signature::KeyPair as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::signature::KeyPair as _;
 use serde_json::{json, Value};
 use time::Duration;
 
@@ -16,7 +16,7 @@ use crate::common::{record, t0};
 
 /// An Ed25519 key in memory that can be switched off, as an external signer that is down.
 pub struct Switch {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     down: Mutex<bool>,
 }
 
@@ -59,10 +59,10 @@ fn config() -> IssuerConfig {
 
 /// An issuer whose key is behind a [`Switch`].
 pub fn switched_issuer() -> (Arc<Switch>, Issuer) {
-    let rng = ring::rand::SystemRandom::new();
-    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let switch = Arc::new(Switch {
-        key: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
         down: Mutex::new(false),
     });
     let issuer = Issuer::with_external_signer(config(), switch.clone()).unwrap();

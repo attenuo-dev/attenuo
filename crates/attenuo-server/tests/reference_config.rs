@@ -88,6 +88,7 @@ scopes = ["openid", "profile"]
 session_idle_minutes = 15
 session_max_hours = 8
 step_up_max_age_seconds = 300
+sign_in_calls_per_second = 3
 step_up_acr = "urn:example:mfa"
 allow_token_login = true
 tenant_claims = ["groups"]
@@ -128,6 +129,7 @@ trusted_peers = ["127.0.0.1/32"]
 private_key_pem_path = "issuer.pem"
 previous_key_paths = ["old.pem"]
 previous_audit_key_paths = ["older.pem"]
+dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 max_ttl_seconds = 3600
 
 [issuer.vault]
@@ -202,6 +204,7 @@ access_key_id = "a"
 secret_access_key = "s"
 session_token = "s"
 ca_pem_path = "sink-ca.pem"
+allow_insecure_http = true
 
 [audit.retention]
 prune = "auto"
@@ -312,6 +315,7 @@ ca_pem_path = "idp-ca.pem"
 client_ids = { planner = "planner-app" }
 tenant = "t"
 credentials = ["id-jag"]
+id_token_required_claims = ["nonce"]
 user_key_claim = "oid"
 
 [idps.id_jag_ceiling]
@@ -422,6 +426,7 @@ enabled = false
 directory = "/etc/attenuo/tenants"
 guard_policies = "/etc/attenuo/guard.cedar"
 guard_allow_empty = true
+allow_unprotected_hardlinks = true
 keys_directory = "/etc/attenuo/tenant-keys"
 egress_allow = ["*.example.com", "10.20.0.0/16"]
 own_addresses = ["203.0.113.10", "10.30.0.0/16"]
@@ -434,6 +439,7 @@ max_pending_approvals = 100
 max_policy_bytes = 1048576
 max_policy_checks = 5000000
 max_sessions = 1000
+dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
 
 [tenancy.overrides.acme]

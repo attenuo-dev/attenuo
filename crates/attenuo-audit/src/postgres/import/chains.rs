@@ -123,8 +123,12 @@ impl ChainKeys {
             }
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| invalid(format!("cannot read {}: {}", path.display(), e.kind())))?;
-            let jwks: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|_| invalid(format!("{} is not JSON", path.display())))?;
+            let jwks = crate::strict_json(&text).map_err(|_| {
+                invalid(format!(
+                    "{} is not JSON, or an object in it has a member twice",
+                    path.display()
+                ))
+            })?;
             let stem = &name[..name.len() - ".json".len()];
             match stem.strip_suffix(SOURCE_SUFFIX) {
                 Some(chain) => keys.add_source(chain, &jwks),

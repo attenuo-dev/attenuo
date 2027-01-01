@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use attenuo_audit::{AuditLog, AuditStore, ServerStore, SqliteAudit, SqliteLeaseStore};
+use attenuo_audit::{AuditStore, ServerStore, SqliteAudit, SqliteLeaseStore};
 use attenuo_core::TenantId;
 use attenuo_policy::{PolicyEngine, PolicyEngineBuilder};
 use attenuo_token::IssuerConfig;
@@ -117,6 +117,9 @@ pub struct AppState {
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
+    /// The digest of the settings in force that only a start reads
+    /// ([`crate::config::start_digest`]): the `config` digest of the cluster report.
+    pub(crate) config_digest: String,
     /// `[dev] allow_root_mint`.
     pub dev_allow_root_mint: bool,
     /// `[token] require_actor_auth`.
@@ -713,16 +716,22 @@ impl AppState {
         .with_future_skew(config.token.dpop_future_skew())
         .with_nonce(config.token.dpop_nonce, &key_secret);
         let startup_kid = issuer.key_id();
+        let sign_in_key = crate::console_oidc::SignInKey::of(&issuer, &key_secret);
         let mut startup_key_uses = Vec::new();
+        if config.admin_ui.oidc.is_some() {
+            startup_key_uses
+                .push("console sign-ins in progress and known browsers ([admin_ui.oidc])");
+        }
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
             startup_key_uses.push("[token] dpop_nonce");
         }
 
-        let (engine, policies_sha256) = build_engine(config)?;
-        if config
-            .approvals
-            .audience_check(engine.asks_for_approval(), config.server.listen)?
-        {
+        let (engine, policies_sha256, config_digest) =
+            build_engine(config, &PolicyBounds::default())?;
+        if config.approvals.audience_check(
+            engine.asks_for_approval(),
+            config.clients_exposed().as_ref(),
+        )? {
             tracing::warn!("{}", crate::config::UNSET_APPROVAL_CLIENT_ID);
         }
         let loaded_policies = crate::in_force::InForce::new(Arc::new(LoadedPolicies {
@@ -784,13 +793,17 @@ impl AppState {
                     tenancy_on: at_start.is_some(),
                     place: storage.place(&config.audit.sqlite_path),
                 });
+        crate::key_change::check_dropped(&keys.snapshot(), &config.issuer.dropped_audit_kids)?;
         let (audit, leases, recorded, release, leadership) = open_storage(
             &config.audit,
             signer,
             metrics.clone(),
             checkpoint_sink.as_ref().map(|s| s.handle()),
             storage,
-            &keys.snapshot().checkpoint_keys,
+            &crate::key_change::AtStart {
+                keys: &keys.snapshot(),
+                dropped: &config.issuer.dropped_audit_kids,
+            },
             at_start.as_ref(),
             store_rules.as_ref(),
             &encryption,
@@ -802,7 +815,6 @@ impl AppState {
             .then(|| audit.tenant_file_key())
             .transpose()
             .context("the store's key for the tenants' files")?;
-        check_external_audit_kids(&keys.snapshot(), &*audit)?;
         let leadership = Arc::new(leadership);
         // With a leader lease (Postgres) the server's own threads act only in a term the node
         // serves, each unit admitted in that term, and rebuild what they owe at each new term
@@ -986,12 +998,16 @@ impl AppState {
             );
         }
         metrics.watch_cluster(leadership.counters());
-        // `[admin_ui.oidc]`: console sign-in, its sign-ins and sessions in this store (platform
+        // `[admin_ui.oidc]`: console sign-in, its sessions in this store (platform
         // rows, schema 12). Experimental; the constructor logs so.
         let console_store: Arc<dyn attenuo_audit::ConsoleSessionStore> = leases.clone();
-        let console_oidc =
-            crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
-                .map(Arc::new);
+        let console_oidc = crate::console_oidc::ConsoleOidc::from_config(
+            config,
+            metrics.clone(),
+            console_store,
+            sign_in_key,
+        )?
+        .map(Arc::new);
         if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
             scim.warn_experimental();
             scim.tokens().warn_expired(clock.now_utc(), "at startup");
@@ -1094,6 +1110,7 @@ impl AppState {
             reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
+            config_digest,
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
             authzen_max_batch: config.authzen.max_batch,
@@ -1262,6 +1279,7 @@ impl AppState {
             guard,
             engine,
             policies_sha256,
+            config_digest,
             tenants,
             keyring,
             platform,
@@ -1270,6 +1288,7 @@ impl AppState {
         let tenants = tenants
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.config_digest = config_digest;
         let changing = crate::in_force::Changing::unshared(&mut self);
         self.admin_credentials.swap(Arc::new(admin), &changing);
         let now = self.now();
@@ -1301,6 +1320,7 @@ impl AppState {
         #[cfg(feature = "postgres")]
         if let Some(check) = self.leadership.full_check() {
             check.follow_registry(self.tenants.registered_check());
+            check.resting_by(self.tenants.at_rest_check());
         }
         // Each served tenant's shares of the limits (plan PR 11), before any request.
         crate::tenancy::forget_unserved(&self);
@@ -1315,6 +1335,17 @@ impl AppState {
     /// `[tenancy]` with tenancy on, `None` otherwise.
     pub fn tenancy(&self) -> Option<&Arc<crate::tenancy::Tenancy>> {
         self.tenancy.as_ref()
+    }
+
+    /// Where a credential of a request to `tenant` is used up, for its single-use markers.
+    pub(crate) fn used_at<'a>(
+        &self,
+        tenant: &'a attenuo_core::TenantId,
+    ) -> crate::replay::UsedAt<'a> {
+        crate::replay::UsedAt {
+            tenant,
+            tenancy: self.tenancy.is_some(),
+        }
     }
 
     /// The store's key for what is shown of the tenants' files ([`crate::tenancy::digests`]):
@@ -1909,69 +1940,6 @@ pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
     Ok(Duration::seconds(secs))
 }
 
-/// With an external signer (ADR-0035), refuse to start when a key that signed an audit
-/// checkpoint or prune anchor the log holds is not among the verifying keys: `audit verify`
-/// would then report them as signed by an unknown key. The keys come from Vault and
-/// `expected_kids`, so a version trimmed in Vault, or left out of `expected_kids`, would drop
-/// one without anyone asking; a keys reload refuses the same (`keys_reload_drops_audit_key`).
-/// With Google Cloud KMS they come from the versions the config names, so there it is a version
-/// left out of `verify_versions`.
-/// An HSM (`[issuer.pkcs11]`) has one key for the issuer, so there the earlier ones can only
-/// come from `previous_key_paths`.
-/// A key file is not checked here, as before external signers.
-fn check_external_audit_kids(keys: &IssuerKeys, audit: &dyn AuditLog) -> anyhow::Result<()> {
-    let Some(backend) = keys.issuer.signer_backend() else {
-        return Ok(());
-    };
-    let trusted = keys.audit_kids();
-    let missing: Vec<String> = audit
-        .signing_kids()?
-        .into_iter()
-        .filter(|k| !trusted.contains(k))
-        .collect();
-    if !missing.is_empty() && backend == crate::external_signer::gcp_kms::BACKEND {
-        anyhow::bail!(
-            "[issuer.gcp_kms]: the audit log holds checkpoints or anchors signed by kid {}, \
-             which is not among the verifying keys (key_version, verify_versions and \
-             previous_key_paths), so `audit verify` would fail. Name the version in \
-             verify_versions and its kid in expected_kids, or put the key's public file in \
-             previous_key_paths",
-            missing
-                .iter()
-                .map(|k| format!("`{k}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    if !missing.is_empty() && backend == crate::external_signer::pkcs11::BACKEND {
-        anyhow::bail!(
-            "[issuer.pkcs11]: the audit log holds checkpoints or anchors signed by kid {}, which \
-             is not among the verifying keys (the HSM's key, and previous_key_paths), so `audit \
-             verify` would fail. Put the key's public file in previous_key_paths",
-            missing
-                .iter()
-                .map(|k| format!("`{k}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    if !missing.is_empty() {
-        anyhow::bail!(
-            "[issuer.vault]: the audit log holds checkpoints or anchors signed by kid {}, which \
-             is not among the verifying keys (Vault's versions that expected_kids lists, and \
-             previous_key_paths), so `audit verify` would fail. Add the kid to expected_kids \
-             if Vault still lists its version, or put the key's public file in \
-             previous_key_paths",
-            missing
-                .iter()
-                .map(|k| format!("`{k}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    Ok(())
-}
-
 /// What a start with tenancy on reads before the stores open (plan PR 13): the platform guard,
 /// the tenants and each enabled tenant's key, so that each tenant's chain has its keys before
 /// the store signs anything and before the full rollback check judges it
@@ -1986,6 +1954,8 @@ pub(crate) struct TenancyAtStart {
     /// The default tenant's engine with the tenancy bounds, and the digest of its policies.
     engine: PolicyEngine,
     policies_sha256: Option<String>,
+    /// The digest of the settings only a start reads, with the texts that engine was made from.
+    config_digest: String,
     /// The tenants, each checked with the guard, then with the name guard once the store is
     /// open ([`TenancyAtStart::guard_names`]).
     tenants: std::sync::Mutex<crate::tenancy::Tenants>,
@@ -1993,6 +1963,8 @@ pub(crate) struct TenancyAtStart {
     read: std::sync::Mutex<std::collections::BTreeMap<String, crate::tenancy::keys::KeyRead>>,
     /// The keyring, once [`TenancyAtStart::install_on`] put it on the store.
     keyring: std::sync::Mutex<Option<Arc<crate::tenancy::keys::Keyring>>>,
+    /// The chains that took their keys then for `[tenancy] dropped_audit_kids`.
+    accepted: std::sync::Mutex<Vec<crate::key_change::Accepted>>,
     metrics: Arc<Metrics>,
     /// The `kid`s of the default tenant's keys.
     default_kids: std::collections::BTreeSet<String>,
@@ -2039,6 +2011,12 @@ impl TenancyAtStart {
         // the default tenant's.
         let admin = crate::operators::AdminCredentials::with_tenancy(&config.admin)
             .context("[[admin.operators]] with tenancy on")?;
+        if let Some(ground) = tenancy.check_hardlinks().map_err(|e| anyhow::anyhow!(e))? {
+            ground.log();
+        }
+        for warning in tenancy.start_warnings() {
+            tracing::warn!("{warning}");
+        }
         let guard = crate::tenancy::guard::load_at_start(&tenancy, now)?;
         let scan = tenancy
             .scan(now, guard.guard.clone())
@@ -2066,9 +2044,8 @@ impl TenancyAtStart {
                 )
             })?;
         let bounds = PolicyBounds::of_caps(tenancy.caps(), guard.guard.clone());
-        let (engine, policies_sha256) =
-            build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
-                .context("the default tenant's policies with tenancy on")?;
+        let (engine, policies_sha256, config_digest) = build_engine(config, &bounds)
+            .context("the default tenant's policies with tenancy on")?;
         // Last: it makes the key of a tenant that has none.
         let none = crate::tenancy::keys::Keyring::new();
         let read = tenancy.read_first_loads(metrics, &none, &tenants);
@@ -2081,8 +2058,10 @@ impl TenancyAtStart {
             guard,
             engine,
             policies_sha256,
+            config_digest,
             tenants: std::sync::Mutex::new(tenants),
             read: std::sync::Mutex::new(read),
+            accepted: std::sync::Mutex::new(Vec::new()),
             keyring: std::sync::Mutex::new(None),
             metrics: Arc::clone(metrics),
             default_kids: crate::tenancy::keys::kids_of(default_keys),
@@ -2119,6 +2098,17 @@ impl TenancyAtStart {
             }
         }
         out
+    }
+
+    /// The tenants' chains that took their keys for `[tenancy] dropped_audit_kids`, once: their
+    /// heads are signed when the store's signer runs.
+    fn take_accepted(&self) -> Vec<crate::key_change::Accepted> {
+        std::mem::take(
+            &mut *self
+                .accepted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn take_platform_read(&self) -> Option<crate::tenancy::platform::PlatformRead> {
@@ -2236,8 +2226,18 @@ impl TenancyAtStart {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             read,
         );
-        let refused = install_chain_keys_on(audit, self.tenancy.import_pins(), &keyring, &none);
-        crate::tenancy::imports::hold_in(&mut keyring, refused);
+        let given = install_chain_keys_on(
+            audit,
+            self.tenancy.import_pins(),
+            self.tenancy.dropped_audit_kids(),
+            &keyring,
+            &none,
+        );
+        crate::tenancy::imports::hold_in(&mut keyring, given.refused);
+        *self
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = given.accepted;
         *self
             .keyring
             .lock()
@@ -2334,19 +2334,40 @@ pub(crate) fn import_pins_of(state: &AppState) -> &attenuo_audit::tenant_import:
     state.tenancy().map_or(&NONE, |t| t.import_pins())
 }
 
-/// [`install_chain_keys_on`] the state's own audit log.
+/// The keys the config of `state` lists as dropped from tenants' chains: none without tenancy,
+/// and none on Postgres.
+pub(crate) fn dropped_kids_of(state: &AppState) -> &[String] {
+    state.tenancy().map_or(&[], |t| t.dropped_audit_kids())
+}
+
+/// [`install_chain_keys_on`] the state's own audit log. The head of a chain that took its keys
+/// for [`crate::key_change::TENANTS_DROPPED`] is signed before this returns.
 #[must_use = "a tenant refused its keys must be held"]
 pub(crate) fn install_chain_keys(
     state: &AppState,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
 ) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
-    install_chain_keys_on(
-        &**state.unscoped_audit(),
+    let audit = &**state.unscoped_audit();
+    let given = install_chain_keys_on(
+        audit,
         import_pins_of(state),
+        dropped_kids_of(state),
         next,
         previous,
-    )
+    );
+    crate::key_change::settle_tenants(audit, given.accepted);
+    given.refused
+}
+
+/// What [`install_chain_keys_on`] did.
+#[must_use = "a tenant refused its keys must be held"]
+pub(crate) struct Installed {
+    /// Every tenant whose chain did not take its keys, by name.
+    pub(crate) refused: std::collections::BTreeMap<String, crate::tenancy::imports::Refused>,
+    /// The chains that took theirs for [`crate::key_change::TENANTS_DROPPED`]: their heads are
+    /// left to sign ([`crate::key_change::settle_tenants`]).
+    pub(crate) accepted: Vec<crate::key_change::Accepted>,
 }
 
 /// [`close_chain_on`] the state's own audit log.
@@ -2414,19 +2435,25 @@ impl ChainRefusal {
 /// `previous` (it may be served now): that chain is left to the caller, who takes the tenant's
 /// keys away first ([`crate::tenancy::hold_refused`]).
 ///
+/// Among the causes: the newest checkpoint of the chain does not verify under the keys
+/// (`crate::key_change`, SQLite), unless `dropped` lists its key.
+///
 /// The store is asked for all tenants at once ([`attenuo_audit::AuditChainsIn::chains_give_keys`]),
 /// and its tenancy facts are read once in each pass, so on Postgres this step sends a few
 /// statements for each 256 tenants. A tenant brought in by an import has a few more of its own.
-#[must_use = "a tenant refused its keys must be held"]
 pub(crate) fn install_chain_keys_on<
-    A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
+    A: attenuo_audit::AuditLog + attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
     pins: &attenuo_audit::tenant_import::ImportPins,
+    dropped: &[String],
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
-) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
+) -> Installed {
     use attenuo_audit::GiveKeys;
+    let mut accepted = std::collections::BTreeMap::new();
+    let mut rotated = crate::key_change::Rotated::default();
+    let mut compared = std::collections::BTreeSet::new();
     let of = |name: &str| TenantId::parse(name).ok().filter(|t| !t.is_default());
     let mut refused = std::collections::BTreeMap::new();
     let mut gone: Vec<(&String, TenantId)> = previous
@@ -2472,7 +2499,43 @@ pub(crate) fn install_chain_keys_on<
         let mut giving = Vec::with_capacity(before);
         let mut chains = Vec::with_capacity(before);
         for (name, tenant, keys, kept) in pending {
-            match chain_trust_of(audit, facts.as_ref(), pins, &tenant, &keys) {
+            let trust =
+                chain_trust_of(audit, facts.as_ref(), pins, &tenant, &keys).and_then(|trust| {
+                    // Keys the chain had are not compared again, nor those tried a second time.
+                    if kept || !compared.insert(name.clone()) {
+                        return Ok(trust);
+                    }
+                    let of = crate::key_change::of_tenant(
+                        audit,
+                        &tenant,
+                        &trust.uncapped_keys(),
+                        &keys,
+                        dropped,
+                        &mut rotated,
+                    );
+                    match of {
+                        Ok(crate::key_change::OfTenant::Passes) => Ok(trust),
+                        Ok(crate::key_change::OfTenant::Accepted(one)) => {
+                            accepted.insert(name.clone(), one);
+                            Ok(trust)
+                        }
+                        Ok(crate::key_change::OfTenant::Replaced(why)) => {
+                            Err(crate::tenancy::keys::KeyLoadError::Chain(
+                                crate::key_change::TENANT_AUDIT_KEY_REPLACED,
+                                crate::tenancy::keys::Unjudged::of(why, Some(&keys)),
+                            ))
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                tenant = %name,
+                                error = %e,
+                                "the tenant's keys were not compared with its chain"
+                            );
+                            Err(crate::tenancy::keys::KeyLoadError::of_chain(&e, &keys))
+                        }
+                    }
+                });
+            match trust {
                 Ok(trust) => {
                     chains.push(GiveKeys {
                         tenant: tenant.clone(),
@@ -2521,7 +2584,12 @@ pub(crate) fn install_chain_keys_on<
             break;
         }
     }
-    refused
+    rotated.log();
+    accepted.retain(|name, _| !refused.contains_key(name));
+    Installed {
+        refused,
+        accepted: accepted.into_values().collect(),
+    }
 }
 
 /// Take the keys of `name`'s chain away: it is signed by nothing and trusts nothing (fail
@@ -2654,16 +2722,25 @@ pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build the policy engine, and return the hex SHA-256 of the policy file text it loaded.
+/// Build the default tenant's policy engine within `bounds` (none with tenancy off), and return
+/// the hex SHA-256 of the policy file text it loaded, and the digest of the settings only a start
+/// reads ([`crate::config::start_digest`]), which has the texts of the catalog and the schema the
+/// engine was made from.
 ///
-/// The file is read here (not by the builder) so the digest is of exactly the text the engine
-/// holds.
-pub(crate) fn build_engine(config: &Config) -> anyhow::Result<(PolicyEngine, Option<String>)> {
-    build_engine_for(
-        config,
-        crate::tenant::DEFAULT_TENANT,
-        &PolicyBounds::default(),
-    )
+/// The files are read here (not by the builder) so the digests are of exactly the texts the
+/// engine holds.
+pub(crate) fn build_engine(
+    config: &Config,
+    bounds: &PolicyBounds,
+) -> anyhow::Result<(PolicyEngine, Option<String>, String)> {
+    let inputs = PolicyInputs::read(config, crate::tenant::DEFAULT_TENANT, bounds)?;
+    let files = crate::config::start_digest::PolicyFiles {
+        catalog: inputs.catalog_text.as_deref(),
+        schema: inputs.schema_text.as_deref(),
+    };
+    let config_digest = crate::config::start_digest::start_digest(config, files);
+    let (engine, policies_sha256) = inputs.build_and_log()?;
+    Ok((engine, policies_sha256, config_digest))
 }
 
 /// What the platform puts on a tenant's policy set with tenancy on (ADR-0039 section 5): the
@@ -2782,8 +2859,8 @@ pub(crate) fn read_policy_bounded(path: &Path, max: u64) -> std::io::Result<Boun
 /// [`build_engine`] for the tenant `tenant`: its name is `context.attenuo_tenant` in every
 /// request the engine builds (ADR-0039 section 3, "Naming in Cedar"), with `bounds` (the
 /// largest policy file, the platform guard and the reservation of its ids; none with tenancy
-/// off). Every engine a tenant decides with, the default included, is built here, so each
-/// carries the guard in force when it was built.
+/// off). Every engine a tenant decides with is built here, but for the default tenant's
+/// ([`build_engine`]): each carries the guard in force when it was built.
 pub(crate) fn build_engine_for(
     config: &Config,
     tenant: &str,
@@ -3028,9 +3105,15 @@ fn log_engine(tenant: &str, engine: &PolicyEngine, sha256: Option<&str>) {
     for w in engine.validation_warnings() {
         tracing::warn!(tenant, warning = %w, "policy validation warning");
     }
+    if let Some(warning) = engine.policy_cost_warning() {
+        tracing::warn!(tenant, %warning, "policy cost warning");
+    }
+    let heaviest = engine.heaviest_policy();
     tracing::info!(
         tenant,
         policies = ?engine.policy_ids(),
+        heaviest_policy = heaviest.as_ref().map(|h| h.policy_id.as_str()),
+        heaviest_units_per_byte = heaviest.as_ref().map(|h| h.units_per_byte),
         sha256 = ?sha256,
         run_usage = ?engine.usage_tracking_reasons(),
         "policies loaded"
@@ -3705,7 +3788,7 @@ fn open_storage(
     metrics: Arc<Metrics>,
     sink: Option<crate::sink::SinkHandle>,
     storage: Storage,
-    checkpoint_keys: &attenuo_audit::CheckpointKeys,
+    issuer: &crate::key_change::AtStart<'_>,
     at_start: Option<&TenancyAtStart>,
     rules: Option<&crate::tenancy::platform::StoreRules>,
     encryption: &crate::encryption::of_server::OfServer,
@@ -3736,7 +3819,7 @@ fn open_storage(
             leader,
             checks,
         } => {
-            return open_postgres(
+            let opened = open_postgres(
                 cfg,
                 &config,
                 leader,
@@ -3744,16 +3827,16 @@ fn open_storage(
                 signer,
                 count,
                 ship_anchor,
-                checkpoint_keys,
+                &issuer.keys.checkpoint_keys,
                 at_start,
                 rules,
                 encryption,
                 &wal_metrics,
-            );
+            )?;
+            crate::key_change::check_external(issuer.keys, issuer.dropped, &*opened.0)?;
+            return Ok(opened);
         }
     };
-    #[cfg(not(feature = "postgres"))]
-    let _ = checkpoint_keys;
     let path = cfg.sqlite_path.as_str();
     if path == ":memory:" {
         tracing::warn!("audit.sqlite_path is :memory:; the audit log is lost on exit");
@@ -3855,6 +3938,8 @@ fn open_storage(
     // A tenant's chain is signed by its own key only (plan PR 7): never by this signer, and
     // this signer's keys count for none of it.
     attenuo_audit::AuditChainsIn::chains_require_own_keys(&*audit);
+    // The issuer's keys against the log, before anything is signed. The file is migrated already.
+    let listed = issuer.check(&*audit)?;
     // The store's tenancy rules, then each tenant's chain gets its keys, before the signer's
     // first pass.
     let enable = rules_before_signer(&*audit, rules, at_start)?;
@@ -3867,10 +3952,27 @@ fn open_storage(
         t.install_on(&*audit);
     }
     install_platform_at_start(&*audit, enable.as_ref(), at_start)?;
+    // Its append starts no signer.
+    let accepted = listed
+        .map(|l| l.record(&*audit))
+        .transpose()
+        .with_context(|| {
+            format!(
+                "recording in the audit log that a key is not trusted any more ({})",
+                crate::key_change::DROPPED
+            )
+        })?;
     // After the builders: its first pass signs what the file owes from before (a stop between
     // an append's commit and its checkpoint), with no append needed (ADR-0037 section 6).
     audit.start_checkpoint_signer();
-    // A pending store: the enable records, before anything else is appended.
+    if let Some(accepted) = accepted {
+        accepted.settle(&*audit);
+    }
+    if let Some(t) = at_start {
+        crate::key_change::settle_tenants(&*audit, t.take_accepted());
+    }
+    // A pending store: the enable records, before anything else is appended but the records of
+    // dropped keys above.
     let as_store: Arc<dyn AuditStore> = audit.clone();
     finish_enable_at_start(&as_store, rules, enable, at_start)?;
     // The records of each imported tenant, before anything else of its chain.
@@ -3910,6 +4012,20 @@ fn open_storage(
     );
     // Before the server serves: it says at once when they do not open.
     encryption.watch_run_limits(vec![leases.run_limit_keys()])?;
+    // Before the server serves, and once the log takes records: a restored backup brings back
+    // access that was ended after it was taken (`crate::restored`).
+    let now = OffsetDateTime::now_utc();
+    if let Some(start) = leases
+        .end_restored_access(now)
+        .with_context(|| format!("ending the access in the restored backup {path}"))?
+    {
+        let platform = at_start
+            .is_some_and(|t| t.platform.is_enabled())
+            .then(TenantId::platform);
+        crate::restored::record_at_start(path, &*audit, &start, platform.as_ref(), now, || {
+            leases.forget_backup_mark()
+        });
+    }
     let leases = server_store(leases);
     #[cfg(test)]
     if let Some(see) = AUDIT_FOR_TESTS.take() {
@@ -4159,6 +4275,15 @@ fn open_postgres(
     .holding(at_start.is_some())
     // The platform chain too: never held, never passed unjudged.
     .judging_platform(rules.is_some_and(|r| r.tenancy_on));
+    if let Some(t) = at_start {
+        let tenants = t.tenants.lock();
+        let tenants = tenants
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        start_check.resting_by(Arc::new(move |t| {
+            crate::tenancy::at_rest(&tenants, t.as_str())
+        }));
+    }
     match start_check.run(crate::rollback::When::Start) {
         Ok(seq) => {
             tracing::info!(
@@ -4672,7 +4797,9 @@ mod tests {
         let config = |listen: &str, policies: &Path, client_id: Option<&str>, allow: bool| {
             let mut cfg = Config::default();
             cfg.server.listen = listen.parse().unwrap();
-            cfg.server.public_url = Some("https://attenuo.example".into());
+            if !cfg.server.listen.ip().is_loopback() {
+                cfg.server.public_url = Some("https://attenuo.example".into());
+            }
             cfg.admin.token = Some("0123456789abcdef0123456789abcdef".into());
             cfg.policy.policies_path = Some(policies.to_path_buf());
             cfg.approvals.client_id = client_id.map(str::to_string);
@@ -4693,7 +4820,7 @@ mod tests {
         let cfg = config("127.0.0.1:8080", &asks, None, false);
         assert!(cfg
             .approvals
-            .audience_check(true, cfg.server.listen)
+            .audience_check(true, cfg.clients_exposed().as_ref())
             .unwrap());
         // Off loopback: refuses, naming the key.
         let err = AppState::from_config(&config("0.0.0.0:8080", &asks, None, false))
@@ -4708,14 +4835,60 @@ mod tests {
         AppState::from_config(&cfg).unwrap();
         assert!(cfg
             .approvals
-            .audience_check(true, cfg.server.listen)
+            .audience_check(true, cfg.clients_exposed().as_ref())
             .unwrap());
+        // The forwarding listener serves the approval route too; the admin listeners do not.
+        let forwarded = |listen: &str, client_id: Option<&str>, allow: bool| {
+            let mut cfg = config("127.0.0.1:8080", &asks, client_id, allow);
+            // The section needs an https:// URL; this one is loopback.
+            cfg.server.public_url = Some("https://localhost:8443".into());
+            cfg.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+                listen: listen.parse().unwrap(),
+                trusted_peers: vec!["10.0.3.0/24".into()],
+            });
+            AppState::from_config(&cfg).map(|_| ())
+        };
+        let err = forwarded("10.0.0.5:8444", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[server.forwarded_client_cert] listen = 10.0.0.5:8444"),
+            "{err}"
+        );
+        assert!(err.contains("SR-64"), "{err}");
+        forwarded("127.0.0.1:8444", None, false).unwrap();
+        forwarded("10.0.0.5:8444", None, true).unwrap();
+        forwarded("10.0.0.5:8444", Some("attenuo-approvals"), false).unwrap();
+        let mut cfg = config("127.0.0.1:8080", &asks, None, false);
+        cfg.admin.listen = Some("10.0.0.5:9102".parse().unwrap());
+        AppState::from_config(&cfg).unwrap();
+        cfg.admin.listen = None;
+        cfg.admin_ui.enabled = true;
+        cfg.admin_ui.allow_public = true;
+        cfg.admin_ui.listen = "10.0.0.5:9103".parse().unwrap();
+        AppState::from_config(&cfg).unwrap();
+        // So does a public URL off loopback, which names the proxy in front of a loopback listener.
+        let proxied = |url: &str, client_id: Option<&str>, allow: bool| {
+            let mut cfg = config("127.0.0.1:8080", &asks, client_id, allow);
+            cfg.server.public_url = Some(url.into());
+            AppState::from_config(&cfg).map(|_| ())
+        };
+        let far = "https://attenuo.example.com";
+        let err = proxied(far, None, false).unwrap_err().to_string();
+        assert!(
+            err.contains("[server] public_url = \"https://attenuo.example.com\" is not loopback")
+                && err.contains("SR-64"),
+            "{err}"
+        );
+        proxied("https://localhost:8443", None, false).unwrap();
+        proxied(far, None, true).unwrap();
+        proxied(far, Some("attenuo-approvals"), false).unwrap();
         // A client id, or no approval policy, needs neither.
         let cfg = config("0.0.0.0:8080", &asks, Some("attenuo-approvals"), false);
         AppState::from_config(&cfg).unwrap();
         assert!(!cfg
             .approvals
-            .audience_check(true, cfg.server.listen)
+            .audience_check(true, cfg.clients_exposed().as_ref())
             .unwrap());
         let cfg = config("0.0.0.0:8080", &plain, None, false);
         let state = AppState::from_config(&cfg).unwrap();
@@ -4728,7 +4901,7 @@ mod tests {
             .asks_for_approval());
         assert!(!cfg
             .approvals
-            .audience_check(false, cfg.server.listen)
+            .audience_check(false, cfg.clients_exposed().as_ref())
             .unwrap());
     }
 
@@ -4757,7 +4930,7 @@ mod tests {
         )
         .unwrap();
         cfg.policy.policies_path = Some(policies);
-        let (engine, _) = build_engine(&cfg).unwrap();
+        let (engine, ..) = build_engine(&cfg, &PolicyBounds::default()).unwrap();
         let now = OffsetDateTime::now_utc();
         let chain = DelegationChain::root(
             OriginatingUser {
@@ -4793,7 +4966,10 @@ mod tests {
         cfg.policy
             .user_attributes
             .insert("limit".into(), "decimal".into());
-        let err = build_engine(&cfg).err().unwrap().to_string();
+        let err = build_engine(&cfg, &PolicyBounds::default())
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             err.contains("decimal is a catalog input type only"),
             "{err}"
@@ -5104,6 +5280,63 @@ mod tests {
         assert_eq!(version, newer, "the refused file is left as it was");
         // The failed start released the fence.
         drop(attenuo_audit::WriterFence::acquire(&db).unwrap());
+    }
+
+    /// A start that cannot end the access of a restored backup is refused, and changes nothing:
+    /// its last write fails here, so what it had ended by then is back, and the mark is still
+    /// there for the next start.
+    #[test]
+    fn a_start_that_cannot_end_the_restored_access_is_refused() {
+        use attenuo_audit::BackupMarkAsk::{EndAccess, Show};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.sqlite");
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = db.to_string_lossy().into_owned();
+        drop(crate::build(&cfg).unwrap());
+        let sql = |text: &str| {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(text).unwrap();
+        };
+        sql("INSERT INTO leases (tenant, id, expires_at) \
+               VALUES ('default', 'l', '2100-01-01T00:00:00Z'); \
+             INSERT INTO run_spans (chain_id, hash, seq, tenant) \
+               VALUES ('l', x'01', 1, 'default'); \
+             INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
+             INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
+               csrf_sha256, created_at, last_seen, expires_at) \
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
+        let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
+        // The new mark is the last write of the ending.
+        sql(
+            "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
+             BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
+        );
+        // The live leases, the spans and the sessions.
+        let left = || -> [i64; 3] {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            [
+                "leases WHERE revoked_at IS NULL",
+                "run_spans",
+                "console_sessions",
+            ]
+            .map(|t| {
+                let count = format!("SELECT count(*) FROM {t}");
+                c.query_row(&count, [], |r| r.get(0)).unwrap()
+            })
+        };
+
+        let err = crate::build(&cfg).err().expect("the start is refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("ending the access"), "{text}");
+        assert!(text.contains("no new mark"), "{text}");
+        assert_eq!(left(), [1, 1, 1]);
+        let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
+        assert!(mark.is_some() && mark == marked, "{mark:?}");
+
+        sql("DROP TRIGGER kept");
+        drop(crate::build(&cfg).unwrap());
+        assert_eq!(left(), [0, 0, 0]);
+        assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 
     /// The stores of a file outlive the state when something else holds them: a router's

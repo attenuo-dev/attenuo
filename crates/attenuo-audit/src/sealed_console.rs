@@ -13,7 +13,8 @@
 //! session says opens it first ([`Known`]), and inside its transaction uses only a row whose
 //! cells are the ones it opened. When they are not, the session is opened again, once.
 //!
-//! With no sealer a row is decoded inside the transaction, as it was before customer keys.
+//! With no sealer a row is decoded inside the transaction, or by the read of a [`touch`] that has
+//! nothing to write.
 //!
 //! **An index key that cannot be used.** The sessions of an account are looked up by the tag of
 //! its subject under each index key. One key that cannot be used must not keep the others from
@@ -232,9 +233,10 @@ pub(crate) fn peek(
 }
 
 /// A session in use. `once` is the transaction that marks it as seen, or deletes one that
-/// ended; `None` when it is not the one it was told of. On an encrypted platform the session
-/// is opened first, so one that does not open is refused with nothing written, and the
-/// transaction runs only when there is something to write.
+/// ended; `None` when it is not the one it was told of. The row is read first, by a read that
+/// takes no lock for writing, and the transaction runs only when there is something to write: an
+/// id that no session has costs that one read. On an encrypted platform the session is opened
+/// before the transaction too, so one that does not open is refused with nothing written.
 pub(crate) fn touch(
     store: &impl SessionRows,
     id_sha256: &[u8; 32],
@@ -242,13 +244,16 @@ pub(crate) fn touch(
     now: i64,
     mut once: impl FnMut(&Known) -> Result<Option<Option<ConsoleSession>>, AuditError>,
 ) -> Result<Option<ConsoleSession>, AuditError> {
-    if !store.seals() {
-        return once(&Known::Clear)?.ok_or_else(kept_changing);
-    }
     for _ in 0..LOOKS {
         let Some(row) = store.row(id_sha256)? else {
             return Ok(None);
         };
+        if !store.seals() {
+            if row.ended(limits, now) || limits.touch_due(row.last_seen, now) {
+                return once(&Known::Clear)?.ok_or_else(kept_changing);
+            }
+            return Ok(Some(row.open(&store.values()?.reader()?)?));
+        }
         let known = if row.ended(limits, now) {
             None
         } else {
@@ -507,7 +512,7 @@ impl<'a> FormsByKey<'a> {
 }
 
 /// End every session of the account `of`. `pass` is one transaction, given forms of the
-/// subject: it deletes every sign-in in progress, then the account's sessions stored under one of
+/// subject: it cancels every sign-in in progress, then the account's sessions stored under one of
 /// the forms. When it fails it sets its second argument if the store may have committed it all
 /// the same.
 ///
@@ -515,7 +520,7 @@ impl<'a> FormsByKey<'a> {
 /// pass knows, just before the pass cancels the sign-ins. So the keys are read again after each
 /// pass, and another follows for the new ones, until there is none. An index key is in the
 /// audit chain before anything is tagged under it, and a callback that did not commit before
-/// the pass finds its sign-in gone, so none is missed.
+/// the pass finds its sign-in cancelled, so none is missed.
 ///
 /// The passes go on with the forms there are when an index key cannot be used. The sessions
 /// under such a key are then found and ended one by one ([`end_unlisted`]), and when all of them
@@ -547,7 +552,6 @@ pub(crate) fn end_account(
             passed |= done.is_ok() || (values.sealed() && may_stand.get());
             let done = done?;
             out.sessions += done.sessions;
-            out.sign_ins += done.sign_ins;
             if !values.sealed() {
                 return Ok(());
             }
@@ -577,7 +581,6 @@ pub(crate) fn end_account(
             tracing::error!(
                 error = %e,
                 ended = out.sessions,
-                sign_ins_cancelled = out.sign_ins,
                 "ending the console sessions of an account did not finish: others of the account \
                  may be live; end them again"
             );
@@ -769,8 +772,6 @@ mod tests {
         clock_step_seconds: 60,
         max_sessions: 50,
         max_sessions_per_subject: 3,
-        max_pending_logins: 50,
-        max_pending_logins_per_client: 50,
     };
 
     /// One stored session of an encrypted platform, last used so long ago that it has ended
@@ -983,7 +984,6 @@ mod tests {
                 rows.retain(|r| !forms.contains(&r.cells.subject));
                 Ok(ConsoleRevoke {
                     sessions: before - rows.len(),
-                    sign_ins: 1,
                 })
             })
         }
@@ -1052,7 +1052,7 @@ mod tests {
             let t = Table::new(&["bob", "alice", "bob", "alice", "alice"]).opened_with(None);
             t.break_first_key(Some(SealingFault::Refused));
             let done = t.end(page, || {}).unwrap();
-            assert_eq!((done.sessions, done.sign_ins), (3, 1), "{page}");
+            assert_eq!(done.sessions, 3, "{page}");
             assert_eq!(t.left(), [1, 3], "{page}");
             assert_eq!(t.opens(), 5, "{page}");
         }
@@ -1091,7 +1091,7 @@ mod tests {
             t.break_first_key(Some(fault));
             match t.end(2, || {}) {
                 Err(AuditError::SessionsEndedInPart { ended, error }) => {
-                    assert_eq!((ended.sessions, ended.sign_ins), (0, 1));
+                    assert_eq!(ended.sessions, 0);
                     let kind = match *error {
                         AuditError::Sealing { kind, .. } => kind,
                         e => panic!("{e}"),

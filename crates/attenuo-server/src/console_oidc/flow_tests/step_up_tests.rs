@@ -50,7 +50,7 @@ impl H {
     }
 
     /// Start a step-up of `session`: the provider URL and the login cookie it set.
-    async fn start_step_up(&self, session: &str) -> Started {
+    pub(super) async fn start_step_up(&self, session: &str) -> Started {
         let csrf = self.csrf(session).await;
         let r = self
             .session_req(reqwest::Method::POST, super::super::STEP_UP_PATH, session)
@@ -440,18 +440,24 @@ async fn a_step_up_cannot_attach_to_another_session() {
     assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
     assert_eq!(denied[0].reason, "console_step_up_subject_mismatch");
 
-    // Alice starts a step-up of her first session; the cookie is changed to name her second.
+    // Alice starts a step-up of her first session; the cookie names that one, and with the part
+    // that names it from a step-up of her second it does not open.
     let s = h.start_step_up(&alice).await;
-    let (secret, named) = s.login_cookie.split_once('.').unwrap();
-    let id_of = |session: &str| {
-        URL_SAFE_NO_PAD.encode(Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap()))
+    let digest = |session: &str| -> [u8; 32] {
+        Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap()).into()
     };
-    assert_eq!(
-        named,
-        id_of(&alice),
-        "the cookie names the session that started it"
-    );
-    let swapped = format!("{secret}.{}", id_of(&alice_two));
+    let named = |cookie: &str| {
+        h.oidc
+            .sign_ins
+            .open(cookie)
+            .map(|(start, _)| start.step_up.map(|of| of.session))
+    };
+    assert_eq!(named(&s.login_cookie), Some(Some(digest(&alice))));
+    let other = h.start_step_up(&alice_two).await;
+    assert_eq!(named(&other.login_cookie), Some(Some(digest(&alice_two))));
+    // The random bytes are the first 32, and 43 characters.
+    let (ours, theirs) = (&s.login_cookie[..3 + 43], &other.login_cookie[3 + 43..]);
+    let swapped = format!("{ours}{theirs}");
     let code = h.idp.authorize(&s.location);
     let (st, code, _) = h
         .refused(&[("code", &code), ("state", &s.state)], Some(&swapped))
@@ -497,11 +503,36 @@ async fn a_step_up_cannot_attach_to_another_session() {
     );
 }
 
+/// A session made with another client id than the configured one ends at the start of a step-up.
+#[tokio::test]
+async fn a_session_of_another_client_id_starts_no_step_up() {
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let csrf = h.csrf(&session).await;
+    rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
+        .unwrap()
+        .execute("UPDATE console_sessions SET client_id = 'another'", [])
+        .unwrap();
+    let r = h
+        .session_req(reqwest::Method::POST, super::super::STEP_UP_PATH, &session)
+        .header("origin", &h.origin)
+        .header(super::super::CSRF_HEADER, csrf)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "console_session_invalid", "{v}");
+    assert_eq!(h.live().await, 0);
+}
+
 /// A step-up callback is used once: replayed with the same `state`, code and cookie, it is
-/// refused and raises nothing.
+/// refused and raises nothing, also when the provider takes the code again.
 #[tokio::test]
 async fn a_step_up_callback_cannot_be_replayed() {
     let h = H::start().await;
+    h.idp.knobs(|k| k.reuse_codes = true);
     let session = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
     let s = h.start_step_up(&session).await;
@@ -819,7 +850,7 @@ async fn a_store_fault_in_a_step_up_is_audited() {
     assert_eq!(h.whoami(&session).await.0, StatusCode::UNAUTHORIZED);
 }
 
-/// Fix 2 of the review: a revocation cancels the sign-ins in progress. A callback that took its
+/// Fix 2 of the review: a revocation cancels the sign-ins in progress. A callback that opened its
 /// sign-in and is held at the provider's token endpoint when the revocation comes makes no
 /// session when it goes on; a sign-in started before the revocation and not yet back is refused
 /// too, and a sign-in started after it works.
@@ -859,7 +890,6 @@ async fn a_revocation_cancels_a_sign_in_held_back_at_the_provider() {
     h.idp.knobs(|k| k.hold_token = None);
     let v = revoke().await;
     assert_eq!(v["revoked"], 0, "{v}");
-    assert_eq!(v["sign_ins_cancelled"], 1, "{v}");
     hold.release.notify_one();
     let r = held.await.unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
@@ -880,8 +910,7 @@ async fn a_revocation_cancels_a_sign_in_held_back_at_the_provider() {
     // Started before the revocation, back after it.
     let s = h.start_login().await;
     let code = h.idp.authorize(&s.location);
-    let v = revoke().await;
-    assert_eq!(v["sign_ins_cancelled"], 1, "{v}");
+    revoke().await;
     let (st, code, _) = h
         .refused(
             &[("code", &code), ("state", &s.state)],

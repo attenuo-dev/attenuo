@@ -763,7 +763,9 @@ fn a_store_without_keys_is_copied_as_before() {
     let shipped = copy(ImportOptions::default());
     let sealed = copy(ImportOptions::default().reading_for_tests(SEALED_READER_VERSION));
     assert_eq!(shipped, sealed);
-    let members: Vec<&String> = shipped.0.as_object().unwrap().keys().collect();
+    // Sorted: the order in the report is that of the build's `serde_json`.
+    let mut members: Vec<&String> = shipped.0.as_object().unwrap().keys().collect();
+    members.sort();
     assert_eq!(
         members,
         [

@@ -86,7 +86,9 @@ async fn send(
 /// exactly when the credential's role is below the route's, and 401 without a credential.
 /// Runs against `base`, which mounts the routes `mounted` accepts.
 async fn check_every_route(base: &str, mounted: impl Fn(&str, &str) -> bool) {
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let mut creds: Vec<(&str, AdminRole)> = OPERATORS.iter().map(|(_, t, r)| (*t, *r)).collect();
     creds.push((LEGACY, AdminRole::Admin));
     let mut checked = 0;
@@ -152,7 +154,9 @@ async fn every_route_answers_each_role_as_the_table_says_main_listener() {
     let server = spawn_router(router).await.unwrap();
     check_every_route(&server.url(""), |_, p| !tenancy_only(p)).await;
     // Without tenancy they are not there at all, for any credential.
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     for (method, path) in [
         ("GET", "/admin/tenants"),
         ("POST", "/admin/tenants/reload"),
@@ -200,7 +204,9 @@ async fn every_route_answers_each_role_as_the_table_says_console_listener() {
     };
     check_every_route(&console.url(""), |_, p| on_console(p)).await;
     // The routes left out are not there at all, for any credential.
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     for (method, path) in [
         ("POST", "/admin/audit/prune"),
         ("GET", "/admin/audit/anchors"),
@@ -228,7 +234,9 @@ async fn whoami_names_the_credential() {
     let console = spawn_router(attenuo_server::admin_ui::router(state, &cfg))
         .await
         .unwrap();
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     // The console listener's answer adds its own settings ([admin_ui] allow_write is off here,
     // and nothing is pruned); the main listener's has no such member.
     let console_settings = json!({"allow_write": false, "audit_prune": "off"});
@@ -336,7 +344,9 @@ async fn verify(client: &reqwest::Client, base: &str, bearer: &str) -> Value {
 #[tokio::test]
 async fn records_name_the_operator_and_an_older_chain_still_verifies() {
     let dir = tempfile::tempdir().unwrap();
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
 
     // Before: `[admin] token` only, as an existing deployment runs.
     let cfg = config(dir.path(), false);
@@ -528,7 +538,9 @@ async fn an_operator_token_stops_working_at_its_expiry() {
     let (router, _state) = attenuo_server::build_with_clock(&cfg, clock.clone()).unwrap();
     let server = spawn_router(router).await.unwrap();
     let base = server.url("");
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
 
     let (status, v) = whoami(&client, &base, "temp-token").await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -598,7 +610,9 @@ async fn a_reload_adds_removes_and_changes_operators() {
     let path = write_config(dir.path(), Some(LEGACY), &before);
     let (server, _state) = start_from_file(&path).await;
     let base = server.url("");
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     assert_eq!(
         whoami(&client, &base, "bob-token").await.1["role"],
         "operator"
@@ -693,7 +707,9 @@ async fn a_reload_is_audited_with_the_actor_and_the_lists() {
     );
     let (server, _state) = start_from_file(&path).await;
     let base = server.url("");
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     write_config(
         dir.path(),
         Some(LEGACY),
@@ -758,7 +774,9 @@ async fn an_invalid_file_leaves_the_operators_in_force() {
     let path = write_config(dir.path(), Some(LEGACY), &ops);
     let (server, _state) = start_from_file(&path).await;
     let base = server.url("");
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let good_rest = entry("ada", "ada-token", "admin", None);
     for (operators, want) in [
         ("[[admin.operators]\n".to_string(), "not valid TOML"),
@@ -827,7 +845,9 @@ async fn a_reload_that_would_lock_out_every_admin_is_refused() {
     let path = write_config(dir.path(), None, &ops);
     let (server, _state) = start_from_file(&path).await;
     let base = server.url("");
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     for operators in [
         // ada removed.
         entry("bob", "bob-token", "operator", None),
@@ -867,7 +887,9 @@ async fn a_reload_needs_the_admin_role_and_a_config_file() {
             + &entry("bob", "bob-token", "operator", None)),
     );
     let (server, _state) = start_from_file(&path).await;
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     for token in ["vera-token", "bob-token"] {
         let (status, v) = reload(&client, &server.url(""), token).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
@@ -898,7 +920,9 @@ async fn requests_during_reloads_neither_panic_nor_deadlock() {
     let path = write_config(dir.path(), Some(LEGACY), &with_bob);
     let (server, _state) = start_from_file(&path).await;
     let base = server.url("");
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
 
     let work = async {
         let mut readers = Vec::new();

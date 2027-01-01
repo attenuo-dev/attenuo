@@ -145,6 +145,8 @@ fn issuer_kids(config: &Config, held: &mut HeldKids) -> Result<(), HeldKidsError
         default_ttl_seconds: _,
         max_ttl_seconds: _,
         lease_interval_seconds: _,
+        // Kids of keys no longer trusted: no key of the platform's.
+        dropped_audit_kids: _,
     } = &config.issuer;
     let setting = |e: anyhow::Error| HeldKidsError::Config(format!("{e:#}"));
     let unread = |e: crate::issuer_keys::KeyFileError| HeldKidsError::Keys(e.to_string());

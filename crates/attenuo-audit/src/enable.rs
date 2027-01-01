@@ -704,6 +704,19 @@ pub trait AuditTenancy: Send + Sync {
         tenant: &TenantId,
         now: OffsetDateTime,
     ) -> Result<crate::names::NameCounts, AuditError>;
+
+    /// How far the chain of `tenant` is signed, by the checkpoints and anchors the store holds, read
+    /// in one snapshot within that tenant's rows (no fence). Their signatures are not checked here:
+    /// the chain of a disabled tenant has no trust to check them with, and who serves its name again
+    /// checks them under the tenant's keys.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for `default` or `platform`; a store fault.
+    fn tenant_chain_signed(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<crate::names::ChainSigned, AuditError>;
 }
 
 /// The point [`complete_enable`] reached, for a test hook between its steps.

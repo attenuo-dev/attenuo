@@ -294,7 +294,9 @@ impl Db {
         Ok(Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         })
     }
 
@@ -329,7 +331,9 @@ impl Db {
         Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -3483,6 +3487,186 @@ async fn a_standby_whose_files_are_behind_does_not_take_over() {
     assert_eq!(gauge(&b, 1), 0);
 }
 
+/// The config file with another `[token]` section than [`Files::default`]'s: a setting that
+/// only a start reads, so a node started from it has another `config` digest.
+fn write_other_config(db: &Db) {
+    db.write_config(&Files {
+        token: "dpop = \"off\"\ndpop_max_age_seconds = 120",
+        ..Files::default()
+    });
+}
+
+/// A standby started with another value of a setting that only a start reads shows it: `config`
+/// is in its drift, in its own row and in its gauge, and no other set is. It takes over all the
+/// same, with no value to accept, and its promotion record is not one that says that no digest
+/// differs. From then on its settings are the ones in force: the old file is the one that
+/// differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_another_config_shows_it_and_takes_over() {
+    let Some(db) = Db::new("a_standby_with_another_config_shows_it_and_takes_over").await else {
+        return;
+    };
+    let a = db.node("a").await;
+    write_other_config(&db);
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let (mine, theirs) = (cluster(&a).await, cluster(&b).await);
+    assert_eq!(mine["drift"], json!([]), "{mine}");
+    assert_eq!(theirs["drift"], json!(["config"]), "{theirs}");
+    let config = |v: &Value, of: &str| v[of]["digests"]["config"].as_str().unwrap().to_owned();
+    for v in [&mine, &theirs] {
+        assert_eq!(config(v, "files"), config(v, "in_memory"), "{v}");
+        assert_eq!(config(v, "in_force"), config(&mine, "in_memory"), "{v}");
+        // It is no part of what an operator accepts.
+        assert_eq!(v["files"]["combined"], mine["files"]["combined"], "{v}");
+    }
+    assert_ne!(config(&mine, "in_memory"), config(&theirs, "in_memory"));
+    let set = attenuo_server::cluster_status::drift_set("config").unwrap();
+    let gauges = |n: &Node| {
+        let n = n.counters();
+        let of = |all: &[std::sync::atomic::AtomicU64]| -> Vec<usize> {
+            let on = |i: &usize| all[*i].load(std::sync::atomic::Ordering::SeqCst) != 0;
+            (0..all.len()).filter(on).collect()
+        };
+        (of(&n.digest_drift), of(&n.takeover_digest_mismatches))
+    };
+    for node in [&a, &b] {
+        attenuo_server::cluster_status::report_now(node.state.as_ref().unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(gauges(&a), (vec![], vec![]));
+    assert_eq!(gauges(&b), (vec![set], vec![]));
+    let row = cluster(&a).await["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"].as_str() == b.state().leadership.node_id())
+        .cloned()
+        .expect("b's row");
+    assert_eq!(row["drift"], json!(["config"]), "{row}");
+
+    let head = head_of(&a).await;
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2), "a difference of `config` refused");
+    let records = records_after(&b, head).await;
+    let promote = (
+        PROMOTE.to_owned(),
+        "admin_action".to_owned(),
+        "allow".to_owned(),
+    );
+    assert_eq!(records[0], promote, "{records:#?}");
+    assert_eq!(gauges(&b), (vec![], vec![]));
+    let v = cluster(&b).await;
+    assert_eq!(v["drift"], json!([]), "{v}");
+    assert_eq!(config(&v, "in_force"), config(&theirs, "in_memory"), "{v}");
+    drop(stalled);
+    // The old leader's settings are the ones that differ now.
+    assert_eq!(a.tick().await, Role::Standby);
+    let v = cluster(&a).await;
+    assert_eq!(v["drift"], json!(["config"]), "{v}");
+}
+
+/// At the bound of the entries no checkpoint covers, a takeover with another `config` writes its
+/// promotion record as the first leader does: the new leader's signer signs a checkpoint, then
+/// the record is written, then the node serves. While nothing can be signed it neither serves
+/// nor leads without the record, and once something can it serves with the record. A takeover
+/// with no difference goes on within the slack, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_with_another_config_has_its_record_at_the_unsigned_bound() {
+    for (other, signs) in [(true, true), (true, false), (false, false)] {
+        let label = format!("another config: {other}, a checkpoint can be signed: {signs}");
+        let Some(db) =
+            Db::new("a_takeover_with_another_config_has_its_record_at_the_unsigned_bound").await
+        else {
+            return;
+        };
+        let every = 4;
+        checkpoint_every(&db, every);
+        let a = db.node("a").await;
+        if other {
+            write_other_config(&db);
+            checkpoint_every(&db, every);
+        }
+        let b = db.node("b").await;
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(b.tick().await, Role::Standby);
+        assert_eq!(a.ready().await, Some(1));
+        a.state().leadership.pause_ticks(true);
+        b.state().leadership.pause_ticks(true);
+        // No checkpoint is stored from here on, so the leader writes up to its bound.
+        db.admin
+            .execute_batch(
+                "CREATE FUNCTION test_no_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'test: no checkpoint'; END $$; \
+                 CREATE TRIGGER test_no_checkpoint BEFORE INSERT ON checkpoints FOR EACH ROW \
+                 EXECUTE FUNCTION test_no_checkpoint();",
+            )
+            .unwrap();
+        let sign_again = || {
+            db.admin
+                .execute_batch(
+                    "DROP TRIGGER test_no_checkpoint ON checkpoints; \
+                     DROP FUNCTION test_no_checkpoint();",
+                )
+                .unwrap();
+        };
+        let head = "SELECT seq FROM audit_head WHERE id = 1";
+        let unsigned =
+            || count(&db, head) - count(&db, "SELECT coalesce(max(seq), 0) FROM checkpoints");
+        let mint = json!({"subject": "alice", "issuer": "https://idp.example",
+                          "agent": "planner", "capabilities": ["github:*"]});
+        let mut refused = false;
+        for _ in 0..40 {
+            let (status, _) = a.send("POST", "/admin/root-token", ADMIN, &[], &mint).await;
+            refused = status.is_server_error();
+            if refused {
+                break;
+            }
+        }
+        assert!(refused, "{label}: the leader has no bound");
+        // An append without the slack leaves fewer entries than `ordinary_tail_limit(every)`.
+        let bound = i64::try_from(attenuo_audit::ordinary_tail_limit(every)).unwrap() - 1;
+        assert_eq!(unsigned(), bound, "{label}");
+        let last = u64::try_from(count(&db, head)).unwrap();
+        // The old leader is gone before anything can be signed: the bound is the new one's.
+        drop(a);
+        if signs {
+            sign_again();
+        }
+        db.run_out();
+        assert_eq!(unsigned(), bound, "{label}");
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 }, "{label}");
+        let of_the_term = format!("SELECT count(*) FROM audit WHERE seq > {last}");
+        if other && !signs {
+            assert_eq!(b.ready().await, None, "{label}: served with no record");
+            assert_eq!(count(&db, &of_the_term), 0, "{label}");
+            assert_eq!(
+                newest_in_force(&db).await.map(|r| r.epoch),
+                Some(1),
+                "{label}"
+            );
+            sign_again();
+            b.state().leadership.pause_ticks(false);
+            assert!(eventually_serving(&b).await.is_some(), "{label}");
+        } else {
+            assert_eq!(b.ready().await, Some(2), "{label}");
+        }
+        let records = records_after(&b, last).await;
+        let reason = if other { "admin_action" } else { NO_DRIFT };
+        let promote = (PROMOTE.to_owned(), reason.to_owned(), "allow".to_owned());
+        assert_eq!(records[0], promote, "{label}: {records:#?}");
+        if !signs && !other {
+            assert!(unsigned() > bound, "{label}: written within the slack");
+            sign_again();
+        }
+    }
+}
+
 /// The `[admin_ui.oidc]` of the shared config, with a client secret file in `db`'s directory
 /// and the role mappings `roles` (`(value, role)` of the claim `groups`, each on the platform).
 fn console_section(db: &Db, roles: &[(&str, &str)]) -> String {
@@ -3513,6 +3697,92 @@ fn console_section_with(db: &Db, roles: &[(&str, &str)], more: &str) -> String {
     t
 }
 
+/// The way back from the provider to `console`, of the sign-in or step-up that sent the browser
+/// to `location` with the cookie `login`.
+async fn back_from(
+    provider: &Provider,
+    browser: &reqwest::Client,
+    console: String,
+    location: &str,
+    login: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let url = reqwest::Url::parse(location).unwrap();
+    let of = |name: &str| {
+        let found = url.query_pairs().find(|(k, _)| k == name);
+        found.unwrap().1.into_owned()
+    };
+    *provider.nonce.lock().unwrap() = of("nonce");
+    browser
+        .get(format!("{console}/admin/ui/callback"))
+        .query(&[("code", "granted"), ("state", &of("state"))])
+        .header("cookie", format!("{LOGIN_COOKIE}={login}"))
+        .send()
+        .await
+}
+
+/// A sign-in that started on one leader ends on the next, whose issuer key is the same, and
+/// one that was used on the first is not used again on the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_ends_on_the_next_leader() {
+    let Some(db) = Db::new("a_sign_in_ends_on_the_next_leader").await else {
+        return;
+    };
+    let provider = Provider::start().await;
+    let section = console_section(&db, &[("ops", "admin")]).replace(
+        "issuer = \"http://127.0.0.1:9\"",
+        &format!("issuer = \"{}\"", provider.served.url("")),
+    );
+    db.write_config(&Files {
+        extra: &section,
+        ..Files::default()
+    });
+    let (a, b) = two_paused(&db).await;
+    let cfg = Config::load(&db.path("attenuo.toml")).unwrap();
+    let console_of = |node: &Node| {
+        spawn_router(attenuo_server::admin_ui::router(
+            node.state.clone().unwrap(),
+            &cfg,
+        ))
+    };
+    let (on_a, on_b) = (console_of(&a).await.unwrap(), console_of(&b).await.unwrap());
+    let browser = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start = || async {
+        let started = browser.get(on_a.url("/admin/ui/login")).send();
+        let started = started.await.unwrap();
+        assert_eq!(started.status(), StatusCode::SEE_OTHER);
+        let location = started.headers()["location"].to_str().unwrap().to_owned();
+        (location, cookie_set(&started, LOGIN_COOKIE))
+    };
+    let used = start().await;
+    let done = back_from(&provider, &browser, on_a.url(""), &used.0, &used.1).await;
+    assert_eq!(done.unwrap().status(), StatusCode::SEE_OTHER);
+    let under_way = start().await;
+
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    // The provider of this test takes a code any number of times.
+    let again = back_from(&provider, &browser, on_b.url(""), &used.0, &used.1).await;
+    let again = again.unwrap();
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    let v: Value = again.json().await.unwrap();
+    assert_eq!(code_of(&v), Some("console_login_state_invalid"), "{v}");
+    let done = back_from(
+        &provider,
+        &browser,
+        on_b.url(""),
+        &under_way.0,
+        &under_way.1,
+    )
+    .await;
+    let done = done.unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert!(!cookie_set(&done, SESSION_COOKIE).is_empty());
+}
+
 /// Console sign-in on the leader of a cluster: the sign-in, the session it makes, the use of
 /// the session, a step-up, the logout and the maintenance pass each reach the store and the
 /// audit log inside the scope they were admitted in, which the fence asks for.
@@ -3541,24 +3811,13 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
     ))
     .await
     .unwrap();
-    let browser = reqwest::Client::builder()
+    let browser = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    // The way back from the provider, of the sign-in or step-up that sent the browser to
-    // `location` with the cookie `login`.
-    let back = |location: &str, login: String| {
-        let url = reqwest::Url::parse(location).unwrap();
-        let of = |name: &str| {
-            let found = url.query_pairs().find(|(k, _)| k == name);
-            found.unwrap().1.into_owned()
-        };
-        *provider.nonce.lock().unwrap() = of("nonce");
-        browser
-            .get(console.url("/admin/ui/callback"))
-            .query(&[("code", "granted"), ("state", &of("state"))])
-            .header("cookie", format!("{LOGIN_COOKIE}={login}"))
-            .send()
+    let back = |location: String, login: String| {
+        let (provider, browser, console) = (&provider, &browser, console.url(""));
+        async move { back_from(provider, browser, console, &location, &login).await }
     };
 
     let started = browser
@@ -3568,7 +3827,7 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
         .unwrap();
     assert_eq!(started.status(), StatusCode::SEE_OTHER);
     let signed_in = back(
-        started.headers()["location"].to_str().unwrap(),
+        started.headers()["location"].to_str().unwrap().to_owned(),
         cookie_set(&started, LOGIN_COOKIE),
     )
     .await
@@ -3604,23 +3863,22 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
     assert_eq!(started.status(), StatusCode::OK);
     let login = cookie_set(&started, LOGIN_COOKIE);
     let v: Value = started.json().await.unwrap();
-    let raised = back(v["authorization_url"].as_str().unwrap(), login)
+    let raised = back(v["authorization_url"].as_str().unwrap().to_owned(), login)
         .await
         .unwrap();
     assert_eq!(raised.status(), StatusCode::SEE_OTHER);
 
-    // A sign-in nobody came back for: a maintenance pass of this term deletes its row.
-    let started = browser.get(console.url("/admin/ui/login")).send();
-    assert_eq!(started.await.unwrap().status(), StatusCode::SEE_OTHER);
+    // The marks of the sign-in and the step-up, when their time is over: a maintenance pass of
+    // this term deletes them.
     db.admin
-        .execute_batch("UPDATE console_logins SET expires_at = 0")
+        .execute_batch("UPDATE console_used_sign_ins SET keep_until = 0")
         .unwrap();
     let state = a.state.clone().unwrap();
     let pass = attenuo_server::cluster::Scope::Term { term: 1, epoch: 1 };
     let pruned = attenuo_server::cluster::scoped(Some(pass), async {
         attenuo_server::prune_console_sessions(&state).await
     });
-    assert_eq!(pruned.await, 1);
+    assert_eq!(pruned.await, 2);
 
     let ended = post("/admin/ui/logout").await.unwrap();
     assert_eq!(ended.status(), StatusCode::OK);
@@ -5210,6 +5468,91 @@ async fn a_new_leader_refuses_the_dpop_proofs_the_old_one_accepted() {
     assert_eq!(status, StatusCode::OK, "{text}");
     let resp = renew(&b, captured).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A key-bound token takes the `DPoP` scheme only, on Postgres as on SQLite
+/// (`tests/dpop.rs`, `tests/approvals.rs`): sent as `Bearer` it is `dpop_required` whatever
+/// proof comes with it, at the proxy, `POST /token/renew`, AuthZEN and `GET /approvals/{id}`,
+/// and the same proof then passes with the `DPoP` scheme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_bound_token_is_refused_as_a_bearer_token_on_postgres() {
+    use attenuo_token::DpopKey;
+    let Some(db) = Db::new("a_key_bound_token_is_refused_as_a_bearer_token_on_postgres").await
+    else {
+        return;
+    };
+    db.write_config(&Files {
+        token: "dpop = \"optional\"",
+        ..Files::default()
+    });
+    db.write_policy(
+        "@id(\"allow\")\npermit(principal, action, resource);\n\n\
+         @id(\"ask\")\n@obligation(\"approval\")\nforbid(principal, action, resource)\n\
+         when { !context.approval.present };",
+    );
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let now = time::OffsetDateTime::now_utc;
+    let key = DpopKey::generate().unwrap();
+    let root_url = a.main.url("/admin/root-token");
+    let resp = a
+        .client
+        .post(&root_url)
+        .bearer_auth(ADMIN)
+        .header("DPoP", key.proof("POST", &root_url, None, now()))
+        .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                      "agent": "planner", "capabilities": ["github:*"]}))
+        .send()
+        .await
+        .unwrap();
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["token_type"], "DPoP", "{v}");
+    let token = v["access_token"].as_str().unwrap().to_owned();
+    // Refused as `Bearer`, then taken as `DPoP` with the same proof: the answer's body.
+    let send = async |method: reqwest::Method, path: &str, body: Value| -> Value {
+        let url = a.main.url(path);
+        let proof = key.proof(method.as_str(), &url, Some(&token), now());
+        let with = |scheme: &str| {
+            a.client
+                .request(method.clone(), &url)
+                .header("authorization", format!("{scheme} {token}"))
+                .header("DPoP", &proof)
+                .json(&body)
+                .send()
+        };
+        let resp = with("Bearer").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            resp.headers()["www-authenticate"],
+            "DPoP error=\"invalid_token\", error_description=\"dpop_required\", \
+             algs=\"EdDSA ES256\"",
+            "{path}"
+        );
+        let resp = with("DPoP").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        resp.json().await.unwrap()
+    };
+    let post = reqwest::Method::POST;
+    let v = send(post.clone(), "/mcp/github", read_file_call()).await;
+    let id = v["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the call was not gated: {v}"))
+        .to_owned();
+    send(post.clone(), "/token/renew", json!({})).await;
+    let read = json!({
+        "subject": {"type": "agent", "id": ""},
+        "action": {"name": "read_file"},
+        "resource": {"type": "tool", "id": "github/read_file"},
+    });
+    send(post, "/access/v1/evaluation", read).await;
+    let v = send(
+        reqwest::Method::GET,
+        &format!("/approvals/{id}"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(v["approval_id"], id, "{v}");
 }
 
 /// The takeover's schema and record-format gates (ADR-0037 section 9; plan PR 7b-2b): a
@@ -7894,7 +8237,9 @@ impl Db {
         Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 

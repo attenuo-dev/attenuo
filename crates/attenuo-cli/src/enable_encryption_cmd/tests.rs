@@ -96,9 +96,9 @@ impl Keys {
 
     /// Put another random key in the file.
     fn new_key(&self) {
-        use ring::rand::SecureRandom as _;
+        use aws_lc_rs::rand::SecureRandom as _;
         let mut key = [0u8; 32];
-        ring::rand::SystemRandom::new().fill(&mut key).unwrap();
+        aws_lc_rs::rand::SystemRandom::new().fill(&mut key).unwrap();
         let text = base64::engine::general_purpose::STANDARD.encode(key);
         write_key(&self.key(), &text);
     }
@@ -965,6 +965,7 @@ fn the_export_verifies(export: &str) {
         cut.header.as_mut().unwrap().to = n as u64 + 1;
         let options = VerifyOptions {
             allow_unsigned_tail: true,
+            ..Default::default()
         };
         let report = verify_export_with(&cut, &keys, options).unwrap().report;
         // The first three were there before the step.

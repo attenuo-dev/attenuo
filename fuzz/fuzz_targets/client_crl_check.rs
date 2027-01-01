@@ -35,7 +35,7 @@ use arbitrary::Arbitrary;
 use attenuo_server::fuzzing::{crl_check, crl_verify_signature, CrlEntry};
 use base64::Engine as _;
 use libfuzzer_sys::fuzz_target;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 
 const NAME: &str = "spiffe://example.org/a";
 /// 2030-01-01T00:00:00Z.

@@ -226,6 +226,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "chains_the_heads_of_the_chains_named_are_signed",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "chains_the_platform_chain_is_signed_as_the_others_are",
         reason: NO_SIGNED_LOG,
     },
@@ -252,6 +257,11 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "memory",
         case: "chains_a_delivery_told_to_a_store_without_a_sink_changes_nothing",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "chains_the_newest_checkpoint_is_told_with_whether_it_verifies",
         reason: NO_SIGNED_LOG,
     },
     Skip {
@@ -402,6 +412,11 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "memory",
         case: "names_the_record_of_a_retire_is_written_at_the_bound",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "names_how_far_a_chain_is_signed_is_read_without_its_key",
         reason: NO_SIGNED_LOG,
     },
     Skip {
@@ -644,7 +659,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 84),
+            ("memory", 87),
             ("sqlite", 3),
             ("sqlite-memory", 17),
             ("postgres", 0)
@@ -652,7 +667,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 104);
+    assert_eq!(SKIPS.len(), 107);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

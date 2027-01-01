@@ -297,3 +297,61 @@ fn a_changed_row_stops_the_signer_without_the_key_of_its_chain_too() {
     );
     assert_eq!(log.signer_state(), (true, Some(2)));
 }
+
+/// A key that answers nothing until the test ends, not even at the deadline it is given.
+struct Silent {
+    under: Arc<Switch>,
+    ends: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ExternalSigner for Silent {
+    fn backend(&self) -> &'static str {
+        self.under.backend()
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        self.under.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        let _ = self.ends.lock().unwrap().recv();
+        self.under.sign(message)
+    }
+}
+
+/// The heads of more chains than one pass serves are asked for, and the key of the first never
+/// answers: the call ends within its one budget, with an answer for each chain.
+#[test]
+fn the_heads_of_many_chains_have_one_budget() {
+    let Some(schema) = ready("the_heads_of_many_chains_have_one_budget") else {
+        return;
+    };
+    let (ends, wait) = std::sync::mpsc::channel();
+    let silent = Silent {
+        under: switched_issuer().0,
+        ends: Mutex::new(wait),
+    };
+    let config = issuer().config().clone();
+    let own = Issuer::with_external_signer(config, Arc::new(silent)).unwrap();
+    let log = signed(&schema, &issuer(), 100);
+    let writer = unsigned(&schema);
+    let chains: Vec<TenantId> = (0..40).map(|i| t(&format!("chain-{i:02}"))).collect();
+    for chain in &chains {
+        write(&writer, chain, 0..1);
+    }
+    // The store's own key would sign for a chain with none of its own.
+    log.chains_require_own_keys();
+    let mut keys = vec![own];
+    keys.resize_with(chains.len(), issuer);
+    for (chain, own) in chains.iter().zip(&keys) {
+        log.chain_set_signer(chain, Some(own.detached_signer()))
+            .unwrap();
+    }
+    let began = std::time::Instant::now();
+    let answers = log.chains_checkpoint_heads(&chains, now()).unwrap();
+    let took = began.elapsed();
+    assert!(took < attenuo_audit::SIGNING_BUDGET * 2, "{took:?}");
+    assert_eq!(answers.len(), chains.len());
+    assert!(answers[0].is_err(), "{:?}", answers[0]);
+    drop(ends);
+}

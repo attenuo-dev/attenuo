@@ -1017,6 +1017,13 @@ impl PostgresAudit {
     }
 }
 
+/// The hash a checkpoint of an empty chain signs, when `seq` is its seq, 0: no row is there, and the
+/// chain starts from its genesis hash as long as it exists. No store signs an imported chain at 0, so
+/// the hash of a chain begun here is the one to compare.
+fn before_the_first(chain: &ChainRef, seq: Option<u64>) -> Option<String> {
+    (seq == Some(0)).then(|| chain.genesis_hash())
+}
+
 /// What the full rollback check reads of the database (ADR-0037 section 7), under one trust for
 /// what the node's key signs ([`PostgresAudit::rollback_reads`]).
 #[derive(Clone)]
@@ -1289,6 +1296,51 @@ impl RollbackReads {
         Ok(out)
     }
 
+    /// The hash of the record at the seq beside each tenant of `asked`, for a chain this node has
+    /// no key of. Nothing that the chain's keys sign is judged here. The hash is that of the row,
+    /// when the row decodes and hashes to it; where the row was pruned, it is the one that the
+    /// chain's newest prune anchor names, when that anchor ends at this seq. A chain with neither
+    /// is not in the answer. At seq 0 there is no row: the hash is that of an empty chain of this
+    /// name, whether or not the database has the chain.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a shared read: it says nothing of any chain.
+    pub fn record_hashes_at(
+        &self,
+        asked: &[(TenantId, u64)],
+    ) -> Result<BTreeMap<TenantId, String>, AuditError> {
+        let mut out = BTreeMap::new();
+        for page in asked.chunks(CHAINS_PER_READ) {
+            // A seq past `bigint` is on no row.
+            let at: Vec<(&TenantId, i64)> = page
+                .iter()
+                .filter_map(|(t, seq)| Some((t, i64::try_from(*seq).ok()?)))
+                .collect();
+            let tenants: Vec<&TenantId> = page.iter().map(|(t, _)| t).collect();
+            let (rows, anchors) = crate::chain_share::key_step(|| {
+                self.inner.store.platform_snapshot(|tx| {
+                    let rows = super::tenant_chain::tenant_entries_at(tx, &at)?;
+                    Ok((rows, super::trust::tenant_newest_anchors(tx, &tenants)?))
+                })
+            })?;
+            for (tenant, seq) in page {
+                let hash = match rows.get(tenant.as_str()) {
+                    Some(Ok(entry)) => entry.hash_matches().then(|| entry.entry_hash.clone()),
+                    Some(Err(_)) => None,
+                    None => before_the_first(&ChainRef::of(tenant), Some(*seq)).or_else(|| {
+                        let newest = &anchors.get(tenant.as_str())?.anchor;
+                        (newest.through_seq == *seq).then(|| newest.through_hash.clone())
+                    }),
+                };
+                if let Some(hash) = hash {
+                    out.insert(tenant.clone(), hash);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The views of [`rollback_view_each`](Self::rollback_view_each) for one page, read in
     /// `tx`, a platform snapshot; `None` for a chain the page's rows do not settle.
     fn views_of_page(
@@ -1330,14 +1382,14 @@ impl RollbackReads {
         Ok(page
             .iter()
             .zip(&trusts)
-            .map(|((t, _), trust)| {
+            .map(|((t, seq), trust)| {
                 let (name, chain) = (t.as_str(), ChainRef::of(t));
                 if t.is_default() || named.get(name) != Some(&1) {
                     return None;
                 }
                 let entry_at_reference = match entries.get(name) {
                     None => None,
-                    Some(Ok(hash)) => Some(hash.clone()),
+                    Some(Ok(entry)) => Some(entry.entry_hash.clone()),
                     Some(Err(_)) => return None,
                 };
                 let delivered_seq = settled(&keys, &chain, deliveries.get(name))?.map(|d| d.seq);
@@ -1355,7 +1407,7 @@ impl RollbackReads {
                 Some(super::RollbackView {
                     head_seq,
                     head_hash,
-                    entry_at_reference,
+                    entry_at_reference: before_the_first(&chain, *seq).or(entry_at_reference),
                     checkpoint_at_reference: checkpoints.remove(name),
                     anchor,
                     delivered_seq,
@@ -1421,8 +1473,9 @@ impl RollbackReads {
                     },
                 };
                 if let Some(seq) = reference_seq {
+                    let entry = super::tenant_chain::tenant_entry_at(tx, chain, seq)?;
                     view.entry_at_reference =
-                        super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
+                        before_the_first(chain, reference_seq).or(entry.map(|e| e.entry_hash));
                     view.checkpoint_at_reference =
                         super::trust::tenant_checkpoint_row_at(tx, chain_trust, chain, seq)?;
                 }
@@ -1462,10 +1515,12 @@ impl RollbackReads {
             };
             if let Some(seq) = reference_seq {
                 let s = big(seq, "seq")?;
-                view.entry_at_reference = tx
+                let entry = tx
                     .query_opt("SELECT entry_hash FROM audit WHERE seq = $1", &[&s])?
                     .map(|r| get(&r, 0))
                     .transpose()?;
+                let chain = ChainRef::default_chain();
+                view.entry_at_reference = before_the_first(&chain, reference_seq).or(entry);
                 // Through `trust.rs`, as every read of the table: a row that does not verify
                 // is not the sink's (which verified), so it stands as a row that differs.
                 view.checkpoint_at_reference = match super::trust::checkpoint_at(tx, trust, seq)? {

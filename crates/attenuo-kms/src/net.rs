@@ -17,6 +17,17 @@ pub fn url_host_is_loopback(url: &str) -> bool {
     host == "localhost" || host_is_loopback_address(&parsed)
 }
 
+/// `builder` for a client whose every request goes to the host of `url`: a loopback host
+/// ([`url_host_is_loopback`]) is reached directly, never through a proxy that `HTTP_PROXY`,
+/// `HTTPS_PROXY` or `ALL_PROXY` names, and any other host as `builder` says (ADR-0049).
+pub fn direct_to_loopback(builder: reqwest::ClientBuilder, url: &str) -> reqwest::ClientBuilder {
+    if url_host_is_loopback(url) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
 /// Whether `url`'s host is a loopback IP address written as one (`127.0.0.1`, `[::1]`). A
 /// name, `localhost` included, is not: what it resolves to is up to the host's resolver, so
 /// plain `http://` to it is not known to stay on the host.

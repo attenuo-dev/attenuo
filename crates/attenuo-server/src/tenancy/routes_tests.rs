@@ -48,10 +48,13 @@ fn secret(tenant: &str, id: &str) -> String {
     format!("{tenant}-{id}-pass")
 }
 
-/// The sections every tenant and the default share but for their secrets and policy text.
+/// The sections every tenant and the default share but for their secrets and policy text. The
+/// policies ask for approvals, and the tests decide them with ID tokens for the agent's own
+/// client.
 fn sections(tenant: &str, policy_path: &str) -> String {
     format!(
-        "[policy]\npolicies_path = \"{policy_path}\"\nunknown_tools = \"allow\"\n\
+        "[approvals]\nallow_unset_client_id = true\n\
+         [policy]\npolicies_path = \"{policy_path}\"\nunknown_tools = \"allow\"\n\
          [[agents]]\nid = \"coder\"\nsecret_sha256 = \"{}\"\n\
          [[agents]]\nid = \"signer\"\njwks = '{}'\n\
          [[peps]]\nid = \"gate\"\nsecret_sha256 = \"{}\"\n\
@@ -101,6 +104,8 @@ impl Fixture {
             sections("default", &default_policy.display().to_string())
         ))
         .unwrap();
+        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),
@@ -1810,7 +1815,8 @@ async fn a_failed_build_is_tried_again_after_a_wait_that_doubles() {
 }
 
 /// The build runs in a task of its own: a first request that goes away mid-build neither
-/// cancels nor repeats it, and the next request gets its result.
+/// cancels nor repeats it, and the next request gets its result. The build keeps the place of the
+/// request that started it.
 #[tokio::test]
 async fn a_build_whose_requester_goes_away_runs_once() {
     let f = Fixture::new();
@@ -1826,17 +1832,29 @@ async fn a_build_whose_requester_goes_away_runs_once() {
         }
     });
     let id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let place = Arc::new(());
     let first = {
         let (state, id) = (Arc::clone(&state), id.clone());
-        tokio::spawn(async move { super::resolve(&state, &id).await })
+        let place = Arc::clone(&place);
+        let request = async move { super::resolve(&state, &id).await };
+        tokio::spawn(crate::place::holding(place, request))
     };
     tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
         .await
         .unwrap();
     first.abort();
     assert!(first.await.is_err_and(|e| e.is_cancelled()));
+    assert_eq!(Arc::strong_count(&place), 2);
     drop(go_tx);
     assert!(super::resolve(&state, &id).await.is_some());
+    // The task ends right after its result is there.
+    let given_back = async {
+        while Arc::strong_count(&place) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let in_time = std::time::Duration::from_secs(20);
+    tokio::time::timeout(in_time, given_back).await.unwrap();
     assert_eq!(builds(&state), 1);
     assert_eq!(state.tenants().built_names(), vec!["alpha".to_owned()]);
 }
@@ -2604,7 +2622,7 @@ fn with_a_stale_state_file() -> (Fixture, std::path::PathBuf) {
         &[rustls::pki_types::CertificateDer::from(root.der.clone())],
         Some(5),
     );
-    crate::client_spiffe_endpoint::write_state(&dir.join("state.json"), &stale).unwrap();
+    let _ = crate::client_spiffe_endpoint::write_state(&dir.join("state.json"), &stale).unwrap();
     f.edit_tenant("alpha", |t| {
         format!(
             "{t}[[agents]]\nid = \"spiffe\"\n\
@@ -2678,8 +2696,18 @@ async fn a_stale_state_file_that_hangs_holds_no_build() {
 #[path = "proxy_tests.rs"]
 pub(crate) mod proxy_tests;
 
+#[path = "in_force_tests.rs"]
+pub(crate) mod in_force_tests;
+
+#[path = "single_use_tests.rs"]
+mod single_use_tests;
+
 #[path = "workers_tests.rs"]
 mod workers_tests;
+
+#[cfg(unix)]
+#[path = "moved_tests.rs"]
+mod moved_tests;
 
 /// A tenant at its `max_live_leases` is refused alone: its next token is `429`
 /// `tenant_quota_exceeded`, with nothing written, and the refused exchange is a `deny`

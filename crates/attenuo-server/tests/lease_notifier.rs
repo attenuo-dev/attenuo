@@ -174,10 +174,10 @@ fn assert_signed(headers: &HeaderMap, body: &[u8]) {
         .unwrap()
         .as_secs();
     assert!(now.abs_diff(t) < 60, "timestamp is now");
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET.as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, SECRET.as_bytes());
     let mut msg = format!("{t}.").into_bytes();
     msg.extend_from_slice(body);
-    ring::hmac::verify(&key, &msg, &hex::decode(v1).unwrap()).expect("signature verifies");
+    aws_lc_rs::hmac::verify(&key, &msg, &hex::decode(v1).unwrap()).expect("signature verifies");
     let v: Value = serde_json::from_slice(body).unwrap();
     assert_eq!(headers["content-type"], "application/json");
     assert_eq!(headers["x-attenuo-event"], "lease.revoked");
@@ -844,7 +844,8 @@ async fn a_chain_selector_and_a_session_selector_each_send_one_notice() {
 }
 
 /// A user selector over more than 100 top leases lists the first 100, says `truncated`, and
-/// counts them all; a long reason is cut in the notice only, while the response keeps it.
+/// counts them all; a reason over 1024 bytes (500 characters of three bytes, the longest the
+/// route takes) is cut in the notice only, while the response keeps it.
 #[tokio::test]
 async fn more_than_a_hundred_top_leases_are_cut_and_a_long_reason_is_capped() {
     let (r, _hook, url) = receiver(0).await;
@@ -854,7 +855,7 @@ async fn more_than_a_hundred_top_leases_are_cut_and_a_long_reason_is_capped() {
         roots.push(h.mint_root("harry").await.lease);
     }
     roots.sort();
-    let reason = format!("{}{}", "r".repeat(2000), "\u{e9}".repeat(500));
+    let reason = "\u{20ac}".repeat(500);
     let sel = h
         .revoke_selected(json!({"user": "harry", "reason": reason}))
         .await;
@@ -989,10 +990,10 @@ fn assert_approval_signed(headers: &HeaderMap, body: &[u8], secret: &str) {
         .strip_prefix("t=")
         .and_then(|r| r.split_once(",v1="))
         .unwrap();
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.as_bytes());
     let mut msg = format!("{t}.").into_bytes();
     msg.extend_from_slice(body);
-    ring::hmac::verify(&key, &msg, &hex::decode(v1).unwrap()).expect("signature verifies");
+    aws_lc_rs::hmac::verify(&key, &msg, &hex::decode(v1).unwrap()).expect("signature verifies");
     assert_eq!(headers["x-attenuo-event"], "approval.pending");
 }
 

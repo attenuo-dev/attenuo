@@ -22,7 +22,8 @@ pub(crate) struct Cli {
 
     /// Base URL of the server's admin API, for a server with `[admin] listen`. Every request
     /// to `/admin/*` goes here; every other request (tokens, AuthZEN, the proxy, `health`,
-    /// the JWKS) still goes to `--server`. Unset or empty, `/admin/*` goes to `--server` too.
+    /// the JWKS, the keys of the audit log) still goes to `--server`. Unset or empty,
+    /// `/admin/*` goes to `--server` too.
     #[arg(long, global = true, env = "ATTENUO_ADMIN_SERVER", value_name = "URL")]
     pub admin_server: Option<String>,
 
@@ -177,6 +178,9 @@ pub(crate) enum Command {
     #[command(subcommand)]
     Token(TokenCmd),
     /// Call a tool through the proxy (`tools/call`).
+    #[command(after_long_help = r#"Examples:
+  Read a file using the token in ATTENUO_TOKEN.
+  attenuo call --upstream github --tool read_file --arg repo=alice/public-docs --arg path=README.md"#)]
     Call(CallArgs),
     /// List the tools the token may see (`tools/list`).
     Tools(ToolsArgs),
@@ -211,6 +215,9 @@ pub(crate) enum Command {
     /// Check that the server is up (`GET /healthz`), or ready with `--ready` (`GET /readyz`).
     /// Exits 0 when it is and 1 when it is not or cannot be reached, never 2, so it can be a
     /// container `HEALTHCHECK` (Docker reserves exit status 2 there). Needs no token.
+    #[command(after_long_help = r#"Examples:
+  Check readiness with a two-second timeout.
+  attenuo health --ready --timeout 2"#)]
     Health(HealthArgs),
     /// Run a local STDIO MCP server as a child process and serve it as a Streamable HTTP MCP
     /// endpoint at `http://<listen>/mcp`, so it can be an `[[upstreams]]` entry of the
@@ -281,12 +288,12 @@ pub(crate) enum TenantCmd {
     ///
     /// The target is a store with tenancy on, a SQLite file or a Postgres schema (`--url` needs a
     /// build with the `postgres` feature). The command treats the source file as hostile, checks
-    /// every value in it before anything is written, copies the source's audit log and history
-    /// into the target under the tenant's name in one transaction, verifies the copy under the
-    /// keys of `--jwks` before it commits, and keeps the source's public keys with the import,
-    /// for the imported records only. It ends with the config lines that pin the import: without
-    /// them no server serves the tenant. The tenant is held until a server starts with a signing
-    /// key of the tenant's own and writes its `tenant.import` records.
+    /// it before anything is written, copies the source's audit log and history into the target
+    /// under the tenant's name in one transaction, verifies the copy under the keys of `--jwks`
+    /// before it commits, and keeps the source's public keys with the import, for the imported
+    /// records only. It ends with the config lines that pin the import: without them no server
+    /// serves the tenant. The tenant is held until a server starts with a signing key of the
+    /// tenant's own and writes its `tenant.import` records.
     Import(TenantImportArgs),
 }
 
@@ -299,8 +306,8 @@ pub(crate) struct TenantImportArgs {
     /// The tenant's name.
     #[arg(long = "as", value_name = "TENANT")]
     pub tenant: String,
-    /// JWKS file with every key that signed the source's checkpoints and anchors (public keys
-    /// only).
+    /// The source server's saved `/.well-known/attenuo-audit-keys.json`, or a JWK Set with
+    /// every key that signed its checkpoints and anchors (public keys only).
     #[arg(long, value_name = "PATH")]
     pub jwks: std::path::PathBuf,
     /// The config file of the target's servers, for the keys they hold. Run the command as the
@@ -357,10 +364,12 @@ pub(crate) enum StoreCmd {
     /// transaction, rows as stored, nothing hashed or signed again; read it all back, compare each
     /// table's digest and verify the copy with the same keys; then commit and mark it `done`. The
     /// file is never written to. With `--dry-run` it does every step and rolls back: the schema is
-    /// left as it was, and the time it took is an estimate of the downtime. Exits 0 when the copy
-    /// is committed (or the dry run passed), 2 when a check refused and nothing was written, 3 when
-    /// the copy failed after the schema was marked (run it again, or drop the schema and migrate it
-    /// again), 4 when the copy's commit was not confirmed (it may be in the schema: read the
+    /// left as it was, and the time it took is an estimate of the downtime. A copy as
+    /// `audit backup` made it is taken by a dry run only, until a server ended the old access in it
+    /// or `audit restore-mark --keep-access` had it kept. Exits 0 when the copy is committed (or
+    /// the dry run passed), 2 when a check refused and nothing was written, 3 when the copy failed
+    /// after the schema was marked (run it again, or drop the schema and migrate it again), 4 when
+    /// the copy's commit was not confirmed (it may be in the schema: read the
     /// marker before anything else), 1 on an error.
     Import(StoreImportArgs),
     /// Raise the schema's `min_reader_version`.
@@ -479,11 +488,12 @@ pub(crate) struct StoreImportArgs {
     /// The stopped server's SQLite file: its `[audit] sqlite_path`.
     #[arg(long, value_name = "PATH")]
     pub from: std::path::PathBuf,
-    /// JWKS file with every key that signed the log's checkpoints and anchors (the server's
-    /// `/.well-known/jwks.json`, with the keys a rotation retired).
+    /// The server's saved `/.well-known/attenuo-audit-keys.json`, or a JWK Set with every key
+    /// that signed the log's checkpoints and anchors, the keys a rotation retired included.
     #[arg(long, value_name = "PATH")]
     pub jwks: std::path::PathBuf,
-    /// Directory of the JWK Sets of the chains other than the default, for a store with
+    /// Directory of the public keys of the chains other than the default (each a JWK Set, such
+    /// as the chain's saved audit keys document), for a store with
     /// tenancy on: `<tenant>.json` and `platform.json` (each chain's public keys, retired
     /// ones too), and `<tenant>.source.json` (the source store's keys of a tenant's
     /// imported chain). A store with such a chain is refused without it.
@@ -496,7 +506,8 @@ pub(crate) struct StoreImportArgs {
     /// is refused in this release, as a server refuses to start with it.
     #[arg(long, value_name = "PATH")]
     pub config: Option<std::path::PathBuf>,
-    /// Do every step and every check, then roll the copy back. Changes nothing.
+    /// Do every step and every check, then roll the copy back. Changes nothing. It takes a copy
+    /// as `audit backup` made it, which a real import refuses, and says so.
     #[arg(long)]
     pub dry_run: bool,
     /// Rows per insert statement.
@@ -838,12 +849,13 @@ pub(crate) enum AdminTlsCmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AdminKeyCmd {
-    /// Ask the server to re-read the key files named by `[issuer] private_key_pem_path` and
-    /// `previous_key_paths` in its config file and put them in force without a restart
-    /// (`POST /admin/keys/reload`, role `admin`). Prints the signing key id before and after,
-    /// the key ids added to and removed from the verifying set, and the sections of the file
-    /// that differ from the ones in force and need a restart; warnings go to stderr, and the
-    /// exit status stays 0. On a refusal (a key file that cannot be read or is not an Ed25519
+    /// Ask the server to re-read the key files named by `[issuer] private_key_pem_path`,
+    /// `previous_key_paths` and `previous_audit_key_paths` in its config file and put them in
+    /// force without a restart (`POST /admin/keys/reload`, role `admin`). Prints the signing
+    /// key id before and after, the key ids added to and removed from the verifying set, the
+    /// keys that are for the audit log only (they verify no token), and the sections of the
+    /// file that differ from the ones in force and need a restart; warnings go to stderr, and
+    /// the exit status stays 0. On a refusal (a key file that cannot be read or is not an Ed25519
     /// key, a key listed twice, a reload that drops the current key or a key that signed the
     /// audit log) the keys in force are unchanged. Only key ids are shown, never a key.
     Reload {
@@ -851,7 +863,7 @@ pub(crate) enum AdminKeyCmd {
         /// every token it signed stops verifying at once (key compromise).
         #[arg(long)]
         allow_drop_current: bool,
-        /// Accept verifying keys that leave out a key that signed audit checkpoints or anchors
+        /// Accept key files that leave out a key that signed audit checkpoints or anchors
         /// the log holds: `attenuo audit verify` then reports them as signed by an unknown key.
         #[arg(long)]
         allow_drop_audit_key: bool,
@@ -1480,6 +1492,12 @@ pub(crate) enum LeaseCmd {
     /// delegation chain or MCP session's chain, each with its descendants
     /// (`POST /admin/leases/revoke`), and list them.
     #[command(group(clap::ArgGroup::new("selector").args(["user", "chain_id", "session"]).multiple(false)))]
+    #[command(after_long_help = r#"Examples:
+  Preview which leases would be revoked for a user.
+  attenuo lease revoke --user alice --preview
+
+  Revoke a lease and its descendants.
+  attenuo lease revoke "$ROOT_LEASE" --reason demo"#)]
     Revoke {
         /// The lease to revoke.
         #[arg(required_unless_present_any = ["user", "chain_id", "session"], conflicts_with_all = ["user", "chain_id", "session"])]
@@ -1501,7 +1519,7 @@ pub(crate) enum LeaseCmd {
         /// nothing.
         #[arg(long, requires = "selector")]
         preview: bool,
-        /// Recorded with the revocation.
+        /// Recorded with the revocation: at most 500 characters, on one line.
         #[arg(long)]
         reason: Option<String>,
     },
@@ -1536,13 +1554,15 @@ pub(crate) enum BudgetCmd {
         /// allow.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         decision_id: String,
-        /// Why the charge is given back. Recorded in the audit log; required and not blank.
+        /// Why the charge is given back, in at most 500 characters on one line. Recorded in the
+        /// audit log; required and not blank.
         #[arg(long, value_parser = parse_reason)]
         reason: String,
     },
 }
 
-/// A refund reason: any text that is not blank.
+/// A refund reason: any text that is not blank. The server refuses one over 500 characters or
+/// with a control or invisible formatting character.
 fn parse_reason(s: &str) -> Result<String, String> {
     if s.trim().is_empty() {
         return Err("the reason must not be empty".to_string());
@@ -1576,6 +1596,9 @@ pub(crate) enum ApprovalCmd {
     /// Show one approval: the exact call, the run's labels, state and expiry.
     Show { id: String },
     /// Grant a pending approval as the operator. The agent's identical retry then runs once.
+    #[command(after_long_help = r#"Examples:
+  Grant a pending request using its approval ID.
+  attenuo approval grant "$APPROVAL_ID""#)]
     Grant { id: String },
     /// Decline a pending approval.
     Decline { id: String },
@@ -1663,10 +1686,12 @@ pub(crate) enum AuditCmd {
     },
     /// Walk the whole hash chain and verify the signed checkpoints. Exits 2 if the chain is
     /// broken or a checkpoint is invalid. With `--file`, verify an exported file offline
-    /// instead (it needs only the issuer's JWKS, no admin token); that check is strict: it
-    /// also fails if the file holds entries outside the range its header declares, or entries
-    /// after its last valid checkpoint (unless `--allow-unsigned-tail`). Add `--checkpoints`
-    /// to cross-check the export against checkpoints and prune anchors shipped off the host.
+    /// instead (it needs only the public keys of the audit log, no admin token); that check is
+    /// strict: it also fails if the file holds entries outside the range its header declares,
+    /// entries after its last valid checkpoint (unless `--allow-unsigned-tail`), or no entry at
+    /// all (unless `--allow-empty`). Add `--checkpoints` to cross-check the export against
+    /// checkpoints and prune anchors shipped off the host, and `--expect-head` when the
+    /// (last) file is to run to the head of the log.
     /// Give `--file` several times, oldest first, to check archives and the retained export
     /// as one log: each file must verify, and each must link to the next (contiguous seqs,
     /// the next file's first `prev_hash` is this file's last entry hash, this file ends at a
@@ -1674,15 +1699,23 @@ pub(crate) enum AuditCmd {
     /// The record id of a sealed entry must be on no other entry of any of the files.
     /// It reports where the set starts: from genesis, right after a prune, or at a later seq
     /// whose earlier entries are not covered.
+    #[command(after_long_help = r#"Examples:
+  Check the server's audit chain.
+  attenuo audit verify
+
+  Verify an export ending at a signed checkpoint with saved audit keys.
+  attenuo audit verify --file audit.jsonl --jwks audit-keys.json"#)]
     Verify {
         /// An export made with `audit export` or `audit prune` (JSON Lines, or the `--format
         /// json` object). Repeat it, oldest file first, to verify several files as one log.
         #[arg(long)]
         file: Vec<std::path::PathBuf>,
-        /// JWKS file holding the issuer keys; with `--file` and without this, the JWKS is
-        /// fetched from `<server>/.well-known/jwks.json`, and the check then only shows that
-        /// the file is consistent with the keys the server publishes. Pass keys you saved
-        /// yourself for a stronger check.
+        /// A file with the keys of the audit log: a saved
+        /// `/.well-known/attenuo-audit-keys.json`, or a JWK Set. With `--file` and without
+        /// this, the keys are fetched from `<server>/.well-known/attenuo-audit-keys.json`
+        /// (from a server that does not have that document, from its JWKS), and the check then
+        /// only shows that the file is consistent with the keys the server publishes. Pass keys
+        /// you saved yourself for a stronger check.
         #[arg(long, requires = "file")]
         jwks: Option<std::path::PathBuf>,
         /// With `--file`: accept entries after the export's last valid checkpoint, which only
@@ -1691,6 +1724,12 @@ pub(crate) enum AuditCmd {
         /// applies to the last one only; every earlier file must end at a checkpoint.
         #[arg(long, requires = "file")]
         allow_unsigned_tail: bool,
+        /// With `--file`: accept an export that holds no entry (of a log with none yet, or of a
+        /// range past its head). Without it such a file fails: it shows nothing of what the
+        /// log holds. A file that holds no entry although its header names some fails either
+        /// way. Several files never link when one of them is empty.
+        #[arg(long, requires = "file")]
+        allow_empty: bool,
         /// With `--file`: checkpoints shipped off the host by `[audit.sink]` (the file sink's
         /// JSON Lines, webhook bodies one per line, or bare checkpoint lines). Every shipped
         /// checkpoint inside the export's range must match the export's checkpoint at that
@@ -1698,10 +1737,22 @@ pub(crate) enum AuditCmd {
         /// differs was signed again after it was shipped (SR-21). Shipped prune anchors are
         /// checked too: the anchor of the boundary right before the export's start must be the
         /// export header's anchor, and an anchor that says entries the export holds were
-        /// pruned means the log was rewound. Exits 2 on any mismatch. With several files,
-        /// each file is checked against it.
+        /// pruned means the log was rewound. The export's entry at the seq of a shipped
+        /// prune's record must be the one the anchor signs. Exits 2 on any mismatch. With
+        /// several files, each file is checked against it.
         #[arg(long, requires = "file")]
         checkpoints: Option<std::path::PathBuf>,
+        /// With `--checkpoints`: the export is to run to the head of the log, so a shipped
+        /// checkpoint past its end is a mismatch, and so is a shipped prune anchor whose prune
+        /// record is past it. A shipped file with no checkpoint of an entry fails too: nothing
+        /// in it shows how far the log ran. An export that starts after the newest shipped
+        /// checkpoint fails unless its header holds the anchor of the prune before it, or its
+        /// first entry follows the one that checkpoint signs. Without this flag, newer shipped
+        /// items are only counted. With several files it applies to the last one only, whatever
+        /// the earlier ones hold. Collect the shipped copies first and export after that: a
+        /// checkpoint signed after the export is past its end too.
+        #[arg(long, requires = "checkpoints")]
+        expect_head: bool,
         /// Verify this tenant's audit chain, not the default chain's. Without `--file`, the
         /// server walks it (`GET /t/<tenant>/admin/audit/verify`, with a token of the tenant's
         /// operators). With `--file`, the files are exports of it: every entry must name the
@@ -1709,7 +1760,7 @@ pub(crate) enum AuditCmd {
         /// header names another chain is refused. An imported chain (its form is in the
         /// export's header, format v3) is checked in that form: its imported section under
         /// `--source-jwks`. Without `--jwks` the keys are fetched from
-        /// `<server>/t/<tenant>/.well-known/jwks.json`. Not with `--checkpoints`: shipped
+        /// `<server>/t/<tenant>/.well-known/attenuo-audit-keys.json`. Not with `--checkpoints`: shipped
         /// items are checked for the default chain only.
         #[arg(long, conflicts_with_all = ["checkpoints", "platform"])]
         tenant: Option<String>,
@@ -1722,8 +1773,9 @@ pub(crate) enum AuditCmd {
         /// the server. Not with `--checkpoints`.
         #[arg(long, conflicts_with = "checkpoints")]
         platform: bool,
-        /// With `--file --tenant`: the JWK Set of the source store of an imported chain (the
-        /// keys that signed what the tenant's chain held before the import). Its keys vouch
+        /// With `--file --tenant`: the JWK Set of the source store of an imported chain, such
+        /// as its saved audit keys document (the keys that signed what the tenant's chain held
+        /// before the import). Its keys vouch
         /// for the imported section only (checkpoints and anchors at or below
         /// `--imported-through`), never for the tenant's own rows; a checkpoint of the
         /// imported section signed by a key of `--jwks` alone fails. Needs
@@ -1781,7 +1833,8 @@ pub(crate) enum AuditCmd {
     /// The steps: ask the server for the plan (the largest boundary its guards allow at or
     /// below `--through`, or for entries older than `--before`); export `from..=through` to a
     /// temporary file next to `--archive` (mode 0600 on Unix), flushed to disk; verify it
-    /// strictly with the JWKS (`--jwks`, else the server's `/.well-known/jwks.json`) and check
+    /// strictly with the keys of the audit log (`--jwks`, else the server's
+    /// `/.well-known/attenuo-audit-keys.json`) and check
     /// it is the plan's range; move it to `--archive` (never over an existing file); take the
     /// SHA-256 of its bytes; and `POST /admin/audit/prune` with the archive's first seq and
     /// last entry hash, which the server checks before it signs that digest into the prune
@@ -1808,9 +1861,11 @@ pub(crate) enum AuditCmd {
         /// entries.
         #[arg(long, value_name = "PATH", required_unless_present = "dry_run")]
         archive: Option<std::path::PathBuf>,
-        /// JWKS file holding the issuer keys to verify the archive with; without it the JWKS
-        /// is fetched from `<server>/.well-known/jwks.json`, which only shows that the archive
-        /// is consistent with the keys the server publishes.
+        /// A file with the keys of the audit log to verify the archive with: a saved
+        /// `/.well-known/attenuo-audit-keys.json`, or a JWK Set. Without it the keys are
+        /// fetched from `<server>/.well-known/attenuo-audit-keys.json` (from a server that does
+        /// not have that document, from its JWKS), which only shows that the archive is
+        /// consistent with the keys the server publishes.
         #[arg(long)]
         jwks: Option<std::path::PathBuf>,
         /// Print the plan and stop. Changes nothing.
@@ -1892,6 +1947,31 @@ pub(crate) enum AuditCmd {
         /// Also accept a marker row that does not parse as one (it was planted or damaged).
         #[arg(long, requires = "acknowledge_head_seq")]
         acknowledge_unreadable: bool,
+    },
+    /// Show the mark of a restored backup, and set or change it, offline, with every server
+    /// stopped. Talks to no server and needs no token.
+    ///
+    /// `audit backup` marks the copy it writes. The first server that starts on a marked file
+    /// revokes every lease and ends every console session, because the file cannot say what was
+    /// revoked after the copy was taken. `--end-access` sets the mark on a file that was restored
+    /// from a copy without one: stop and copy, a volume snapshot, or a backup made by an older
+    /// attenuo. It also takes back a `--keep-access`. `--keep-access` has the next server keep the
+    /// leases and sessions of a marked file: only for a copy taken after the server stopped for
+    /// good, so that nothing was written after it. The next server writes an audit record either
+    /// way. `store import` refuses a marked file until a server ended the access and recorded that,
+    /// or it was kept. This command refuses while a server holds the file (its `<db>.lock`), and
+    /// changes nothing but the mark. Exits 0 when it did what was asked, 2 when `--keep-access`
+    /// found nothing to keep or the file is in use, 1 on an error.
+    RestoreMark {
+        /// The database file: the server's `[audit] sqlite_path`.
+        #[arg(long, value_name = "PATH")]
+        db: std::path::PathBuf,
+        /// Mark the file: the next server ends the access in it.
+        #[arg(long, conflicts_with = "keep_access")]
+        end_access: bool,
+        /// Let the next server keep the access in a marked file.
+        #[arg(long)]
+        keep_access: bool,
     },
     /// Export entries `--from` to `--to` (inclusive) and the checkpoints inside that range.
     /// Defaults to the whole log. Writes to stdout unless `--out` is given.
@@ -2097,6 +2177,9 @@ pub(crate) enum PolicyCmd {
     /// Run YAML policy test files, offline by default (`--via` sends them to a server). Exit 0
     /// if every case passes, 2 if any fails, 1 if a file cannot be run. Ends with the policies
     /// no case exercised.
+    #[command(after_long_help = r#"Examples:
+  Run the GitHub demo's policy cases offline from the repository root.
+  attenuo policy test examples/github-leak-demo/policy_test.yaml"#)]
     Test(TestArgs),
     /// Parse a Cedar policy file and validate it against the generated schema, printing
     /// errors with line and column. Exit 0 if clean, 2 if it has errors.
@@ -2327,6 +2410,44 @@ mod tests {
     fn clap_definition_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn long_help_examples_parse() {
+        for command in [
+            "call",
+            "lease revoke",
+            "approval grant",
+            "audit verify",
+            "policy test",
+            "health",
+        ] {
+            let help = |flag: &str| {
+                let mut args: Vec<_> = command.split_whitespace().collect();
+                args.push(flag);
+                let error = parse(&args).unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+                error.to_string()
+            };
+            assert!(!help("-h").contains("Examples:"));
+            let long = help("--help");
+            let (_, examples) = long
+                .split_once("Examples:")
+                .unwrap_or_else(|| panic!("{command} has no examples"));
+            let mut count = 0;
+            // Each example is a single command with no spaces inside argument values.
+            for line in examples
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("attenuo "))
+            {
+                assert!(line.starts_with(&format!("attenuo {command}")), "{line}");
+                Cli::try_parse_from(line.split_whitespace())
+                    .unwrap_or_else(|e| panic!("{line}: {e}"));
+                count += 1;
+            }
+            assert!(count > 0, "{command} has no example command");
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use attenuo_server::{AppState, Config};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
-const ADMIN: &str = "leadership-admin";
+const ADMIN: &str = "leadership-admin-0123456789abcdef";
 
 const CONFIG: &str = r#"
 [server]

@@ -39,7 +39,7 @@ and attenuo in a second one, from the checkout, with the same `ATTENUO_ADMIN_TOK
 target/debug/attenuo-server --config data/dev.toml   # or ATTENUO_CONFIG=data/dev.toml
 ```
 
-With an identity provider, run `config/example.toml` as it ships instead. The example ships no admin token. On a loopback `listen` address a missing, short or placeholder token only produces a warning (and without one the admin routes answer 403); on any other address the server refuses to start unless the token is at least 32 bytes and not a published placeholder, or named operators with their own tokens and roles are configured instead (`[[admin.operators]]`, `attenuo admin operator new`). Revocations, policy reloads and dev root mints are written to the audit log as admin actions, under the operator who took them.
+With an identity provider, run `config/example.toml` as it ships instead. The example ships no admin token. While the server is reached from its own host only, a missing, short or placeholder token only produces a warning (and without one the admin routes answer 403). When it is [reachable from another host](../reference/config.md#what-counts-as-reachable-from-another-host), also through a proxy, it refuses to start unless the token is at least 32 bytes and not a published placeholder, or named operators with their own tokens and roles are configured instead (`[[admin.operators]]`, `attenuo admin operator new`). Revocations, policy reloads and dev root mints are written to the audit log as admin actions, under the operator who took them.
 
 The flows below use `curl` and `jq`, in a third terminal with the same `ATTENUO_ADMIN_TOKEN`. [Getting started](getting-started.md) covers the same ground step by step.
 

@@ -183,9 +183,9 @@ pub struct Approval {
     pub arguments: Value,
     /// The run's output labels when the call was gated.
     pub labels: Vec<ApprovalLabel>,
-    /// The call's arguments that matched an untrusted result of the run (ADR-0009 phase 2),
-    /// as in the gated decision's `labels.untrusted_args`. Empty when none matched, and for
-    /// approvals stored before phase 2.
+    /// The call's arguments that matched an untrusted result of the run, or were not looked up
+    /// (ADR-0009 phase 2), as in the gated decision's `labels.untrusted_args`. Empty when there
+    /// are none, and for approvals stored before phase 2.
     pub untrusted_args: Vec<UntrustedArg>,
     /// Id of the decision record that answered `approval_required`.
     pub decision_id: String,

@@ -1,9 +1,9 @@
 //! The `Authorization` request header (RFC 9110 §11.6.2), as the proxy and the server read it.
 //!
 //! Both accept the `Bearer` (RFC 6750 §2.1) and `DPoP` (RFC 9449 §7.1) schemes and nothing
-//! else. Whether a token needs a proof depends on the token, not on the scheme, so the parser
-//! does not say which scheme it saw. Each caller maps a `None` to its own error type, and
-//! handles an absent or non-ASCII header itself.
+//! else. Which scheme a token may use depends on how it is bound, so that is judged once the
+//! token is verified, and the parser does not say which scheme it saw. Each caller maps a
+//! `None` to its own error type, and handles an absent or non-ASCII header itself.
 
 /// The token of an `Authorization` header value of the form `<scheme> <token>`, where
 /// `<scheme>` is `Bearer` or `DPoP` in any letter case. `None` when the value has no space,

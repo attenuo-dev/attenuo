@@ -51,6 +51,31 @@ pub fn is_invisible(c: char) -> bool {
     INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
 }
 
+/// The most characters a reason may have that a person gives for an act ([`reason_problem`]).
+pub const MAX_REASON: usize = 500;
+
+/// Why `reason` is refused, if it is: blank, longer than [`MAX_REASON`] characters, or holding
+/// a control character or a character that changes how text around it reads without showing
+/// ([`is_invisible`]: format characters such as bidirectional controls and isolates, zero-width
+/// characters, the word joiner, the byte order mark, the soft hyphen and tags; line and
+/// paragraph separators; fillers and variation selectors), so that a reason shown later reads
+/// as it was written.
+pub fn reason_problem(reason: &str) -> Option<&'static str> {
+    if reason.trim().is_empty() {
+        return Some("is blank");
+    }
+    if reason.chars().count() > MAX_REASON {
+        return Some("is too long");
+    }
+    if reason.chars().any(char::is_control) {
+        return Some("holds a control character");
+    }
+    if reason.chars().any(is_invisible) {
+        return Some("holds an invisible formatting character");
+    }
+    None
+}
+
 /// What [`bounded`] ends a text with that it cut.
 pub const CUT: &str = " [cut]";
 
@@ -89,6 +114,22 @@ pub fn bounded(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_is_1_to_500_characters_that_show() {
+        for good in ["case 12", "\u{e9}", &"\u{e9}".repeat(MAX_REASON)] {
+            assert_eq!(reason_problem(good), None, "{good:?}");
+        }
+        for (bad, problem) in [
+            ("", "is blank"),
+            (" \t", "is blank"),
+            (&"a".repeat(MAX_REASON + 1), "is too long"),
+            ("a\nb", "holds a control character"),
+            ("a\u{200b}b", "holds an invisible formatting character"),
+        ] {
+            assert_eq!(reason_problem(bad), Some(problem), "{bad:?}");
+        }
+    }
 
     /// The list is part of what a server takes: a `sub`, a `subject_prefix` and a reason with a
     /// character of it are refused. So every character is pinned, not only a few.

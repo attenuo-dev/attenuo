@@ -128,13 +128,13 @@ impl crate::AuditTenancy for MemoryAudit {
     }
 
     fn tenant_file_key(&self) -> Result<crate::TenantFileKey, AuditError> {
-        use ring::rand::SecureRandom;
+        use aws_lc_rs::rand::SecureRandom;
         let mut key = self.file_key.lock()?;
         if let Some(key) = &*key {
             return Ok(key.clone());
         }
         let mut random = zeroize::Zeroizing::new([0u8; 32]);
-        ring::rand::SystemRandom::new()
+        aws_lc_rs::rand::SystemRandom::new()
             .fill(&mut *random)
             .map_err(|_| AuditError::Storage("could not make the key of the files".into()))?;
         Ok(key.insert(crate::TenantFileKey::derive(&random)?).clone())
@@ -233,6 +233,20 @@ impl crate::AuditTenancy for MemoryAudit {
             head_seq: entries.last().map_or(0, |e| e.seq),
             entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
             ..crate::names::NameCounts::default()
+        })
+    }
+
+    /// The memory store signs no checkpoint.
+    fn tenant_chain_signed(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<crate::names::ChainSigned, AuditError> {
+        crate::names::check_name(tenant)?;
+        let chains = self.tenants.lock()?;
+        let head = chains.get(tenant).and_then(|c| c.last());
+        Ok(crate::names::ChainSigned {
+            head_seq: head.map_or(0, |e| e.seq),
+            signed_through: None,
         })
     }
 }
@@ -391,6 +405,16 @@ impl AuditChainsIn for MemoryAudit {
     /// No checkpoint is ever owed, as for one chain.
     fn chains_checkpoint_if_new(&self, _now: OffsetDateTime) -> Result<usize, AuditError> {
         Ok(0)
+    }
+
+    /// Nothing is asked: the memory store signs no checkpoint.
+    fn chains_checkpoint_heads(
+        &self,
+        tenants: &[TenantId],
+        _now: OffsetDateTime,
+    ) -> Result<Vec<Result<(), AuditError>>, AuditError> {
+        tenants.iter().try_for_each(|t| tenant_chain(t).map(drop))?;
+        Ok(tenants.iter().map(|_| Ok(())).collect())
     }
 
     /// Nothing: the memory store keeps no checkpoint and no anchor.
