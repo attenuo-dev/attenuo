@@ -5057,7 +5057,8 @@ pub(crate) fn reports(state: &AppState) -> bool {
 /// From the files on disk when they give every digest a takeover compares
 /// ([`OnDisk::as_a_takeover_reads`]); with keys this node does not read between takeovers (those
 /// of an external signer), files not read in time, or a tenant's files that its last load
-/// refused or a load would refuse now, the value its last refused takeover printed over that same record; otherwise `None`.
+/// refused or a load would refuse now, the value its last refused takeover printed over that
+/// same record; otherwise `None`.
 #[cfg(feature = "postgres")]
 fn accept_value(
     files: Option<&OnDisk>,

@@ -15,7 +15,7 @@
 //!   ([`crate::tenancy::runtime`]).
 //! - A refusal is not kept, and it removes what was known. A tenant whose policies do not build
 //!   is built, and refused with the reason, at every pass; one refused for another cause is
-//!   built again when that is mended. Only three leave what is known, since none has looked at
+//!   built again when that is mended. Only these leave what is known, since none has looked at
 //!   the policies: a guard reload that finds other files than those in force
 //!   ([`crate::tenancy::guard`]), a tenants reload or a guard reload that did not get the
 //!   tenant's files in time ([`crate::tenancy::reads::NoAnswer::Late`]), and the cluster report
@@ -39,7 +39,8 @@
 //! - The cluster report checks the tenants whose files changed
 //!   ([`crate::tenancy::report_checks`]), and its builds count here as any other's: the load
 //!   that follows finds the policies built. A refusal by the checks of a tenant's sections
-//!   counts too, one by the part that reads its files does not.
+//!   counts too. One by the part that reads its files does not, nor one for a token that is
+//!   another's: its policies did build.
 //!
 //! **Several tenants at a time.** At a start [`in_order`] spreads the tenants over a few threads
 //! of its own and gives the answers in the order of the names. A reload reads the files within

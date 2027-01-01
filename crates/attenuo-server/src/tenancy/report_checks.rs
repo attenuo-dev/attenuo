@@ -12,15 +12,16 @@
 //!   CRL that ran out. Their policies are not built again ([`super::policy_checks`]).
 //! - **A refusal is kept for [`KEPT`]**, for the same files and the same guard: policies that do
 //!   not build are built again at each check. So what puts a tenant right without a change of its
-//!   files counts within that time. A refusal by the part that reads the files is not kept.
+//!   files counts within about that time. A refusal by the part that reads the files is not kept.
 //! - **One pass at a time**, so that many reports do not take the places of a takeover's builds.
 //!   What a pass found counts for as long again as it took ([`serves_for`]), for the same files
 //!   and guard. So with many tenants, where a pass takes longer than a report waits, a later
-//!   report has its answer, and the reports that waited do not repeat it.
+//!   report has its answer, and the reports that waited do not repeat it. Each answer above is
+//!   then later by up to the time of a pass and the time it serves.
 //! - **With the guard that is on disk**, as a takeover reloads the guard before the tenants.
 //! - **Not known is refused.** Files that change while they are read, a guard that cannot be
 //!   read or does not parse, a check that is late: the report then names the tenant, and the
-//!   next one looks again.
+//!   next pass looks again.
 //!
 //! What it does not see:
 //!

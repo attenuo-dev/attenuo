@@ -279,7 +279,14 @@ async fn a_long_pass_serves_the_reports_after_it() {
     let (_, state) = f.server();
     let checks = &state.tenancy().unwrap().policy_checks;
     let took = Duration::from_secs(1);
-    checks.on_build.set(move |_| std::thread::sleep(took));
+    let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let all_wait = Arc::clone(&waiting);
+    checks.on_build.set(move |_| {
+        while all_wait.load(Ordering::SeqCst) < 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(took);
+    });
     edit(&f.policy_file("alpha"), |text| {
         format!("{text}// changed\n")
     });
@@ -287,6 +294,7 @@ async fn a_long_pass_serves_the_reports_after_it() {
     std::thread::scope(|s| {
         for _ in 0..3 {
             s.spawn(|| {
+                waiting.fetch_add(1, Ordering::SeqCst);
                 assert!(named_by_the_next(&state).is_empty());
                 checks.keep_only(|_| false);
             });
