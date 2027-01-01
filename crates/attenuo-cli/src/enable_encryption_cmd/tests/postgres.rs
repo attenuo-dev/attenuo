@@ -173,11 +173,11 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
     assert_eq!(codes(&real, "checks_passed"), CHECKS);
     let steps = real.json["next_steps"].as_array().unwrap();
     let vacuum = format!(
-        "run `VACUUM \"{}\".budget_meta` in the ",
+        " then run `VACUUM (FULL, ANALYZE) \"{}\".budget_meta` in the database as the owner ",
         db.s.config.schema
     );
     let order = [
-        vacuum.as_str(),
+        "end every transaction in the database that is older than this step",
         "the write-ahead log, its archive and ",
         "keep a copy of the key file",
         "have the [encryption] section in the config of every server",
@@ -188,6 +188,7 @@ fn a_schema_is_checked_encrypted_once_and_reported() {
     for (step, part) in steps.iter().zip(order) {
         assert!(step.as_str().unwrap().starts_with(part), "{steps:#?}");
     }
+    assert!(steps[0].as_str().unwrap().contains(&vacuum), "{steps:#?}");
     no_code_is_told(&dry);
     no_code_is_told(&real);
     let left = "SELECT string_agg(purpose || ' ' || state, ',' ORDER BY purpose) \
@@ -447,7 +448,6 @@ fn the_vacuum_names_one_table_whatever_the_schema_is_called() {
     let Some(s) = stopped("the_vacuum_names_one_table", 0, false) else {
         return;
     };
-    assert_eq!(vacuum_of("attenuo"), "VACUUM \"attenuo\".budget_meta");
     let own = &s.config.schema;
     for (schema, quoted) in [
         (format!("{own}Order"), format!("\"{own}Order\"")),
@@ -458,7 +458,10 @@ fn the_vacuum_names_one_table_whatever_the_schema_is_called() {
         s.sql(&format!(
             "CREATE SCHEMA {quoted}; CREATE TABLE {quoted}.budget_meta (a int)"
         ));
-        assert_eq!(vacuum_of(&schema), format!("VACUUM {quoted}.budget_meta"));
+        assert_eq!(
+            vacuum_of(&schema),
+            format!("VACUUM (FULL, ANALYZE) {quoted}.budget_meta")
+        );
         s.sql(&vacuum_of(&schema));
     }
 }
@@ -484,8 +487,10 @@ impl Drop for Done<'_> {
 }
 
 /// Right after the step the file of `budget_meta` still holds the old rows, with the keys of the
-/// run limits in the clear. The report says which statement takes them away, and it does, for a
-/// login with no other right and while tables that are not attenuo's are dropped beside it.
+/// run limits in the clear, and so do the statistics on it once someone ran `ANALYZE`. The report
+/// says which statement takes them away. It does so for a login with no other right, while tables
+/// that are not attenuo's are dropped beside it, and with more old rows in the file than the live
+/// ones can lie on, as after an import that was rolled back.
 #[test]
 fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     let test = "the_vacuum_of_the_report_takes_the_clear_keys_away";
@@ -495,7 +500,21 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     let clear = db.text("SELECT string_agg(value, ',') FROM budget_meta");
     let clear: Vec<&str> = clear.split(',').collect();
     assert_eq!(clear.len(), 3);
+    for _ in 0..3 {
+        db.s.sql("BEGIN; UPDATE {schema}.budget_meta SET value = value; ROLLBACK");
+    }
+    db.s.sql("ANALYZE {schema}.budget_meta");
     let real = db.run(REAL);
+    let admin = owner.admin.handle.as_ref().unwrap();
+    let in_text = |sql: &str| {
+        let text = admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
+        clear.iter().filter(|key| text.contains(**key)).count()
+    };
+    let statistics = format!(
+        "SELECT coalesce(string_agg(concat(most_common_vals, histogram_bounds), ','), '') \
+         FROM pg_stats WHERE schemaname = '{}' AND tablename = 'budget_meta'",
+        db.s.config.schema
+    );
     // Only a superuser reads a table's file.
     let held = || {
         owner.admin.sql("CHECKPOINT");
@@ -503,11 +522,9 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
             "SELECT encode(pg_read_binary_file(pg_relation_filepath('{}.budget_meta')), 'escape')",
             db.s.config.schema
         );
-        let admin = owner.admin.handle.as_ref().unwrap();
-        let file = admin.with_raw_tx(|tx| tx.value_text(&file)).unwrap();
-        clear.iter().filter(|key| file.contains(**key)).count()
+        (in_text(&file), in_text(&statistics))
     };
-    assert_eq!(held(), 3, "the step leaves them");
+    assert_eq!(held(), (3, 3), "the step leaves them");
     let step = real.json["next_steps"][0].as_str().unwrap();
     let statement = step.split('`').nth(1).unwrap();
     let until = Instant::now() + Duration::from_secs(60);
@@ -533,7 +550,7 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
     });
     // A transaction of another test that is older than the step keeps the old rows until it ends.
     let until = Instant::now() + Duration::from_secs(60);
-    while held() != 0 {
+    while held() != (0, 0) {
         assert!(Instant::now() < until, "after {statement}");
         std::thread::sleep(Duration::from_millis(100));
         db.s.sql(statement);

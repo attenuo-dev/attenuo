@@ -699,10 +699,10 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
         )],
         AnyStore::Postgres(pg) => vec![
             format!(
-                "run `{}` in the database as the owner of {}: until then the \
-                 file of that table holds the old versions of its rows, which are the keys of \
-                 the run limits in the clear. End every transaction in the database that is older \
-                 than this step first: it keeps them",
+                "end every transaction in the database that is older than this step, prepared ones \
+                 too, then run `{}` in the database as the owner of {}: until then the file of \
+                 that table and the statistics on it can hold the keys of the run limits in the \
+                 clear. A warning that the table was skipped says that the login is not the owner",
                 crate::render::escape_controls(&vacuum_of(&pg.schema)),
                 name(store)
             ),
@@ -714,12 +714,21 @@ fn clear_copies(store: &AnyStore) -> Vec<String> {
     }
 }
 
-/// The statement that takes the old rows of `budget_meta` in `schema` away. It names the table:
-/// without a name, and for a login that is no superuser, `VACUUM` looks up the rights on every
-/// table of the database. It ends with an error when one of them is dropped in that moment, also
-/// one that is not attenuo's.
+/// The statement after which the file of `budget_meta` in `schema` and the statistics on it hold
+/// no key in the clear.
+///
+/// `FULL` writes a new file: a plain `VACUUM` leaves the bytes of an old row where no other row
+/// comes to lie, as after an import that was rolled back. `ANALYZE` makes the statistics anew,
+/// which can hold the values of a table as they were.
+///
+/// It names the table. Without a name, and for a login that is no superuser, `VACUUM` looks up
+/// the rights on every table of the database. It ends with an error when one of them is dropped
+/// in that moment, also one that is not attenuo's.
 fn vacuum_of(schema: &str) -> String {
-    format!("VACUUM \"{}\".budget_meta", schema.replace('"', "\"\""))
+    format!(
+        "VACUUM (FULL, ANALYZE) \"{}\".budget_meta",
+        schema.replace('"', "\"\"")
+    )
 }
 
 /// The step after a run that found a program reading the file.
