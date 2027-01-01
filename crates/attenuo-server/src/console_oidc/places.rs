@@ -336,7 +336,7 @@ impl Lane {
             // One that went away needs no answer.
             let _ = waiter.answer.send(Err(NoPlace::now()));
         }
-        self.show(&state);
+        // Each of them shows the numbers when it leaves ([`Turn`]).
     }
 
     /// How many places it gave, for a test.

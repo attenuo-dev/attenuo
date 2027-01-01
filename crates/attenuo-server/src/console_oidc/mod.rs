@@ -1488,22 +1488,7 @@ async fn finish_login(
         .or_else(|| known_browser(oidc, headers, ctx.state.now()))
         .filter(|account| !oidc.refused_codes.too_many(&account.tag));
     let place = match known {
-        Some(account) => {
-            let group = if account.tenants_only {
-                Group::Tenants
-            } else {
-                Group::Main
-            };
-            let place = oidc.kept.place(group, &kept_name(&account)).await;
-            // The account became unknown while this one went into the room: it comes back.
-            place.and_then(|place| {
-                if oidc.refused_codes.too_many(&account.tag) {
-                    drop(place);
-                    return Err(NoPlace::now());
-                }
-                Ok(place)
-            })
-        }
+        Some(account) => kept_place(oidc, &account).await,
         None => oidc.places.place(Group::Main, client).await,
     };
     let place = match place {
@@ -1565,6 +1550,22 @@ async fn ask_and_finish(
     let verified = ask_provider(&ctx.oidc, values, code, known, now).await;
     drop(place);
     finish_verified(ctx, sign_in, step_up, &verified?, &values.nonce, now).await
+}
+
+/// A kept place for a callback of `account`.
+async fn kept_place(oidc: &ConsoleOidc, account: &Account) -> Result<Place, NoPlace> {
+    let group = if account.tenants_only {
+        Group::Tenants
+    } else {
+        Group::Main
+    };
+    let place = oidc.kept.place(group, &kept_name(account)).await?;
+    // The account became unknown while this one went into the room, or just after it was given
+    // the place: it comes back.
+    if oidc.refused_codes.too_many(&account.tag) {
+        return Err(NoPlace::now());
+    }
+    Ok(place)
 }
 
 /// The name of an account at the kept places.
