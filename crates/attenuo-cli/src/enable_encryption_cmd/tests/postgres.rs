@@ -503,7 +503,6 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
         db.s.sql("BEGIN; UPDATE {schema}.budget_meta SET value = value; ROLLBACK");
     }
     db.s.sql("ANALYZE {schema}.budget_meta");
-    let real = db.run(REAL);
     let admin = owner.admin.handle.as_ref().unwrap();
     let in_text = |sql: &str| {
         let text = admin.with_raw_tx(|tx| tx.value_text(sql)).unwrap();
@@ -523,8 +522,19 @@ fn the_vacuum_of_the_report_takes_the_clear_keys_away() {
         );
         (in_text(&file), in_text(&statistics))
     };
-    assert_eq!(held(), (3, 3), "the step leaves them");
-    let step = real.json["next_steps"][0].as_str().unwrap();
+    // A transaction that is older than the step keeps the old rows, and the statement ends as
+    // usual. So the report says what to look for, and to run it again.
+    let older = admin.with_raw_tx(|tx| {
+        tx.value_text("SELECT pg_current_xact_id()::text")?;
+        let real = db.run(REAL);
+        assert_eq!(held(), (3, 3), "the step leaves them");
+        let step = real.json["next_steps"][0].as_str().unwrap().to_owned();
+        db.s.sql(step.split('`').nth(1).unwrap());
+        assert_eq!(held(), (3, 0), "an older transaction keeps the rows");
+        Ok(step)
+    });
+    let step = older.unwrap();
+    assert!(step.contains("again until it says `0 dead row versions cannot be removed yet`"));
     let statement = step.split('`').nth(1).unwrap();
     let until = Instant::now() + Duration::from_secs(60);
     let (done, drops) = (AtomicBool::new(false), AtomicUsize::new(0));
