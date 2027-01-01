@@ -890,6 +890,20 @@ mod tests {
             .map(|t| t.as_str().unwrap().to_owned())
     }
 
+    /// What an approval does not name is in its JSON only when there is some.
+    #[test]
+    fn an_approval_says_what_it_does_not_name() {
+        let mut a = granted("a");
+        let v = approval_json(&a, a.created_at);
+        assert!(v.get("index_incomplete").is_none(), "{v}");
+        assert!(v.get("untrusted_args_left_out").is_none(), "{v}");
+        a.index_incomplete = true;
+        a.untrusted_args_left_out = 2;
+        let v = approval_json(&a, a.created_at);
+        assert_eq!(v["index_incomplete"], true);
+        assert_eq!(v["untrusted_args_left_out"], 2);
+    }
+
     /// A token that ends before its approval says when, so that the reader does not take the
     /// approval's end for the token's; the fraction of a second a token cannot hold is no
     /// earlier end.

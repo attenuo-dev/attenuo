@@ -691,6 +691,7 @@ async fn a_run_that_read_a_long_page_says_so_everywhere() {
         (&v["decision"], &v["context"]["index_incomplete"]),
         (&json!(true), &json!(true))
     );
+    assert!(v["context"].get("untrusted_args_left_out").is_none(), "{v}");
     let id = data["approval_id"].as_str().unwrap();
     let a = h.admin_get(&format!("/admin/approvals/{id}")).await;
     assert_eq!(a["index_incomplete"], true, "{a}");

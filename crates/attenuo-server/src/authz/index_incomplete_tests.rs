@@ -3,7 +3,7 @@
 //! the file asks about then.
 
 use super::*;
-use attenuo_audit::{MemoryAudit, MemoryLeaseStore, RunLabel, SqliteLeaseStore};
+use attenuo_audit::{AuditSink, MemoryAudit, MemoryLeaseStore, RunLabel, SqliteLeaseStore};
 use attenuo_audit::{TenantLeaseStore, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 use attenuo_core::fingerprint::{fingerprints, MAX_FINGERPRINTS_PER_VALUE, MAX_KGRAM_CHARS};
 use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser, ResultCall};
@@ -27,7 +27,7 @@ struct Bed {
     now: OffsetDateTime,
 }
 
-fn pipeline(leases: Arc<dyn TenantLeaseStore>, audit: Arc<MemoryAudit>) -> Pipeline {
+fn pipeline(leases: Arc<dyn TenantLeaseStore>, audit: Arc<dyn AuditSink>) -> Pipeline {
     let read = || ToolAttrs::new().readonly(true);
     let catalog = ToolCatalog::new()
         .with(
@@ -352,4 +352,28 @@ fn arguments_without_an_entry_are_counted() {
             .unwrap();
         assert_eq!(approval.untrusted_args_left_out, left_out);
     }
+}
+
+/// A call that is refused because its decision cannot be recorded says the same of its arguments.
+#[test]
+fn a_refusal_without_a_record_says_it_too() {
+    let now = OffsetDateTime::now_utc();
+    let leases = Arc::new(MemoryLeaseStore::new());
+    let audit = Arc::new(super::budget_tests::FlakyAudit::default());
+    let b = Bed {
+        p: pipeline(leases.clone(), audit.clone()),
+        leases,
+        audit: Arc::default(),
+        now,
+    };
+    let c = b.run("run");
+    b.record(&c, "web", "fetch", &page("see host-1.example now"));
+    b.record(&c, "web", "fetch", &page(&listing(20_000)));
+    audit.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let copied: serde_json::Map<String, Value> = (0..70)
+        .map(|i| (format!("a{i:03}"), json!("host-1.example")))
+        .collect();
+    let d = b.p.decide(&c, &mail(copied.into()), now);
+    assert_eq!(d.reason, REASON_AUDIT_ERROR);
+    assert_eq!((d.untrusted_args_left_out, d.index_incomplete), (6, true));
 }

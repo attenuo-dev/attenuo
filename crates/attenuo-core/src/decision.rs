@@ -1121,6 +1121,38 @@ mod tests {
         }
     }
 
+    /// A record with nothing left out has neither member, so a reader that does not know them
+    /// still checks it.
+    #[test]
+    fn labels_name_what_was_left_out_only_when_something_was() {
+        let of = |l: &RecordLabels| serde_json::to_value(l).unwrap();
+        let mut labels = RecordLabels {
+            tainted_by: vec![4],
+            ..RecordLabels::default()
+        };
+        assert_eq!(of(&labels), serde_json::json!({"tainted_by": [4]}));
+        labels.untrusted_args_left_out = 2;
+        labels.index_incomplete = true;
+        let v = serde_json::json!({
+            "tainted_by": [4], "untrusted_args_left_out": 2, "index_incomplete": true
+        });
+        assert_eq!(of(&labels), v);
+        assert_eq!(serde_json::from_value::<RecordLabels>(v).unwrap(), labels);
+        for only in [
+            RecordLabels {
+                untrusted_args_left_out: 1,
+                ..RecordLabels::default()
+            },
+            RecordLabels {
+                index_incomplete: true,
+                ..RecordLabels::default()
+            },
+        ] {
+            assert!(!only.is_empty());
+        }
+        assert!(RecordLabels::default().is_empty());
+    }
+
     /// A result record names the chain and the call as the decision on that call does,
     /// though the proxy keeps only their names and the digest of the arguments.
     #[test]
