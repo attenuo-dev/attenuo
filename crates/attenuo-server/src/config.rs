@@ -122,7 +122,7 @@ pub fn is_placeholder_client_secret(secret_sha256: &str) -> bool {
 
 /// The `[[agents]]` and `[[peps]]` entries whose `secret_sha256` is the digest of a published
 /// example secret ([`is_placeholder_client_secret`]), in file order, each as its section and
-/// its id (escaped).
+/// its id (escaped, and at most 200 characters of it).
 pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) -> Vec<String> {
     [("[[agents]]", agents), ("[[peps]]", peps)]
         .into_iter()
@@ -133,7 +133,7 @@ pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) 
                         .as_deref()
                         .is_some_and(is_placeholder_client_secret)
                 })
-                .map(move |a| format!("{section} `{}`", a.id.escape_debug()))
+                .map(move |a| format!("{section} `{}`", crate::clientauth::shown(&a.id)))
         })
         .collect()
 }
@@ -147,15 +147,21 @@ pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) 
 /// # Errors
 ///
 /// When such an entry exists and `exposure` is `Some`. The message names the entries, never a
-/// digest.
+/// digest. It and the warning name at most 16 of them, and count the others.
 pub(crate) fn check_client_secrets(
     agents: &[AgentConfig],
     peps: &[AgentConfig],
     exposure: Option<&Exposure>,
 ) -> anyhow::Result<Option<String>> {
-    let found = placeholder_client_secrets(agents, peps);
+    const NAMED: usize = 16;
+    let mut found = placeholder_client_secrets(agents, peps);
     if found.is_empty() {
         return Ok(None);
+    }
+    let more = found.len().saturating_sub(NAMED);
+    if more > 0 {
+        found.truncate(NAMED);
+        found.push(format!("{more} more"));
     }
     let problem = format!(
         "{}: secret_sha256 is the digest of a published example secret",
@@ -3973,7 +3979,7 @@ pub struct IdpConfig {
     /// Per-agent client id at this IdP: agent id to the `aud` its ID tokens carry. An ID
     /// token is accepted only from the agent whose entry its `aud` names, and `azp` must name
     /// it too when `aud` lists several values (SR-37). An agent without an entry must have a
-    /// client id equal to its agent id; the server warns at startup for each such agent.
+    /// client id equal to its agent id; the server warns at startup when there are such agents.
     #[serde(default)]
     pub client_ids: BTreeMap<String, String>,
     /// For a multi-tenant issuer (one `iss` for several tenants): the tenant whose users this
@@ -7228,6 +7234,41 @@ mod tests {
                 assert!(err.contains(id), "{err}");
             }
         }
+    }
+
+    /// However many entries hold a published secret, and however long their ids are, the
+    /// warning and the refusal name 16 of them, each by 200 characters, and count the others.
+    #[test]
+    fn a_warning_about_published_client_secrets_is_short() {
+        let text = include_str!("../../../config/example.toml");
+        let mut cfg = Config::from_toml(text).unwrap();
+        let coder = cfg.agents[0].clone();
+        cfg.agents = (0..20)
+            .map(|i| AgentConfig {
+                id: format!("{i}-{}", "x".repeat(100_000)),
+                ..coder.clone()
+            })
+            .collect();
+        let warnings = [
+            check_client_secrets(&cfg.agents, &[], None)
+                .unwrap()
+                .unwrap(),
+            {
+                cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+                secrets_check(&cfg).unwrap_err().to_string()
+            },
+        ];
+        for why in warnings {
+            assert!(why.len() < 5_000, "{}", why.len());
+            assert!(why.contains("[[agents]] `15-xxx"), "{why}");
+            assert!(!why.contains("[[agents]] `16-xxx"), "{why}");
+            assert!(
+                why.contains("xx\u{2026}`, 4 more: secret_sha256 is"),
+                "{why}"
+            );
+        }
+        let few = check_client_secrets(&cfg.agents[..16], &[], None);
+        assert!(!few.unwrap().unwrap().contains(" more"));
     }
 
     /// The placeholder the off-loopback demo configs hold where the coder's digest goes.

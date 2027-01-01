@@ -80,9 +80,14 @@ fn walk<'a>(value: &'a Value, keys: &mut Vec<&'a str>, name: &str) -> Result<(),
                 return Err(refusal(name, entries.len(), most));
             }
             for (i, entry) in entries.iter().enumerate() {
-                // A table of an array has the keys of its type; what may be long is in it.
                 match entry {
-                    Value::Table(table) => within(table, keys, || format!("{name} entry {i}"))?,
+                    Value::Table(table) => {
+                        let name = || format!("{name} entry {i}");
+                        if table.len() > MAX_TENANT_LIST {
+                            return Err(refusal(&name(), table.len(), MAX_TENANT_LIST));
+                        }
+                        within(table, keys, name)?;
+                    }
                     Value::Array(_) => walk(entry, keys, &format!("{name} entry {i}"))?,
                     _ => {}
                 }

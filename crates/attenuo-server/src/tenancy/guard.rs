@@ -320,7 +320,8 @@ pub(crate) fn check_tenant(
     })
     .map_err(|e| {
         checked.forget(name);
-        format!("tenant `{name}`: {e:#}")
+        let why = crate::tenancy::bounds::short(format!("{e:#}"), tenancy.directory());
+        format!("tenant `{name}`: {why}")
     })
 }
 

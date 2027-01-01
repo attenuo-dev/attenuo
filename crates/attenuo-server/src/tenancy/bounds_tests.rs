@@ -46,7 +46,7 @@ fn each_list_takes_as_many_entries_as_its_bound_and_no_more() {
         );
     }
 
-    let inside: [(&str, usize, Make); 8] = [
+    let inside: [(&str, usize, Make); 9] = [
         ("[[idps]] entry 1 client_ids", 10_000, |n| {
             let ids = many(n, |i| format!("a{i} = \"x\"\n"));
             format!("[[idps]]\n[[idps]]\n[idps.client_ids]\n{ids}")
@@ -76,6 +76,11 @@ fn each_list_takes_as_many_entries_as_its_bound_and_no_more() {
         ("[[root_grants]] entry 0 attributes a entry 1", 1_024, |n| {
             let list = many(n, |i| format!("{i},"));
             format!("[[root_grants]]\n[root_grants.attributes]\na = [[1], [{list}]]")
+        }),
+        ("[[root_grants]] entry 0 attributes a entry 1", 1_024, |n| {
+            let keys = many(n, |i| format!("k{i} = 1,"));
+            let keys = keys.trim_end_matches(',');
+            format!("[[root_grants]]\n[root_grants.attributes]\na = [1, {{ {keys} }}]")
         }),
     ];
     for (name, most, make) in inside {

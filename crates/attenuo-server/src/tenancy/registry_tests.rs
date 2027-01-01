@@ -2668,6 +2668,15 @@ fn the_files_of_a_tenant_have_a_bound_together() {
     let too_much = "with it the tenant's files have more than 67108864 bytes together, which is \
                     the most for tenant.toml and all the files it names";
 
+    // `tenant.toml` counts once, also where a key names it.
+    let toml = agents(&["a", "b", "c", "tenant.toml", "d"]);
+    f.write("acme", &toml);
+    for name in ["a", "b", "c"] {
+        sized(name, 16 * MIB);
+    }
+    sized("d", 16 * MIB - toml.len() as u64);
+    assert_eq!(report(), Ok(5));
+
     // Room to the last byte: three files of 16 MiB, one of them named twice, and the rest.
     let toml = agents(&["a", "b", "a", "c", "d"]);
     f.write("acme", &toml);
@@ -2718,7 +2727,7 @@ fn the_files_of_a_tenant_have_a_bound_together() {
     let want = format!("tenant `acme`: `state`: {too_much}");
     assert_eq!(f.load_here("acme").unwrap_err(), want);
 
-    // The build of a tenant that was loaded, whose files grew since.
+    // The build of a tenant that was loaded, whose files changed since.
     let upstream = |name: &str| {
         f.secret("beta", name, "upstream-credential-value\n");
         format!(
@@ -2737,6 +2746,18 @@ fn the_files_of_a_tenant_have_a_bound_together() {
     }
     match spec::read_checked(&f.dir, &spec) {
         Err(spec::NotAsChecked::Refused(why)) => assert!(why.ends_with(too_much), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // Its `tenant.toml` has too long a list now: no path of it is followed.
+    let many = "[[agents]]\nid = \"a\"\nca_pem_path = \"no-such-file\"\n".repeat(10_001);
+    f.write("beta", &many);
+    match spec::read_checked(&f.dir, &spec) {
+        Err(spec::NotAsChecked::Refused(why)) => {
+            assert_eq!(
+                why,
+                "[[agents]] has 10001 entries; at most 10000 are allowed"
+            );
+        }
         other => panic!("{:?}", other.map(|_| ())),
     }
 }

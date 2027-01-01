@@ -1726,8 +1726,9 @@ fn read_as_checked(
 ) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
-    let mut fresh: TenantFile =
-        toml::from_str(&text).map_err(|_| format!("{TENANT_FILE} no longer parses"))?;
+    let no_longer = |_| format!("{TENANT_FILE} no longer parses");
+    crate::tenancy::bounds::check(&text.parse().map_err(no_longer)?)?;
+    let mut fresh: TenantFile = toml::from_str(&text).map_err(no_longer)?;
     let marked = check_paths(&mut dir, &mut fresh)?;
     let others = || {
         NotAsChecked::OtherFiles(
@@ -1802,9 +1803,12 @@ fn digest_files(
 /// [`digest_files`], keeping each file's bytes, by canonical path, in `keep` when given.
 ///
 /// The files have at most [`MAX_TENANT_BYTES`] together: one that would pass that is not read,
-/// and the tenant is refused. Every read of more of a tenant's files than its `tenant.toml`
-/// comes through here: a load, one of the tenant's own routes, the build of its state and the
-/// cluster report.
+/// and the tenant is refused. A load, the build of a tenant's state, a policy reload and the
+/// cluster report read a tenant's files here. Besides, a policy reload measures the policy file
+/// alone first ([`crate::tenancy::policy_reload::size_of`]).
+///
+/// The files that the server writes count where they are read, so with `keep`. The report,
+/// which has no digest of them, does not open them.
 fn digest_files_keeping(
     dir: &TenantDir,
     file_path: &Path,
@@ -1839,7 +1843,13 @@ fn digest_files_keeping(
                         h(&name_of(written_as));
                     }
                 });
-                let most = left.min(MAX_FILE_BYTES);
+                // `tenant.toml` is counted already, also where one of its keys names it.
+                let counted = canonical == file_path;
+                let most = if counted {
+                    MAX_FILE_BYTES
+                } else {
+                    left.min(MAX_FILE_BYTES)
+                };
                 let read = dir.read_file_of(canonical, most).map_err(|e| {
                     if most < MAX_FILE_BYTES && e == larger_than(most) {
                         too_much(&name_of(written_as))
@@ -1847,7 +1857,9 @@ fn digest_files_keeping(
                         format!("`{}` {e}", written_as.display())
                     }
                 })?;
-                left -= read.bytes.len() as u64;
+                if !counted {
+                    left -= read.bytes.len() as u64;
+                }
                 let sha256 = ContentSha256::of(&read.bytes);
                 if let Some(keep) = keep.as_deref_mut() {
                     keep.insert(canonical.clone(), read);
