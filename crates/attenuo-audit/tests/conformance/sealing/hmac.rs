@@ -10,7 +10,7 @@ use attenuo_audit::{AuditError, ChainOptions, ChangeUnit, ChargeOutcome};
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
 use attenuo_core::{Charge, LeaseId, LimitKind, ToolCall, WindowCharge, WindowKind};
-use ring::hmac;
+use aws_lc_rs::hmac;
 use serde_json::json;
 use time::Duration;
 

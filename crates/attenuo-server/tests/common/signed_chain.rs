@@ -5,9 +5,9 @@
 use attenuo_core::DelegationChain;
 use attenuo_token::claims::{ou_sig_message, ActClaim, OU_SIG_VERSION};
 use attenuo_token::Issuer;
+use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::signature::Ed25519KeyPair;
 use serde_json::{json, Value};
 
 /// `like`, a token of `issuer`, with the chain `chain` instead of its own and every claim that

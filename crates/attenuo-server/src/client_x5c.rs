@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn an_rsa_key_is_compared_by_modulus_and_exponent() {
-        // A fixed 2048-bit RSA key and certificate: rcgen cannot make RSA keys with ring.
+        // A fixed 2048-bit RSA key and certificate: making one takes long.
         let der = STANDARD.decode(RSA_CERT).unwrap();
         let cert = CertificateDer::from(der.clone());
         let spki = webpki::EndEntityCert::try_from(&cert)

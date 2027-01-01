@@ -28,7 +28,7 @@ base64 = { workspace = true }
 # and a request body whose buffer is zeroed when it is sent (`Bytes::from_owner`).
 bytes = { workspace = true }
 reqwest = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = { workspace = true }
@@ -44,9 +44,6 @@ zeroize = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "time"] }
 
 [dev-dependencies]
-# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
-# clients are made with attenuo-tls's.
-reqwest = { workspace = true, features = ["rustls-tls"] }
 # The certificates of the fake Vault's HTTPS tests, at the versions the server's tests use.
 rcgen = { workspace = true }
 rustls = { workspace = true }

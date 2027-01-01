@@ -10,8 +10,8 @@ use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{AuditError, ChainRef, KeyRowsIn, PostgresAudit, SealingFault};
 use attenuo_core::TenantId;
 use attenuo_token::{ExternalSigner, Issuer, IssuerConfig, SignerError, SignerErrorKind};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 
 use crate::audit::{issuer, log, signed, sql};
 use crate::common::archives::{

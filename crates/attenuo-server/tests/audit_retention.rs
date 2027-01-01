@@ -128,7 +128,9 @@ impl Harness {
     }
 
     async fn get(&self, path: &str) -> (StatusCode, Value) {
-        let r = reqwest::Client::new()
+        let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
             .get(self.server.url(path))
             .bearer_auth(ADMIN)
             .send()
@@ -138,7 +140,9 @@ impl Harness {
     }
 
     async fn text(&self, path: &str) -> (StatusCode, String) {
-        let r = reqwest::Client::new()
+        let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
             .get(self.server.url(path))
             .bearer_auth(ADMIN)
             .send()
@@ -148,7 +152,9 @@ impl Harness {
     }
 
     async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        let r = reqwest::Client::new()
+        let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap()
             .post(self.server.url(path))
             .bearer_auth(ADMIN)
             .json(&body)
@@ -541,7 +547,9 @@ async fn every_guard_refuses_through_the_route() {
     let (status, body) = h.prune(30, None).await;
     refuse(status, &body, "prune_too_recent");
     // A live run: a root token minted now has its lease in the registry.
-    let r = reqwest::Client::new()
+    let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(h.server.url("/admin/root-token"))
         .bearer_auth(ADMIN)
         .json(&json!({"subject": "alice", "issuer": "https://idp.example",
@@ -702,7 +710,9 @@ async fn a_live_run_refuses_through_the_route() {
     let cfg = config(&dir, PruneMode::Manual);
     let h = start(dir, cfg).await;
     // The mint's records come first, so the run's first record is below the boundary.
-    let r = reqwest::Client::new()
+    let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(h.server.url("/admin/root-token"))
         .bearer_auth(ADMIN)
         .json(&json!({"subject": "alice", "issuer": "https://idp.example",
@@ -740,7 +750,9 @@ async fn an_undelivered_anchor_is_shipped_after_a_restart() {
     }
     let sink = state.checkpoint_sink.as_ref().unwrap();
     wait_for(|| sink.delivered_through() >= Some(20)).await;
-    let r = reqwest::Client::new()
+    let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(running.url("/admin/audit/prune"))
         .bearer_auth(ADMIN)
         .json(&json!({"through": 20}))
@@ -849,7 +861,11 @@ async fn deliveries_noted_under_the_whole_url_are_made_once_more() {
         let to = running.url("/admin/audit/prune");
         async move {
             let body = json!({ "through": through });
-            let sent = reqwest::Client::new().post(to).bearer_auth(ADMIN);
+            let sent = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap()
+                .post(to)
+                .bearer_auth(ADMIN);
             let r = sent.json(&body).send().await.unwrap();
             (r.status(), r.json::<Value>().await.unwrap())
         }
@@ -940,7 +956,9 @@ async fn the_deletes_resume_after_a_restart() {
     }
     let sink = state.checkpoint_sink.as_ref().unwrap();
     wait_for(|| sink.delivered_through() >= Some(20)).await;
-    let r = reqwest::Client::new()
+    let r = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
         .post(running.url("/admin/audit/prune"))
         .bearer_auth(ADMIN)
         .json(&json!({"through": 20}))
