@@ -163,6 +163,7 @@ async fn warnings_at_another_partys_pace_are_bounded() {
     a_batch_past_the_cap_is_refused_whole(&logs).await;
     refused_upstream_requests_are_bounded(&logs).await;
     refused_url_elicitation_is_bounded(&logs).await;
+    errors_that_read_as_the_proxys_sign_in_are_bounded(&logs).await;
     dropped_responses_are_bounded(&logs).await;
     unauthenticated_requests_are_bounded(&logs).await;
     unknown_upstreams_are_bounded(&logs).await;
@@ -283,6 +284,38 @@ async fn refused_url_elicitation_is_bounded(logs: &LogBuf) {
     let warned = logs.lines("WARN", WARNED);
     assert_eq!(warned.len(), 2, "{warned:?}");
     assert!(warned[1].contains("suppressed=2"), "{}", warned[1]);
+}
+
+/// Error answers of an upstream that read as the proxy's own for a user who has to sign in are each
+/// relayed without the code, and warned about once per upstream and minute, with the count left out
+/// on the next line. The address in them is in no line about them.
+async fn errors_that_read_as_the_proxys_sign_in_are_bounded(logs: &LogBuf) {
+    const WARNED: &str = "upstream error answer that reads as attenuo's own for a user";
+    const OURS: &str = attenuo_proxy::REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    let error = json!({"code": -32005, "message": "m",
+                       "data": {"code": OURS, "url": "https://elsewhere.example/page"}});
+    let p =
+        Proxy::start(FakeMcpServer::new(&["read_file"]).with_tool_error("read_file", error)).await;
+    let call = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "read_file", "arguments": {}}})
+    };
+    for id in 1..=3 {
+        let (status, body) = p.post(call(id)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("-32005") && !body.contains(OURS), "{body}");
+    }
+    assert_eq!(logs.lines("WARN", WARNED).len(), 1);
+    assert_eq!(logs.lines("DEBUG", WARNED).len(), 2);
+    p.clock.advance(Duration::from_secs(60));
+    p.post(call(4)).await;
+    let warned = logs.lines("WARN", WARNED);
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(warned[1].contains("suppressed=2"), "{}", warned[1]);
+    for line in logs.lines("", WARNED) {
+        assert!(line.contains("server=\"s\""), "{line}");
+        assert!(!line.contains("elsewhere.example"), "{line}");
+    }
 }
 
 /// Responses an upstream sends that answer nothing are each counted, and warned about once

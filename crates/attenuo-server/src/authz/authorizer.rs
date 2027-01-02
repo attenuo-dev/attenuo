@@ -660,6 +660,24 @@ impl Authorizer for ServerAuthorizer {
         .map_err(|stops| stops.into_iter().map(auth_decision).collect())
     }
 
+    async fn stop_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> Vec<AuthDecision> {
+        let (chain, allowed) = (chain.clone(), allowed.to_vec());
+        on_blocking_pool(&self.pipeline, move |p| {
+            p.stop_all_allowed(&chain, &allowed, reason, why, now)
+        })
+        .await
+        .into_iter()
+        .map(auth_decision)
+        .collect()
+    }
+
     async fn record_result(
         &self,
         call: &ResultCall,

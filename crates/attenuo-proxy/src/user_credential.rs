@@ -31,6 +31,12 @@
 //! When the source is asked, and what happens to its failures, is in `proxy.rs`: for a `POST`
 //! after every message was decided and before the last lease check, for a `GET` or `DELETE`
 //! before the last lease check. A denied call never reaches the source.
+//!
+//! A source can also say that the user has to sign in on a page first ([`SignIn`], ADR-0046
+//! section 8). It is asked for that before the decision
+//! ([`UserCredentialSource::sign_in_needed`]), and can say it in place of a credential, or when
+//! the upstream refused one. A [`SignIn`] is made for one [`CredentialUser`] and keeps it, as a
+//! credential does: the proxy gives an agent the link of its own user only.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -52,8 +58,9 @@ pub const MAX_USER_SECRET_BYTES: usize = 16_384;
 /// A source serves one proxy. A [`CredentialKey`] does not name a tenant, so the proxies of
 /// two tenants must not share a source.
 ///
-/// Every method but [`credential`](Self::credential) is called on the request path or for each
-/// event of a stream: it answers from memory, without I/O and without blocking.
+/// Every method but [`credential`](Self::credential) and
+/// [`sign_in_needed`](Self::sign_in_needed) is called on the request path or for each event of a
+/// stream: it answers from memory, without I/O and without blocking.
 #[async_trait]
 pub trait UserCredentialSource: Send + Sync {
     /// What the audit record of an allowed call to the upstream says in
@@ -73,6 +80,25 @@ pub trait UserCredentialSource: Send + Sync {
     /// does not come from the chain breaks the rule that a credential belongs to the verified
     /// user, and the proxy cannot see it.
     fn user_key<'c>(&self, upstream: &str, chain: &'c DelegationChain) -> Option<&'c str>;
+
+    /// Can this source have a user sign in? With `false`, the default,
+    /// [`sign_in_needed`](Self::sign_in_needed) is never called.
+    fn has_sign_in(&self) -> bool {
+        false
+    }
+
+    /// Does the user of `key` have to sign in before a request of theirs can be sent? Asked for
+    /// each request once its body was read, and before anything of it is decided. With an
+    /// answer, nothing is decided, charged or sent, and one `deny` record says
+    /// [`crate::REASON_UPSTREAM_SIGN_IN_REQUIRED`].
+    ///
+    /// It may read a store. It never contacts the upstream or whoever gives the credentials,
+    /// and the source bounds how long it takes. A source that cannot tell now answers `None`,
+    /// and the request goes on to its decision.
+    async fn sign_in_needed(&self, key: &CredentialKey) -> Option<SignIn> {
+        let _ = key;
+        None
+    }
 
     /// The credential to send for `key`, from memory or fetched now. Called only for a request
     /// that has something to forward, after every message of it was decided.
@@ -98,7 +124,10 @@ pub trait UserCredentialSource: Send + Sync {
 
     /// The upstream answered `401` or `407` to a request that carried `credential`. The source
     /// drops that one, and not a newer one it may hold by now. The request is not sent again.
-    fn refused(&self, credential: &UserCredential);
+    ///
+    /// With `None` the agent gets [`crate::REASON_UPSTREAM_AUTH_REFUSED`]. With a [`SignIn`], for
+    /// a credential that only a new sign-in can replace, it is told that.
+    fn refused(&self, credential: &UserCredential) -> Option<SignIn>;
 }
 
 /// The user a credential belongs to, at one upstream: the upstream's name and URL, the issuer
@@ -321,10 +350,144 @@ impl Obtained {
     }
 }
 
-/// Why a user's credential cannot be had. It holds no text of the source, so nothing secret
-/// can reach the agent or a log line through it. The source logs what an operator needs.
+/// The longest text of a [`SignIn`], in characters.
+const MAX_SIGN_IN_TEXT: usize = 500;
+/// The longest address of a [`SignIn`]'s page, in bytes.
+const MAX_SIGN_IN_URL: usize = 2_048;
+/// The longest `elicitationId` of a [`SignIn`], in bytes.
+const MAX_ELICITATION_ID: usize = 256;
+
+/// The user has to sign in on a page before their credential can be had (ADR-0046 section 8):
+/// what the source says to them, and the page when there is one. It keeps the
+/// [`CredentialUser`] it was made for, and the proxy gives it to an agent of that user only.
+///
+/// The text and the address go to the agent and its client. The source puts no name of a user,
+/// no token and no other secret in them. The proxy puts them in the answer alone, and `Debug`
+/// shows none of them. Cheap to clone.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignIn(Arc<Asked>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Asked {
+    user: CredentialUser,
+    text: String,
+    page: Option<SignInPage>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SignInPage {
+    url: String,
+    elicitation_id: String,
+}
+
+/// A text, an address or an id that a [`SignIn`] does not take. It says the rule, never the
+/// value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidSignIn {
+    /// The text is empty, too long, or has a control character.
+    #[error("the text is not 1 to {MAX_SIGN_IN_TEXT} characters without a control character")]
+    Text,
+    /// The address is not one a user can be sent to.
+    #[error(
+        "the address is not an https URL, or an http one of a loopback host, of at most \
+         {MAX_SIGN_IN_URL} visible ASCII characters and without user information"
+    )]
+    Url,
+    /// The `elicitationId` is empty, too long, or not visible ASCII.
+    #[error("the elicitation id is not 1 to {MAX_ELICITATION_ID} visible ASCII characters")]
+    ElicitationId,
+}
+
+impl SignIn {
+    /// `user` has to sign in, and `text` says to them for what. There is no page to open.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidSignIn::Text`].
+    pub fn new(user: &CredentialUser, text: &str) -> Result<Self, InvalidSignIn> {
+        let length = text.chars().take(MAX_SIGN_IN_TEXT + 1).count();
+        if !(1..=MAX_SIGN_IN_TEXT).contains(&length) || text.chars().any(char::is_control) {
+            return Err(InvalidSignIn::Text);
+        }
+        Ok(Self(Arc::new(Asked {
+            user: user.clone(),
+            text: text.to_owned(),
+            page: None,
+        })))
+    }
+
+    /// With the page at `url`, and the `elicitationId` of this one question (MCP specification
+    /// 2025-11-25, URL mode elicitation).
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidSignIn::Url`] and [`InvalidSignIn::ElicitationId`].
+    pub fn with_page(self, url: &str, elicitation_id: &str) -> Result<Self, InvalidSignIn> {
+        if !is_page_url(url) {
+            return Err(InvalidSignIn::Url);
+        }
+        if !(1..=MAX_ELICITATION_ID).contains(&elicitation_id.len())
+            || !elicitation_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(InvalidSignIn::ElicitationId);
+        }
+        let mut asked = Arc::unwrap_or_clone(self.0);
+        asked.page = Some(SignInPage {
+            url: url.to_owned(),
+            elicitation_id: elicitation_id.to_owned(),
+        });
+        Ok(Self(Arc::new(asked)))
+    }
+
+    /// Whom it is for.
+    pub fn user(&self) -> &CredentialUser {
+        &self.0.user
+    }
+
+    /// What the source says to the user.
+    pub fn text(&self) -> &str {
+        &self.0.text
+    }
+
+    /// The address of the page, and the `elicitationId`.
+    pub fn page(&self) -> Option<(&str, &str)> {
+        let page = self.0.page.as_ref()?;
+        Some((&page.url, &page.elicitation_id))
+    }
+}
+
+/// Can a user be sent to `url` ([`InvalidSignIn::Url`])?
+fn is_page_url(url: &str) -> bool {
+    if url.len() > MAX_SIGN_IN_URL || !crate::auth::is_challenge_url(url) {
+        return false;
+    }
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        let safe = match parsed.scheme() {
+            "https" => true,
+            "http" => crate::proxy::is_loopback(&parsed),
+            _ => false,
+        };
+        safe && parsed.username().is_empty() && parsed.password().is_none()
+    })
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignIn")
+            .field("user", &self.0.user)
+            .field("has_page", &self.0.page.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a user's credential cannot be had. Its `Display` and `Debug` hold no text of the source,
+/// so nothing secret can reach a log line through it. The source logs what an operator needs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UserCredentialError {
+    /// The user has to sign in first: the text and the page of the [`SignIn`] go to the agent.
+    /// [`crate::REASON_UPSTREAM_SIGN_IN_REQUIRED`].
+    #[error("the user has to sign in first")]
+    SignInRequired(SignIn),
     /// The broker does not give this user a credential: unknown there, not linked, or blocked.
     /// `502` [`crate::REASON_UPSTREAM_USER_REFUSED`].
     #[error("the broker refused the user")]
@@ -521,7 +684,9 @@ mod tests {
         fn to_search_for(&self, _: &CredentialUser) -> SearchList {
             SearchList::default()
         }
-        fn refused(&self, _: &UserCredential) {}
+        fn refused(&self, _: &UserCredential) -> Option<SignIn> {
+            None
+        }
     }
 
     fn chain(oid: Option<&str>) -> DelegationChain {
@@ -645,6 +810,58 @@ mod tests {
         let shown = format!("{key:?} {credential:?} {list:?} {obtained:?} {InvalidUserToken}");
         assert!(!shown.contains(&token) && !shown.contains("person-77"));
         assert!(shown.contains("[redacted]"), "{shown}");
+    }
+
+    #[test]
+    fn a_sign_in_is_held_to_its_bounds() {
+        let user = key(Some("person-77")).unwrap().user().clone();
+        for bad in [
+            "",
+            "a\nb",
+            "a\u{85}b",
+            &"\u{e9}".repeat(MAX_SIGN_IN_TEXT + 1),
+        ] {
+            assert_eq!(SignIn::new(&user, bad), Err(InvalidSignIn::Text), "{bad:?}");
+        }
+        assert!(SignIn::new(&user, &"\u{e9}".repeat(MAX_SIGN_IN_TEXT)).is_ok());
+        let plain = SignIn::new(&user, "Sign in to the tracker.").unwrap();
+        assert_eq!((plain.user(), plain.page()), (&user, None));
+        let page = |url: &str, id: &str| plain.clone().with_page(url, id);
+        let long = |n: usize| format!("https://a.example/{}", "p".repeat(n - 18));
+        for good in [
+            "https://a.example/connect/to/t?e=1",
+            "http://127.0.0.1:8080/connect",
+            "http://[::1]/connect",
+            "http://localhost/connect",
+            &long(MAX_SIGN_IN_URL),
+        ] {
+            assert_eq!(page(good, "id-1").unwrap().page(), Some((good, "id-1")));
+        }
+        for bad in [
+            "",
+            "/connect",
+            "http://a.example/connect",
+            "javascript:alert(1)",
+            "https://person@a.example/",
+            "https://:word@a.example/",
+            "https://a.example/a b",
+            "https://a.example/\u{e9}",
+            &long(MAX_SIGN_IN_URL + 1),
+        ] {
+            assert_eq!(page(bad, "id-1"), Err(InvalidSignIn::Url), "{bad:?}");
+        }
+        let url = "https://a.example/connect";
+        assert!(page(url, &"i".repeat(MAX_ELICITATION_ID)).is_ok());
+        for bad in ["", "a b", "\u{e9}", &"i".repeat(MAX_ELICITATION_ID + 1)] {
+            assert_eq!(page(url, bad), Err(InvalidSignIn::ElicitationId));
+        }
+
+        let made = page("https://a.example/connect?e=note-1", "note-1").unwrap();
+        let error = UserCredentialError::SignInRequired(made.clone());
+        let shown = format!("{made:?} {error:?} {error}");
+        for hidden in ["person-77", "a.example", "note-1", "tracker"] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
+        }
     }
 
     #[test]

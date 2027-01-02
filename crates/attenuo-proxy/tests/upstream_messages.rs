@@ -1177,9 +1177,20 @@ fn forms_of(sent: &Value) -> [(&'static str, String); 4] {
 /// Request 5 with `method`, answered by the upstream with `body`: the harness and what the
 /// client read. With `fail`, no message of the upstream's can be recorded.
 async fn answered(method: &str, media: &str, body: &str, fail: bool) -> (Harness, Vec<Value>) {
+    answered_with(method, media, body, fail, |config| config).await
+}
+
+/// The same with the proxy's config changed by `with`.
+async fn answered_with(
+    method: &str,
+    media: &str,
+    body: &str,
+    fail: bool,
+    with: impl FnOnce(ProxyConfig) -> ProxyConfig,
+) -> (Harness, Vec<Value>) {
     let upstream = FakeMcpServer::new(&["read_file"]);
     upstream.set_answer(method, Some((media, body)));
-    let h = Harness::start(upstream).await;
+    let h = Harness::start_with(upstream, with).await;
     h.authorizer.fail_messages(OTHER_METHOD, fail);
     let out = h
         .post(
@@ -1278,6 +1289,42 @@ async fn an_error_to_an_undecided_request_is_recorded_before_it_is_relayed() {
                 );
                 assert!(!out[0].to_string().contains("MARKER"), "{what}: {out:?}");
                 assert_recorded_whole(&h, sent, &what);
+            }
+        }
+    }
+}
+
+/// An error to such a request, or with a null id in its place, that reads as the proxy's own for a
+/// user who has to sign in is recorded as the upstream sent it, and relayed without the code. The
+/// address goes too, unless the upstream may ask for elicitation.
+#[tokio::test]
+async fn an_error_that_reads_as_the_proxys_sign_in_is_recorded_whole_and_loses_its_code() {
+    const OURS: &str = attenuo_proxy::REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    for id in [json!(5), Value::Null] {
+        let error = |data: Value| {
+            json!({"jsonrpc": "2.0", "id": id,
+                   "error": {"code": -32005, "message": "m", "data": data}})
+        };
+        let sent = error(json!({"code": OURS, "reason": OURS, "note": 1,
+                                "url": "https://upstream.example/page"}));
+        for (allowed, want) in [
+            (false, error(json!({"note": 1}))),
+            (
+                true,
+                error(json!({"note": 1, "url": "https://upstream.example/page"})),
+            ),
+        ] {
+            for method in UNDECIDED {
+                for (media, body) in forms_of(&sent) {
+                    let what = format!("{method} {media} {body} {allowed}");
+                    let (h, out) = answered_with(method, media, &body, false, |mut config| {
+                        config.upstreams[0].allow_elicitation = allowed;
+                        config
+                    })
+                    .await;
+                    assert_eq!(out, vec![want.clone()], "{what}");
+                    assert_recorded_whole(&h, &sent, &what);
+                }
             }
         }
     }

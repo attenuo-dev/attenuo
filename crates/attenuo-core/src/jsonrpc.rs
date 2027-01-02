@@ -30,6 +30,10 @@ pub const CODE_TOO_MANY: i64 = -32007;
 /// when the approval was stored, `approval_id` and `expires_at` (RFC 3339). The code is not
 /// reserved anywhere (design open question 10).
 pub const CODE_APPROVAL_REQUIRED: i64 = -32008;
+/// MCP's `URLElicitationRequiredError` (specification 2025-11-25): the user has to open the
+/// URLs of `data.elicitations` before the request can be sent again. The proxy sends it for an
+/// upstream the user has to sign in for (ADR-0046 section 8), and an upstream may send it too.
+pub const CODE_URL_ELICITATION_REQUIRED: i64 = -32042;
 
 #[cfg(test)]
 mod tests {
@@ -41,5 +45,6 @@ mod tests {
         assert_eq!(CODE_DENIED, -32003);
         assert_eq!(CODE_APPROVAL_REQUIRED, -32008);
         assert_eq!(CODE_UNAUTHORIZED, -32001);
+        assert_eq!(CODE_URL_ELICITATION_REQUIRED, -32042);
     }
 }

@@ -586,6 +586,86 @@ async fn which_error_answers_are_url_elicitation() {
     }
 }
 
+/// An upstream's error that says `upstream_sign_in_required`, the proxy's own code for a user
+/// who has to sign in, is relayed without that code on every path, and without its `url` unless
+/// the upstream may ask for elicitation. The rest of the error stays, and it counts as no
+/// refusal. In the answer to a `DELETE` and an error answer to a `GET` it names no request and is
+/// dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_that_reads_as_the_proxys_own_sign_in_loses_its_code() {
+    const OURS: &str = attenuo_proxy::REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    let url = format!("https://{UPSTREAM_HOST}/authorize");
+    for path in PATHS {
+        for allowed in [false, true] {
+            let entry = |on| match on {
+                true => |u: UpstreamConfig| u.with_allow_elicitation(true),
+                false => |u| u,
+            };
+            let h = Harness::start(entry(allowed)).await;
+            let mut error = json!({"code": -32005, "message": "m",
+                "data": {"code": OURS, "reason": OURS, "url": url, "note": 1}});
+            let mut want = json!({"code": -32005, "message": "m", "data": {"note": 1}});
+            if allowed {
+                error["code"] = json!(CODE_URL_ELICITATION_REQUIRED);
+                want["code"] = json!(CODE_URL_ELICITATION_REQUIRED);
+                want["data"]["url"] = json!(url);
+                let listed = url_elicitation()["data"]["elicitations"].clone();
+                error["data"]["elicitations"] = listed.clone();
+                want["data"]["elicitations"] = listed;
+            }
+            let (out, id) = answer_on(&h, path, error.clone()).await;
+            let want = match id {
+                Value::Null => vec![],
+                id => vec![json!({"jsonrpc": "2.0", "id": id, "error": want})],
+            };
+            assert_eq!(out, want, "{path:?} {allowed}");
+            assert!(h.authorizer.refused_requests().is_empty(), "{path:?}");
+            assert!(h.refusal_records().is_empty(), "{path:?}");
+            // A call's answer is recorded as the upstream sent it.
+            for recorded in h.authorizer.recorded_results() {
+                assert_eq!(recorded.result, error, "{path:?}");
+            }
+        }
+    }
+}
+
+/// Which members of an error are taken for the proxy's own code, and what stays as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn which_errors_read_as_the_proxys_own_sign_in() {
+    const OURS: &str = attenuo_proxy::REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    let cleaned = [
+        (json!({"code": OURS, "url": "u", "x": 1}), json!({"x": 1})),
+        (
+            json!({"reason": OURS, "url": "u", "code": 7}),
+            json!({"code": 7}),
+        ),
+        // Some clients match member names without regard to case.
+        (json!({"Code": OURS, "URL": "u"}), json!({})),
+        (json!({"rea\u{17f}on": OURS, "x": 1}), json!({"x": 1})),
+    ];
+    let as_it_is = [
+        json!({"data": {"code": "other", "reason": "other", "url": "u"}}),
+        json!({"data": {"note": OURS, "url": "u"}}),
+        json!({"data": {"inner": {"code": OURS}}}),
+        json!({"data": OURS}),
+        json!({"message": OURS, "code": OURS}),
+    ];
+    for path in [Path::PostJson, Path::PostSse] {
+        for name in ["data", "Data"] {
+            for (data, left) in &cleaned {
+                let h = Harness::start(|u| u).await;
+                let (out, _) = answer_on(&h, path, json!({"code": 1, name: data})).await;
+                assert_eq!(out[0]["error"], json!({"code": 1, name: left}), "{data}");
+            }
+        }
+        for error in &as_it_is {
+            let h = Harness::start(|u| u).await;
+            let (out, _) = answer_on(&h, path, error.clone()).await;
+            assert_eq!(&out[0]["error"], error);
+        }
+    }
+}
+
 /// The refusal answers the request: its entry is dropped (a new request with its id is sent
 /// at once), and a second answer to it is dropped as an answer to nothing.
 #[tokio::test(flavor = "multi_thread")]
