@@ -24,6 +24,7 @@ use time::OffsetDateTime;
 
 use super::FORWARD_RESPONSE_HEADERS;
 use crate::credential::UpstreamCredential;
+use crate::guard::EndsWhen;
 use crate::log_window::{bounded_error, LogWindow};
 use crate::user_credential::{
     CredentialKey, SearchList, SignIn, UserCredential, UserCredentialError, UserCredentialSource,
@@ -339,6 +340,19 @@ impl Sender {
     pub(super) fn stream_end(&self) -> Option<OffsetDateTime> {
         match &self.sent {
             Sent::User { credential, .. } => credential.stream_end(),
+            Sent::Nothing | Sent::Shared(_) => None,
+        }
+    }
+
+    /// Asks the source whether the credential of a stream opened by this sender was withdrawn
+    /// ([`UserCredentialSource::is_still_good`]).
+    pub(super) fn stream_ends_when(&self) -> Option<EndsWhen> {
+        match &self.sent {
+            Sent::User { source, credential } => {
+                let (source, credential) = (source.clone(), credential.clone());
+                let ended = move || !source.is_still_good(&credential);
+                Some(EndsWhen(Arc::new(ended)))
+            }
             Sent::Nothing | Sent::Shared(_) => None,
         }
     }

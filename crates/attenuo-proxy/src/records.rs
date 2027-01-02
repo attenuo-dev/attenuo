@@ -10,6 +10,10 @@
 //! refusal itself is never relaxed: a suppressed refusal is still a `401`, a suppressed stream
 //! end still ends its stream.
 //!
+//! Other refusals of undecided requests have a window of the same length, and the later ones are
+//! logged only: a token bound to other endpoints, an upstream's own request, and a request whose
+//! user has to sign in first (ADR-0046 section 8).
+//!
 //! Tool-call decisions and decided requests (`attenuo/token.exchange`, `attenuo/lease.renew`)
 //! are never bounded: each is its own decision, recorded each time.
 
