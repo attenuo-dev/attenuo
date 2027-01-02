@@ -145,6 +145,18 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "ends a sign-in on the connect pages and makes the session, which only the leader holds",
     ),
     (
+        "/connect/to/{provider}",
+        "shows what a user agrees to, and begins a flow at a tool, which only the leader holds",
+    ),
+    (
+        "/connect/callback/{provider}",
+        "ends a flow at a tool, and writes the user's connection and the records of it",
+    ),
+    (
+        "/connect/disconnect/{provider}",
+        "deletes a user's connection, and writes the record of it",
+    ),
+    (
         "/connect/sign-out",
         "ends a session of the connect pages",
     ),
@@ -326,6 +338,18 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/connect/signed-in/{name}",
         "as /connect/signed-in/{name}",
+    ),
+    (
+        "/t/{tenant}/connect/to/{provider}",
+        "as /connect/to/{provider}",
+    ),
+    (
+        "/t/{tenant}/connect/callback/{provider}",
+        "as /connect/callback/{provider}",
+    ),
+    (
+        "/t/{tenant}/connect/disconnect/{provider}",
+        "as /connect/disconnect/{provider}",
     ),
     (
         "/t/{tenant}/connect/sign-out",

@@ -112,6 +112,7 @@ fn listed_row(r: &Row) -> Result<ListedRow, AuditError> {
         provider: get(r, 1)?,
         user_info: get(r, 2)?,
         state: ConnectionState::parse(&state)?,
+        position: get(r, 7)?,
         created_at: parse_time(&created)?,
         updated_at: parse_time(&updated)?,
     })
@@ -237,8 +238,8 @@ impl ConnectionRows for PostgresLeaseStore {
         self.tenant_fenced_snapshot(tenant, |tx| {
             // No column of the credential, and nothing made of it.
             tx.query(
-                "SELECT id, provider, user_info, state, created_at, updated_at, version \
-                 FROM user_connections WHERE tenant = $1 AND user_tag = ANY($2) \
+                "SELECT id, provider, user_info, state, created_at, updated_at, version, \
+                 position FROM user_connections WHERE tenant = $1 AND user_tag = ANY($2) \
                  ORDER BY position DESC",
                 &[&t, &tags],
             )?
@@ -402,8 +403,8 @@ impl ConnectionRows for PostgresLeaseStore {
         self.tenant_fenced_snapshot(tenant, |tx| {
             // No column of the credential, and nothing made of it.
             tx.query(
-                "SELECT id, provider, user_info, state, created_at, updated_at, version \
-                 FROM user_connections WHERE tenant = $1 AND id > $2 \
+                "SELECT id, provider, user_info, state, created_at, updated_at, version, \
+                 position FROM user_connections WHERE tenant = $1 AND id > $2 \
                  ORDER BY id LIMIT $3",
                 &[&t, &after, &max],
             )?

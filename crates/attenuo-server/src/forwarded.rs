@@ -683,6 +683,9 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
     ),
     ("/connect/sign-in", "as /connect"),
     ("/connect/signed-in/{name}", "as /connect"),
+    ("/connect/to/{provider}", "as /connect"),
+    ("/connect/callback/{provider}", "as /connect"),
+    ("/connect/disconnect/{provider}", "as /connect"),
     ("/connect/sign-out", "as /connect"),
     ("/connect/style.css", "as /connect"),
     (
@@ -741,6 +744,18 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/connect/signed-in/{name}",
         "as /connect/signed-in/{name}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/to/{provider}",
+        "as /connect/to/{provider}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/callback/{provider}",
+        "as /connect/callback/{provider}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/disconnect/{provider}",
+        "as /connect/disconnect/{provider}, for the tenant",
     ),
     (
         "/t/{tenant}/connect/sign-out",

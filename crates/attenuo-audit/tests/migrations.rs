@@ -4281,7 +4281,14 @@ fn the_user_connections_migration_runs_from_every_version_and_keeps_every_row() 
         let store = store.with_value_sealing(std::sync::Arc::new(TestSealing::default()));
         let credential = common::connections::credential("one");
         store
-            .put_user_connection(&tenant, "github", &user, &credential, now)
+            .put_user_connection(
+                &tenant,
+                common::connections::id(),
+                "github",
+                &user,
+                &credential,
+                now,
+            )
             .unwrap();
         assert!(store
             .user_connection(&tenant, "github", &user)

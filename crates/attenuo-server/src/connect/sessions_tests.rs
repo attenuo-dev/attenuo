@@ -6,6 +6,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::oidc_client::places::Group;
+use crate::oidc_client::sha256;
 
 const NOW: i64 = 1_800_000_000;
 const TERM: u64 = 3;
@@ -32,8 +33,25 @@ fn user(n: usize) -> SignedIn {
     of("https://idp.test", &format!("user-{n}"))
 }
 
+/// A flow of its own for each end.
 fn flow(ends_at: i64) -> Flow {
-    Flow { ends_at }
+    Flow {
+        id: sha256(&ends_at.to_be_bytes()),
+        cookie: [1; 32],
+        provider: "tracker".into(),
+        settings: "digest".into(),
+        ends_at,
+        taken: false,
+    }
+}
+
+/// What is in force: these entries, and no tool.
+fn entries(sign_ins: &[(&str, SettingsDigest)]) -> Option<InForce> {
+    let owned = |(entry, digest): &(&str, SettingsDigest)| ((*entry).to_owned(), *digest);
+    Some(InForce {
+        sign_ins: sign_ins.iter().map(owned).collect(),
+        ..InForce::default()
+    })
 }
 
 /// Sessions with one tenant.
@@ -64,6 +82,11 @@ impl Bed {
         let old = old.map(id);
         self.sessions
             .begin(place, TERM, now, old.as_ref(), id(n), who)
+    }
+
+    /// The session `n` begins `flow`.
+    fn begin_flow(&self, place: &Arc<Place>, now: i64, n: usize, flow: Flow) {
+        assert!(self.sessions.begin_flow(place, TERM, now, &id(n), flow));
     }
 
     fn who(&self, now: i64, n: usize) -> Option<SignedIn> {
@@ -149,7 +172,7 @@ fn changed_settings_end_a_session() {
     assert_eq!(bed.who(NOW, 1), None);
     bed.begin(NOW, None, 1, other([8; 32]));
     bed.sessions
-        .follow(|_| Some(vec![("company".into(), SETTINGS), ("else".into(), [8; 32])]));
+        .follow(|| |_: &str| entries(&[("company", SETTINGS), ("else", [8; 32])]));
     assert_eq!(bed.there(2), [0]);
     assert!(!bed.place.is_closed());
 }
@@ -160,8 +183,7 @@ fn changed_settings_end_a_session() {
 fn a_mark_goes_with_its_settings() {
     let bed = Bed::new();
     let follow = |now: &[(&str, SettingsDigest)]| {
-        let now: Vec<_> = now.iter().map(|(e, d)| ((*e).to_owned(), *d)).collect();
-        bed.sessions.follow(|_| Some(now.clone()));
+        bed.sessions.follow(|| |_: &str| entries(now));
     };
     let marks = || [("company", 7), ("else", 8)].map(|(e, d)| bed.place.mark_of(e, &[d; 32]));
     let both = [("company", [7; 32]), ("else", [8; 32])];
@@ -186,7 +208,7 @@ fn a_mark_goes_with_its_settings() {
     assert_eq!(still, second);
     assert_ne!(third, other);
 
-    bed.sessions.follow(|_| None);
+    bed.sessions.follow(|| |_: &str| None);
     let again = bed.sessions.place_of("acme");
     assert_ne!(again.mark_of("company", &[7; 32]), second);
 }
@@ -263,7 +285,7 @@ fn a_tenant_that_is_not_served_has_no_session() {
     bed.begin(NOW, None, 0, user(0));
     bed.begin_at(&other, NOW, None, 1, user(0)).unwrap();
     bed.sessions
-        .follow(|name| (name == "globex").then(|| vec![("company".into(), SETTINGS)]));
+        .follow(|| |name: &str| entries(&[("company", SETTINGS)]).filter(|_| name == "globex"));
     assert!(bed.place.is_closed() && !other.is_closed());
     assert_eq!(bed.who(NOW, 0), None);
     let late = |n| bed.begin_at(&bed.place, NOW, None, n, user(0));
@@ -289,7 +311,7 @@ fn a_new_sign_in_takes_the_flows_of_the_same_user() {
     let mut n = 0;
     let mut then = |who: SignedIn| {
         bed.begin(NOW, None, n, alice());
-        bed.sessions.begin_flow(&bed.place, &id(n), flow(NOW + 600));
+        bed.begin_flow(&bed.place, NOW, n, flow(NOW + 600));
         bed.begin(NOW, Some(n), n + 1, who);
         assert_eq!(flows(n), None, "the old one is over");
         n += 2;
@@ -308,7 +330,7 @@ fn a_user_has_four_sessions() {
     bed.begin(NOW, None, 9, user(9));
     for n in 0..PER_USER {
         bed.begin(NOW, None, n, user(0));
-        bed.sessions.begin_flow(&bed.place, &id(n), flow(NOW + 600));
+        bed.begin_flow(&bed.place, NOW, n, flow(NOW + 600));
     }
     assert_eq!(bed.there(10), [0, 1, 2, 3, 9]);
     assert!(bed.who(NOW, 0).is_some());
@@ -328,7 +350,7 @@ fn a_tenant_has_two_thousand_sessions() {
         bed.begin(NOW, None, n, user(n));
         if n != 5 {
             let ends = if n == 7 { NOW } else { NOW + 600 };
-            bed.sessions.begin_flow(&bed.place, &id(n), flow(ends));
+            bed.begin_flow(&bed.place, NOW, n, flow(ends));
         }
     }
     let all = |without: &[usize]| -> Vec<usize> {
@@ -341,7 +363,7 @@ fn a_tenant_has_two_thousand_sessions() {
     bed.begin(NOW, None, next, user(next));
     assert_eq!(bed.there(PER_TENANT), all(&[5, 7]));
     for n in [PER_TENANT, next] {
-        bed.sessions.begin_flow(&bed.place, &id(n), flow(NOW + 600));
+        bed.begin_flow(&bed.place, NOW, n, flow(NOW + 600));
     }
     let full = bed.begin_at(&bed.place, NOW, None, next + 1, user(next + 1));
     assert_eq!(full, Err(NoSession::TenantFull));
@@ -350,7 +372,7 @@ fn a_tenant_has_two_thousand_sessions() {
     let bed = Bed::new();
     for n in 0..PER_TENANT {
         bed.begin(NOW, None, n, user(n / PER_USER));
-        bed.sessions.begin_flow(&bed.place, &id(n), flow(NOW + 600));
+        bed.begin_flow(&bed.place, NOW, n, flow(NOW + 600));
     }
     bed.begin(NOW, None, PER_TENANT, user(0));
     assert_eq!(bed.there(PER_TENANT), all(&[0]));
@@ -367,7 +389,7 @@ fn ten_thousand_sessions_of_others_keep_nobody_out() {
     for n in 0..IN_ALL {
         let place = &places[n % 5];
         bed.begin_at(place, NOW, None, n, user(n)).unwrap();
-        bed.sessions.begin_flow(place, &id(n), flow(NOW + 600));
+        bed.begin_flow(place, NOW, n, flow(NOW + 600));
     }
     // The first of `a` is used again, so the oldest one is of `b`.
     assert!(bed.who_at(&places[0], TERM, NOW, 0).is_some());
@@ -430,7 +452,7 @@ fn the_places_for_codes_are_the_tenants_own() {
     ));
     let weak = Arc::downgrade(&first);
     let in_force = |entry: &'static str, settings| {
-        move |name: &str| (name == "acme").then(|| vec![(entry.to_owned(), settings)])
+        move || move |name: &str| (name == "acme").then(|| entries(&[(entry, settings)]).unwrap())
     };
     bed.sessions.follow(in_force("company", [9; 32]));
     assert!(is_first(&bed.place.lane_of("company")));
@@ -449,4 +471,191 @@ fn the_places_for_codes_are_the_tenants_own() {
 fn debug_shows_no_user() {
     let shown = format!("{:?}", of("https://idp.test", "key-1001"));
     assert_eq!(shown, "SignedIn { entry: \"company\", .. }");
+}
+
+/// The unfinished flows of the first `n` sessions, by their ends.
+fn ends(bed: &Bed, n: usize) -> Vec<Vec<i64>> {
+    let of = |n| bed.sessions.flows(&bed.place, &id(n)).unwrap_or_default();
+    let ends = |n| of(n).iter().map(|f| f.ends_at - NOW).collect();
+    (0..n).map(ends).collect()
+}
+
+/// A user has four flows in all sessions together. The fifth ends the one that ends first, and one
+/// whose callback has begun only when there is no other. Another user's are not touched.
+#[test]
+fn a_user_has_four_flows() {
+    let bed = Bed::new();
+    bed.begin(NOW, None, 0, user(0));
+    bed.begin(NOW, None, 1, user(0));
+    bed.begin(NOW, None, 2, user(2));
+    let begin = |n, after| bed.begin_flow(&bed.place, NOW, n, flow(NOW + after));
+    let take = |after| {
+        let taken = bed
+            .sessions
+            .take_flow(&bed.place, TERM, NOW, &flow(NOW + after).id);
+        taken.is_some()
+    };
+    for (n, after) in [(0, 100), (1, 101), (0, 102), (1, 103), (2, 50)] {
+        begin(n, after);
+    }
+    assert_eq!(ends(&bed, 3), [vec![100, 102], vec![101, 103], vec![50]]);
+    begin(1, 104);
+    assert_eq!(ends(&bed, 3), [vec![102], vec![101, 103, 104], vec![50]]);
+    // The callback of the one that ends first has begun.
+    assert!(take(101));
+    begin(0, 105);
+    assert_eq!(ends(&bed, 3), [vec![105], vec![101, 103, 104], vec![50]]);
+    assert!(!take(102), "it has ended");
+    for after in [103, 104, 105] {
+        assert!(take(after));
+    }
+    begin(0, 106);
+    assert_eq!(ends(&bed, 3), [vec![105, 106], vec![103, 104], vec![50]]);
+}
+
+/// One callback gets a flow, in the time it has. It is counted until that callback has ended, also
+/// when its time is over.
+#[test]
+fn a_flow_is_taken_once_and_counts_until_its_callback_has_ended() {
+    let bed = Bed::new();
+    let it = flow(NOW + 600);
+    let take = |now| bed.sessions.take_flow(&bed.place, TERM, now, &it.id);
+    let new = |n| {
+        bed.begin(NOW, None, n, user(n));
+        bed.begin_flow(&bed.place, NOW, n, it.clone());
+    };
+    new(0);
+    let taken = take(NOW + 599).unwrap();
+    assert!(taken.session == id(0) && taken.flow.taken && taken.flow.ends_at == it.ends_at);
+    assert!(take(NOW + 599).is_none());
+    // Another flow of the user, after the time of this one.
+    bed.who(NOW + 599, 0).unwrap();
+    bed.begin_flow(&bed.place, NOW + 700, 0, flow(NOW + 1300));
+    assert_eq!(ends(&bed, 1), [[600, 1300]]);
+    let whose = |now| bed.sessions.whose_flow(&bed.place, TERM, now, &it.id);
+    assert_eq!(whose(NOW + 700), Some(user(0)));
+    assert_eq!(whose(NOW + 599 + IDLE_SECONDS), None, "the session is over");
+    bed.sessions.end_flow(&bed.place, &it.id);
+    assert_eq!(ends(&bed, 1), [[1300]]);
+    assert_eq!(whose(NOW + 700), None);
+    bed.sessions.end(&bed.place, &id(0));
+
+    new(1);
+    assert!(take(NOW + 600).is_none(), "its time is over");
+    new(2);
+    bed.sessions.end(&bed.place, &id(1));
+    bed.sessions.end(&bed.place, &id(2));
+    assert!(take(NOW).is_none(), "its session has ended");
+    // A session that was not used, one of another term, and no session.
+    new(3);
+    let begin = |term, now, n| {
+        bed.sessions
+            .begin_flow(&bed.place, term, now, &id(n), flow(NOW + 5000))
+    };
+    assert!(
+        !begin(TERM, NOW + IDLE_SECONDS, 3) && !begin(TERM + 1, NOW, 3) && !begin(TERM, NOW, 4)
+    );
+    assert!(bed
+        .sessions
+        .take_flow(&bed.place, TERM + 1, NOW, &it.id)
+        .is_none());
+    assert!(take(NOW).is_some());
+}
+
+/// A callback finds its flow in the session the user signed in with meanwhile, and in none after
+/// another user did.
+#[test]
+fn a_flow_goes_on_in_the_next_session_of_its_user_while_its_callback_runs() {
+    for (next, found) in [(user(0), Some(user(0))), (user(1), None)] {
+        let bed = Bed::new();
+        let it = flow(NOW + 600);
+        bed.begin(NOW, None, 0, user(0));
+        bed.begin_flow(&bed.place, NOW, 0, it.clone());
+        assert!(bed
+            .sessions
+            .take_flow(&bed.place, TERM, NOW, &it.id)
+            .is_some());
+        bed.begin(NOW, Some(0), 1, next);
+        let whose = bed.sessions.whose_flow(&bed.place, TERM, NOW, &it.id);
+        assert_eq!(whose, found);
+        // Nobody else gets it.
+        assert!(bed
+            .sessions
+            .take_flow(&bed.place, TERM, NOW, &it.id)
+            .is_none());
+    }
+}
+
+/// At a tenant's limit a session stays while the callback of its flow runs, also after the time of
+/// the flow.
+#[test]
+fn a_session_whose_callback_runs_stays_at_the_limit() {
+    let bed = Bed::new();
+    for n in 0..PER_TENANT {
+        bed.begin(NOW, None, n, user(n));
+        if n > 1 {
+            bed.begin_flow(&bed.place, NOW, n, flow(NOW + 600));
+        }
+    }
+    let it = flow(NOW + 1);
+    bed.begin_flow(&bed.place, NOW, 0, it.clone());
+    bed.begin_flow(&bed.place, NOW, 1, flow(NOW + 2));
+    assert!(bed
+        .sessions
+        .take_flow(&bed.place, TERM, NOW, &it.id)
+        .is_some());
+    bed.begin(NOW + 3, None, PER_TENANT, user(PER_TENANT));
+    let there = bed.there(PER_TENANT);
+    assert!(there.contains(&0) && !there.contains(&1));
+}
+
+/// The access tokens go with the tenant, and the settings in force are those of the last build.
+#[test]
+fn a_place_that_closes_shuts_its_connections_down() {
+    let bed = Bed::new();
+    let connections = Arc::clone(bed.place.connections());
+    bed.sessions.follow(|| |_: &str| entries(&[]));
+    assert!(!connections.is_shut_down());
+    bed.sessions.follow(|| |_: &str| None);
+    assert!(connections.is_shut_down());
+    assert!(!bed.sessions.place_of("acme").connections().is_shut_down());
+}
+
+/// The places for the codes to a tool are not those of a sign-in entry of the same name.
+#[test]
+fn a_tool_has_places_for_codes_of_its_own() {
+    let bed = Bed::new();
+    let (tool, entry) = (bed.place.lane_to("company"), bed.place.lane_of("company"));
+    assert!(!Arc::ptr_eq(&tool, &entry));
+    assert!(Arc::ptr_eq(&tool, &bed.place.lane_to("company")));
+}
+
+/// A tool has its places for as long as a code is on its way, also when the tenant's settings are read
+/// again and no state has them.
+#[test]
+fn the_places_of_a_tool_stay_while_a_code_is_on_its_way() {
+    let bed = Bed::new();
+    let of_a_code = bed.place.lane_to("tracker");
+    for _ in 0..2 {
+        bed.sessions
+            .follow(|| |_: &str| entries(&[("company", SETTINGS)]));
+        assert!(Arc::ptr_eq(&of_a_code, &bed.place.lane_to("tracker")));
+    }
+    let weak = Arc::downgrade(&of_a_code);
+    drop(of_a_code);
+    bed.sessions
+        .follow(|| |_: &str| entries(&[("company", SETTINGS)]));
+    assert!(weak.upgrade().is_none());
+}
+
+/// The codes to a tool have no rate: a place that has come back is there for the next code at once.
+#[tokio::test(start_paused = true)]
+async fn the_codes_to_a_tool_have_no_rate() {
+    let lane = Bed::new().place.lane_to("tracker");
+    let began = tokio::time::Instant::now();
+    for _ in 0..1000 {
+        let place = lane.place(Group::Main, "alice").await;
+        assert!(place.is_ok());
+    }
+    assert!(began.elapsed().is_zero());
 }

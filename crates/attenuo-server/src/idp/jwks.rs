@@ -413,7 +413,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// How many clients [`CaClients`] made on this thread.
+    /// How many clients with roots of their own were made on this thread: by [`CaClients`], and for
+    /// the `[[upstream_providers]]` entries.
     pub(crate) static CA_CLIENTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

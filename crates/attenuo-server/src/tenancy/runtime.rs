@@ -226,7 +226,13 @@ fn build_checked(
             let connect = match &state.connect {
                 Some(shared) => {
                     let prefix = format!("/t/{name}");
-                    crate::connect::Pages::from_config(&c, &spec.id, &prefix, shared)?
+                    let logins = Arc::clone(&spec.user_connection);
+                    let pages =
+                        crate::connect::Pages::from_config(&c, &spec.id, &prefix, shared, logins)?;
+                    // This build may have made the tenant's place among the sessions, which has
+                    // no settings of the tools in force yet.
+                    state.tenants().follow_connect_sessions(&shared.sessions);
+                    pages
                 }
                 None => None,
             };

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use attenuo_proxy::credential::url_for_debug;
 use attenuo_proxy::{CredentialConfig, CredentialKind, UpstreamConfig};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::token_brokers::{
     absolute_uri, check_upstream_url, normal_form, plain, read_client_files, scope_token,
@@ -456,11 +457,20 @@ impl Config {
         Ok(())
     }
 
-    /// The files of each entry. Nothing uses the secrets yet, so they are read and dropped.
+    /// The files of each entry.
     pub(super) fn check_provider_files(&self) -> anyhow::Result<()> {
-        self.upstream_providers.iter().try_for_each(|p| {
-            read_client_files(&p.at(), &p.client_secret_path, p.ca_pem_path.as_deref()).map(drop)
-        })
+        let mut entries = self.upstream_providers.iter();
+        entries.try_for_each(|p| Self::provider_secret(p).map(drop))
+    }
+
+    /// The client secret of an entry. For a tenant other than the default it is called with the
+    /// tenant's checked files in place.
+    ///
+    /// # Errors
+    ///
+    /// When it, or the entry's CA file, breaks a rule.
+    pub(crate) fn provider_secret(p: &UpstreamProvider) -> anyhow::Result<Zeroizing<String>> {
+        read_client_files(&p.at(), &p.client_secret_path, p.ca_pem_path.as_deref())
     }
 
     /// Log what is accepted in `[[upstream_providers]]` and may be a mistake, with the name of

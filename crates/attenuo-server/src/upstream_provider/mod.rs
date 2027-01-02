@@ -29,7 +29,10 @@
 
 mod github;
 mod oauth;
+#[cfg(not(test))]
 mod slack;
+#[cfg(test)]
+pub(crate) mod slack;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -46,7 +49,9 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use crate::config::{BrokerClientAuth, UpstreamProvider, UpstreamProviderKind};
+use crate::config::{
+    url_host_is_loopback, BrokerClientAuth, UpstreamProvider, UpstreamProviderKind,
+};
 use crate::idp::jwks::{build_egress, check_fetch_url, error_chain, read_ca_pem};
 use crate::tenancy::egress::ClientEgress;
 use crate::token_endpoint::{
@@ -299,7 +304,8 @@ enum ClientAuth {
     IdOnly,
 }
 
-/// One address of a tool, with the client for it.
+/// One address of a tool, with the client for it. The addresses of an entry share one
+/// ([`Address::beside`]).
 struct Address {
     url: reqwest::Url,
     http: reqwest::Client,
@@ -309,8 +315,11 @@ struct Address {
 
 impl Address {
     fn new(key: &str, url: &str, roots: &[reqwest::Certificate]) -> Result<Self, String> {
-        check_fetch_url(url).map_err(|e| format!("{key}: {e}"))?;
-        let parsed = reqwest::Url::parse(url).map_err(|e| format!("{key}: not a URL ({e})"))?;
+        let parsed = Self::checked(key, url)?;
+        #[cfg(test)]
+        if !roots.is_empty() {
+            crate::idp::jwks::CA_CLIENTS_MADE.with(|n| n.set(n.get() + 1));
+        }
         let egress = build_egress().map(|e| e.for_source([url]));
         let http = roots
             .iter()
@@ -331,6 +340,28 @@ impl Address {
             http,
             egress,
         })
+    }
+
+    /// The address `url` of the same entry, with the client of this one: the same certificates,
+    /// times and egress rule, which is asked for each address ([`Self::send`]). No connection is
+    /// kept, so the two share none. Only a client of the platform depends on its address, as one on
+    /// loopback is asked without the environment's proxy. An address on the other side of that gets
+    /// a client of its own.
+    fn beside(&self, key: &str, url: &str, roots: &[reqwest::Certificate]) -> Result<Self, String> {
+        let is_local = url_host_is_loopback(self.url.as_str());
+        if self.egress.is_none() && url_host_is_loopback(url) != is_local {
+            return Self::new(key, url, roots);
+        }
+        Ok(Self {
+            url: Self::checked(key, url)?,
+            http: self.http.clone(),
+            egress: self.egress.as_ref().map(|e| e.for_source([url])),
+        })
+    }
+
+    fn checked(key: &str, url: &str) -> Result<reqwest::Url, String> {
+        check_fetch_url(url).map_err(|e| format!("{key}: {e}"))?;
+        reqwest::Url::parse(url).map_err(|e| format!("{key}: not a URL ({e})"))
     }
 
     /// Send `request`, made with the client of this address, once.
@@ -433,7 +464,7 @@ impl ProviderClient {
         let addresses = match provider.kind {
             UpstreamProviderKind::OAuth => oauth::addresses(provider),
             UpstreamProviderKind::GitHub => github::addresses(provider),
-            UpstreamProviderKind::Slack => Some(slack::addresses()),
+            UpstreamProviderKind::Slack => Some(slack::addresses_of(&provider.client_id)),
         };
         let addresses = addresses.ok_or("the entry has no address that can be used")?;
         Self::at(provider, client_secret, addresses)
@@ -454,7 +485,7 @@ impl ProviderClient {
         };
         let token = Address::new("token_url", &addresses.token, &roots)?;
         let end = match &addresses.end {
-            Some(url) => Some(Address::new("revoke_url", url, &roots)?),
+            Some(url) => Some(token.beside("revoke_url", url, &roots)?),
             None => None,
         };
         let pkce = p.sends_pkce();
@@ -493,6 +524,29 @@ impl ProviderClient {
             allow_non_expiring: p.allow_non_expiring,
             log: LogLimit::new(LOG_EVERY),
         })
+    }
+
+    /// The host at which the user signs in, as an address has it, with a port that is not the usual
+    /// one. Empty for an address without one, which the start refuses.
+    pub fn host(&self) -> String {
+        let url = reqwest::Url::parse(&self.authorize_url).ok();
+        let Some((url, host)) = url.as_ref().and_then(|url| Some((url, url.host_str()?))) else {
+            return String::new();
+        };
+        match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        }
+    }
+
+    /// Whether there is an address that a login can be ended at.
+    pub(crate) fn can_end(&self) -> bool {
+        self.end.is_some()
+    }
+
+    /// The scopes that are asked for.
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
     }
 
     /// The tenant whose egress rule the client keeps to. `None` for one of the platform's.

@@ -4,7 +4,7 @@
 
 use std::sync::atomic::Ordering;
 
-use attenuo_audit::{ConnectionChange, ConnectionCredential, ConnectionUser};
+use attenuo_audit::{ConnectionChange, ConnectionCredential, ConnectionUser, NewConnectionId};
 
 use super::super::user_exchange_tests::{give_new_entries, hold};
 use super::*;
@@ -213,19 +213,22 @@ async fn a_client_outside_the_egress_rule_is_not_served() {
         })
         .await
         .unwrap_err();
-    // Beside those of the two `[[idps]]` entries.
-    let want = "6 key source(s) or token broker(s) of the tenant are not bound";
+    // Beside those of the two `[[idps]]` entries. One is of the tool.
+    let want = "7 key source(s) or token broker(s) of the tenant are not bound";
     assert!(format!("{error:#}").contains(want), "{error:#}");
 
-    let shared = Arc::new(crate::connect::Connect::new());
+    let shared = Arc::new(crate::connect::Connect::new(&bed.state.leadership));
     let egress = bed.state.tenancy().unwrap().egress().clone();
     let make = || {
-        let pages = crate::connect::Pages::from_config(&bed.f.config, &id, "/t/alpha", &shared);
+        let config = &bed.f.config;
+        let logins = crate::user_connection::Settings::of(config, |_| None).unwrap();
+        let logins = Arc::new(logins);
+        let pages = crate::connect::Pages::from_config(config, &id, "/t/alpha", &shared, logins);
         pages.unwrap().unwrap()
     };
-    assert_eq!(make().bound_to(), [None; 4]);
+    assert_eq!(make().bound_to(), [None; 5]);
     let bound = crate::idp::jwks::with_egress(&egress, "alpha", make);
-    assert_eq!(bound.bound_to(), [Some("alpha"); 4]);
+    assert_eq!(bound.bound_to(), [Some("alpha"); 5]);
 }
 
 /// While the provider's discovery document is refused, more sign-ins do not ask for it again. Each
@@ -553,8 +556,10 @@ async fn a_tenant_with_no_room_for_a_session_says_so() {
     let now = bed.state.now().unix_timestamp();
     let (term, _) = bed.state.leadership.serving().unwrap();
     let sessions = &bed.state.connect.as_ref().unwrap().sessions;
-    sessions.fill("alpha", term, now, now + 600);
     let mut browser = Browser::default();
+    // The first request builds the tenant's state, which ends the sessions of other settings.
+    bed.home(&mut browser, "alpha").await;
+    sessions.fill("alpha", term, now, now + 600);
     let page = bed
         .come_back(&mut browser, "alpha", "company", json!({}))
         .await;
@@ -661,7 +666,14 @@ fn connect_the_wiki(bed: &Bed, tenant: &attenuo_core::TenantId) -> ConnectionUse
     let credential = ConnectionCredential::new(kind, value, serde_json::Map::new()).unwrap();
     let store = bed.state.unscoped_leases();
     let _ = store
-        .put_user_connection(tenant, "wiki", &user, &credential, bed.state.now())
+        .put_user_connection(
+            tenant,
+            NewConnectionId::random().unwrap(),
+            "wiki",
+            &user,
+            &credential,
+            bed.state.now(),
+        )
         .unwrap();
     user
 }
@@ -688,7 +700,7 @@ async fn the_list_shows_the_state_of_each_tool() {
     let tenant = attenuo_core::TenantId::default_tenant();
     let user = connect_the_wiki(&bed, &tenant);
     let row = |tool: &str, used_for: &str, state: &str| {
-        format!("<tr><td>{tool}</td><td>{used_for}</td><td>{state}</td></tr>")
+        format!("<tr><td>{tool}</td><td>{used_for}</td><td>{state}</td><td></td><td>")
     };
     let page = bed.home(&mut browser, "default").await;
     assert!(page.text.contains(&row("wiki", "pages", "connected")));

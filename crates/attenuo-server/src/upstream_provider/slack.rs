@@ -24,6 +24,24 @@ pub(super) fn addresses() -> Addresses {
     }
 }
 
+/// Tests: the address of the tool that stands for Slack, by the client id of the entry.
+#[cfg(test)]
+pub(crate) static STAND_INS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The addresses of the entry with this `client_id`: those of Slack.
+pub(super) fn addresses_of(_client_id: &str) -> Addresses {
+    #[cfg(test)]
+    if let Some(base) = STAND_INS.lock().unwrap().get(_client_id) {
+        return Addresses {
+            token: format!("{base}/api/oauth.v2.access"),
+            end: Some(format!("{base}/api/auth.revoke")),
+            ..addresses()
+        };
+    }
+    addresses()
+}
+
 /// What an error code of `oauth.v2.access` says. `invalid_auth` is not among those that end a
 /// login: Slack gives it also for a request from an address that it does not allow.
 pub(super) fn meaning(code: &str) -> Meaning {

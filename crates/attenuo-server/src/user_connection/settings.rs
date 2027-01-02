@@ -22,7 +22,7 @@ use attenuo_token::UserKeyClaim;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use crate::config::{Config, UpstreamProvider};
+use crate::config::{Config, ConnectSection, IdpConfig, UpstreamProvider};
 use crate::tenancy::digests::ContentSha256;
 
 /// The form of the digest. Another one makes every stored login one of other settings.
@@ -91,11 +91,32 @@ impl Settings {
         config: &Config,
         digest: impl Fn(&Path) -> Option<ContentSha256>,
     ) -> anyhow::Result<Self> {
-        let connect = config.connect.as_ref().filter(|c| c.enabled);
+        Self::of_sections(
+            config.connect.as_ref(),
+            &config.idps,
+            &config.upstreams,
+            &config.upstream_providers,
+            digest,
+        )
+    }
+
+    /// As [`of`](Self::of), of the sections of a file: `[connect]`, `[[idps]]`, `[[upstreams]]`
+    /// and `[[upstream_providers]]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`of`](Self::of).
+    pub(crate) fn of_sections(
+        connect: Option<&ConnectSection>,
+        idps: &[IdpConfig],
+        all_upstreams: &[attenuo_proxy::UpstreamConfig],
+        entries: &[UpstreamProvider],
+        digest: impl Fn(&Path) -> Option<ContentSha256>,
+    ) -> anyhow::Result<Self> {
+        let connect = connect.filter(|c| c.enabled);
         let mut claims = BTreeMap::new();
         for sign_in in connect.map(|c| c.sign_in.as_slice()).unwrap_or_default() {
-            let idp = config
-                .idps
+            let idp = idps
                 .iter()
                 .find(|i| i.issuer == sign_in.idp)
                 .ok_or_else(|| anyhow::anyhow!("{}: idp is not an [[idps]] entry", sign_in.at()))?;
@@ -103,7 +124,7 @@ impl Settings {
         }
         // The upstreams first: their origins are a part of the digest.
         let mut used = Vec::new();
-        for upstream in &config.upstreams {
+        for upstream in all_upstreams {
             let credential = upstream.credential.as_ref();
             let Some(credential) = credential.filter(|c| c.kind == CredentialKind::UserConnection)
             else {
@@ -118,7 +139,7 @@ impl Settings {
             used.push((name, &upstream.url, provider, origin));
         }
         let mut providers = BTreeMap::new();
-        for entry in &config.upstream_providers {
+        for entry in entries {
             let origins: BTreeSet<&str> = used
                 .iter()
                 .filter(|(_, _, provider, _)| *provider == entry.name)

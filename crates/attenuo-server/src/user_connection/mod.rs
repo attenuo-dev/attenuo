@@ -19,3 +19,9 @@ mod refresh;
 mod settings;
 mod source;
 mod under_way;
+
+pub(crate) use kept::{ends_at, Kept};
+pub(crate) use memory::{ClosedToken, Connections, Life, Opening, Place, Who};
+pub(crate) use settings::{ProviderSettings, Settings};
+pub(crate) use source::Links;
+pub(crate) use under_way::UnderWay;

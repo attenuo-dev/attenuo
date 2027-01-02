@@ -80,7 +80,12 @@ async fn who_opens_and_who_drops_a_closed_entry() {
     // Closing gives the token to the one who closes, once.
     let third = connections.close(&alice());
     assert!(!bed.has(&alice(), "one"));
-    assert_eq!(third.token, Some(("a".into(), Secret::new(full("one")))));
+    let token = third.token.unwrap();
+    assert_eq!(
+        (token.id.as_str(), token.token.expose()),
+        ("a", &*full("one"))
+    );
+    assert!(!token.has_ended(connections.now()));
     assert!(bed.searches(&alice(), "one"));
     let place = connections.place(&alice()).await;
     connections.signed_in(&place, opening(&bed, &alice(), "b", "two"));
@@ -88,6 +93,171 @@ async fn who_opens_and_who_drops_a_closed_entry() {
     connections.drop_closed(&alice(), third.number);
     assert!(bed.has(&alice(), "two"), "the sign-in opened it");
     assert!(bed.searches(&alice(), "one") && bed.searches(&alice(), "two"));
+}
+
+/// The token of a closed entry is as good for a request to the tool as it was for a call: not in
+/// its last 30 seconds.
+#[tokio::test(start_paused = true)]
+async fn the_token_of_a_closed_entry_ends_with_its_time() {
+    let bed = bed();
+    assert!(bed.opens(&alice(), "a", "one").await);
+    let token = bed.connections.close(&alice()).token.unwrap();
+    advance(secs(3569)).await;
+    assert!(!token.has_ended(bed.connections.now()));
+    advance(secs(1)).await;
+    assert!(token.has_ended(bed.connections.now()));
+}
+
+/// While a disconnect is at work the entry is closed, whoever closes and drops it meanwhile. The
+/// last one lets it go. Of those that try again only the last one goes on.
+#[tokio::test(start_paused = true)]
+async fn an_entry_stays_closed_while_a_disconnect_is_at_work() {
+    let bed = bed();
+    let connections = &bed.connections;
+    assert!(bed.opens(&alice(), "a", "one").await);
+    let first = connections.disconnect(&alice()).unwrap();
+    assert_eq!(first.token.unwrap().id, "a");
+    let first = first.number;
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    let another = connections.close(&alice()).number;
+    connections.drop_closed(&alice(), another);
+    assert_eq!(bed.usable(&alice()), Usable::No);
+
+    // One that only works does not take the tries of the earlier one over.
+    assert!(!connections.still_tries(&alice(), first));
+    connections.tries_again(&alice(), first);
+    assert!(connections.still_tries(&alice(), first));
+    let later = connections.disconnect(&alice()).unwrap().number;
+    assert!(connections.still_tries(&alice(), first));
+    connections.tries_again(&alice(), later);
+    assert!(!connections.still_tries(&alice(), first));
+    assert!(connections.still_tries(&alice(), later));
+
+    // They end in any order.
+    connections.disconnected(&alice(), later);
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    assert!(connections.still_tries(&alice(), first));
+    let later = connections.disconnect(&alice()).unwrap().number;
+    connections.disconnected(&alice(), first);
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    // What another has closed since is that one's to drop.
+    let another = connections.close(&alice()).number;
+    connections.disconnected(&alice(), later);
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    connections.drop_closed(&alice(), another);
+    assert_eq!(bed.usable(&alice()), Usable::AskRow);
+    assert!(connections.with(|state, _| state.disconnects.is_empty()));
+}
+
+/// A sign-in that is stored opens the entry and ends the tries of the disconnects from before it.
+/// Their end leaves the entry alone. One that finds that connection to be the one to delete closes
+/// it again and gets its token, and no other one.
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_ends_the_tries_of_a_disconnect() {
+    let bed = bed();
+    let connections = &bed.connections;
+    let trying = connections.disconnect(&alice()).unwrap().number;
+    connections.tries_again(&alice(), trying);
+    let works = connections.disconnect(&alice()).unwrap().number;
+    let place = connections.place(&alice()).await;
+    connections.signed_in(&place, opening(&bed, &alice(), "b", "two"));
+    assert!(bed.has(&alice(), "two"));
+    assert!(!connections.still_tries(&alice(), trying));
+    connections.tries_again(&alice(), trying);
+    assert!(!connections.still_tries(&alice(), trying));
+    connections.disconnected(&alice(), trying);
+    assert!(bed.has(&alice(), "two"));
+
+    assert!(connections.close_for(&alice(), works, "a").is_none());
+    assert!(bed.has(&alice(), "two"));
+    let token = connections.close_for(&alice(), works, "b").unwrap();
+    assert_eq!(token.id, "b");
+    assert_eq!(token.token.expose(), full("two"));
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    let another = connections.close(&alice()).number;
+    connections.drop_closed(&alice(), another);
+    assert_eq!(bed.usable(&alice()), Usable::No, "it holds the entry again");
+    assert!(connections.close_for(&alice(), works, "b").is_none());
+    connections.disconnected(&alice(), works);
+    assert_eq!(bed.usable(&alice()), Usable::AskRow);
+
+    // The entry that it closed again goes with it.
+    let works = connections.disconnect(&alice()).unwrap().number;
+    connections.signed_in(&place, opening(&bed, &alice(), "c", "three"));
+    assert!(connections.close_for(&alice(), works, "c").is_some());
+    connections.disconnected(&alice(), works);
+    assert_eq!(bed.usable(&alice()), Usable::AskRow);
+}
+
+/// Of the disconnects that are at work, the first one that knows that a connection has gone has its
+/// record. Another user is not in the way, and nothing is kept once the last one has ended.
+#[tokio::test(start_paused = true)]
+async fn one_disconnect_has_the_record_of_a_connection() {
+    let bed = bed();
+    let connections = &bed.connections;
+    let first = connections.disconnect(&alice()).unwrap().number;
+    let second = connections.disconnect(&alice()).unwrap().number;
+    assert!(connections.went(&alice(), "a"));
+    assert!(!connections.went(&alice(), "a"));
+    assert!(connections.went(&alice(), "b"));
+    assert!(connections.went(&who("tracker", "bob"), "a"));
+    connections.disconnected(&alice(), first);
+    assert!(!connections.went(&alice(), "a"));
+    connections.disconnected(&alice(), second);
+    assert!(connections.went(&alice(), "a"));
+}
+
+/// Four disconnects of one user and tool are at work at once, also when a sign-in ended the tries
+/// of some. Another user, and the same one at another tool, are not in the way.
+#[tokio::test(start_paused = true)]
+async fn four_disconnects_of_a_user_are_at_work_at_once() {
+    let bed = bed();
+    let connections = &bed.connections;
+    let first = connections.disconnect(&alice()).unwrap().number;
+    for _ in 1..MAX_DISCONNECTS {
+        assert!(connections.disconnect(&alice()).is_some());
+    }
+    assert!(connections.disconnect(&alice()).is_none());
+    assert!(connections.disconnect(&who("tracker", "bob")).is_some());
+    assert!(connections.disconnect(&who("code", "alice")).is_some());
+    let place = connections.place(&alice()).await;
+    connections.signed_in(&place, opening(&bed, &alice(), "b", "two"));
+    assert!(connections.disconnect(&alice()).is_none());
+    assert!(
+        bed.has(&alice(), "two"),
+        "one that is refused closes nothing"
+    );
+    connections.disconnected(&alice(), first);
+    assert!(connections.disconnect(&alice()).is_some());
+    assert!(connections.disconnect(&alice()).is_none());
+}
+
+/// The requests that end a login have places of their own at each tool, and wait ten seconds for
+/// one. A refresh has its place meanwhile.
+#[tokio::test(start_paused = true)]
+async fn the_ends_of_logins_have_places_of_their_own() {
+    let bed = bed();
+    let connections = &bed.connections;
+    let mut held = Vec::new();
+    for _ in 0..ENDS {
+        held.push(connections.place_to_end(&alice()).await.unwrap());
+    }
+    let places = connections.places_at_tool(&alice()).unwrap();
+    assert_eq!(places.available_permits(), PLACES);
+    let began = tokio::time::Instant::now();
+    assert!(connections.place_to_end(&alice()).await.is_none());
+    assert_eq!(began.elapsed(), END_WAIT);
+    let other = who("code", "alice");
+    assert!(connections.place_to_end(&other).await.is_some());
+    // They stay those of the tool when the tenant is built again.
+    let now = bed.again(|_| {});
+    let who = alice();
+    let (last, waits) = (held.pop(), now.connections.place_to_end(&who));
+    let (_, waited) = tokio::join!(async { drop(last) }, waits);
+    assert!(waited.is_some());
+    drop(held);
+    now.connections.shut_down();
+    assert!(now.connections.place_to_end(&alice()).await.is_none());
 }
 
 /// A refresh opens no entry of another connection, and closes none.
@@ -233,7 +403,7 @@ async fn a_new_term_begins_with_no_entry() {
     let bob = who("tracker", "bob");
     assert!(bed.opens(&alice(), "a", "one").await);
     assert!(bed.has(&alice(), "one"));
-    let closing = bed.connections.close(&bob);
+    let closing = bed.connections.disconnect(&bob).unwrap();
     let before = bed.connections.keys();
     bed.host.term.fetch_add(1, Ordering::SeqCst);
     assert_eq!(bed.usable(&alice()), Usable::AskRow);
@@ -247,6 +417,10 @@ async fn a_new_term_begins_with_no_entry() {
     let _ = bed.connections.close(&bob);
     bed.connections.drop_closed(&bob, closing.number);
     assert_eq!(bed.usable(&bob), Usable::No);
+    // Nor does a disconnect of the old one hold it.
+    let now = bed.connections.close(&bob).number;
+    bed.connections.drop_closed(&bob, now);
+    assert_eq!(bed.usable(&bob), Usable::AskRow);
     assert!(bed.opens(&alice(), "b", "three").await);
 }
 

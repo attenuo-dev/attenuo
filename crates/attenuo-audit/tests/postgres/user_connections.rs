@@ -15,14 +15,15 @@ use attenuo_audit::postgres::privileges::Login;
 use attenuo_audit::postgres::{CommitFault, Fence, POSTGRES_SCHEMA_VERSION};
 use attenuo_audit::value_seal::testing::{Call, TestSealing};
 use attenuo_audit::{
-    AuditError, ConnectionChange, ListedUser, PostgresLeaseStore, SealingFault, UserConnectionsIn,
+    AuditError, ConnectionChange, ListedUser, PostgresLeaseStore, PutConnection, PutError,
+    SealingFault, UserConnectionsIn,
 };
 use attenuo_core::TenantId;
 
 use crate::audit::{now, refused_with, sql};
 use crate::common::connections::{
-    all, credential, delete_provider, failed_commits, failed_take_backs, ids, insert_sql, refused,
-    taken, user, CommitFails, MARK, OTHER_VALUES, REPLACE,
+    all, credential, delete_provider, failed_commits, failed_take_backs, id, ids, insert_sql,
+    refused, taken, user, CommitFails, MARK, OTHER_VALUES, REPLACE,
 };
 use crate::logs::logged;
 use crate::privileges::TestLogin;
@@ -219,7 +220,7 @@ fn a_runtime_login_has_what_connections_need_and_no_more() {
     for t in [TenantId::default_tenant(), TenantId::parse("acme").unwrap()] {
         let put = |provider: &str| {
             store
-                .put_user_connection(&t, provider, &user("u"), &credential("one"), now())
+                .put_user_connection(&t, id(), provider, &user("u"), &credential("one"), now())
                 .unwrap()
                 .at
         };
@@ -276,7 +277,7 @@ fn a_row_the_runtime_role_stores_under_another_provider_does_not_open() {
     let t = &TenantId::default_tenant();
     let who = user("u");
     let at = store
-        .put_user_connection(t, "github", &who, &credential("one"), now())
+        .put_user_connection(t, id(), "github", &who, &credential("one"), now())
         .unwrap()
         .at;
     let update = "UPDATE user_connections SET provider = 'gitlab'";
@@ -405,7 +406,7 @@ fn the_list_goes_by_an_index_whatever_the_collation() {
         for n in 0..40 {
             let who = user(&format!("u{n}"));
             store
-                .put_user_connection(t, "github", &who, &credential("one"), now())
+                .put_user_connection(t, id(), "github", &who, &credential("one"), now())
                 .unwrap();
         }
         let (mut ids, mut after) = (Vec::new(), None);
@@ -473,7 +474,7 @@ fn a_node_that_was_replaced_neither_writes_nor_reads_a_connection() {
     let old = schema.open(|_| {}).with_value_sealing(keys.clone());
     let who = user("u");
     let at = old
-        .put_user_connection(t, "github", &who, &credential("one"), now())
+        .put_user_connection(t, id(), "github", &who, &credential("one"), now())
         .unwrap()
         .at;
     // The lease runs out, and another node takes it.
@@ -493,9 +494,10 @@ fn a_node_that_was_replaced_neither_writes_nor_reads_a_connection() {
         matches!(ready, Err(AuditError::LeaderFenced { .. })),
         "{ready:?}"
     );
+    let put = old.put_user_connection(t, id(), "github", &who, &two, now());
+    assert!(matches!(put, Err(PutError::NotStored(_))), "{put:?}");
     let refused = [
-        old.put_user_connection(t, "github", &who, &two, now())
-            .err(),
+        put.err().map(AuditError::from),
         old.replace_connection_credential(t, "github", &at, &two, now())
             .err(),
         old.user_connection(t, "github", &who).err(),
@@ -535,7 +537,7 @@ fn a_node_that_is_replaced_during_a_deletion_does_not_say_that_nothing_is_left()
     let keys = Arc::new(TestSealing::default());
     let old = schema.open(|_| {}).with_value_sealing(keys.clone());
     let put = |who: &str| {
-        old.put_user_connection(t, "github", &user(who), &credential("one"), now())
+        old.put_user_connection(t, id(), "github", &user(who), &credential("one"), now())
             .unwrap()
             .at
     };
@@ -590,7 +592,7 @@ fn a_step_that_was_overtaken_does_not_say_that_nothing_is_left() {
     let t = TenantId::default_tenant();
     let put = |n: usize| {
         let who = user(&format!("user-{n}"));
-        let put = store.put_user_connection(&t, "github", &who, &credential("one"), now());
+        let put = store.put_user_connection(&t, id(), "github", &who, &credential("one"), now());
         put.unwrap().at.id
     };
     let mut at: Vec<String> = (0..3).map(put).collect();
@@ -705,9 +707,9 @@ fn a_deletion_waits_for_the_commit_of_a_sign_in_that_gave_up() {
     let t = TenantId::default_tenant();
     let who = user("someone");
     let put = |s: &PostgresLeaseStore, text: &str| {
-        s.put_user_connection(&t, "github", &who, &credential(text), now())
+        s.put_user_connection(&t, id(), "github", &who, &credential(text), now())
     };
-    let named = |got: Result<attenuo_audit::PutConnection, AuditError>| match got {
+    let named = |got: Result<PutConnection, PutError>| match got.map_err(AuditError::from) {
         Err(AuditError::ConnectionsDeletedInPart { deleted, .. }) => ids(&deleted),
         other => panic!("{other:?}"),
     };
@@ -718,12 +720,14 @@ fn a_deletion_waits_for_the_commit_of_a_sign_in_that_gave_up() {
     let call = slow.while_held(|pid| {
         let (s, t, who) = (gives_up.clone(), t.clone(), who.clone());
         let call = std::thread::spawn(move || {
-            s.put_user_connection(&t, "github", &who, &credential("two"), now())
+            s.put_user_connection(&t, id(), "github", &who, &credential("two"), now())
         });
         slow.until_it_waits(pid, 0, &call);
         call
     });
-    assert_eq!(named(call.join().unwrap()), [one.id]);
+    let got = call.join().unwrap();
+    assert!(matches!(got, Err(PutError::NotStored(_))), "{got:?}");
+    assert_eq!(named(got), [one.id]);
     assert_eq!(count(&schema), "0");
 
     // It cannot, and a deletion that comes after it waits.
@@ -745,11 +749,13 @@ fn a_deletion_waits_for_the_commit_of_a_sign_in_that_gave_up() {
         }
         let call = slow.while_held(|pid| {
             let (got, log) = logged(|| put(&gives_up, "two"));
+            assert!(matches!(got, Err(PutError::NotKnown(_))), "{got:?}");
             if older {
                 assert_eq!(named(got), [""; 0], "it does not know");
             } else {
-                let in_part = matches!(got, Err(AuditError::ConnectionsDeletedInPart { .. }));
-                assert!(got.is_err() && !in_part, "{got:?}");
+                let e = AuditError::from(got.unwrap_err());
+                let in_part = matches!(e, AuditError::ConnectionsDeletedInPart { .. });
+                assert!(!in_part, "{e:?}");
             }
             assert!(
                 log.contains("ERROR") && log.contains("not known whether"),
@@ -800,7 +806,7 @@ fn a_change_made_again_waits_for_the_commit_that_was_given_up() {
     let t = TenantId::default_tenant();
     let slow = SlowCommits::new(&schema);
     let one = store
-        .put_user_connection(&t, "github", &user("u"), &credential("one"), now())
+        .put_user_connection(&t, id(), "github", &user("u"), &credential("one"), now())
         .unwrap()
         .at;
     let token = || {
@@ -864,7 +870,7 @@ fn the_writes_are_durable_and_sign_ins_take_their_turn() {
     let t = &TenantId::default_tenant();
     let put = |provider: &str| {
         store
-            .put_user_connection(t, provider, &user("u"), &credential("one"), now())
+            .put_user_connection(t, id(), provider, &user("u"), &credential("one"), now())
             .unwrap()
             .at
     };
@@ -964,7 +970,7 @@ fn the_migration_adds_the_connections_table_and_rewrites_none() {
         let store = sealed(PostgresLeaseStore::open(&config, &fence).expect("the store opens"));
         let t = &TenantId::default_tenant();
         store
-            .put_user_connection(t, "github", &user("u"), &credential("one"), now())
+            .put_user_connection(t, id(), "github", &user("u"), &credential("one"), now())
             .unwrap();
         assert_eq!(all(&store, t).len(), 1);
         crate::drop_schema(admin, &config);

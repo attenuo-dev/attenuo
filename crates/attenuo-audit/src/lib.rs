@@ -251,8 +251,8 @@ pub use tenant_files::TenantFileKey;
 pub use user_connections::{
     ConnectionChange, ConnectionCredential, ConnectionOfUser, ConnectionPage, ConnectionRef,
     ConnectionState, ConnectionUser, CredentialKind, DeletedConnection, ListedConnection,
-    ListedUser, ProviderDeletion, PutConnection, UserConnection, UserConnectionsIn,
-    MAX_CONNECTIONS_DELETED, MAX_CONNECTIONS_LISTED, MAX_CONNECTION_DATA,
+    ListedUser, NewConnectionId, ProviderDeletion, PutConnection, PutError, UserConnection,
+    UserConnectionsIn, MAX_CONNECTIONS_DELETED, MAX_CONNECTIONS_LISTED, MAX_CONNECTION_DATA,
     MAX_CONNECTION_DATA_DEPTH, MAX_CONNECTION_TOKEN,
 };
 pub use window::{window_prunable, WindowPrune};

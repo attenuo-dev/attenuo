@@ -137,6 +137,7 @@ fn listed_row(r: &Row<'_>) -> Result<ListedRow, AuditError> {
         provider: r.get(1)?,
         user_info: r.get(2)?,
         state: ConnectionState::parse(&state)?,
+        position: r.get(7)?,
         created_at: OffsetDateTime::parse(&created, &Rfc3339)?,
         updated_at: OffsetDateTime::parse(&updated, &Rfc3339)?,
     })
@@ -277,8 +278,8 @@ impl ConnectionRows for SqliteLeaseStore {
         // No column of the credential, and nothing made of it.
         self.connections(
             &format!(
-                "SELECT id, provider, user_info, state, created_at, updated_at, version \
-                 FROM user_connections WHERE tenant = ?1 AND user_tag IN ({}) \
+                "SELECT id, provider, user_info, state, created_at, updated_at, version, \
+                 position FROM user_connections WHERE tenant = ?1 AND user_tag IN ({}) \
                  ORDER BY position DESC",
                 places(2, tags.len())
             ),
@@ -434,8 +435,8 @@ impl ConnectionRows for SqliteLeaseStore {
     ) -> Result<Vec<ListedRow>, AuditError> {
         // No column of the credential, and nothing made of it.
         self.connections(
-            "SELECT id, provider, user_info, state, created_at, updated_at, version \
-             FROM user_connections WHERE tenant = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            "SELECT id, provider, user_info, state, created_at, updated_at, version, \
+             position FROM user_connections WHERE tenant = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
             params![
                 tenant.as_str(),
                 after.unwrap_or_default(),
@@ -456,7 +457,8 @@ mod tests {
     use super::*;
     use crate::value_seal::testing::TestSealing;
     use crate::{
-        ConnectionChange, ConnectionCredential, ConnectionUser, CredentialKind, UserConnectionsIn,
+        ConnectionChange, ConnectionCredential, ConnectionUser, CredentialKind, NewConnectionId,
+        UserConnectionsIn,
     };
 
     fn who() -> ConnectionUser {
@@ -480,7 +482,14 @@ mod tests {
         store.can_write(&t).unwrap();
         done("ready");
         let mut put = |provider: &str| {
-            let put = store.put_user_connection(&t, provider, &who(), &credential(), now);
+            let put = store.put_user_connection(
+                &t,
+                NewConnectionId::random().unwrap(),
+                provider,
+                &who(),
+                &credential(),
+                now,
+            );
             done("put");
             put.unwrap().at
         };

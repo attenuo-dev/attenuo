@@ -442,7 +442,11 @@ impl Bed {
         // The connections of the users are kept sealed or not at all.
         let deployment = crate::encryption::store_tests::Deployment::default();
         deployment.seal_the_next_store();
-        let (app, state) = f.server_on(clock.clone());
+        let (app, state) = match f.config.tenancy {
+            Some(_) => f.server_on(clock.clone()),
+            // The store of such a server is not enabled for tenancy.
+            None => crate::build_with_clock(&f.config, clock.clone()).unwrap(),
+        };
         Self {
             f,
             app,
@@ -933,9 +937,10 @@ async fn an_id_token_of_another_tenant_of_the_provider_is_refused() {
 }
 
 /// With `user_key_claim = "oid"` the user is the `oid`, and an ID token without one signs nobody
-/// in.
+/// in. The record of that names the user by the `sub`.
 #[tokio::test]
 async fn the_user_is_told_apart_by_the_claim_of_the_setting() {
+    use attenuo_audit::AuditSink as _;
     let oid = |f: &mut Fixture| {
         f.config.idps[0].user_key_claim = Some(attenuo_token::UserKeyClaim::Oid);
         f.config.idps[0].attribute_claims.push("oid".into());
@@ -945,6 +950,24 @@ async fn the_user_is_told_apart_by_the_claim_of_the_setting() {
         .come_back(&mut Browser::default(), "default", "company", json!({}))
         .await;
     assert_refused(&page, StatusCode::FORBIDDEN, "does not name you");
+    let records = || {
+        let all = bed
+            .state
+            .tenants()
+            .default_tenant()
+            .stores
+            .audit
+            .range(1, 10_000);
+        let records = all.unwrap().into_iter().map(|e| e.record);
+        let pages = records.filter(|r| r.tool.starts_with("connect."));
+        pages.collect::<Vec<_>>()
+    };
+    let refused = records();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].tool, "connect.refused");
+    assert_eq!(refused[0].reason, "no_user_key");
+    assert_eq!(refused[0].decision, attenuo_core::Decision::Deny);
+    assert_eq!(refused[0].originating_subject, "1001");
     let mut browser = Browser::default();
     bed.sign_in(
         &mut browser,
@@ -955,6 +978,7 @@ async fn the_user_is_told_apart_by_the_claim_of_the_setting() {
     .await;
     let page = bed.home(&mut browser, "default").await;
     assert!(page.text.contains("object-7") && !page.text.contains("1001"));
+    assert_eq!(records().len(), 1);
 }
 
 /// A provider with another `sub` for each of its clients cannot be used with `sub`.
@@ -978,7 +1002,7 @@ async fn a_provider_with_pairwise_subjects_only_is_refused() {
 /// two providers with the same `sub` are two.
 #[tokio::test]
 async fn a_user_sees_their_own_connections() {
-    use attenuo_audit::{ConnectionCredential, ConnectionUser};
+    use attenuo_audit::{ConnectionCredential, ConnectionUser, NewConnectionId};
     let bed = Bed::new().await;
     let kind = attenuo_audit::user_connections::CredentialKind::RefreshToken;
     let value = zeroize::Zeroizing::new("refresh-value".to_owned());
@@ -989,7 +1013,14 @@ async fn a_user_sees_their_own_connections() {
     let _ = bed
         .state
         .unscoped_leases()
-        .put_user_connection(&alpha, "tracker", &alice, &credential, at)
+        .put_user_connection(
+            &alpha,
+            NewConnectionId::random().unwrap(),
+            "tracker",
+            &alice,
+            &credential,
+            at,
+        )
         .unwrap();
     for (tenant, entry, sub, connected) in [
         ("alpha", "company", "1001", true),
@@ -1251,11 +1282,8 @@ async fn a_node_that_does_not_lead_serves_no_page() {
     state.leadership.set_serving(None);
     for start in ["", "/t/alpha"] {
         for path in PATHS {
-            let method = if path.ends_with("sign-out") {
-                "POST"
-            } else {
-                "GET"
-            };
+            let is_button = path.ends_with("sign-out") || path.contains("/disconnect/");
+            let method = if is_button { "POST" } else { "GET" };
             let path = format!("{start}{path}");
             let page = browser.send(&app, method, &path, &[], String::new()).await;
             assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
@@ -1272,10 +1300,13 @@ async fn a_node_that_does_not_lead_serves_no_page() {
 // --- the pages --------------------------------------------------------------------------------
 
 /// The paths of the pages.
-const PATHS: [&str; 5] = [
+const PATHS: [&str; 8] = [
     "/connect",
     "/connect/sign-in",
     "/connect/signed-in/company",
+    "/connect/callback/tracker",
+    "/connect/to/tracker",
+    "/connect/disconnect/tracker",
     "/connect/sign-out",
     "/connect/style.css",
 ];
@@ -1543,11 +1574,8 @@ async fn a_tenant_without_the_pages_has_none() {
     .await;
     for start in ["", "/t/beta"] {
         for path in PATHS {
-            let method = if path.ends_with("sign-out") {
-                "POST"
-            } else {
-                "GET"
-            };
+            let is_button = path.ends_with("sign-out") || path.contains("/disconnect/");
+            let method = if is_button { "POST" } else { "GET" };
             let path = format!("{start}{path}");
             let page = Browser::default()
                 .send(&bed.app, method, &path, &[], String::new())
@@ -1555,7 +1583,7 @@ async fn a_tenant_without_the_pages_has_none() {
             assert_eq!(page.status, StatusCode::NOT_FOUND, "{path}");
             assert_eq!(page.text, "", "{path}");
         }
-        for path in &PATHS[1..3] {
+        for path in &PATHS[1..4] {
             let path = format!("{start}{path}");
             let page = Browser::default()
                 .send(&bed.app, "HEAD", &path, &[], String::new())
@@ -1687,6 +1715,9 @@ async fn no_secret_is_logged() {
 #[path = "connect_rules_tests.rs"]
 mod connect_rules_tests;
 
+#[path = "connect_flow_tests.rs"]
+mod connect_flow_tests;
+
 /// What the bound of a tenant's clients counts for the pages
 /// (`a_tenant_has_a_bounded_number_of_clients_with_their_own_roots`).
 #[test]
@@ -1709,7 +1740,8 @@ fn the_pages_make_a_client_for_each_ca_file_and_one_for_each_entry() {
             &format!("ca_pem_path = \"{}\"\n", file(&format!("ca{i}.pem"))),
         )
     };
-    let made = |sign_ins: &[usize]| {
+    // The tools by their lines. Each is used by an upstream.
+    let made = |sign_ins: &[usize], tools: &[&str]| {
         let mut text = format!(
             "[server]\npublic_url = \"{PUBLIC}\"\n[issuer]\nissuer = \"{PUBLIC}\"\n{}{}{}\
              [connect]\nenabled = true\n",
@@ -1724,20 +1756,50 @@ fn the_pages_make_a_client_for_each_ca_file_and_one_for_each_entry() {
                 file("s.secret")
             );
         }
+        for (n, lines) in tools.iter().enumerate() {
+            text += &format!(
+                "[[upstream_providers]]\nname = \"tool{n}\"\nclient_id = \"tool-{n}\"\n\
+                 client_secret_path = \"{}\"\nscopes = [\"read\"]\n{lines}\
+                 [[upstreams]]\nname = \"up{n}\"\nurl = \"https://mcp{n}.example.com/mcp\"\n\
+                 [upstreams.credential]\nkind = \"user_connection\"\nprovider = \"tool{n}\"\n",
+                file("s.secret")
+            );
+        }
         let config = Config::from_toml(&text)
             .unwrap()
             .accepting_user_connections_for_tests();
         let count = || crate::idp::jwks::CA_CLIENTS_MADE.with(std::cell::Cell::get);
-        let (shared, before) = (Arc::new(crate::connect::Connect::new()), count());
+        let leads = Arc::new(crate::cluster::Leadership::single());
+        let (shared, before) = (Arc::new(crate::connect::Connect::new(&leads)), count());
         let tenant = attenuo_core::TenantId::default_tenant();
-        let pages = crate::connect::Pages::from_config(&config, &tenant, "", &shared).unwrap();
-        assert!(pages.is_some());
+        let logins = crate::user_connection::Settings::of(&config, |_| None).unwrap();
+        let logins = Arc::new(logins);
+        let pages = crate::connect::Pages::from_config(&config, &tenant, "", &shared, logins);
+        assert!(pages.unwrap().is_some());
         count() - before
     };
-    assert_eq!(made(&[0]), 1 + 1);
-    assert_eq!(made(&[0, 0, 0]), 1 + 3);
-    assert_eq!(made(&[0, 1, 0]), 2 + 3);
+    assert_eq!(made(&[0], &[]), 1 + 1);
+    assert_eq!(made(&[0, 0, 0], &[]), 1 + 3);
+    assert_eq!(made(&[0, 1, 0], &[]), 2 + 3);
     // A provider without a CA file needs none of its own.
-    assert_eq!(made(&[2, 2]), 0);
-    assert_eq!(made(&[2, 1]), 1 + 1);
+    assert_eq!(made(&[2, 2], &[]), 0);
+    assert_eq!(made(&[2, 1], &[]), 1 + 1);
+    // A tool has one for its token address and its revoke address together. Two tools share none.
+    let ca = format!("ca_pem_path = \"{}\"\n", file("ca0.pem"));
+    let at = |host: &str| {
+        format!(
+            "kind = \"oauth\"\nauthorize_url = \"https://{host}/authorize\"\n\
+             token_url = \"https://{host}/token\"\nissuer = \"https://{host}\"\n"
+        )
+    };
+    let ends = at("a.example.com") + "revoke_url = \"https://end.example.com/revoke\"\n";
+    let with_end = ends.clone() + &ca;
+    let without_end = at("b.example.com") + &ca;
+    let github = format!("kind = \"github\"\nbase_url = \"https://ghe.example.com\"\n{ca}");
+    for one in [&with_end, &without_end, &github] {
+        assert_eq!(made(&[2], &[one]), 1, "{one}");
+    }
+    assert_eq!(made(&[2], &[&with_end, &without_end, &github]), 3);
+    assert_eq!(made(&[2], &[&ends]), 0);
+    assert_eq!(made(&[0], &[&with_end, &ends]), 1 + 1 + 1);
 }

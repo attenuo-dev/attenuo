@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use attenuo_audit::{
-    ConnectionCredential, ConnectionOfUser, ConnectionPage, DeletedConnection, ProviderDeletion,
-    PutConnection, SealingFault,
+    ConnectionCredential, ConnectionOfUser, ConnectionPage, DeletedConnection, NewConnectionId,
+    ProviderDeletion, PutConnection, PutError, SealingFault,
 };
 use attenuo_core::{AgentId, Capability};
 use attenuo_kms::{Clock, ClockReading};
@@ -221,11 +221,12 @@ impl UserConnectionsIn for FakeStore {
     fn put_user_connection(
         &self,
         _: &TenantId,
+        _: NewConnectionId,
         _: &str,
         _: &ConnectionUser,
         _: &ConnectionCredential,
         _: OffsetDateTime,
-    ) -> Result<PutConnection, AuditError> {
+    ) -> Result<PutConnection, PutError> {
         unreachable!("no refresh signs a user in")
     }
 
@@ -2079,6 +2080,7 @@ async fn with_a_store_that_seals() {
     );
     let put = store.put_user_connection(
         &bed.tenant,
+        NewConnectionId::random().unwrap(),
         "tracker",
         &user,
         &credential.unwrap(),

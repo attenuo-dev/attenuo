@@ -12,6 +12,11 @@
 //!   a sign-in whose row is stored opens it ([`Connections::signed_in`]).
 //! - **None:** the row counts.
 //!
+//! **A disconnect holds the entry closed** from the moment it is accepted until it has ended
+//! ([`Connections::disconnect`]), whoever closes and drops it meanwhile. Only a sign-in whose row is
+//! stored opens it before that. When the disconnect finds that row to be the user's newest one, it
+//! closes the entry again ([`Connections::close_for`]).
+//!
 //! # The place
 //!
 //! Each [`Who`] has one place, which refresh, disconnect, delete and a new sign-in take in the
@@ -49,7 +54,7 @@
 //! Nothing is awaited and nothing is logged under it. What has ended is dropped a few entries at
 //! a time by the calls that come later.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -58,7 +63,7 @@ use attenuo_core::log_limit::LogLimit;
 use attenuo_kms::{Clock, ClockReading, SystemClock};
 use attenuo_proxy::{CredentialKey, SearchList, UserCredential};
 use time::OffsetDateTime;
-use tokio::sync::{watch, OwnedMutexGuard, Semaphore};
+use tokio::sync::{watch, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use super::kept::ends_at;
 use super::settings::{ProviderSettings, Settings};
@@ -83,6 +88,13 @@ const SHORT_LIFE: Duration = Duration::from_secs(60);
 /// listen stream lives that was opened with a token without an end, and how long such a token is
 /// searched for after its connection ended.
 const HOUR: Duration = Duration::from_secs(3600);
+/// Requests at once that end a login at one tool. They have places of their own, so a slow answer
+/// to them holds up no refresh.
+const ENDS: usize = 16;
+/// How long such a request waits for its place.
+const END_WAIT: Duration = Duration::from_secs(10);
+/// Disconnects of one [`Who`] at once.
+const MAX_DISCONNECTS: usize = 4;
 /// Open entries at once.
 const MAX_OPEN: usize = 10_000;
 /// Bytes of the tokens of open entries at once.
@@ -152,6 +164,10 @@ struct State {
     open_bytes: usize,
     /// The closed entries, with the number of the one who closed each last.
     shut: HashMap<Who, u64>,
+    /// The disconnects at work, by the number each got.
+    disconnects: HashMap<Who, BTreeMap<u64, Disconnect>>,
+    /// The connections that one of them found gone, by their ids, for as long as one is at work.
+    went: HashMap<Who, HashSet<String>>,
     /// Those whose next refresh has to wait, and what a call gets until then.
     rests: ByEnd<Who, No>,
     running: HashMap<Who, ToldReceiver>,
@@ -168,10 +184,23 @@ struct State {
     dropped_from_search: bool,
 }
 
+/// What a disconnect is at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disconnect {
+    /// It waits for its turn or does its work. The entry stays closed.
+    Works,
+    /// The store failed, and the delete is tried again. The entry stays closed.
+    TriesAgain,
+    /// A sign-in was stored and opened the entry.
+    LetGo,
+}
+
 /// A provider in force.
 struct InForce {
     settings: Arc<ProviderSettings>,
     places: Arc<Semaphore>,
+    /// The places of the requests that end a login.
+    ends: Arc<Semaphore>,
     paused_until: Duration,
     /// How many requests the tool answered.
     answers: u64,
@@ -265,9 +294,25 @@ pub(super) enum Usable {
 pub(crate) struct Closing {
     /// For [`Connections::drop_closed`].
     pub(crate) number: u64,
-    /// The access token that the entry held, with the id of its connection: whoever closed the
-    /// entry may ask the tool to end the login with it.
-    pub(crate) token: Option<(String, Secret)>,
+    /// The access token that the entry held: whoever closed the entry may ask the tool to end the
+    /// login with it.
+    pub(crate) token: Option<ClosedToken>,
+}
+
+/// An access token that no call gets any more.
+pub(crate) struct ClosedToken {
+    /// The id of its connection.
+    pub(crate) id: String,
+    pub(crate) token: Secret,
+    /// Until when it would have been sent.
+    until: Duration,
+}
+
+impl ClosedToken {
+    /// Has it ended by `now`, or is it about to?
+    pub(crate) fn has_ended(&self, now: ClockReading) -> bool {
+        self.until <= now.boot
+    }
 }
 
 /// The place of one [`Who`], for as long as this lives.
@@ -336,7 +381,8 @@ impl Connections {
         self.tenant.as_deref()
     }
 
-    pub(super) fn now(&self) -> ClockReading {
+    /// The time by the clock that the entries go by.
+    pub(crate) fn now(&self) -> ClockReading {
         self.clock.now()
     }
 
@@ -381,7 +427,7 @@ impl Connections {
         self.closed.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_shut_down(&self) -> bool {
+    pub(crate) fn is_shut_down(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
@@ -430,24 +476,109 @@ impl Connections {
     }
 
     /// It is known what became of the row: the entry goes, if nobody closed it after `number`
-    /// and no sign-in opened it.
+    /// and no sign-in opened it. It stays while a [disconnect](Self::disconnect) holds it.
     pub(crate) fn drop_closed(&self, who: &Who, number: u64) {
+        self.with(|state, _| state.drop_closed(who, number));
+    }
+
+    /// A disconnect of `who` begins: close the entry, and hold it closed until
+    /// [`disconnected`](Self::disconnected), whoever closes and drops it meanwhile, or until a
+    /// sign-in opens it. The number is for the functions below. `None`, and nothing changes, when
+    /// `MAX_DISCONNECTS` of `who` are at work already.
+    pub(crate) fn disconnect(&self, who: &Who) -> Option<Closing> {
+        self.with(|state, now| {
+            let at_work = state.disconnects.get(who).map_or(0, BTreeMap::len);
+            if at_work >= MAX_DISCONNECTS {
+                return None;
+            }
+            let closing = state.close(who, now.boot);
+            let all = state.disconnects.entry(who.clone()).or_default();
+            all.insert(closing.number, Disconnect::Works);
+            Some(closing)
+        })
+    }
+
+    /// The disconnect `number` found that the connection `id` is the one to delete: close the entry
+    /// again if a sign-in opened it. An entry that names another connection stays as it is. The
+    /// access token that the entry held.
+    pub(crate) fn close_for(&self, who: &Who, number: u64, id: &str) -> Option<ClosedToken> {
+        self.with(|state, now| {
+            if state.open.get(who).is_some_and(|(_, open)| open.id != id) {
+                return None;
+            }
+            let own = state.disconnects.entry(who.clone()).or_default();
+            let own = own.entry(number).or_insert(Disconnect::Works);
+            if *own == Disconnect::LetGo {
+                *own = Disconnect::Works;
+            }
+            if state.shut.contains_key(who) {
+                return None;
+            }
+            let token = state.close(who, now.boot).token;
+            state.shut.insert(who.clone(), number);
+            token
+        })
+    }
+
+    /// The store failed, and the disconnect `number` is about to try again.
+    pub(crate) fn tries_again(&self, who: &Who, number: u64) {
         self.with(|state, _| {
-            if state.shut.get(who) == Some(&number) {
-                state.shut.remove(who);
+            let all = state.disconnects.get_mut(who);
+            let own = all.and_then(|all| all.get_mut(&number));
+            if let Some(own) = own.filter(|own| **own == Disconnect::Works) {
+                *own = Disconnect::TriesAgain;
             }
         });
     }
 
-    /// The row of a new sign-in is stored: the entry opens with it, whoever closed it. Without
-    /// effect when the settings the tool was asked with are not in force any more: then the
-    /// entry goes, and the row counts.
+    /// Has the disconnect `number` still to try again? Not when a sign-in was stored since, nor
+    /// when a later disconnect tries again, which goes on for the earlier ones too.
+    pub(crate) fn still_tries(&self, who: &Who, number: u64) -> bool {
+        self.with(|state, _| {
+            let all = state.disconnects.get(who).into_iter().flatten();
+            let mut trying = all.filter(|(_, at)| **at == Disconnect::TriesAgain);
+            trying.next_back().is_some_and(|(last, _)| *last == number)
+        })
+    }
+
+    /// A disconnect of `who` knows that the connection `id` has gone, by its own delete. `false` when
+    /// another one that is at work knew it first, and has its record.
+    pub(crate) fn went(&self, who: &Who, id: &str) -> bool {
+        self.with(|state, _| {
+            let went = state.went.entry(who.clone()).or_default();
+            went.insert(id.to_owned())
+        })
+    }
+
+    /// The disconnect `number` has ended: the entry goes, as with
+    /// [`drop_closed`](Self::drop_closed).
+    pub(crate) fn disconnected(&self, who: &Who, number: u64) {
+        self.with(|state, _| {
+            if let Some(all) = state.disconnects.get_mut(who) {
+                all.remove(&number);
+                if all.is_empty() {
+                    state.disconnects.remove(who);
+                }
+            }
+            if !state.disconnects.contains_key(who) {
+                state.went.remove(who);
+            }
+            state.drop_closed(who, number);
+        });
+    }
+
+    /// The row of a new sign-in is stored: the entry opens with it, whoever closed it, and no
+    /// disconnect of before tries its delete again. Without effect on the calls when the settings
+    /// the tool was asked with are not in force any more: then the entry goes, and the row counts.
     pub(crate) fn signed_in(&self, place: &Place, opening: Opening) {
         let who = place.who();
         self.with(|state, now| {
             let _ = state.close(who, now.boot);
             state.shut.remove(who);
             state.rests.remove(who);
+            for at in state.disconnects.get_mut(who).into_iter().flatten() {
+                *at.1 = Disconnect::LetGo;
+            }
             if state.digest_in_force(who, &opening.settings) {
                 state.put(who, opening, now);
             }
@@ -481,15 +612,40 @@ impl Connections {
 
     /// Are the settings in force those that a login of `who` made with `settings` may be sent
     /// with? The digest decides, so another client secret changes nothing.
-    pub(super) fn same_digest(&self, who: &Who, settings: &ProviderSettings) -> bool {
+    pub(crate) fn same_digest(&self, who: &Who, settings: &ProviderSettings) -> bool {
         self.with(|state, _| {
             let digest = settings.digest_for(&who.issuer);
             digest.is_some_and(|digest| state.digest_in_force(who, digest))
         })
     }
 
+    /// Is the entry of `who` closed, and was it `number` who closed it last?
+    pub(crate) fn is_closed_by(&self, who: &Who, number: u64) -> bool {
+        self.with(|state, _| state.shut.get(who) == Some(&number))
+    }
+
+    /// Tests: how many disconnects of `who` are at work, and how many have the place of `who` or wait
+    /// for it.
+    #[cfg(test)]
+    pub(crate) fn at_work(&self, who: &Who) -> (usize, usize) {
+        self.with(|state, _| {
+            let disconnects = state.disconnects.get(who).map_or(0, BTreeMap::len);
+            let places = state.places.get(who).map_or(0, |(_, users)| *users);
+            (disconnects, places)
+        })
+    }
+
+    /// Tests: the id of the connection and the access token in the open entry of `who`.
+    #[cfg(test)]
+    pub(crate) fn opened(&self, who: &Who) -> Option<(String, String)> {
+        self.with(|state, _| {
+            let (_, open) = state.open.get(who)?;
+            Some((open.id.clone(), open.token.expose().to_owned()))
+        })
+    }
+
     /// Is the entry of `who` closed?
-    pub(super) fn is_closed(&self, who: &Who) -> bool {
+    pub(crate) fn is_closed(&self, who: &Who) -> bool {
         self.with(|state, _| state.shut.contains_key(who))
     }
 
@@ -570,6 +726,14 @@ impl Connections {
     /// The places at the tool of `who`. `None` when it is not in force any more.
     pub(super) fn places_at_tool(&self, who: &Who) -> Option<Arc<Semaphore>> {
         self.with(|state, _| Some(state.tools.get(&who.provider)?.places.clone()))
+    }
+
+    /// The place of a request that ends a login at the tool of `who`, for as long as what this gives
+    /// is held. `None` when none came free in time, and when the tool is not in force any more.
+    pub(crate) async fn place_to_end(&self, who: &Who) -> Option<OwnedSemaphorePermit> {
+        let ends = self.with(|state, _| Some(state.tools.get(&who.provider)?.ends.clone()))?;
+        let place = tokio::time::timeout(END_WAIT, ends.acquire_owned()).await;
+        place.ok()?.ok()
     }
 
     /// May the tool be asked for `who` now, with these settings? To be asked right before the
@@ -743,6 +907,7 @@ impl State {
                 _ => InForce {
                     settings: settings.clone(),
                     places: Arc::new(Semaphore::new(PLACES)),
+                    ends: Arc::new(Semaphore::new(ENDS)),
                     paused_until: Duration::ZERO,
                     answers: 0,
                     unanswered: Unanswered::NoUser,
@@ -810,6 +975,8 @@ impl State {
         }
         self.drop_open();
         self.shut.clear();
+        self.disconnects.clear();
+        self.went.clear();
         self.rests = ByEnd::new();
         // The refreshes themselves go on until they see that their term is over.
         self.running.clear();
@@ -825,7 +992,21 @@ impl State {
         Some(open)
     }
 
+    fn drop_closed(&mut self, who: &Who, number: u64) {
+        if self.shut.get(who) != Some(&number) {
+            return;
+        }
+        // A disconnect that holds the entry is the one to drop it now.
+        let all = self.disconnects.get(who).into_iter().flatten();
+        let mut holds = all.filter(|(_, at)| **at != Disconnect::LetGo);
+        match holds.next_back() {
+            Some((holds, _)) => self.shut.insert(who.clone(), *holds),
+            None => self.shut.remove(who),
+        };
+    }
+
     fn close(&mut self, who: &Who, now: Duration) -> Closing {
+        let until = self.open.get(who).map(|(until, _)| until);
         let open = self.drop_token(who);
         // One that never ends was listed for good, by this entry or by one before it.
         self.known.end_at(who, now + HOUR);
@@ -836,7 +1017,11 @@ impl State {
         self.shut.insert(who.clone(), number);
         Closing {
             number,
-            token: open.map(|open| (open.id, open.token)),
+            token: until.zip(open).map(|(until, open)| ClosedToken {
+                id: open.id,
+                token: open.token,
+                until,
+            }),
         }
     }
 

@@ -10,14 +10,14 @@ use attenuo_audit::value_seal::testing::{unavailable, Call};
 use attenuo_audit::value_seal::{SealedColumn, SEALED_COLUMNS};
 use attenuo_audit::{
     AuditError, ConnectionChange, ConnectionOfUser, ConnectionRef, ConnectionState, ConnectionUser,
-    DeletedConnection, ListedUser, PutConnection, SealingFault, UserConnection,
+    DeletedConnection, ListedUser, PutConnection, PutError, SealingFault, UserConnection,
     MAX_CONNECTIONS_DELETED, MAX_CONNECTIONS_LISTED,
 };
 use attenuo_core::tenant::DEFAULT_TENANT;
 use attenuo_core::TenantId;
 
 use super::{elsewhere, is_refused, is_unavailable, Bed, Mark};
-use crate::common::connections::{all, credential, delete_provider, ids as ids_of};
+use crate::common::connections::{all, credential, delete_provider, id, ids as ids_of};
 use crate::common::t0;
 use crate::factory::{Db, Factory, Options, OTHER_TENANT};
 use crate::logs::logged;
@@ -40,8 +40,13 @@ impl Mark {
     /// [`connect`](Self::connect), with what it replaced.
     fn put(self, db: &Db, provider: &str, token: &str) -> Result<PutConnection, AuditError> {
         let credential = credential(&self.of(token));
-        db.raw
-            .put_user_connection(&db.tenant, provider, &self.user(), &credential, t0())
+        let (s, t) = (&db.raw, &db.tenant);
+        let put = s.put_user_connection(t, id(), provider, &self.user(), &credential, t0());
+        // No commit fails here, so each sign-in that fails is known not to be there.
+        put.map_err(|e| match e {
+            PutError::NotStored(e) => e,
+            PutError::NotKnown(e) => panic!("not taken back: {e:?}"),
+        })
     }
 
     /// The mark's own connections, as the user's page would list them.
@@ -376,7 +381,7 @@ fn one_user_key_at_two_issuers_is_two_users(f: &dyn Factory) {
         assert!(mine.key() == theirs.key() && mine != theirs);
         for (who, token) in users.iter().zip(["mine", "theirs"]) {
             for provider in [HUB, LAB] {
-                let put = s.put_user_connection(t, provider, who, &credential(token), t0());
+                let put = s.put_user_connection(t, id(), provider, who, &credential(token), t0());
                 assert_eq!(put.unwrap().replaced, []);
             }
         }
@@ -1026,6 +1031,8 @@ fn a_read_of_two_rows_takes_the_later_one(f: &dyn Factory) {
     let own = A.own(&bed.db).unwrap();
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].at, later);
+    let last = bed.text("SELECT CAST(max(position) AS TEXT) FROM user_connections");
+    assert_eq!(own[0].position.to_string(), last);
     let both = ids(&bed);
     let put = A.put(&bed.db, HUB, "again").unwrap();
     assert_eq!(ids_of(&put.replaced), both);

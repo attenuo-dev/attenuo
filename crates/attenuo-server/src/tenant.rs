@@ -861,20 +861,25 @@ impl TenantRegistry {
     /// ([`crate::connect::Sessions::follow`]). A tenant that is about to get its keys back is
     /// served, as for the users' tokens.
     pub(crate) fn follow_connect_sessions(&self, sessions: &crate::connect::Sessions) {
-        let now = self.of_one_moment();
-        sessions.follow(|name| {
-            if name == DEFAULT_TENANT {
-                let settings = self.default.connect.as_ref().map(|p| p.settings());
-                return Some(settings.unwrap_or_default());
+        sessions.follow(|| {
+            let now = self.of_one_moment();
+            move |name: &str| {
+                if name == DEFAULT_TENANT {
+                    let pages = self.default.connect.as_ref();
+                    return Some(pages.map(|p| p.in_force()).unwrap_or_default());
+                }
+                let served = has_routes(&now.tenants, &now.keyring, name).is_some()
+                    || (now.giving_keys && crate::tenancy::serves(&now.tenants, name));
+                let spec = now.tenants.entries.get(name)?.spec.as_ref();
+                let spec = spec.filter(|_| served)?;
+                Some(crate::connect::InForce {
+                    sign_ins: crate::connect::settings_of(
+                        spec.file.connect.as_ref(),
+                        &spec.file.idps,
+                    ),
+                    tools: Arc::clone(&spec.user_connection),
+                })
             }
-            let served = has_routes(&now.tenants, &now.keyring, name).is_some()
-                || (now.giving_keys && crate::tenancy::serves(&now.tenants, name));
-            let spec = now.tenants.entries.get(name)?.spec.as_ref();
-            let file = &spec.filter(|_| served)?.file;
-            Some(crate::connect::settings_of(
-                file.connect.as_ref(),
-                &file.idps,
-            ))
         });
     }
 
@@ -1354,6 +1359,10 @@ mod tests {
         "idp/intake.rs",
         "authz/authorizer.rs",
         "connect/mod.rs",
+        "connect/signed_in.rs",
+        "connect/disconnect.rs",
+        "connect/flow.rs",
+        "connect/records.rs",
     ];
 
     /// Modules that serve or call handlers but are platform code, and so may reach the

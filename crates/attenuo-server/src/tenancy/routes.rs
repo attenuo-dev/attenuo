@@ -6,7 +6,7 @@
 //! | `POST /t/{tenant}/token`, `POST /t/{tenant}/token/renew` | token endpoint and renewal |
 //! | `POST /t/{tenant}/access/v1/evaluation`, `/evaluations`, `/search/action` | AuthZEN endpoints |
 //! | `GET`, `POST /t/{tenant}/approvals/{id}` | approval page |
-//! | `GET /t/{tenant}/connect`, `/sign-in`, `/signed-in/{name}`, `/style.css`, `POST .../sign-out` | the pages of the users' sign-ins ([`crate::connect`]); not mounted while `[connect]` is refused at start |
+//! | `GET /t/{tenant}/connect`, `/sign-in`, `/signed-in/{name}`, `/style.css`, `POST .../disconnect/{provider}`, `.../sign-out` | the pages of the users' sign-ins ([`crate::connect`]); not mounted while `[connect]` is refused at start |
 //! | `GET /t/{tenant}/.well-known/jwks.json` | keys |
 //! | `GET /t/{tenant}/.well-known/attenuo-key-certificates.json` | keys |
 //! | `GET /t/{tenant}/.well-known/attenuo-audit-keys.json` | keys |
@@ -156,6 +156,18 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             .route(
                 "/t/{tenant}/connect/signed-in/{name}",
                 get(to(&inner)).fallback(crate::connect::only_get),
+            )
+            .route(
+                "/t/{tenant}/connect/to/{provider}",
+                get(to(&inner)).post(to(&inner)),
+            )
+            .route(
+                "/t/{tenant}/connect/callback/{provider}",
+                get(to(&inner)).fallback(crate::connect::only_get),
+            )
+            .route(
+                "/t/{tenant}/connect/disconnect/{provider}",
+                post(to(&inner)),
             )
             .route("/t/{tenant}/connect/sign-out", post(to(&inner)))
             .route("/t/{tenant}/connect/style.css", get(to(&inner))),

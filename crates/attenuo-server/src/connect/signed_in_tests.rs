@@ -198,28 +198,35 @@ fn a_browser_has_four_sign_ins() {
         headers.insert(header::COOKIE, all.join("; ").parse().unwrap());
         headers
     };
+    let to_clear = |cookies: &[(String, String)]| {
+        let prefix = cookie_prefix("acme");
+        cookies_to_clear(
+            &headers(cookies),
+            &prefix,
+            NOW,
+            SIGN_IN_SECONDS,
+            ends_by_cookie,
+        )
+    };
     let three = cookies("acme", &[NOW + 3, NOW + 1, NOW + 2]);
-    assert!(cookies_to_clear(&headers(&three), "acme", NOW).is_empty());
+    assert!(to_clear(&three).is_empty());
 
     let mut four = cookies("acme", &[NOW + 3, NOW + 1, NOW + 2, NOW + 600]);
     let first_to_end = four[1].0.clone();
-    assert_eq!(
-        cookies_to_clear(&headers(&four), "acme", NOW),
-        [first_to_end]
-    );
+    assert_eq!(to_clear(&four), [first_to_end]);
 
     // Over, not a cookie of ours, and later than a sign-in can end.
     four[0].1 = cookies("acme", &[NOW])[0].1.clone();
     four[1].1 = "x".into();
     four[2].1 = cookies("acme", &[NOW + SIGN_IN_SECONDS + 1])[0].1.clone();
-    let mut gone = cookies_to_clear(&headers(&four), "acme", NOW);
+    let mut gone = to_clear(&four);
     gone.sort();
     let mut want: Vec<String> = four[..3].iter().map(|(name, _)| name.clone()).collect();
     want.sort();
     assert_eq!(gone, want);
 
     let others = cookies("acme-2", &[NOW + 1, NOW + 2, NOW + 3, NOW + 4, NOW + 5]);
-    assert!(cookies_to_clear(&headers(&others), "acme", NOW).is_empty());
+    assert!(to_clear(&others).is_empty());
 }
 
 /// The link of a user is taken in one form only, so nothing of it needs encoding.

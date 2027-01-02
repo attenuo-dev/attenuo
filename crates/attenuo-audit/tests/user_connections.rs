@@ -16,7 +16,7 @@ use attenuo_audit::{
     MAX_CONNECTION_TOKEN,
 };
 use common::connections::{
-    credential, failed_commits, failed_take_backs, insert_sql, nested, refused, taken, user,
+    credential, failed_commits, failed_take_backs, id, insert_sql, nested, refused, taken, user,
     CommitFails, MARK, OTHER_VALUES, REPLACE,
 };
 use rusqlite::Connection;
@@ -294,7 +294,14 @@ fn a_row_before_the_first_place_is_looked_at() {
     let t = common::dt();
     let put = || {
         store
-            .put_user_connection(&t, "github", &user("u"), &credential("one"), common::t0())
+            .put_user_connection(
+                &t,
+                id(),
+                "github",
+                &user("u"),
+                &credential("one"),
+                common::t0(),
+            )
             .unwrap();
         conn.execute_batch(
             "PRAGMA ignore_check_constraints = ON; DROP TRIGGER IF EXISTS user_connections_update; \

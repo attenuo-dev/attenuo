@@ -1575,7 +1575,7 @@ fn a_compaction_and_a_backup_carry_the_delegated_token_keys() {
 fn a_compaction_and_a_backup_carry_the_connections_of_users() {
     use attenuo_audit::value_seal::testing::TestSealing;
     use attenuo_audit::UserConnectionsIn;
-    use common::connections::{credential, user};
+    use common::connections::{credential, id, user};
     let dir = tempfile::tempdir().unwrap();
     let issuer = issuer();
     let path = small_file(dir.path(), &issuer);
@@ -1590,7 +1590,7 @@ fn a_compaction_and_a_backup_carry_the_connections_of_users() {
         let store = open(&path);
         let put = |who: &str| {
             store
-                .put_user_connection(t, "github", &user(who), &credential(who), t0())
+                .put_user_connection(t, id(), "github", &user(who), &credential(who), t0())
                 .unwrap()
                 .at
         };
@@ -1625,7 +1625,7 @@ fn a_compaction_and_a_backup_carry_the_connections_of_users() {
         assert!(read("marked").unwrap().credential.is_none(), "{what}");
         assert!(read("gone").is_none(), "{what}");
         store
-            .put_user_connection(t, "github", &user("new"), &credential("new"), t0())
+            .put_user_connection(t, id(), "github", &user("new"), &credential("new"), t0())
             .unwrap();
         // The third place was that of the deleted one.
         assert!(rows(path)[2].ends_with("|4"), "{what}");
