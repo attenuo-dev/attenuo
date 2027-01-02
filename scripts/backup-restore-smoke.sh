@@ -23,6 +23,8 @@
 #  7. Restores the backup once more, this time with `audit restore-mark --keep-access`: alice's
 #     token works, and bob's revoked lease is live again (what the mark is there to prevent),
 #     until it is revoked again.
+#  8. Kills that server and restarts on the same files. The revocation and the verified
+#     audit prefix survive, and a live lease can still make a call.
 #
 # Needs cargo, curl, jq, openssl and python3. Builds debug binaries unless BIN_DIR names a
 # directory that holds attenuo-server, attenuo and fake_mcp. KEEP=1 keeps the temp dir.
@@ -146,7 +148,8 @@ EOF
 
 start_server() {
   local dir="$1" name="$2"
-  "$SERVER_BIN" --config "$dir/attenuo.toml" >"$WORK/server-$name.log" 2>&1 &
+  # The restore warnings below are part of the test, even under RUST_LOG=error.
+  RUST_LOG=info "$SERVER_BIN" --config "$dir/attenuo.toml" >"$WORK/server-$name.log" 2>&1 &
   SERVER_PID=$!
   PIDS+=("$SERVER_PID")
   # A server started on a file another server wrote moments ago holds /readyz at 503 for up
@@ -198,7 +201,7 @@ PIDS+=("$!")
 start_server "$A" a
 
 say "create state"
-read -r ALICE ALICE_LEASE <<<"$(mint alice)"
+read -r ALICE _ <<<"$(mint alice)"
 read -r BOB BOB_LEASE <<<"$(mint bob)"
 expect_call "alice before the backup" "$ALICE" ALLOWED
 expect_call "bob before the backup" "$BOB" ALLOWED
@@ -306,6 +309,30 @@ expect_call "bob, access kept (rollback)" "$BOB" ALLOWED
 echo "   bob's revocation came after the backup, so it is gone: revoke again"
 admin lease revoke "$BOB_LEASE" --reason "revoked again after the restore"
 expect_call "bob after revoking again" "$BOB" "DENIED  lease_revoked"
+
+say "lose the process after the revocation and restart on the same database"
+# This fixture never prunes, so the entry count is also the last sequence number.
+verified_entries() {
+  admin --json audit verify | jq -er 'select(.ok == true) | .entries | numbers | select(. > 0)'
+}
+entry_hash() {
+  admin --json audit show "$1" | jq -er '(.entry.entry_hash // .entry_hash) | strings | select(length > 0)'
+}
+BEFORE_CRASH="$(verified_entries)"
+CRASH_HEAD="$(entry_hash "$BEFORE_CRASH")"
+kill -KILL "$SERVER_PID"
+rc=0
+wait "$SERVER_PID" 2>/dev/null || rc=$?
+[ "$rc" = 137 ] || fail "expected SIGKILL, got exit $rc"
+
+start_server "$C" restarted
+RECOVERED="$(verified_entries)"
+[ "$RECOVERED" -ge "$BEFORE_CRASH" ] || fail "the audit log shrank after restart"
+[ "$(entry_hash "$BEFORE_CRASH")" = "$CRASH_HEAD" ] || fail "the pre-crash audit head changed"
+expect_call "bob after restart" "$BOB" "DENIED  lease_revoked"
+expect_call "alice after restart" "$ALICE" ALLOWED
+AFTER_CALLS="$(verified_entries)"
+[ "$AFTER_CALLS" -ge "$((RECOVERED + 2))" ] || fail "missing audit entries after restart"
 
 say "a file from a newer schema is refused by the backup"
 cp "$WORK/backups/attenuo.sqlite" "$WORK/newer.sqlite"
