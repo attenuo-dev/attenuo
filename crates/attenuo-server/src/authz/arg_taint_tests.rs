@@ -820,3 +820,25 @@ fn an_upstream_message_is_trusted_only_by_a_method_entry() {
         );
     }
 }
+
+/// The texts of a call's arguments are made ready to be compared on a turn, so no more calls than
+/// there are turns hold theirs at once.
+#[test]
+fn the_arguments_of_a_call_wait_for_a_turn() {
+    let turns = crate::cpu_turn::turns();
+    let held: Vec<_> = (0..turns.most()).map(|_| turns.take()).collect();
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let call = ToolCall::new(
+            "fs",
+            "read",
+            json!({"path": "a long enough text to look up"}),
+        );
+        let probes = super::pipeline::arg_probes(&call, &Default::default());
+        ended.send(probes.probes.is_empty()).unwrap();
+    });
+    let wait = std::time::Duration::from_millis;
+    assert!(end.recv_timeout(wait(200)).is_err(), "ran without a turn");
+    drop(held);
+    assert_eq!(end.recv_timeout(wait(30_000)), Ok(false));
+}

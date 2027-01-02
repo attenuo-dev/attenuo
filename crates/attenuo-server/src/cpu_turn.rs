@@ -23,6 +23,12 @@ impl CpuTurns {
         }
     }
 
+    /// How many there are.
+    #[cfg(test)]
+    pub(crate) fn most(&self) -> usize {
+        self.most
+    }
+
     /// Wait for a turn, on a thread that may block. Whoever has one only computes, so it comes
     /// back without waiting for anything.
     pub(crate) fn take(&self) -> CpuTurn<'_> {
