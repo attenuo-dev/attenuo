@@ -178,6 +178,10 @@ struct FenceState {
     /// A renewal at the same epoch came after the self-fence and withdrew an admission
     /// ([`Fence::take_lapse`]).
     lapsed: bool,
+    /// The timelines that the connections of this node's lease were on, in this process.
+    timelines: std::collections::BTreeSet<i64>,
+    /// The newest of them on which the lease's check passed ([`Fence::timeline_checked`]).
+    timeline_checked: Option<i64>,
     /// Tests: the admission the last deposition cleared, which [`Fence::pin_for_tests`]
     /// gives back at the same epoch (a node whose clock stopped has not noticed it).
     #[cfg(any(test, feature = "testing"))]
@@ -463,6 +467,40 @@ impl Fence {
     /// server serves only once a new takeover is done. Cleared by the call.
     pub fn take_lapse(&self) -> bool {
         std::mem::take(&mut self.state().lapsed)
+    }
+
+    /// The lease's connection is on another timeline than its last one: the work of the term
+    /// before acts no more, and the server takes the epoch up as a new term, as after a lapse
+    /// ([`take_lapse`](Self::take_lapse)). So what a takeover looks at is looked at again, also
+    /// after a failover that was over before the self-fence came.
+    fn end_term(&self) {
+        let mut s = self.state();
+        if s.admission.take().is_some() {
+            s.lapsed = true;
+        }
+    }
+
+    /// The lease has a connection on `timeline`.
+    fn on_timeline(&self, timeline: i64) {
+        self.state().timelines.insert(timeline);
+    }
+
+    /// The lease's check passed on `timeline`.
+    fn checked_on(&self, timeline: Option<i64>) {
+        if timeline.is_some() {
+            self.state().timeline_checked = timeline;
+        }
+    }
+
+    /// Whether this process saw the database on `timeline`, through the lease's connection.
+    pub(crate) fn timeline_seen(&self, timeline: i64) -> bool {
+        self.state().timelines.contains(&timeline)
+    }
+
+    /// The newest timeline that the lease may use: that of its first connection, and then the
+    /// one of each later connection once the full rollback check passed on it.
+    pub(crate) fn timeline_checked(&self) -> Option<i64> {
+        self.state().timeline_checked
     }
 
     /// Nothing is admitted any more (a failed takeover, a step down).
@@ -891,6 +929,10 @@ impl LeaderLease {
         match check() {
             Ok(()) => {
                 self.check_owed = false;
+                // With no connection open, the one that is opened next owes a check of its own.
+                if self.conn.as_ref().is_some_and(|c| c.usable(Duration::MAX)) {
+                    self.fence.checked_on(self.timeline);
+                }
                 Ok(())
             }
             Err(super::RollbackVerdict::Rollback(why)) => {
@@ -977,10 +1019,15 @@ impl LeaderLease {
                          rollback check runs before this connection is used"
                     );
                     self.check_owed = true;
+                    self.fence.end_term();
                 }
             }
-            if timeline.is_some() {
+            if let Some(t) = timeline {
                 self.timeline = timeline;
+                self.fence.on_timeline(t);
+                if self.opened == 1 {
+                    self.fence.checked_on(timeline);
+                }
             }
             if !conn.usable(Duration::MAX) {
                 return Err(AuditError::Storage(
@@ -1452,12 +1499,15 @@ impl LeaderLease {
 
     /// Tests: drop the lease's connection on this side (the next transaction opens a new
     /// one), and take `timeline` as the one the last connection read, so that the new
-    /// connection finds the timeline changed when it differs.
+    /// connection finds the timeline changed when it differs. This process has then seen it.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn reconnect_from_timeline_for_tests(&mut self, timeline: Option<i64>) {
         self.conn = None;
         self.timeline = timeline;
+        if let Some(t) = timeline {
+            self.fence.on_timeline(t);
+        }
     }
 
     /// Tests: the backend process id of the lease's connection (opened if needed).
@@ -1564,6 +1614,26 @@ mod tests {
         assert_eq!(f.admitted(), None);
         assert!(f.take_lapse());
         assert!(!f.take_lapse(), "said twice");
+    }
+
+    /// Another timeline under the lease's connection withdraws the admission, and the epoch is
+    /// taken up as a new term, as after a lapse; with nothing admitted there is no term to end.
+    #[test]
+    fn a_changed_timeline_ends_the_term() {
+        let f = Fence::new();
+        f.require_admission();
+        f.set(1, Instant::now() + Duration::from_secs(3600));
+        f.end_term();
+        assert!(!f.take_lapse(), "no term was under way");
+        assert!(f.begin_takeover(1, 1, 1));
+        assert!(f.admit(1, 1, 1));
+        f.end_term();
+        assert_eq!((f.admitted(), f.epoch()), (None, Some(1)));
+        assert!(!f.admit(1, 1, 1), "the attempt before acts no more");
+        assert!(f.take_lapse());
+        assert!(f.begin_takeover(1, 2, 2));
+        assert!(f.admit(1, 2, 2));
+        assert_eq!(f.admitted(), Some((1, 2)));
     }
 
     use super::*;

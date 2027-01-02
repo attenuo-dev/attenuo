@@ -413,8 +413,8 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
 }
 
 /// The connections of the source of [`copy_every_tenant`] are there as they were, with their
-/// numbers. A later sign-in has a higher one than any the source ever gave, and begins at version
-/// 1 as before.
+/// numbers, and the place they are in is marked, so the first server keeps them. A later sign-in
+/// has a higher number than any the source ever gave, and begins at version 1 as before.
 fn connections_went_over(target: &Target, report: &ImportReport) {
     let counted = report.tables.iter().find(|t| t.table == "user_connections");
     assert_eq!(counted.expect("in the report").rows, 3);
@@ -426,6 +426,10 @@ fn connections_went_over(target: &Target, report: &ImportReport) {
         "2 acme 3 connected 1 false, 3 default 2 connected 2 false, \
          5 acme 1 sign_in_needed 3 true"
     );
+    let marked =
+        "SELECT (value::jsonb ->> 'table' = 'user_connections'::regclass::oid::text)::text \
+                  FROM audit_meta WHERE key = 'user_connections_place'";
+    assert_eq!(target.text(marked), "true");
     let insert = |version: &str| {
         let row = insert_sql(&[("version", version)]);
         target.batch(&format!(
@@ -446,6 +450,55 @@ fn connections_went_over(target: &Target, report: &ImportReport) {
         .unwrap();
     let last = "SELECT max(position)::text FROM user_connections WHERE id = repeat('a', 32)";
     assert!(target.text(last).parse::<i64>().unwrap() > 9);
+}
+
+/// Sign-ins that are copied without a mark end at the first takeover. So a login that may not read
+/// the system identifier imports none: refused before a write, in a dry run too, with the grant it
+/// needs. One that may not read the timeline is told what it costs. A source without sign-ins needs
+/// neither.
+#[test]
+fn sign_ins_are_imported_only_with_their_place() {
+    let Some((config, _, dir)) = setup("sign_ins_are_imported_only_with_their_place") else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let with = source.connection(&acme(), 1, 1, &[]);
+    let with = changed(&source.path, "connected.db", &with);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let import = |from: &Path, target: &Target, options: ImportOptions| {
+        let lines = told.clone();
+        told.lock().unwrap().clear();
+        let options = options.on_notice(move |line| lines.lock().unwrap().push(line.to_owned()));
+        source.import(from, &target.config, Arc::default(), options)
+    };
+    let about_the_timeline = || {
+        let told = told.lock().unwrap();
+        told.iter().filter(|l| l.contains("timeline")).count()
+    };
+    let withheld =
+        |cluster, timeline| ImportOptions::default().withhold_place_for_tests(cluster, timeline);
+    let target = Target::new(&config);
+    let login = target.text("SELECT quote_ident(current_user)");
+    for dry in [true, false] {
+        let r = import(&with, &target, withheld(true, false).dry_run(dry));
+        let why = refused(r, "place_unreadable");
+        let grant = format!("pg_control_system() TO {login}, attenuo_runtime");
+        assert!(why.contains(&grant), "{why}");
+        assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+    }
+    import(&with, &target, withheld(false, true).dry_run(true)).expect("a dry run");
+    assert_eq!(about_the_timeline(), 1);
+    import(&with, &target, withheld(false, true)).expect("without the timeline");
+    assert_eq!(about_the_timeline(), 1);
+    let timeline = "SELECT (value::jsonb -> 'timeline')::text FROM audit_meta \
+                    WHERE key = 'user_connections_place'";
+    assert_eq!(target.text(timeline), "null");
+
+    let other = Target::new(&config);
+    import(&source.path, &other, withheld(true, true)).expect("a source without sign-ins");
+    assert_eq!(about_the_timeline(), 0);
+    let marks = "SELECT count(*) FROM audit_meta WHERE key = 'user_connections_place'";
+    assert_eq!(other.int(marks), 0);
 }
 
 /// A connection of a user is looked at as every sealed value is, and in every form that the

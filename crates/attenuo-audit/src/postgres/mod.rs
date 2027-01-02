@@ -197,6 +197,7 @@ mod recorded;
 mod replaced_keys;
 mod replay;
 mod replication;
+mod restored;
 mod retention;
 mod signer;
 mod tenant_chain;
@@ -277,6 +278,8 @@ pub use replication::{
     ReplicationMode, ReplicationReport, RollbackReference, RollbackVerdict, RollbackView,
     StandbyState,
 };
+
+pub use restored::{EndedSignIns, Place, SignInsAtTakeover, SignInsEndedFor, SIGN_INS_PLACE_KEY};
 
 /// The role script of ADR-0037 section 8, for the schema `attenuo`: the group roles, the
 /// migration role and the two runtime login roles, the schema they share, and what `PUBLIC`
@@ -1719,6 +1722,9 @@ struct TestCounters {
     /// Run once in the next write transaction, after its statements, before its admission
     /// check and its `COMMIT`.
     before_write_commit: Hook,
+    /// What the system identifier and the timeline are asked for with
+    /// ([`PostgresLeaseStore::withhold_from_place_for_tests`]).
+    place_asked: Mutex<restored::Ask>,
     /// The `lock_timeout` and `statement_timeout` of the transactions begun while it is set, in
     /// place of the config's (`set_transaction_timeouts`).
     timeouts: std::sync::Mutex<Option<(Duration, Duration)>>,
@@ -2426,6 +2432,43 @@ impl PostgresLeaseStore {
     fn scoped_write_with<R>(
         &self,
         scope: Scope<'_>,
+        f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.write_by(scope, || Deadline::after(self.io_timeout()), f)
+    }
+
+    /// [`platform_write_with`](Self::platform_write_with) for a method that commits whenever `f`
+    /// succeeds, with `within` for all its runs together in place of the store's deadline and
+    /// statement timeout: for work at a takeover that grows with the number of rows.
+    pub(crate) fn platform_write_within<R>(
+        &self,
+        within: Duration,
+        mut f: impl FnMut(&mut Tx<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let deadline = Deadline::after(within);
+        let ms = within.as_millis().clamp(1, i32::MAX as u128);
+        self.write_by(
+            Scope::Platform,
+            || deadline,
+            |tx| {
+                let mut bounds = format!("SET LOCAL statement_timeout = {ms}");
+                if tx.conn.server_version >= 170_000 {
+                    // Off first: a larger value does not raise a timer that runs.
+                    bounds.push_str(&format!(
+                        "; SET LOCAL transaction_timeout = 0; SET LOCAL transaction_timeout = {ms}"
+                    ));
+                }
+                tx.batch(&bounds)?;
+                f(tx).map(End::Commit)
+            },
+        )
+    }
+
+    /// A write in `scope`, each run of it under the deadline that `deadline` gives.
+    fn write_by<R>(
+        &self,
+        scope: Scope<'_>,
+        deadline: impl Fn() -> Deadline,
         mut f: impl FnMut(&mut Tx<'_>) -> Result<End<R>, AuditError>,
     ) -> Result<R, AuditError> {
         let _slot = self.tenant_slot(scope)?;
@@ -2437,7 +2480,7 @@ impl PostgresLeaseStore {
                 .attempts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut conn = self.pool.get()?;
-            let deadline = Deadline::after(self.io_timeout());
+            let deadline = deadline();
             let mut tx =
                 self.begin(&mut conn, deadline, "ISOLATION LEVEL READ COMMITTED", scope)?;
             let out = self.fence(&mut tx, true).and_then(|_| f(&mut tx));
@@ -2877,6 +2920,30 @@ impl PostgresLeaseStore {
             .before_write_commit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: ask for the system identifier, for the timeline, or for both of the place of the
+    /// sign-ins with a function that the server does not have, as where a service withholds them.
+    #[doc(hidden)]
+    pub fn withhold_from_place_for_tests(&self, cluster: bool, timeline: bool) {
+        self.ask_place_for_tests(restored::Ask::withheld(cluster, timeline));
+    }
+
+    /// Tests: ask for the system identifier with `sql`.
+    #[doc(hidden)]
+    pub fn ask_system_identifier_for_tests(&self, sql: &'static str) {
+        self.ask_place_for_tests(restored::Ask {
+            cluster: sql,
+            ..restored::ASK
+        });
+    }
+
+    fn ask_place_for_tests(&self, ask: restored::Ask) {
+        *self
+            .counters
+            .place_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ask;
     }
 
     /// Tests: begin every transaction of this handle with these `lock_timeout` and

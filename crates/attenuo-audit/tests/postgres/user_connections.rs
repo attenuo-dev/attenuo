@@ -356,7 +356,7 @@ fn an_answer_to_a_commit_that_does_not_arrive_is_no_no() {
 }
 
 /// `url` with the database `name` in place of its own.
-fn with_database(url: &str, name: &str) -> String {
+pub(crate) fn with_database(url: &str, name: &str) -> String {
     if url.contains("://") {
         let (start, old) = url.rsplit_once('/').expect("a URL names its database");
         let options = old.find('?').map_or("", |at| &old[at..]);

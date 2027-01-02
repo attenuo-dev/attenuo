@@ -247,13 +247,42 @@ On the experimental Postgres store ([high availability](high-availability.md)) t
 
 What a restore of an older backup means is the same as above: revocations, counters, labels, approvals and single-use markers go back to the backup. On Postgres the servers also notice it: a database whose audit head is behind the newest checkpoint the sink holds, or behind what a node saw, is a rollback. No node starts or leads on it (`503 audit_rollback_detected`, `cluster_rollback_detected` 1), so a restore of an older backup needs the steps in [When a rollback is detected](postgres-durability.md#when-a-rollback-is-detected) before attenuo serves again. The servers do not revoke the leases of a restored Postgres database, so do what [When the server does not end the old access](#when-the-server-does-not-end-the-old-access) says, with every version, and steps 4 to 6 of [What to do about it](#what-to-do-about-it). Stop every node before you restore, and run `attenuo store migrate` with the version you start if the backup is from an older one. After the restore, check it as above with `attenuo audit verify` against the leader, and read `replication` in `GET /admin/cluster`.
 
-The servers do not delete users' sign-ins at tools on Postgres either (`user_connections`, which no server stores yet). The ones of the backup are back after a restore, and nothing in that list ends them. Delete them after the restore, before the first node starts, as the owner of the table (`attenuo` before the dot is the schema):
+### Users' sign-ins at tools in a restored database
+
+No server stores a user's sign-in at a tool yet (`user_connections`). The rule below is in force before one does. After a dump and restore, or a recovery to a point in time with every node stopped, the first leader deletes every user's sign-in at a tool before it serves, and logs how many and why. It writes one record into the audit log (a second one if the server stops at that very moment): tool `admin.store.restored`, subject `urn:attenuo:restore`, reason `restored_sign_ins_ended` (in the platform chain, with tenancy on). It revokes no lease and ends no console session.
+
+What the leader knows is that the database is in another place than the one the sign-ins were written in. That somebody restored it is not known, whatever the name of the reason: some failovers look the same (below). `why` in the log line names what differs:
+
+| `why` | What the leader found |
+| --- | --- |
+| `cluster`, `database`, `table` | Another Postgres cluster, database or table: a restore from a dump, a move, a copy or `pg_upgrade`. |
+| `timeline` | The same database on another timeline: a recovery to a point in time, or a failover. |
+| `no_mark` | Sign-ins with no place on record, or with one that does not read. |
+| `unreadable` | The system identifier cannot be read (below). |
+
+To know a restored database, the leader keeps the place that the sign-ins were written in, in the table `audit_meta`: the system identifier of the Postgres cluster, the object ids of the database and of the table, and the timeline. When one of them is another at a takeover, the sign-ins go. `pg_upgrade`, a move by dump and a copy of the database (`CREATE DATABASE ... TEMPLATE`) change them too: plan for users to sign in again. `attenuo store import` notes the place of the sign-ins that it copies, so the first leader keeps them. It needs the same rights for that as the server, for the login that imports (`attenuo_migrate`). Without the system identifier it refuses a source with sign-ins before it copies anything (`place_unreadable`) and names the `GRANT`. Without the timeline it copies them and says so: a server whose login may read the timeline then deletes them at its first takeover. The same holds for a server that ran without the right to read the timeline: once its login has it, the next takeover ends the sign-ins there are, one time (`why` is `timeline`), so give the `GRANT`, and start the servers again, before users sign in.
+
+A failover of the database to a standby changes the timeline alone. The sign-ins stay when `[store] replication` is not `async_accepted` and the node that leads after the failover was connected to the database before it. They end with `async_accepted`, and when a node that started after the failover is the first to lead: it cannot tell a failover from a recovery. The log line and the record are then there although nobody restored anything.
+
+The leader reads the system identifier with `pg_catalog.pg_control_system()`. Where the runtime login may not run it, a server with `[connect]` does not take the lead, and its log names the `GRANT` that it needs. A server without `[connect]` leads, and deletes the sign-ins at each takeover. The database then does not keep that a record is owed: when the record cannot be written, the log says that it is lost, with the number.
+
+Some ways back to an older state look the same as before from inside the database. The leader does not notice these:
+
+1. A volume snapshot, a base backup that is started as it is, a provider's restore that keeps the timeline, or the old primary that is started again as it was after a failover. With a rollback reference the nodes refuse to start when the loss reaches below the newest checkpoint. Delete the sign-ins by hand before the first start. Do not start an old primary for attenuo: make it a standby of the new one. If attenuo has to run on it, stop every node and delete the sign-ins there first.
+2. The data of this table alone, loaded by a superuser into the same table. Do not load it. Delete the sign-ins by hand if somebody did.
+3. A recovery to a point in time, or the promotion of a standby that was behind, while nodes run, with a mode other than `async_accepted`, when no check saw the loss (the end of one tenant's chain). Stop every node before a restore.
+4. This table restored under a leader that runs. That is noticed at the next takeover only. Stop every node before a restore.
+5. A recovery to a point in time where the runtime login may not read the timeline (`pg_catalog.pg_current_wal_lsn()` and `pg_catalog.pg_walfile_name(pg_lsn)`). The leader logs a warning about it with `[connect]` on. Delete the sign-ins by hand before the first start.
+
+Do the same after a provider's restore that you have not tried, and when a takeover is refused because the sign-ins could not be deleted in time (the log says so). Delete them with every node stopped, as the owner of the table (`attenuo` before the dot is the schema):
 
 ```sh
 psql -v ON_ERROR_STOP=1 -h db.internal -U attenuo_migrate -d attenuo -c 'TRUNCATE attenuo.user_connections'
 ```
 
 It deletes the sign-ins of every tenant, and each user signs in at each tool again. attenuo does not ask the tools to end these logins. Use `TRUNCATE`, and do not go by what a `SELECT` or a `DELETE` of that login says: row-level security is forced on the table, for its owner too, so a `SELECT` shows 0 rows and a `DELETE` answers `DELETE 0`, with no error, however many rows there are.
+
+### Permissions after a logical restore
 
 A schema dump omits database permissions. On a fresh destination, let the
 migration login create the schema during restore, then withdraw that database
@@ -275,7 +304,9 @@ The script takes a dump as the fixture administrator, restores as
 `attenuo_migrate` into a second database and starts the same server version
 with the runtime login. It checks the issuer key ID and audit verification.
 A lease revoked before the dump stays revoked. A lease revoked afterwards is
-active again until the script reapplies the revocation. This fixture has no
+active again until the script reapplies the revocation. The sign-ins at tools
+that the script put into the first database are in the dump, and the first
+server on the second database deletes them. This fixture has no
 external rollback reference. It does not exercise recovery from a shipped
 checkpoint, a provider snapshot or point-in-time recovery. The SQLite drill
 above is separate.

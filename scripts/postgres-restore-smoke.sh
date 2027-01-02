@@ -105,6 +105,21 @@ active() {
   curl -qfsS --noproxy '*' -H "Authorization: Bearer $ATTENUO_ADMIN_TOKEN" "$ATTENUO_SERVER/admin/leases/$1" |
     jq -e --argjson want "$2" '.active == $want' >/dev/null
 }
+# As the fixture administrator, whom row security does not hold: the rows of every tenant.
+admin_sql() { PGPASSWORD="$backup_pw" psql -X -v ON_ERROR_STOP=1 "postgres://attenuo@$addr/$1" -qtAc "$2"; }
+sign_ins() { [[ $(admin_sql "$1" 'SELECT count(*) FROM attenuo.user_connections') == "$2" ]]; }
+restore_records() {
+  [[ $(admin_sql "$1" "SELECT count(*) FROM attenuo.audit WHERE tool = 'admin.store.restored' AND reason = 'restored_sign_ins_ended'") == "$2" ]]
+}
+# No server stores a sign-in yet, so the rows are put there by hand. Their sealed values open under
+# no key.
+put_sign_ins() {
+  admin_sql "$1" "INSERT INTO attenuo.user_connections (tenant, id, provider, user_tag, user_info,
+      credential, state, version, created_at, updated_at)
+    SELECT t, lpad(n::text, 32, '0'), 'github', 't1:' || lpad(n::text, 32, '0'), '{\"ct\":\"AA\"}',
+      '{\"ct\":\"AB\"}', 'connected', 1, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'
+    FROM (VALUES ('default', 1), ('acme', 2), ('acme', 3)) AS v(t, n)"
+}
 kid() { curl -qfsS --noproxy '*' "$ATTENUO_SERVER/.well-known/jwks.json" | jq -er '.keys[0].kid'; }
 start attenuo_test
 before=$(kid)
@@ -113,11 +128,17 @@ bob=$(mint bob)
 cli lease revoke "$alice" --reason 'before dump'
 active "$alice" false
 active "$bob" true
+put_sign_ins attenuo_test
 entries=$(cli --json audit verify | jq -er 'select(.ok and .entries > 0) | .entries')
 # The owner is subject to forced row security. Use the fixture administrator for the dump only.
 PGPASSWORD="$backup_pw" pg_dump --format=custom --schema=attenuo --file="$work/store.dump" "$ATTENUO_TEST_POSTGRES_URL"
 cli lease revoke "$bob" --reason 'after dump'
 active "$bob" false
+# The same database at the next start: the sign-ins stay.
+stop
+start attenuo_test
+sign_ins attenuo_test 3
+restore_records attenuo_test 0
 stop
 
 pg_restore --exit-on-error --single-transaction --no-owner --dbname="$restore_url" "$work/store.dump"
@@ -126,7 +147,12 @@ PGPASSWORD="$backup_pw" psql -X -v ON_ERROR_STOP=1 "postgres://attenuo@$addr/res
 REVOKE CREATE ON DATABASE restored FROM attenuo_migrate;
 \i crates/attenuo-audit/src/postgres/roles.sql
 SQL
+sign_ins restored 3
 start restored
+# The first leader ended the sign-ins of the dump, and said so.
+sign_ins restored 0
+restore_records restored 1
+grep -q 'NO lease was revoked' "$work/server.log"
 [[ $(kid) == "$before" ]] || { echo "Issuer key changed" >&2; exit 1; }
 cli --json audit verify | jq -e --argjson n "$entries" '.ok and .entries >= $n'
 active "$alice" false
@@ -134,5 +160,11 @@ active "$alice" false
 active "$bob" true
 cli lease revoke "$bob" --reason 'reapply after restore'
 active "$bob" false
+# The second database is now the place of its sign-ins: new ones stay.
+stop
+put_sign_ins restored
+start restored
+sign_ins restored 3
+restore_records restored 1
 cli --json audit verify | jq -e '.ok'
-echo 'Postgres restore, lease states and audit verification passed'
+echo 'Postgres restore, lease states, sign-ins at tools and audit verification passed'

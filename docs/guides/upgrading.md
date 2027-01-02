@@ -43,6 +43,10 @@ Migrations run before `/healthz` answers. On a large file one can take a while. 
 
 What each schema version adds, and what it means for live state (for example version 8 and approvals on the AuthZEN unsigned path), is in [Deploying: the database schema](deploying.md#the-database-schema).
 
+### When you upgrade Postgres itself
+
+After `pg_upgrade` the database counts as another one, and so does one that you moved by dump. The first leader then deletes every user's sign-in at a tool, and users sign in again ([backup and restore](backup-restore.md#users-sign-ins-at-tools-in-a-restored-database)). No server stores one yet, so there is nothing to do with this version.
+
 ### Downgrade
 
 **There is no downgrade.** An older binary refuses a file that a newer one migrated, before it reads or writes anything:

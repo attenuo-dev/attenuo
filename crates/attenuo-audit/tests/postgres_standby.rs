@@ -533,6 +533,113 @@ fn a_standby_promoted_with_every_commit_takes_over_the_writes() {
     assert!(report.entries >= 6, "{report:?}");
 }
 
+/// One sign-in, written by a node that leads, and then the promotion of a standby that has it.
+/// The node's own lease (`live`), or that of a new process, leads there and looks at the place
+/// of the sign-ins. The number that is left, and what the look found.
+fn sign_ins_after_a_failover(
+    test: &str,
+    mode: ReplicationMode,
+    live: bool,
+) -> Option<(String, attenuo_audit::SignInsAtTakeover)> {
+    let (c, script) = (cluster(test)?, ctl_script(test)?);
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _rebuild = Rebuild(script.clone());
+    let schema = Schema::new(&c.primary, mode);
+    let mut cfg = both_hosts(&c, false, "");
+    cfg.schema = schema.config.schema.clone();
+    cfg.replication = Some(mode);
+    let within = Duration::from_secs(30);
+    let look = |store: &PostgresLeaseStore| {
+        let deadline = Instant::now() + within;
+        loop {
+            // A pooled connection that the failover broke, or a timeline not checked yet.
+            match store.end_restored_sign_ins(common::t0(), true, within) {
+                Ok(found) => return found,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+        }
+    };
+    let (mut lease, _) = lease_on(&cfg, "a");
+    let fence = lease.fence();
+    assert_eq!(lease.tick().unwrap(), LeaderRole::Leader { epoch: 1 });
+    let store = PostgresLeaseStore::open(&cfg, &fence).expect("open the store");
+    assert_eq!(look(&store).ended, None);
+    let row = common::connections::insert_sql(&[]);
+    store.with_write_tx(|_, tx| tx.batch(&row)).unwrap();
+    assert!(fence.begin_takeover(1, 1, 1) && fence.admit(1, 1, 1));
+    assert!(!fence.take_lapse());
+    caught_up(&c);
+    fail_over(&script);
+    let found = if live {
+        let role = tick_until(&mut lease, |r| r.is_ok()).unwrap();
+        assert_eq!(role, LeaderRole::Leader { epoch: 1 }, "it leads on");
+        // Well inside the 30 s of its lease: the epoch is the same, and it is a new term.
+        assert_eq!(fence.admitted(), None, "the term before still acts");
+        assert!(fence.take_lapse(), "no new term");
+        look(&store)
+    } else {
+        drop((store, lease));
+        superuser(
+            &c.standby,
+            &format!(
+                "UPDATE {}.cluster_lease SET lease_until = '-infinity'",
+                cfg.schema
+            ),
+        );
+        let (mut lease, _) = lease_on(&cfg, "b");
+        let role = tick_until(&mut lease, |r| r.is_ok()).unwrap();
+        assert_eq!(role, LeaderRole::Leader { epoch: 2 });
+        let store = PostgresLeaseStore::open(&cfg, &lease.fence()).expect("open the store");
+        look(&store)
+    };
+    let left = format!("SELECT count(*)::text FROM {}.user_connections", cfg.schema);
+    Some((value(&c.standby, &left).expect("a count"), found))
+}
+
+/// The node that led before the failover leads after it, and no commit may be lost: the sign-ins
+/// stay. It takes its epoch up as a new term, also when the failover is over before its lease is.
+#[test]
+fn a_node_that_lives_through_a_failover_keeps_the_sign_ins() {
+    const TEST: &str = "a_node_that_lives_through_a_failover_keeps_the_sign_ins";
+    let Some((left, found)) = sign_ins_after_a_failover(TEST, ReplicationMode::Storage, true)
+    else {
+        return;
+    };
+    assert_eq!((left.as_str(), found.ended), ("1", None));
+}
+
+/// A process that did not see the timeline before cannot tell a failover from a recovery to an
+/// earlier time: the sign-ins end.
+#[test]
+fn a_new_node_after_a_failover_ends_the_sign_ins() {
+    const TEST: &str = "a_new_node_after_a_failover_ends_the_sign_ins";
+    let Some((left, found)) = sign_ins_after_a_failover(TEST, ReplicationMode::Storage, false)
+    else {
+        return;
+    };
+    let ended = found.ended.expect("ended");
+    assert_eq!(
+        (left.as_str(), ended.user_connections, ended.why),
+        ("0", 1, attenuo_audit::SignInsEndedFor::Timeline)
+    );
+}
+
+/// With `async_accepted` a failover may lose the newest commits, and the lost one may be the end
+/// of a sign-in: the sign-ins end, also for the node that led before.
+#[test]
+fn with_async_accepted_a_failover_ends_the_sign_ins() {
+    const TEST: &str = "with_async_accepted_a_failover_ends_the_sign_ins";
+    let Some((left, found)) = sign_ins_after_a_failover(TEST, ReplicationMode::AsyncAccepted, true)
+    else {
+        return;
+    };
+    let ended = found.ended.expect("ended");
+    assert_eq!(
+        (left.as_str(), ended.user_connections, ended.why),
+        ("0", 1, attenuo_audit::SignInsEndedFor::Timeline)
+    );
+}
+
 /// A standby promoted without the last commits (its stream was stopped, as a standby cut
 /// off from the primary, with asynchronous replication): the node that saw the newer head
 /// finds the rollback with its cheap check and stops leading for good; a node that never saw

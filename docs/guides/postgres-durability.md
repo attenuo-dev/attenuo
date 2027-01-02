@@ -120,7 +120,8 @@ If it happens again, measure how long one read of the sink takes, and look for a
 2. Find where the histories split: run `attenuo audit verify` against the sink's checkpoints. It names the last good seq.
 3. Decide: continue from the database's chain, or restore a backup taken before the split.
 4. Re-apply the revocations acknowledged in the lost window (operators' logs, `lease.revoked` notices, OTel spans), or revoke every lease issued before the split by selector.
-5. Start one node. It runs the full check at start and refuses to start while the database is behind the sink.
+5. After a restore, delete the users' sign-ins at tools by hand, unless the restore is one that [the first leader notices](backup-restore.md#users-sign-ins-at-tools-in-a-restored-database). No server stores one yet.
+6. Start one node. It runs the full check at start and refuses to start while the database is behind the sink.
 
 When the text says that an audit row is gone and no trusted prune anchor covers it, first check that the key which signed the newest prune anchor of that chain is among the chain's keys. A prune removes rows and leaves an anchor for them, and the anchor counts only under a key the node trusts for that chain.
 

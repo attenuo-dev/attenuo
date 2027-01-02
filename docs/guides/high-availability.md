@@ -15,7 +15,7 @@ It gives:
 
 It does not give:
 
-- **High availability of Postgres itself.** attenuo has one database. Its availability, its replication and its failover are yours to run (a managed database, Patroni, or replicated storage). What a database failover may lose depends on `[store] replication` ([Postgres durability](postgres-durability.md)).
+- **High availability of Postgres itself.** attenuo has one database. Its availability, its replication and its failover are yours to run (a managed database, Patroni, or replicated storage). What a database failover may lose depends on `[store] replication` ([Postgres durability](postgres-durability.md)). After one, the leader takes its lead up again before it serves, also when its lease did not run out. Users' sign-ins at tools, which no server stores yet, can end with a failover: [when they stay](backup-restore.md#users-sign-ins-at-tools-in-a-restored-database).
 - **More throughput.** Only the leader serves. Standbys add no capacity.
 - **Exactly-once across a failover.** A `503 not_leader` does not prove that nothing happened: a call may have been allowed, recorded and forwarded just before the takeover. A client that retries on the new leader can make the same upstream call twice ([what a 503 can hide](../reference/http-api.md#leader-fencing)).
 - **Several regions, or several active nodes.** Out of scope.

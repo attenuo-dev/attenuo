@@ -152,6 +152,7 @@ A refusal (exit 2) writes nothing. The code says which check refused:
 | `encryption` | The file holds customer-held encryption keys, a user's sign-in at a tool (`user_connections`), or an export cursor whose blind key is wrapped. This version does not import them, and no released server writes them. A backup that holds one of them gets this code, not `restored`. The message names the table. | For `user_connections`: let a SQLite server end the old access of the file first, as for a backup ([below](#importing-a-backup-in-place-of-the-file)). It deletes the sign-ins too, and the users sign in again. A file that is not a backup needs the mark before that: `attenuo audit restore-mark --db <file> --end-access`. For the others: import a backup from before the keys were written, or wait for the version that can turn encryption on. |
 | `not_owner` | The login is not a member of the role that owns the schema. | Log in as `attenuo_migrate`. |
 | `not_empty` | The schema holds rows, a node led it, or an import finished in it. | Drop it and migrate it again, or use another schema. |
+| `place_unreadable` | The file holds users' sign-ins at tools, and the login may not read the system identifier of the Postgres cluster. The first leader would delete what was copied. This version refuses such a file with `encryption` before it gets here. | Run the `GRANT` of the message as a superuser, for the login that imports and for `attenuo_runtime`, and import again. |
 
 ### Importing a backup in place of the file
 
