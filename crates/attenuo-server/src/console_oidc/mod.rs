@@ -81,7 +81,8 @@
 //!
 //! Only here, and only on the console listener, the session cookie in one function
 //! (`sent_session`): [`console_auth`] (the console's admin routes,
-//! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie and
+//! in place of [`crate::routes::admin::require_admin`]), `admin_turn` (in front of a tenant's
+//! admin routes), [`callback`] (the login cookie and
 //! [`BROWSER_COOKIE`]) and [`logout`]. The main and admin listeners never read a cookie.
 //!
 //! A session cookie carries an HMAC (`sign_in_cookie`). One that no server with this issuer key
@@ -1379,7 +1380,7 @@ async fn begin_sign_in(ctx: &Ctx, step_up: Option<StepUpOf>) -> Result<(String, 
 pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
     let (_, session, roles) =
-        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false, None).await {
             Ok(s) => s,
             Err(refused) => return refused.answer,
         };
@@ -2124,7 +2125,8 @@ pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
     let parts = request_parts(&req);
     let headers = parts.0.clone();
-    let (id, who, account) = match session_of(&ctx.state, &ctx.oidc, parts, now, false).await {
+    let (id, who, account) = match session_of(&ctx.state, &ctx.oidc, parts, now, false, None).await
+    {
         Ok((id, session, roles)) => (
             id,
             identity_of(&session, roles.highest().unwrap_or(AdminRole::Viewer)),
@@ -2241,6 +2243,7 @@ async fn session_of(
     (headers, read, whoami): (HeaderMap, bool, bool),
     now: i64,
     csrf_later: bool,
+    found: Option<([u8; 32], ConsoleSession)>,
 ) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Refused>> {
     let headers = &headers;
     let refuse = |e: ApiError| Box::<Refused>::from(e.into_response());
@@ -2260,8 +2263,18 @@ async fn session_of(
             return Err(refuse(crate::admin_ui::not_json()));
         }
     }
-    let sent = sent_session(oidc, headers);
-    let found = match look_up(state, oidc, &sent, LookUp::Touch, now).await {
+    // One found just now need not be looked up again, unless its use is to be written down.
+    let limits = oidc.sessions.limits();
+    let found =
+        found.filter(|(_, s)| !limits.session_ended(s, now) && !limits.touch_due(s.last_seen, now));
+    let found = match found {
+        Some(found) => Ok(Some(found)),
+        None => {
+            let sent = sent_session(oidc, headers);
+            look_up(state, oidc, &sent, LookUp::Touch, now).await
+        }
+    };
+    let found = match found {
         Ok(found) => found,
         Err((id, e)) => {
             let sealed = matches!(
@@ -2416,20 +2429,17 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // else is wrong with the request (`Origin`, content type, CSRF token). Only a session that
     // reaches the tenant gets those rules' answers, and only then is the session touched. No
     // handler runs before every check below has passed.
-    if under_other_tenant(&req) {
-        let found = look_up(&ctx.state, &ctx.oidc, &sent, LookUp::Peek, now).await;
-        let found = match found {
-            Ok(found) => Ok(found.map(|(_, session)| session)),
-            Err((_, e)) => Err(e),
+    // [`admin_turn`] has done it already for a request that took a turn there.
+    let before = req.extensions_mut().remove::<FoundSession>();
+    let mut found = None;
+    if before.is_none() && under_other_tenant(&req) {
+        let (tenant, _) = crate::tenant::RoutedTenant::of_request(req.extensions());
+        let route = req.extensions().get::<MatchedPath>();
+        let kind = crate::operators::route_scope(req.method(), route.map(MatchedPath::as_str));
+        found = match reaching(&ctx, &sent, &tenant, kind, now).await {
+            Ok(session) => Some(session),
+            Err(refused) => return *refused,
         };
-        // Said before anything is known of the session, so the same for every cookie that this
-        // server made.
-        if found == Err(SessionStoreError::Overloaded) {
-            return Refusal::Overloaded.into_api().into_response();
-        }
-        if !reaches_routed_tenant(&ctx, &req, found) {
-            return crate::tenancy::routes::tenant_unknown().into_response();
-        }
     }
     // A look-up may have waited for its turn, so the clock is read again after each.
     let now = ctx.state.now().unix_timestamp();
@@ -2438,9 +2448,12 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // The CSRF token is checked after the scope: a session that does not reach the tenant of
     // the path answers as a tenant that does not exist, with or without the token. Nothing
     // runs for the request before both checks pass.
-    let (id, session, roles) = match session_of(&ctx.state, &ctx.oidc, parts, now, true).await {
-        Ok(s) => s,
-        Err(refused) => return refused.answer,
+    let (id, session, roles) = match before {
+        Some(FoundSession(found)) => Arc::unwrap_or_clone(found),
+        None => match session_of(&ctx.state, &ctx.oidc, parts, now, true, found).await {
+            Ok(s) => s,
+            Err(refused) => return refused.answer,
+        },
     };
     let now = ctx.state.now().unix_timestamp();
     // The identity for this route and the tenant of its path (the default without a prefix),
@@ -2498,15 +2511,33 @@ fn under_other_tenant(req: &Request) -> bool {
     prefixed && !tenant.is_default()
 }
 
+/// In the extensions of a request that took a turn at a tenant's admin share: its session, with
+/// the session's id and roles, found before the turn and the place ([`admin_turn`]).
+#[derive(Clone)]
+struct FoundSession(Arc<([u8; 32], ConsoleSession, SessionRoles)>);
+
+/// What was found before this request waited for the state of its tenant counts no more:
+/// [`console_auth`] looks the session up again.
+pub(crate) fn look_up_again(req: &mut Request) {
+    req.extensions_mut().remove::<FoundSession>();
+}
+
 /// Middleware of the tenants' admin routes on the console, in front of
-/// [`crate::limits::admin_place`]: a request with a session cookie that this server made waits
-/// for its account's turn at the tenant's admin share, so one account does not fill it. Any
-/// other request, one whose cookie's time has passed, and a revoke, which takes its place
-/// later, pass at once. This layer is outside of that one, so who waits holds no place.
+/// [`crate::limits::admin_place`]. For a request with a session cookie that this server made it
+/// first looks up whether the session reaches the tenant of the path: one that does not is
+/// answered here and takes nothing of the tenant. Then the request waits for its account's turn
+/// at the tenant's admin share, so one account does not fill it. Then it takes the place, with
+/// its session in its extensions for [`console_auth`]. Any other request, and a revoke, which
+/// takes its place later, pass at once. This layer is outside of that one, so who waits for a
+/// look-up or a turn holds no place.
+///
+/// A session may be revoked, or lose its role, while its request waits. So it is looked up again
+/// after a wait for the turn, before the place is taken, and after a wait for the tenant's state
+/// ([`look_up_again`]). One more look-up writes its use down when that is due.
 ///
 /// The turn is held as the place is, until the handler and its blocking work are over. Which
 /// kind of account it is plays no part here: the cookie's mark is for the look-ups alone.
-pub(crate) async fn admin_turn(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
+pub(crate) async fn admin_turn(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response {
     let limits = &ctx.state.limits;
     let sent = if req.headers().contains_key(header::AUTHORIZATION)
         || crate::limits::is_tenant_revoke(&req)
@@ -2515,11 +2546,8 @@ pub(crate) async fn admin_turn(State(ctx): State<Ctx>, req: Request, next: Next)
     } else {
         sent_session(&ctx.oidc, req.headers())
     };
-    // One whose time has passed is refused without the store, so it waits for nothing.
-    let now = ctx.state.now().unix_timestamp();
-    let sent = match sent {
-        SentSession::Session(sent) if now < sent.ends_at => sent,
-        _ => return next.run(req).await,
+    let SentSession::Session(SessionCookie { account, .. }) = sent else {
+        return next.run(req).await;
     };
     let turns = crate::tenancy::routes::split(req.uri().path()).and_then(|(segment, _)| {
         let new = |places| ctx.oidc.sessions.lookups().at_admin_share(places);
@@ -2528,16 +2556,46 @@ pub(crate) async fn admin_turn(State(ctx): State<Ctx>, req: Request, next: Next)
     let Some((tenant, turns)) = turns else {
         return next.run(req).await;
     };
+    let Ok(id) = attenuo_core::TenantId::parse(&tenant) else {
+        return next.run(req).await;
+    };
+    // The template without the tenant's prefix, as the tenant's own router has it.
+    let route = req.extensions().get::<MatchedPath>();
+    let route = route.and_then(|r| r.as_str().strip_prefix("/t/{tenant}"));
+    let kind = crate::operators::route_scope(req.method(), route);
+    let now = ctx.state.now().unix_timestamp();
+    let found = match reaching(&ctx, &sent, &id, kind, now).await {
+        Ok(session) => session,
+        Err(refused) => return *refused,
+    };
     let asks = lookups::Asks {
-        account: sent.account,
+        account,
         of_tenants: false,
     };
-    match turns.turn(asks).await {
-        Ok(turn) => crate::place::holding(turn, next.run(req)).await,
-        Err(lookups::NoTurn) => {
-            limits.refuse_of(&tenant, "no turn at the tenant's admin share came", &req)
+    let (turn, waited) = crate::place::waited(turns.turn(asks)).await;
+    let Ok(turn) = turn else {
+        return limits.refuse_of(&tenant, "no turn at the tenant's admin share came", &req);
+    };
+    crate::place::holding(turn, async {
+        let mut found = found;
+        if waited {
+            let now = ctx.state.now().unix_timestamp();
+            found = match reaching(&ctx, &sent, &id, kind, now).await {
+                Ok(session) => session,
+                Err(refused) => return *refused,
+            };
         }
-    }
+        let now = ctx.state.now().unix_timestamp();
+        let parts = request_parts(&req);
+        match session_of(&ctx.state, &ctx.oidc, parts, now, true, Some(found)).await {
+            Ok(found) => {
+                req.extensions_mut().insert(FoundSession(Arc::new(found)));
+            }
+            Err(refused) => return refused.answer,
+        }
+        next.run(req).await
+    })
+    .await
 }
 
 /// The session cookie of a request ([`sent_session`]).
@@ -2622,41 +2680,53 @@ async fn look_up(
     }
 }
 
-/// Whether `found`, the session of `req`'s cookie read without a write
-/// ([`sessions::Sessions::peek`]), reaches the tenant of `req`'s path. False for no live
-/// session, a session of another provider or client id or with no role ([`roles_now`]), a session
-/// whose identity for this route the scope check refuses, and a store fault (fail closed: the
-/// tenant answers as unknown, and nothing was written).
-fn reaches_routed_tenant(
+/// The session of a request whose cookie says `sent`, with its id, when it reaches `tenant` at a
+/// route of `kind`: from a read that writes nothing ([`sessions::Sessions::peek`]).
+///
+/// # Errors
+///
+/// The answer to the request. No live session, one of another provider or client id or with no
+/// role ([`roles_now`]), one whose identity for this route the scope check refuses, and a store
+/// fault (fail closed) get the answer of a tenant that does not exist. A look-up that got no
+/// turn is overloaded: said before anything is known of the session, so the same for every
+/// cookie that this server made.
+async fn reaching(
     ctx: &Ctx,
-    req: &Request,
-    found: Result<Option<ConsoleSession>, SessionStoreError>,
-) -> bool {
-    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
-    let session = match found {
-        Ok(Some(s)) => s,
-        Ok(None) => return false,
-        Err(e) => {
+    sent: &SentSession,
+    tenant: &attenuo_core::TenantId,
+    kind: crate::operators::ScopeKind,
+    now: i64,
+) -> Result<([u8; 32], ConsoleSession), Box<Response>> {
+    let unknown = || {
+        Err(Box::new(
+            crate::tenancy::routes::tenant_unknown().into_response(),
+        ))
+    };
+    let (id, session) = match look_up(&ctx.state, &ctx.oidc, sent, LookUp::Peek, now).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return unknown(),
+        Err((_, SessionStoreError::Overloaded)) => {
+            return Err(Box::new(Refusal::Overloaded.into_api().into_response()));
+        }
+        Err((_, e)) => {
             tracing::error!(error = %e, "console: the session store failed on a tenant route");
-            return false;
+            return unknown();
         }
     };
     let Ok(roles) = roles_now(&ctx.state, &ctx.oidc, &session) else {
-        return false;
+        return unknown();
     };
-    let kind = crate::operators::route_scope(
-        req.method(),
-        req.extensions()
-            .get::<MatchedPath>()
-            .map(MatchedPath::as_str),
-    );
     let term = ctx.state.leadership.serving();
     let at = ctx.state.now();
-    let identity =
-        roles::identity_for(&session, &roles, kind, &tenant, prefixed, true, |who, t| {
-            ctx.state.admin_access.live(who, t, at, term)
-        });
-    check_scope(&ctx.state, &identity, req).is_ok()
+    let granted = |who: &AdminIdentity, t: &attenuo_core::TenantId| {
+        ctx.state.admin_access.live(who, t, at, term)
+    };
+    let who = roles::identity_for(&session, &roles, kind, tenant, true, true, granted);
+    if crate::operators::reaches(&who, kind, tenant, true, true, granted) {
+        Ok((id, session))
+    } else {
+        unknown()
+    }
 }
 
 /// Whether a request with `method` to the route template `route` and the query `query` needs
