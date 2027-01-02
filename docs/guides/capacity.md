@@ -108,7 +108,26 @@ Each line shows the median and range across runs for one workload. For p99
 this is the median of each run's p99 in microseconds, not a pooled percentile.
 The change is relative to the first group's median. Higher requests per second
 and lower p99 are improvements. Check both ranges before interpreting a small
-change. No threshold is imposed.
+change. The default command only reports the measurements.
+
+To check a sustained workload, run the loop above on each revision with
+`DURATION=60 WARMUP=5` before `OUT_DIR=...`. Use a quiet machine and fresh
+directories. For example, if a 10% throughput drop and a 15% p99 increase
+are the largest changes you can accept, run:
+
+```sh
+python3 scripts/compare_bench.py results/*.json --candidate candidate/*.json \
+  --min-seconds 60 --max-rps-drop-pct 10 --max-p99-rise-pct 15
+```
+
+The limits are optional whole numbers. The duration check covers the
+configured duration and every direct and proxied measurement, excluding
+warm-up. Each percentage applies separately to each proxy workload and
+requires a candidate. Equality passes. Exit 1 lists all regressions on
+standard error and keeps the full comparison on standard output. Exit 2
+means invalid arguments or reports, including a measurement that was too
+short. Choose limits from your own repeat runs and service objectives.
+Shared CI runs fixture tests only.
 
 The comparison needs at least three distinct timestamps per group, one
 revision within each group and matching metadata and workloads across groups.
