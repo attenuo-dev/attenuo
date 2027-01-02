@@ -98,7 +98,7 @@ mod shared_policy;
 mod usage;
 mod windows;
 
-pub(crate) use authorizer::{stop_replaced, InForceCheck, TENANT_CHANGED};
+pub(crate) use authorizer::{stop_replaced, stop_replaced_kept, InForceCheck, TENANT_CHANGED};
 pub use authorizer::{ServerAuthorizer, VERIFIED_TOKENS_CAPACITY, VERIFIED_TOKEN_MAX_BYTES};
 pub use budgets::{
     budget_json, BudgetView, CounterSource, LimitHit, StatedBudget, StatedLimit, MAX_STATED_LIMITS,
@@ -106,6 +106,7 @@ pub use budgets::{
 pub use labels::{
     untrusted_args_json, ArgTaint, RunLabels, MAX_ARG_PROBES, MAX_UNTRUSTED_ARG_ENTRIES,
 };
+pub(crate) use pipeline::KeptCall;
 #[cfg(test)]
 pub(crate) use pipeline::KEY_UNAVAILABLE_DIAGNOSTIC;
 pub(crate) use pipeline::{issued_here, CHAIN_NOT_ISSUED_DETAIL};

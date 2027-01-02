@@ -165,6 +165,8 @@ pub struct AppState {
     pub trace: Option<Arc<crate::telemetry::ServerTrace>>,
     /// `[limits]`: the in-flight cap, the deadlines and the rate limits ([`crate::limits`]).
     pub(crate) limits: Arc<crate::limits::Limits>,
+    /// The room that long request bodies share ([`crate::body_rooms`]).
+    pub(crate) body_rooms: Arc<crate::body_rooms::BodyRooms>,
     /// Each tenant's share of `[proxy] max_sessions` ([`crate::session_shares`]). Used only
     /// with tenancy on.
     pub(crate) session_shares: Arc<crate::session_shares::SessionShares>,
@@ -1131,6 +1133,11 @@ impl AppState {
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             clock,
             trace,
+            body_rooms: Arc::new(crate::body_rooms::BodyRooms::new(
+                usize::try_from(config.limits.max_body_values).unwrap_or(usize::MAX),
+                config.proxy.max_request_body_bytes,
+                &metrics_for_limits,
+            )),
             limits: Arc::new(crate::limits::Limits::new(
                 &config.limits,
                 metrics_for_limits,

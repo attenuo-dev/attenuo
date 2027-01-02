@@ -12,9 +12,12 @@
 //! A task of its own (`tokio::spawn`) takes the place along when its work is wrapped in
 //! [`along`]. The threat model (docs/spec/threat-model.md, "Noisy neighbours") names the work on
 //! the blocking pool that a tenant's requests start without it.
+//!
+//! What a request takes later on, such as the room of a long body ([`crate::body_rooms`]), it
+//! puts to its place with [`keep`], and it comes back with the place.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 tokio::task_local! {
     /// The place of the request being served.
@@ -31,6 +34,8 @@ pub(crate) struct Place {
     _held: Box<dyn Held>,
     /// The place taken before this one, by a layer around it: held as long as this one.
     _around: Option<Arc<Place>>,
+    /// What the request took since ([`keep`]).
+    kept: Mutex<Vec<Box<dyn Held>>>,
 }
 
 /// Run `work`, a request, holding `held` until `work` is over and so is all it handed to the
@@ -39,6 +44,7 @@ pub(crate) async fn holding<F: Future>(held: impl Held + 'static, work: F) -> F:
     let place = Place {
         _held: Box::new(held),
         _around: current(),
+        kept: Mutex::default(),
     };
     PLACE.scope(Arc::new(place), work).await
 }
@@ -47,6 +53,17 @@ pub(crate) async fn holding<F: Future>(held: impl Held + 'static, work: F) -> F:
 /// a request, and for one that holds no place.
 pub(crate) fn current() -> Option<Arc<Place>> {
     PLACE.try_with(Arc::clone).ok()
+}
+
+/// Hold `held` for as long as the place of the request being served. Gives it back to the caller
+/// outside a request, and for one that holds no place.
+pub(crate) fn keep<T: Held + 'static>(held: T) -> Result<(), T> {
+    let Some(place) = current() else {
+        return Err(held);
+    };
+    let mut kept = place.kept.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.push(Box::new(held));
+    Ok(())
 }
 
 /// `work`, holding the place of the request that calls this, for a task that goes on when the
@@ -119,6 +136,22 @@ mod tests {
         carry.run(|| ());
         assert_eq!(holders(&held), 0);
         assert!(along(async { current().is_none() }).await);
+    }
+
+    /// What a request takes on the way comes back with its place, after the work it handed on.
+    #[tokio::test]
+    async fn what_is_kept_comes_back_with_the_place() {
+        let (outer, inner) = (Arc::new(()), Arc::new(()));
+        let carry = holding(Arc::clone(&outer), async {
+            keep(Arc::clone(&inner)).unwrap();
+            Carry::capture()
+        })
+        .await;
+        assert_eq!((holders(&outer), holders(&inner)), (1, 1));
+        carry.run(|| assert_eq!(holders(&inner), 1));
+        assert_eq!((holders(&outer), holders(&inner)), (0, 0));
+        assert!(keep(Arc::clone(&inner)).is_err(), "no request");
+        assert_eq!(holders(&inner), 0);
     }
 
     /// Work that panics gives the place back, and a request that handed nothing on gives it back

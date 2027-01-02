@@ -36,6 +36,7 @@ use super::quarantine::{retry_undo, Quarantine, UndoKind};
 use super::usage::{micros, record_usage, run_usage_charges, UsageInputs};
 use super::windows::{read_windows, user_stripe, USER_LOCK_STRIPES};
 mod recheck;
+pub(crate) use recheck::KeptCall;
 
 use super::{
     ArgTaint, BudgetView, CounterSource, LimitHit, RunLabels, SharedPolicy, MAX_ARG_PROBES,

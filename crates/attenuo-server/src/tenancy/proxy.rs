@@ -165,6 +165,10 @@ fn mount_checked(
             .session_shares
             .share_of(tenant.id().as_str(), spec.caps.max_sessions),
     );
+    // Its part of the room of long request bodies, by name too.
+    let config = config
+        .with_max_request_body_values(state.body_rooms.max_values())
+        .with_body_room(state.body_rooms.known_of(Some(tenant.id().as_str())));
     let authorizer = crate::authz::ServerAuthorizer::new(
         tenant.keys.clone(),
         tenant.pipeline.clone(),

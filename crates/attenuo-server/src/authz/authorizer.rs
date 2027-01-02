@@ -258,6 +258,16 @@ pub(crate) fn stop_replaced(
     pipeline.stop_one_allowed(chain, call, allow, TENANT_CHANGED, STATE_REPLACED, now)
 }
 
+/// [`stop_replaced`] for an allowed call that was kept without its arguments.
+pub(crate) fn stop_replaced_kept(
+    pipeline: &crate::authz::Pipeline,
+    chain: &DelegationChain,
+    kept: &crate::authz::KeptCall,
+    now: OffsetDateTime,
+) -> crate::authz::PipelineDecision {
+    pipeline.stop_kept(chain, kept, TENANT_CHANGED, STATE_REPLACED, now)
+}
+
 /// Whether a tenant's state is still the one its routes are served from
 /// ([`ServerAuthorizer::for_tenant`]).
 pub(crate) type InForceCheck = Arc<dyn Fn() -> bool + Send + Sync>;

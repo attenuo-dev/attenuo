@@ -143,6 +143,9 @@ pub(crate) const OVERLOADED: &str = "overloaded";
 
 /// The detail of an `overloaded` answer: it names no tenant and no count.
 pub(crate) const OVERLOADED_DETAIL: &str = "the server is handling too many requests; retry later";
+/// `detail` of the same refusal of a long body ([`crate::body_rooms`]).
+pub(crate) const OVERLOADED_BODY_DETAIL: &str =
+    "other long request bodies are in progress; retry later";
 /// `error_description` of a request over a deadline.
 pub(crate) const REQUEST_TIMEOUT: &str = "request_timeout";
 /// `error` and `error_description` of a rate-limited request.
@@ -1960,10 +1963,13 @@ pub(crate) async fn deadlines(
         Body::new(body)
     };
     let req = Request::from_parts(parts, body);
+    // A place to keep what the request takes later ([`crate::place::keep`]), on a listener
+    // without an in-flight cap too.
+    let answer = crate::place::holding((), next.run(req));
     if !bounded {
-        return next.run(req).await;
+        return answer.await;
     }
-    match tokio::time::timeout(limits.request_timeout, next.run(req)).await {
+    match tokio::time::timeout(limits.request_timeout, answer).await {
         Ok(resp) => resp,
         Err(_) => {
             limits.metrics.request_timed_out(TimeoutKind::Handler);
@@ -2708,8 +2714,9 @@ mod tests {
             .route(
                 "/body",
                 post(
-                    |crate::routes::extract::UncheckedBody(b): crate::routes::extract::UncheckedBody| async move {
-                        b.len().to_string()
+                    |b: Result<Bytes, axum::extract::rejection::BytesRejection>| async move {
+                        b.map(|b| b.len().to_string())
+                            .map_err(crate::routes::extract::body_rejection)
                     },
                 ),
             )

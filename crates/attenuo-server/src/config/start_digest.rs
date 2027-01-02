@@ -1143,6 +1143,7 @@ fn actor_trust_table(entry: &ActorTrustConfig) -> Table {
 fn limits_table(section: &LimitsSection) -> Table {
     let LimitsSection {
         max_in_flight,
+        max_body_values,
         header_read_timeout_seconds,
         request_body_timeout_seconds,
         request_timeout_seconds,
@@ -1158,6 +1159,7 @@ fn limits_table(section: &LimitsSection) -> Table {
     let d = LimitsSection::default();
     let mut t = Table::default();
     t.put("max_in_flight", max_in_flight, &d.max_in_flight);
+    t.put("max_body_values", max_body_values, &d.max_body_values);
     t.put(
         "header_read_timeout_seconds",
         header_read_timeout_seconds,

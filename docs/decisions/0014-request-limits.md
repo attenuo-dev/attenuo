@@ -93,3 +93,18 @@ Two limits on failures are now on by default, both per TCP peer address in the r
 ### Note 2026-12-22: text out of date at acceptance
 
 The two limits on failed sign-ins are on by default, as the ADR's last update says. The title still says rate limits are off by default.
+
+### Update 2027-01-02: long request bodies share a room
+
+The in-flight cap counts requests, whatever they cost. What a request costs in memory depends on what its body holds: a parsed JSON value takes from a few times to a few hundred times the bytes of its text, so neither the cap nor the byte limit of a body says how much memory the requests in flight take.
+
+Now `[limits] max_body_values` (default 100,000 values, keys of objects included) is the most one body may have, and a body is measured in units of about 1 KiB before it is parsed: its values, two more for each object, and its bytes divided by 128. A body of up to 1,000 units is free. A longer one takes its units from a room of the whole server, with a part for one tenant and one caller, or is refused `503` `overloaded`.
+
+- **Counted before the parse, in one place.** The count reads the bytes as they arrive and is never below what a parser makes of them. Every route reads its body through it; the listener of the identity provider keeps its own bounds, which are smaller.
+- **Refused, not queued,** as at the in-flight cap. A queue of bodies would hold the bytes it was meant to bound.
+- **Two rooms.** The credentials of `POST /token` are in the form, and those of a PEP with an unsigned chain can be in the body, so these bodies are read before the caller is known. They have a room of their own by peer address, and cannot take the room of callers that are known. On the AuthZEN routes the bearer is checked before the body is read, so there only a PEP's request with an unsigned chain is in that room.
+- **One key.** The rooms are multiples of the largest body the limits allow, so a caller with nothing in progress always fits its own part, and an operator who raises the limit raises the memory with it. Keys for the parts were left out: nobody would know what to set them to.
+
+Rejected: a lower byte limit (a text of 4 MiB is cheap, and tools that take documents need it); a parser that stops at a memory bound (each route parses into its own types, and the copies that the decision and the record make would still be outside it); counting only bodies over some number of bytes (a short body of many small values costs the most for its size).
+
+Confirmation: `request_body` in `attenuo-proxy` (the count against what the parser makes, for generated texts), `body_rooms` in `attenuo-server` (the parts, the scan for other readers), `routes::authzen::cost_tests` (what the dearest shapes hold for each unit, measured with a counting allocator, and that a batch does not hold its defaults for each entry) and `tests/request_bodies.rs`.

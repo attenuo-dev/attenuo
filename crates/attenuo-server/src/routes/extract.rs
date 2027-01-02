@@ -10,7 +10,8 @@
 //! | --- | --- | --- |
 //! | a query parameter that does not parse | 400 | `invalid_request` |
 //! | a path parameter that does not parse or is not UTF-8 | 400 | `invalid_request` |
-//! | a body over the limit (axum's default, 2 MiB) | 413 | `request_too_large` |
+//! | a body over the limit (2 MiB), or with more than `[limits] max_body_values` JSON values | 413 | `request_too_large` |
+//! | a long body while there is no room for it ([`crate::body_rooms`]) | 503 | `temporarily_unavailable` |
 //! | a body that cannot be read | 400 | `invalid_request` |
 //! | a body not read within `[limits] request_body_timeout_seconds` | 408 | `request_timeout` |
 //! | a tenant route whose tenant was reloaded while its body was read | 503 | `temporarily_unavailable` |
@@ -22,16 +23,19 @@
 //! Every REST and AuthZEN route uses these instead of axum's. A JSON body is read as [`Body`]
 //! and parsed with `routes::parse_json`, which already answers in this shape.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
 
+use crate::body_rooms::Caller;
 use crate::error::ApiError;
+use crate::operators::AdminIdentity;
 use crate::state::AppState;
 use crate::tenant::RoutedTenant;
 
@@ -189,12 +193,6 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Path<T>
 #[derive(Debug, Clone, Default)]
 pub struct Body(pub Bytes);
 
-/// [`Body`] without the check of the tenant's state, for a route that makes that check itself and
-/// answers it in its own way: the AuthZEN evaluations, whose answer is `decision: false` with a
-/// deny record.
-#[derive(Debug, Clone, Default)]
-pub struct UncheckedBody(pub Bytes);
-
 impl std::ops::Deref for Body {
     type Target = Bytes;
     fn deref(&self) -> &Bytes {
@@ -202,8 +200,8 @@ impl std::ops::Deref for Body {
     }
 }
 
-/// The [`ApiError`] for a body that could not be read.
-pub fn body_rejection(rejection: BytesRejection) -> ApiError {
+/// The [`ApiError`] for a body of the identity provider's listener that could not be read.
+pub(crate) fn body_rejection(rejection: BytesRejection) -> ApiError {
     tracing::debug!(error = ?rejection.body_text(), "request body refused");
     body_refused(
         crate::limits::is_body_timeout(&rejection),
@@ -211,8 +209,8 @@ pub fn body_rejection(rejection: BytesRejection) -> ApiError {
     )
 }
 
-/// The same for a body that `timed_out`, that is `too_large`, or that could not be read for another
-/// reason.
+/// The [`ApiError`] for a body that `timed_out`, that is `too_large`, or that could not be read
+/// for another reason.
 pub(crate) fn body_refused(timed_out: bool, too_large: bool) -> ApiError {
     if timed_out {
         return ApiError::new(
@@ -236,24 +234,37 @@ impl FromRequest<Arc<AppState>> for Body {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, ApiError> {
-        let tenant = req.extensions().get::<RoutedTenant>().cloned();
-        let UncheckedBody(body) = UncheckedBody::from_request(req, state).await?;
-        if let Some(RoutedTenant(tenant)) = tenant {
-            crate::tenancy::require_in_force(state, &tenant)?;
+        let (parts, body) = req.into_parts();
+        let caller = match parts.extensions.get::<AdminIdentity>() {
+            Some(operator) => Caller::Known(operator.name.clone()),
+            None => unknown_caller(&parts.extensions),
+        };
+        let body = read(state, &parts.headers, &parts.extensions, body, &caller).await?;
+        if let Some(RoutedTenant(tenant)) = parts.extensions.get::<RoutedTenant>() {
+            crate::tenancy::require_in_force(state, tenant)?;
         }
         Ok(Self(body))
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for UncheckedBody {
-    type Rejection = ApiError;
+/// The caller of a request with `extensions` whose credentials were not looked at yet.
+pub(crate) fn unknown_caller(extensions: &Extensions) -> Caller {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    Caller::Unknown(crate::limits::peer_key(peer))
+}
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        Bytes::from_request(req, state)
-            .await
-            .map(UncheckedBody)
-            .map_err(body_rejection)
-    }
+/// Read the `body` of a request of `caller` ([`crate::body_rooms::BodyRooms::read`]), under the
+/// tenant in `extensions`.
+pub(crate) async fn read(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    body: axum::body::Body,
+    caller: &Caller,
+) -> Result<Bytes, ApiError> {
+    let (tenant, prefixed) = RoutedTenant::of_request(extensions);
+    let tenant = (prefixed && !tenant.is_default()).then(|| tenant.as_str());
+    state.body_rooms.read(headers, body, tenant, caller).await
 }
 
 #[cfg(test)]

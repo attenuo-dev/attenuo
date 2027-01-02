@@ -27,13 +27,13 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::AuditError;
 use attenuo_core::{Decision, TenantId};
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::extract::Body;
 use super::{audit_admin, unrecorded, REASON_ADMIN_ACTION};
 use crate::encryption::rewrap::{Bounds, End, RewrapRun};
 use crate::error::ApiError;
@@ -81,7 +81,7 @@ pub async fn rewrap(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
     Extension(who): Extension<AdminIdentity>,
-    body: Bytes,
+    Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
     let body: RewrapBody = match body.is_empty() {
         true => RewrapBody::default(),

@@ -2172,6 +2172,9 @@ impl Leadership {
 mod hang_watchdog;
 
 #[cfg(test)]
+pub(crate) use tests::{proxy_sources, sources};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3109,13 +3112,13 @@ mod tests {
     }
 
     /// The sources of the server, without tests, comments, and (with `squeeze`) blanks.
-    fn sources(squeeze: bool) -> Vec<(String, String)> {
+    pub(crate) fn sources(squeeze: bool) -> Vec<(String, String)> {
         sources_of("src", "", squeeze)
     }
 
     /// The sources of the proxy crate, which the server mounts (its MCP sessions and the
     /// answers it awaits), named `proxy/<path>`.
-    fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
+    pub(crate) fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
         sources_of("../attenuo-proxy/src", "proxy/", squeeze)
     }
 

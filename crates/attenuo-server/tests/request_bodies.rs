@@ -1,0 +1,348 @@
+//! `[limits] max_body_values` and the room that long request bodies share, over real
+//! connections: what is refused and when, that callers nobody knows take no room of those who
+//! are known, and that the AuthZEN routes check the bearer before they read a body.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use attenuo_policy::{ArgType, ToolAttrs};
+use attenuo_proxy::testing::{FakeMcpServer, Spawned};
+use attenuo_proxy::UpstreamConfig;
+use attenuo_server::{AppState, Config};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+
+use common::Running;
+
+const ADMIN: &str = "test-admin-token";
+const AUTHZEN: [&str; 3] = [
+    "/access/v1/evaluation",
+    "/access/v1/evaluations",
+    "/access/v1/search/action",
+];
+/// A body of this many bytes is one of about 16,000 units. With `max_body_values` 1000 and the
+/// proxy's limit at 2 MiB the largest body has 18,384: a run has room for one of them, and so has
+/// an address.
+const LONG: usize = 2 * 1024 * 1024 - 1;
+
+struct Harness {
+    _upstream: Spawned,
+    running: Option<Running>,
+    state: Arc<AppState>,
+    client: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn start(tweak: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = FakeMcpServer::new(&["read_file"]).spawn().await.unwrap();
+        let policy = dir.path().join("policies.cedar");
+        std::fs::write(
+            &policy,
+            "@id(\"reads\")\npermit(principal, action == Action::\"github/read_file\", resource);",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.issuer.issuer = "https://attenuo.test".into();
+        cfg.issuer.audience = "attenuo-test".into();
+        cfg.issuer.private_key_pem_path = Some(dir.path().join("keys/issuer.pem"));
+        cfg.policy.policies_path = Some(policy);
+        cfg.policy.catalog = BTreeMap::from([(
+            "github".to_string(),
+            BTreeMap::from([(
+                "read_file".to_string(),
+                ToolAttrs::new()
+                    .with_input("repo", ArgType::String)
+                    .readonly(true),
+            )]),
+        )]);
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.upstreams = vec![UpstreamConfig::new("github", upstream.url("/mcp"))];
+        cfg.admin.token = Some(ADMIN.into());
+        cfg.dev.allow_root_mint = true;
+        cfg.limits.max_body_values = 1_000;
+        cfg.proxy.max_request_body_bytes = 2 * 1024 * 1024;
+        tweak(&mut cfg);
+        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        let running = Running::start(cfg, state.clone(), router).await;
+        Self {
+            _upstream: upstream,
+            running: Some(running),
+            state,
+            client: reqwest::Client::new(),
+            _dir: dir,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        self.running.as_ref().unwrap().url(path)
+    }
+
+    async fn stop(self) {
+        let Self { running, state, .. } = self;
+        running.unwrap().stop(state).await;
+    }
+
+    async fn root(&self, subject: &str) -> String {
+        let body = json!({
+            "subject": subject,
+            "issuer": "https://idp.example",
+            "agent": "planner",
+            "capabilities": ["github:read_file"],
+        });
+        let (status, v) = self
+            .post("/admin/root-token", Some(ADMIN), body.to_string())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v["access_token"].as_str().unwrap().to_owned()
+    }
+
+    async fn post(&self, path: &str, bearer: Option<&str>, body: String) -> (StatusCode, Value) {
+        let mut req = self
+            .client
+            .post(self.url(path))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(bearer) = bearer {
+            req = req.bearer_auth(bearer);
+        }
+        let resp = req.body(body).send().await.unwrap();
+        let status = resp.status();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(resp.headers()["retry-after"], "1");
+        }
+        (status, resp.json().await.unwrap_or_default())
+    }
+
+    /// A request whose body of [`LONG`] bytes has begun to arrive, and no more of it comes.
+    async fn stalled(&self, path: &str, bearer: Option<&str>) -> TcpStream {
+        let host = self.url("").trim_start_matches("http://").to_owned();
+        let mut conn = TcpStream::connect(&host).await.unwrap();
+        let auth = bearer.map_or(String::new(), |b| format!("Authorization: Bearer {b}\r\n"));
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Content-Length: {LONG}\r\n{auth}\r\n{{"
+        );
+        conn.write_all(head.as_bytes()).await.unwrap();
+        conn
+    }
+
+    /// Ask until the answer is one of `want`, for what other requests take or give back.
+    async fn until(&self, want: StatusCode, path: &str, bearer: Option<&str>, body: &str) -> Value {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, v) = self.post(path, bearer, body.to_owned()).await;
+            if status == want {
+                return v;
+            }
+            assert!(std::time::Instant::now() < end, "{path}: {status} {v}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn shed(&self) -> u64 {
+        let text = self.state.metrics.render();
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("attenuo_requests_shed_total "));
+        line.unwrap().parse().unwrap()
+    }
+}
+
+/// `text`, and blanks up to [`LONG`] bytes: as JSON the same.
+fn long(text: &str) -> String {
+    format!("{text}{}", " ".repeat(LONG - text.len()))
+}
+
+fn call(n: usize) -> String {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "read_file", "arguments": {"repo": "a", "rows": vec![0; n]}}})
+    .to_string()
+}
+
+fn evaluation() -> String {
+    json!({"subject": {"type": "agent", "id": "planner"},
+           "action": {"name": "read_file", "properties": {"server": "github"}},
+           "resource": {"type": "mcp_server", "id": "github"}})
+    .to_string()
+}
+
+/// A body with more values than `max_body_values` is `413` at the proxy, and nothing of it
+/// reaches the upstream. One at the limit is served.
+#[tokio::test]
+async fn a_call_with_too_many_values_is_refused_before_it_is_parsed() {
+    let h = Harness::start(|_| {}).await;
+    let root = h.root("alice").await;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let (status, v) = h.post("/mcp/github", Some(&root), list).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // The call has 17 values beside its rows.
+    let (status, v) = h.post("/mcp/github", Some(&root), call(1_000 - 17)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.get("result").is_some(), "{v}");
+    let (status, v) = h.post("/mcp/github", Some(&root), call(1_001 - 17)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], "request_too_large", "{v}");
+    let text = v["error"]["message"].as_str().unwrap();
+    assert!(text.contains("1000 JSON values"), "{v}");
+    h.stop().await;
+}
+
+/// A run has room for one of the largest bodies. Another long one gets `503` `overloaded`; its
+/// short calls and the long ones of another run are served, and the room comes back when a client
+/// goes away.
+#[tokio::test]
+async fn a_run_at_its_room_leaves_the_room_of_others() {
+    let h = Harness::start(|_| {}).await;
+    let (alice, bob) = (h.root("alice").await, h.root("bob").await);
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let stalled = h.stalled("/mcp/github", Some(&alice)).await;
+    let v = h
+        .until(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "/mcp/github",
+            Some(&alice),
+            &long(&list),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], -32006, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], "overloaded", "{v}");
+    assert!(h.shed() >= 1);
+    for (who, body) in [(&alice, list.clone()), (&bob, long(&list))] {
+        let (status, v) = h.post("/mcp/github", Some(who), body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    // The run has one room, at the AuthZEN routes too.
+    let (status, v) = h.post(AUTHZEN[0], Some(&alice), long(&evaluation())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error_description"], "overloaded", "{v}");
+    drop(stalled);
+    h.until(StatusCode::OK, "/mcp/github", Some(&alice), &long(&list))
+        .await;
+    h.stop().await;
+}
+
+/// Callers without a credential fill at most the room of their own: long calls of runs and of
+/// operators are served beside them, and so are short bodies everywhere.
+#[tokio::test]
+async fn callers_nobody_knows_take_no_room_of_those_who_are_known() {
+    let h = Harness::start(|_| {}).await;
+    let root = h.root("alice").await;
+    let stalled = h.stalled("/token", None).await;
+    let v = h
+        .until(StatusCode::SERVICE_UNAVAILABLE, "/token", None, &long("{}"))
+        .await;
+    assert_eq!(v["error"], "temporarily_unavailable", "{v}");
+    assert_eq!(v["error_description"], "overloaded", "{v}");
+    let (status, v) = h.post("/token", None, "{}".to_owned()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let (status, v) = h.post("/mcp/github", Some(&root), long(&list)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = h.post(AUTHZEN[0], Some(&root), long(&evaluation())).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let revoke = json!({"subject": "nobody", "issuer": "https://idp.example"}).to_string();
+    let (status, v) = h
+        .post("/admin/leases/revoke", Some(ADMIN), long(&revoke))
+        .await;
+    assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    drop(stalled);
+    h.until(StatusCode::BAD_REQUEST, "/token", None, &long("{}"))
+        .await;
+    h.stop().await;
+}
+
+/// The AuthZEN routes answer a missing or bad bearer without reading the body: here it never
+/// arrives, and no room is taken for it.
+#[tokio::test]
+async fn the_authzen_routes_check_the_bearer_before_they_read_a_body() {
+    let h = Harness::start(|_| {}).await;
+    for path in AUTHZEN {
+        for bearer in [None, Some("x.y.z")] {
+            let mut conn = h.stalled(path, bearer).await;
+            let mut answer = Vec::new();
+            let mut buf = [0; 1024];
+            while !String::from_utf8_lossy(&answer).contains("\r\n\r\n") {
+                let n = tokio::time::timeout(Duration::from_secs(10), conn.read(&mut buf))
+                    .await
+                    .expect("an answer before the body")
+                    .unwrap();
+                assert!(n > 0, "closed without an answer");
+                answer.extend_from_slice(&buf[..n]);
+            }
+            let answer = String::from_utf8_lossy(&answer).to_lowercase();
+            assert!(answer.starts_with("http/1.1 401"), "{path}: {answer}");
+            assert!(answer.contains("www-authenticate:"), "{path}: {answer}");
+        }
+        // A body that is no JSON says so to a caller that is known only.
+        let (status, v) = h.post(path, None, "{not json".to_owned()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {v}");
+        let root = h.root("alice").await;
+        let (status, v) = h.post(path, Some(&root), "{not json".to_owned()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {v}");
+    }
+    assert_eq!(h.shed(), 0);
+    h.stop().await;
+}
+
+/// With `[authzen] allow_unsigned_chain` a PEP's credentials can be in the body, so it is read
+/// first, as one of a caller not known yet.
+#[tokio::test]
+async fn an_unsigned_chain_is_read_as_an_unknown_callers() {
+    let h = Harness::start(|c| {
+        c.authzen.allow_unsigned_chain = true;
+        c.peps = vec![attenuo_server::config::PepConfig::with_secret_sha256(
+            "gateway",
+            common::sha256_hex("pep-secret"),
+        )];
+    })
+    .await;
+    let root = h.root("alice").await;
+    let stalled = h.stalled(AUTHZEN[1], None).await;
+    let v = h
+        .until(
+            StatusCode::SERVICE_UNAVAILABLE,
+            AUTHZEN[0],
+            None,
+            &long(&evaluation()),
+        )
+        .await;
+    assert_eq!(v["error_description"], "overloaded", "{v}");
+    let (status, v) = h.post(AUTHZEN[0], Some(&root), long(&evaluation())).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    drop(stalled);
+    h.stop().await;
+}
+
+#[test]
+fn nonsense_in_max_body_values_refuses_to_start() {
+    for (n, ok) in [
+        (999, false),
+        (1_000, true),
+        (1_000_000, true),
+        (1_000_001, false),
+    ] {
+        let mut cfg = Config::default();
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.limits.max_body_values = n;
+        match attenuo_server::build(&cfg) {
+            Ok(_) => assert!(ok, "{n}"),
+            Err(e) => {
+                assert!(!ok, "{n}: {e:#}");
+                let text = format!("{e:#}");
+                assert!(
+                    text.contains("[limits] max_body_values must be between"),
+                    "{text}"
+                );
+            }
+        }
+    }
+    assert_eq!(Config::default().limits.max_body_values, 100_000);
+}
