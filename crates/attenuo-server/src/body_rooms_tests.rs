@@ -9,6 +9,29 @@ fn room_times(table: Table, rooms: u64) -> Arc<Room> {
     Arc::new(Room::new(table, LARGE, rooms, Metrics::new()))
 }
 
+/// `table` with the places of one size only ([`MEDIUM`] or [`LARGE`]), to count these: a body that
+/// finds no medium place goes to the large ones.
+fn only(table: Table, size: u64) -> Table {
+    let none = Places {
+        server: 0,
+        tenants: 0,
+        tenant: 0,
+        caller: 0,
+    };
+    let (medium, large) = (table.medium, table.large);
+    if size == MEDIUM {
+        Table {
+            medium,
+            large: none,
+        }
+    } else {
+        Table {
+            medium: none,
+            large,
+        }
+    }
+}
+
 fn rooms(max_values: usize) -> BodyRooms {
     BodyRooms::new(max_values, 1, 1, &Metrics::new())
 }
@@ -43,7 +66,7 @@ fn assert_empty(room: &Room) {
 fn a_caller_a_tenant_the_tenants_and_the_server_have_their_parts() {
     for (table, times) in [(KNOWN, 1), (UNKNOWN, 1), (KNOWN, 3), (UNKNOWN, 3)] {
         for (places, units, of_tenant) in [(table.medium, MEDIUM, times), (table.large, LARGE, 1)] {
-            let room = room_times(table, times);
+            let room = room_times(only(table, units), times);
             let of = |tenant: Option<&str>| BodyRooms::of(&room, tenant);
             // The least that is no longer free, of the same size.
             let more = units / 2 + 1;
@@ -79,14 +102,33 @@ fn a_caller_a_tenant_the_tenants_and_the_server_have_their_parts() {
             assert!(of(None).take(run("new"), more).is_none());
             assert_eq!(shed(&room), tenants + 3 + u64::from(alone));
 
-            // The places of the other size are not touched.
-            let other = MEDIUM + LARGE - units;
-            assert!(of(Some("t0")).take(run("c0"), other).is_some());
-            assert!(of(None).take(run("new"), other).is_some());
-
             drop(held);
             assert_empty(&room);
         }
+    }
+}
+
+/// Each size has places of its own: large bodies never take a medium place, and medium bodies
+/// leave the large ones while there are medium ones.
+#[test]
+fn the_places_of_the_two_sizes_are_apart() {
+    for table in [KNOWN, UNKNOWN] {
+        let room = room_times(table, 1);
+        let of = BodyRooms::of(&room, None);
+        let fill = |places: Places, units: u64| -> Vec<Taken> {
+            (0..places.server)
+                .map(|i| of.take(run(&i.to_string()), units).unwrap())
+                .collect()
+        };
+        let large = fill(table.large, LARGE);
+        let medium = fill(table.medium, MEDIUM);
+        assert!(of.take(run("new"), 20).is_none());
+        drop((large, medium));
+        let medium = fill(table.medium, MEDIUM);
+        let large = fill(table.large, LARGE);
+        assert!(of.take(run("new"), 20).is_none());
+        drop((large, medium));
+        assert_empty(&room);
     }
 }
 
@@ -94,7 +136,7 @@ fn a_caller_a_tenant_the_tenants_and_the_server_have_their_parts() {
 /// medium places has all it can have, with its very long ones as well.
 #[test]
 fn it_takes_eight_tenants_to_fill_the_places_of_the_tenants() {
-    for times in [1, 5] {
+    for times in [1, 4, 5] {
         let room = room_times(KNOWN, times);
         let of = |tenant: &str| BodyRooms::of(&room, Some(tenant));
         let mut held = Vec::new();
@@ -108,7 +150,8 @@ fn it_takes_eight_tenants_to_fill_the_places_of_the_tenants() {
         (0..7).for_each(|t| fill(&format!("t{t}")));
         assert!(of("honest").take(run("a"), 20).is_some());
         fill("t7");
-        assert!(of("honest").take(run("a"), 20).is_none());
+        // Past a key of 4 the large places take more tenants than the medium ones.
+        assert_eq!(of("honest").take(run("a"), 20).is_some(), times > 4);
         // The default tenant has places of its own.
         assert!(BodyRooms::of(&room, None).take(run("a"), 20).is_some());
     }
@@ -123,15 +166,17 @@ fn one_address_is_counted_at_each_tenant() {
     let of = |tenant: Option<&str>| BodyRooms::of(&room, tenant);
     let tenants: Vec<String> = (0..8).map(|t| format!("t{t}")).collect();
     let take = |t: &String| of(Some(t)).take(run("address"), MEDIUM);
+    let large = of(Some("t0")).take(run("address"), LARGE).unwrap();
+    assert!(of(None).take(run("other"), LARGE).is_none());
     let mut held: Vec<Taken> = tenants[..7].iter().map(|t| take(t).unwrap()).collect();
     assert!(of(Some("honest")).take(run("other"), 20).is_some());
     held.push(take(&tenants[7]).unwrap());
     assert!(of(Some("honest")).take(run("other"), 20).is_none());
     assert!(of(None).take(run("other"), MEDIUM).is_some());
 
-    let large = of(Some("t0")).take(run("address"), LARGE).unwrap();
-    assert!(of(None).take(run("other"), LARGE).is_none());
+    // With the medium places of the tenants only, the large one is left for everybody.
     drop(large);
+    assert!(of(Some("honest")).take(run("other"), LARGE).is_some());
     assert!(of(None).take(run("other"), LARGE).is_some());
 }
 
@@ -151,7 +196,7 @@ fn an_agent_has_three_quarters_of_what_its_tenant_has() {
             (None, LARGE, 3 * times * LARGE),
             (Some("t"), MEDIUM, 2 * times * MEDIUM),
         ] {
-            let room = room_times(KNOWN, times);
+            let room = room_times(only(KNOWN, units), times);
             let of = BodyRooms::of(&room, tenant);
             // Four of them are one place. A quarter of a large one is still over a medium one.
             let piece = units / 4;
@@ -169,7 +214,7 @@ fn an_agent_has_three_quarters_of_what_its_tenant_has() {
             assert_empty(&room);
         }
         // An agent of this name in another tenant has a part of its own.
-        let room = room_times(KNOWN, times);
+        let room = room_times(only(KNOWN, MEDIUM), times);
         let mut held = Vec::new();
         for tenant in ["t", "u"] {
             let of = BodyRooms::of(&room, Some(tenant));
@@ -227,12 +272,73 @@ fn a_body_moves_to_a_large_place_when_it_outgrows_a_medium_one() {
     drop(body);
     assert_empty(&room);
 
-    // No room for more of the same size either.
-    let mut body = of(None).take(run("a"), 60).unwrap();
-    let beside = of(None).take(run("a"), 40).unwrap();
+    // No room for more of the same size, and none in the large places.
+    let room = room_times(only(KNOWN, MEDIUM), 1);
+    let of = BodyRooms::of(&room, None);
+    let mut body = of.take(run("a"), 60).unwrap();
+    let beside = of.take(run("a"), 40).unwrap();
     assert!(!body.grow(61));
-    assert_eq!(held(), (40, 0));
+    assert_eq!(room.held(), 40);
     drop((body, beside));
+    assert_empty(&room);
+}
+
+/// A body that finds no medium place, at its start or while it grows, has its units in the large
+/// ones from then on, and gives them back there: nobody knows how large it becomes until all of it
+/// was read, so it must not be refused for a size it only passes through.
+#[test]
+fn a_body_without_a_medium_place_goes_to_the_large_ones() {
+    let room = room_times(KNOWN, 1);
+    let of = BodyRooms::of(&room, Some("t"));
+    let held = || {
+        let held = room.lock();
+        (held[0].server, held[1].server)
+    };
+    // While it grows.
+    let first = of.take(run("a"), 60).unwrap();
+    let mut body = of.take(run("a"), 30).unwrap();
+    assert!(body.grow(40));
+    assert_eq!(held(), (MEDIUM, 0));
+    assert!(body.grow(41));
+    assert_eq!(held(), (60, 41));
+    // It stays there, also when a medium place is free again.
+    drop(first);
+    assert!(body.grow(50));
+    assert_eq!(held(), (0, 50));
+    // At its start, when its run's medium place is taken.
+    let first = of.take(run("a"), MEDIUM).unwrap();
+    let mut second = of.take(run("a"), 20).unwrap();
+    assert_eq!(held(), (MEDIUM, 70));
+    // And on to the whole large place that is left.
+    assert!(second.grow(LARGE - 50));
+    assert_eq!(held(), (MEDIUM, LARGE));
+    assert!(!body.grow(51));
+    assert_eq!(held(), (MEDIUM, LARGE - 50), "nothing is left of the one");
+    assert_eq!(shed(&room), 1);
+    drop((first, second, body));
+    assert_empty(&room);
+}
+
+/// Tenants that hold medium places only keep no large body out, whatever its first bytes are: it
+/// takes those who fill the large places as well.
+#[test]
+fn medium_bodies_of_eight_tenants_leave_a_large_body_its_place() {
+    let room = room_times(KNOWN, 8);
+    let of = |tenant: &str| BodyRooms::of(&room, Some(tenant));
+    let mut held = Vec::new();
+    for t in 0..8 {
+        for i in 0..16 {
+            let body = of(&format!("t{t}")).take(run(&i.to_string()), MEDIUM);
+            held.push(body.unwrap());
+        }
+    }
+    assert_eq!(room.lock()[0].tenants, room.most[0].tenants);
+    let mut table = of("ninth").take(run("a"), 20).unwrap();
+    for units in [MEDIUM, MEDIUM + 1, LARGE] {
+        assert!(table.grow(units));
+    }
+    assert_eq!(room.lock()[1].tenants, LARGE);
+    drop((table, held));
     assert_empty(&room);
 }
 
@@ -426,7 +532,8 @@ async fn the_refusals_say_what_to_do() {
     let e = e.unwrap_err();
     assert_eq!((e.status.as_u16(), &*e.code), (413, "request_too_large"));
 
-    let _all = rooms.take(&known(), rooms.known.medium).unwrap();
+    let _large = rooms.take(&known(), rooms.known.most[1].caller).unwrap();
+    let _medium = rooms.take(&known(), rooms.known.medium).unwrap();
     let e = read(&rooms, " ".repeat(200_000), &known()).await;
     let resp = axum::response::IntoResponse::into_response(e.unwrap_err());
     assert_eq!(resp.status(), 503);

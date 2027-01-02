@@ -30,7 +30,9 @@
 //!
 //! A body takes the units of its declared length before any of it is read, and those of its
 //! values as they arrive. One that turns out to be larger than a medium place holds takes its
-//! large units and gives the medium ones back, in one step.
+//! large units and gives the medium ones back, in one step. So does one that finds no more
+//! medium room: how large a table becomes shows only while it arrives. It is counted in the large
+//! places until it ends.
 //!
 //! The listener of the identity provider has readers and bounds of its own
 //! ([`crate::scim::body`]).
@@ -350,19 +352,22 @@ impl Room {
         usize::from(units > self.medium)
     }
 
-    /// A body of `who` that has `now` units needs `units`, which are more: whether it has them
-    /// then. If they are not free, it keeps what it has.
-    fn grow(&self, who: &Who, now: u64, units: u64) -> bool {
+    /// A body of `who` that has `now` needs `units`, which are more: what it has then, or `None`
+    /// when they are not free, and it keeps what it has. One that finds no medium place goes to
+    /// the large ones: how large it becomes is known only when all of it was read.
+    fn grow(&self, who: &Who, now: InPlace, units: u64) -> Option<InPlace> {
         let mut held = self.lock();
-        let (from, to) = (self.size(now), self.size(units));
-        if from == to {
-            return held[to].take(&self.most[to], who, units - now);
+        for size in self.size(units).max(now.size)..self.most.len() {
+            let here = size == now.size;
+            let more = if here { units - now.units } else { units };
+            if held[size].take(&self.most[size], who, more) {
+                if !here {
+                    held[now.size].give(who, now.units);
+                }
+                return Some(InPlace { size, units });
+            }
         }
-        let free = held[to].take(&self.most[to], who, units);
-        if free {
-            held[from].give(who, now);
-        }
-        free
+        None
     }
 }
 
@@ -430,7 +435,7 @@ impl BodyRoom for RoomOf {
                 agent: caller.agent.map(of),
                 caller: of(caller.run),
             },
-            units: Mutex::new(0),
+            has: Mutex::default(),
         };
         if !body.grow(units) {
             return None;
@@ -443,42 +448,52 @@ impl BodyRoom for RoomOf {
     }
 }
 
+/// The units a body has, and in the places of which size: an index of [`Room::most`].
+#[derive(Debug, Clone, Copy, Default)]
+struct InPlace {
+    size: usize,
+    units: u64,
+}
+
 /// The units of one body, given back when dropped.
 struct Units {
     room: Arc<Room>,
     who: Who,
-    units: Mutex<u64>,
+    has: Mutex<InPlace>,
 }
 
 impl Units {
-    fn now(&self) -> MutexGuard<'_, u64> {
-        self.units.lock().unwrap_or_else(PoisonError::into_inner)
+    fn has(&self) -> MutexGuard<'_, InPlace> {
+        self.has.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// See [`BodyUnits::grow`].
     fn grow(&self, units: u64) -> bool {
-        let mut now = self.now();
-        let free = units <= *now || self.room.grow(&self.who, *now, units);
-        if free {
-            *now = units.max(*now);
+        let mut has = self.has();
+        if units <= has.units {
+            return true;
+        }
+        let grown = self.room.grow(&self.who, *has, units);
+        if let Some(grown) = grown {
+            *has = grown;
         } else {
-            self.give_back(&mut now);
+            self.give_back(&mut has);
             self.room.metrics.request_shed();
         }
-        free
+        grown.is_some()
     }
 
-    fn give_back(&self, now: &mut u64) {
-        let units = std::mem::take(now);
+    fn give_back(&self, has: &mut InPlace) {
+        let InPlace { size, units } = std::mem::take(has);
         if units > 0 {
-            self.room.lock()[self.room.size(units)].give(&self.who, units);
+            self.room.lock()[size].give(&self.who, units);
         }
     }
 }
 
 impl Drop for Units {
     fn drop(&mut self) {
-        self.give_back(&mut self.now());
+        self.give_back(&mut self.has());
     }
 }
 

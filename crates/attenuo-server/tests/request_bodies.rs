@@ -410,6 +410,53 @@ async fn a_body_without_room_is_refused_before_it_is_asked_for() {
     h.stop().await;
 }
 
+/// Two tables that one run sends at the same moment are both read, and so is one beside a long
+/// body of the run that is in progress: how large a table is shows only while it arrives, and
+/// until then it must not need the medium place that another body of its run has.
+#[tokio::test]
+async fn a_table_is_read_beside_the_other_long_bodies_of_its_run() {
+    // The largest body has 56,384 units and a medium one 5,638. A table of 19,000 rows has some
+    // 19,400, and its first 4,000 rows some 4,100.
+    let h = Harness::start(|c| c.limits.max_body_values = 20_000).await;
+    let root = h.root("alice").await;
+    let host = h.url("").trim_start_matches("http://").to_owned();
+    let open = |declared: usize| {
+        let head = format!(
+            "POST /mcp/github HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {declared}\r\nAuthorization: Bearer {root}\r\n\r\n"
+        );
+        let host = &host;
+        async move {
+            let mut conn = TcpStream::connect(host).await.unwrap();
+            conn.write_all(head.as_bytes()).await.unwrap();
+            conn
+        }
+    };
+    let table = call(19_000);
+    let (first, rest) = table.as_bytes().split_at(8_000);
+    let mut tables = Vec::new();
+    for _ in 0..2 {
+        let mut conn = open(table.len()).await;
+        conn.write_all(first).await.unwrap();
+        tables.push(conn);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for conn in &mut tables {
+        conn.write_all(rest).await.unwrap();
+        let answer = answer_on(conn).await;
+        assert!(answer.starts_with("http/1.1 200"), "{answer}");
+    }
+    // A text of 600 KB has some 4,700 units from its declared length on.
+    let held = open(600_000).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, v) = h.post("/mcp/github", Some(&root), table.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    drop(held);
+    assert_eq!(h.shed(), 0);
+    h.stop().await;
+}
+
 /// A body of no declared length that outgrows the medium place of its run, while the large one is
 /// taken, is refused on its way. Its client has sent all of it by then, reads the answer, and
 /// goes on with the same connection; what the body held is free.

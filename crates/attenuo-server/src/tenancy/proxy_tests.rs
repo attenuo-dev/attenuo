@@ -1867,15 +1867,16 @@ async fn a_tenant_at_its_room_for_long_bodies_leaves_others_theirs() {
     }
     .largest();
     let room = state.body_rooms.known_of(Some("alpha"));
-    let held: Vec<_> = (0..crate::body_rooms::KNOWN.medium.tenant * 2)
-        .map(|i| {
+    let medium = largest / crate::body_rooms::MEDIUM_IN_LARGE;
+    let medium = std::iter::repeat_n(medium, 2 * crate::body_rooms::KNOWN.medium.tenant as usize);
+    let held: Vec<_> = (medium.chain([largest]).enumerate())
+        .map(|(i, units)| {
             let run = format!("run {i}");
             let caller = attenuo_proxy::BodyCaller {
                 run: &run,
                 agent: None,
             };
-            let medium = largest / crate::body_rooms::MEDIUM_IN_LARGE;
-            room.take(caller, medium).unwrap()
+            room.take(caller, units).unwrap()
         })
         .collect();
 
