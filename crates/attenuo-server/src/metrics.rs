@@ -1041,7 +1041,8 @@ impl Metrics {
         }
     }
 
-    /// Count one request refused by `[limits] max_in_flight`.
+    /// Count one request refused by `[limits] max_in_flight`, or for want of room for its long
+    /// body (`crate::body_rooms`).
     pub fn request_shed(&self) {
         self.requests_shed.fetch_add(1, Ordering::Relaxed);
     }

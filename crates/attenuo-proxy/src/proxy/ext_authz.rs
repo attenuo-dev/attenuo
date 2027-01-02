@@ -190,8 +190,8 @@ pub(super) async fn handle(
     if method != Method::POST {
         // As at `/mcp/{server}`: nothing decides on the body of a `GET` or `DELETE`, so one
         // that carries a body is refused, not allowed undecided.
-        match read_request_body(&headers, body, state.max_request_body).await {
-            Ok(b) if b.is_empty() => {}
+        match read_request_body(&state, &headers, &who.chain, body).await {
+            Ok(b) if b.bytes.is_empty() => {}
             Ok(_) => return body_not_allowed(&method),
             Err(resp) => return resp,
         }
@@ -208,7 +208,10 @@ pub(super) async fn handle(
         }
         return StatusCode::OK.into_response();
     }
-    let body = match read_request_body(&headers, body, state.max_request_body).await {
+    let ReadBody {
+        bytes: body,
+        taken: _taken,
+    } = match read_request_body(&state, &headers, &who.chain, body).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };

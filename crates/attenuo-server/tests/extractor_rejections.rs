@@ -6,6 +6,8 @@
 
 #![allow(clippy::field_reassign_with_default)]
 
+mod common;
+
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use attenuo_server::Config;
@@ -75,9 +77,19 @@ async fn send(
     body: Option<Vec<u8>>,
     admin: bool,
 ) -> Answer {
+    send_as(url, method, content_type, body, admin.then_some(ADMIN)).await
+}
+
+async fn send_as(
+    url: String,
+    method: Method,
+    content_type: Option<&str>,
+    body: Option<Vec<u8>>,
+    bearer: Option<&str>,
+) -> Answer {
     let mut req = reqwest::Client::new().request(method, url);
-    if admin {
-        req = req.bearer_auth(ADMIN);
+    if let Some(bearer) = bearer {
+        req = req.bearer_auth(bearer);
     }
     if let Some(ct) = content_type {
         req = req.header(reqwest::header::CONTENT_TYPE, ct);
@@ -85,7 +97,7 @@ async fn send(
     if let Some(b) = body {
         req = req.body(b);
     }
-    let resp = req.send().await.unwrap();
+    let resp = common::answer_of(req).await;
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -122,7 +134,12 @@ const MARK: &str = "zqx";
 
 const JSON: Option<&str> = Some("application/json");
 
-/// One more byte than axum's default body limit (2 MiB).
+/// More JSON values than the default of `[limits] max_body_values`, in few bytes.
+fn too_many_values() -> Vec<u8> {
+    format!("{{\"x\":[{}0]}}", "0,".repeat(100_000)).into_bytes()
+}
+
+/// One more byte than the body limit (2 MiB).
 fn oversized() -> Vec<u8> {
     let mut v = b"{\"x\":\"".to_vec();
     v.resize(2 * 1024 * 1024 + 1, b'a');
@@ -270,6 +287,15 @@ async fn body_rejections_answer_json() {
         let a = send(
             h.main.url(path),
             Method::POST,
+            JSON,
+            Some(too_many_values()),
+            admin,
+        )
+        .await;
+        assert_rest(name, &a, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        let a = send(
+            h.main.url(path),
+            Method::POST,
             Some("text/plain"),
             Some(b"{not json".to_vec()),
             admin,
@@ -277,34 +303,70 @@ async fn body_rejections_answer_json() {
         .await;
         assert_rest(name, &a, StatusCode::BAD_REQUEST, "invalid_request");
     }
-    for path in ["/access/v1/evaluation", "/access/v1/evaluations"] {
-        let a = send(
-            h.main.url(path),
-            Method::POST,
-            JSON,
-            Some(b"{not json".to_vec()),
-            false,
-        )
-        .await;
-        assert_rest(path, &a, StatusCode::BAD_REQUEST, "invalid_request");
-        let a = send(
-            h.main.url(path),
-            Method::POST,
-            JSON,
-            Some(oversized()),
-            false,
-        )
-        .await;
-        assert_rest(path, &a, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
-        let a = send(
-            h.main.url(path),
-            Method::POST,
-            Some("text/plain"),
-            Some(b"{not json".to_vec()),
-            false,
-        )
-        .await;
-        assert_rest(path, &a, StatusCode::BAD_REQUEST, "invalid_request");
+    // The AuthZEN routes read no body before the bearer is checked.
+    let root = send(
+        h.main.url("/admin/root-token"),
+        Method::POST,
+        JSON,
+        Some(
+            serde_json::json!({
+                "subject": "alice",
+                "issuer": "https://idp.example",
+                "agent": "planner",
+                "capabilities": ["github:*"],
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        true,
+    )
+    .await;
+    let root = root.json()["access_token"].as_str().unwrap().to_owned();
+    for path in [
+        "/access/v1/evaluation",
+        "/access/v1/evaluations",
+        "/access/v1/search/action",
+    ] {
+        for (content_type, body, status, code) in [
+            (
+                JSON,
+                b"{not json".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                Some("text/plain"),
+                b"{not json".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                JSON,
+                oversized(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+            ),
+            (
+                JSON,
+                too_many_values(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+            ),
+        ] {
+            let url = h.main.url(path);
+            let a = send_as(
+                url.clone(),
+                Method::POST,
+                content_type,
+                Some(body.clone()),
+                Some(&root),
+            )
+            .await;
+            assert_rest(path, &a, status, code);
+            let a = send(url, Method::POST, content_type, Some(body), false).await;
+            assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{path}: {a}");
+            assert_eq!(a.json()["code"], "missing_token", "{path}: {a}");
+        }
     }
 }
 

@@ -26,7 +26,7 @@ use crate::auth::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, ClientCertThumbprint,
     DroppedResponsesOn, RequestAuth, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
 };
-use crate::config::ProxyConfig;
+use crate::config::{ProxyConfig, SharedBodyRoom};
 use crate::filter::{list_kinds_by_shape, same_id, ListFilter, ListKind};
 use crate::guard::{disown_stream, disown_stream_end, guard_stream, StreamEndCause, StreamGuard};
 use crate::jsonrpc::{
@@ -44,6 +44,7 @@ use crate::label::{
 use crate::listed::ListedTools;
 use crate::log_window::{bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
+use crate::request_body::{self, BodyLimits, BodyRefused, ReadBody};
 use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen};
 use crate::session::{
     session_digest, session_tag, BindOutcome, SessionCheck, SessionOwner, SessionRegistry,
@@ -107,7 +108,12 @@ pub const MAX_BATCH_MESSAGES: usize = crate::label::MAX_AWAITED_RESULTS_PER_SESS
 /// JSON-RPC `-32600`, a null id. Nothing of the batch is screened, decided or forwarded.
 pub const REASON_BATCH_TOO_LARGE: &str = "batch_too_large";
 
-/// Reason code (HTTP 413) for a request body over `max_request_body_bytes` (SR-36).
+/// Reason code (HTTP 503, JSON-RPC `-32006`) of a long request body for which the callers'
+/// shared room has no place left now ([`crate::request_body`]).
+pub const REASON_OVERLOADED: &str = "overloaded";
+
+/// Reason code (HTTP 413) for a request body over `max_request_body_bytes` or
+/// `max_request_body_values` (SR-36).
 pub const REASON_REQUEST_TOO_LARGE: &str = "request_too_large";
 
 /// Reason code (HTTP 502) for an upstream body over `max_upstream_body_bytes` (SR-36).
@@ -365,8 +371,10 @@ struct AppState {
     listed: Arc<ListedTools>,
     /// [`ProxyConfig::max_upstream_body_bytes`].
     max_upstream_body: usize,
-    /// [`ProxyConfig::max_request_body_bytes`].
-    max_request_body: usize,
+    /// [`ProxyConfig::max_request_body_bytes`] and [`ProxyConfig::max_request_body_values`].
+    body_limits: BodyLimits,
+    /// [`ProxyConfig::body_room`].
+    body_room: Option<SharedBodyRoom>,
     /// Allowed calls whose answers may arrive on the `GET` listen stream (ADR-0009).
     awaited: Arc<AwaitedResults>,
     /// The bound on `stream.end` records of `GET` listen streams, shared by all of them
@@ -454,7 +462,11 @@ pub fn router_with_clock(
     let require_listed_tools = config.require_listed_tools;
     let screen_lists = config.list_filter == ListFilterMode::Policy;
     let max_upstream_body = config.max_upstream_body_bytes.max(1);
-    let max_request_body = config.max_request_body_bytes.max(1);
+    let body_limits = BodyLimits {
+        bytes: config.max_request_body_bytes.max(1),
+        values: config.max_request_body_values.max(1),
+    };
+    let body_room = config.body_room.clone();
     let record_window = config.record_window;
     let record_window_max_keys = config.record_window_max_keys;
     // The caller's client, for every upstream, when it gives one (a tenant's, bound by its
@@ -604,7 +616,8 @@ pub fn router_with_clock(
         screen_lists,
         listed: Arc::new(ListedTools::new()),
         max_upstream_body,
-        max_request_body,
+        body_limits,
+        body_room,
         awaited: Arc::new(AwaitedResults::with_keep(awaited_keep)),
         stream_end_records: Arc::new(RecordWindow::with_max_keys(
             record_window,
@@ -1836,35 +1849,68 @@ pub(super) fn body_not_allowed(method: &Method) -> Response {
     json_response(StatusCode::BAD_REQUEST, &body)
 }
 
-/// Read a client request body, at most `limit` bytes. Over the limit is `413` (checked against
-/// `Content-Length` first, then while reading); a broken body is `400`.
+/// Read the body of a request of `chain` within the proxy's limits
+/// ([`crate::request_body::read`]), with the room it takes, to be held until the request is
+/// answered. Over a limit is `413` (the bytes are checked against `Content-Length` first, then
+/// while reading), no room for a long one `503` `overloaded`, and a broken body `400`.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
 async fn read_request_body(
+    state: &AppState,
     headers: &HeaderMap,
+    chain: &DelegationChain,
     body: Body,
-    limit: usize,
-) -> Result<Bytes, Response> {
-    let too_large = || {
-        tracing::warn!(limit, "request rejected: body too large");
+) -> Result<ReadBody, Response> {
+    let limits = state.body_limits;
+    // A caller is a run: the chain's root lease.
+    let caller = chain_id_of(chain).unwrap_or_default();
+    let refused = match request_body::read(
+        headers,
+        body,
+        limits,
+        state.body_room.as_ref().map(|r| &*r.0),
+        &caller,
+    )
+    .await
+    {
+        Ok(read) => return Ok(read),
+        Err(refused) => refused,
+    };
+    let too_large = |message: String| {
+        tracing::warn!(?limits, "request rejected: body too large");
         let body = attenuo_error(
             Value::Null,
             CODE_INVALID_REQUEST,
             REASON_REQUEST_TOO_LARGE,
-            format!("attenuo: request body larger than {limit} bytes"),
+            message,
             Some(serde_json::json!({ "reason": REASON_REQUEST_TOO_LARGE })),
         );
         json_response(StatusCode::PAYLOAD_TOO_LARGE, &body)
     };
-    let declared = header_str(headers, header::CONTENT_LENGTH.as_str())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if declared.is_some_and(|n| n > limit as u64) {
-        return Err(too_large());
-    }
-    let mut out = Vec::new();
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| {
+    Err(match refused {
+        BodyRefused::TooManyBytes => too_large(format!(
+            "attenuo: request body larger than {} bytes",
+            limits.bytes
+        )),
+        BodyRefused::TooManyValues => too_large(format!(
+            "attenuo: request body with more than {} JSON values",
+            limits.values
+        )),
+        BodyRefused::NoRoom => {
+            tracing::debug!("request refused: no room for a body of its size");
+            let body = attenuo_error(
+                Value::Null,
+                CODE_UNAVAILABLE,
+                REASON_OVERLOADED,
+                format!("attenuo: temporarily unavailable: {REASON_OVERLOADED}"),
+                Some(serde_json::json!({ "reason": REASON_OVERLOADED })),
+            );
+            let mut resp = json_response(StatusCode::SERVICE_UNAVAILABLE, &body);
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
+        BodyRefused::Broken(e) => {
             tracing::warn!(error = %e, "request body could not be read");
             let body = attenuo_error(
                 Value::Null,
@@ -1874,13 +1920,8 @@ async fn read_request_body(
                 None,
             );
             json_response(StatusCode::BAD_REQUEST, &body)
-        })?;
-        if out.len() + chunk.len() > limit {
-            return Err(too_large());
         }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(out))
+    })
 }
 
 /// Why reading an upstream body failed.
@@ -2160,8 +2201,8 @@ async fn passthrough_request(
     // Nothing decides on the body of a `GET` (the listen stream, `HEAD` too) or a `DELETE`
     // (the session end): one would reach the upstream undecided, so a non-empty one is
     // refused and none is sent.
-    match read_request_body(&headers, body, state.max_request_body).await {
-        Ok(b) if b.is_empty() => {}
+    match read_request_body(&state, &headers, &chain, body).await {
+        Ok(b) if b.bytes.is_empty() => {}
         Ok(_) => return body_not_allowed(&method),
         Err(resp) => return resp,
     }
@@ -2814,7 +2855,10 @@ async fn post_request(
         Err(resp) => return resp,
     };
     // Read only after authentication, so an anonymous caller cannot make the proxy buffer.
-    let body = match read_request_body(headers, body, state.max_request_body).await {
+    let ReadBody {
+        bytes: body,
+        taken: _taken,
+    } = match read_request_body(state, headers, chain, body).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };

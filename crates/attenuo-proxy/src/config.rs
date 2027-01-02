@@ -139,6 +139,11 @@ pub struct ProxyConfig {
     /// [`DEFAULT_MAX_REQUEST_BODY_BYTES`].
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
+    /// Most JSON values, the keys of objects included, in one client request body; more gets
+    /// `413`, before the body is parsed ([`crate::request_body`]). Default
+    /// [`crate::request_body::DEFAULT_MAX_BODY_VALUES`].
+    #[serde(default = "default_max_request_body_values")]
+    pub max_request_body_values: usize,
     /// Idle lifetime of an `Mcp-Session-Id` binding. Default
     /// [`crate::session::DEFAULT_SESSION_TTL`].
     #[serde(default = "default_session_ttl")]
@@ -240,6 +245,12 @@ pub struct ProxyConfig {
     /// serialized.
     #[serde(skip)]
     pub session_pool: Option<std::sync::Arc<crate::session::SessionPool>>,
+    /// The room that the long request bodies of this proxy share with those of others
+    /// ([`crate::request_body::BodyRoom`]): one that finds no room gets `503` `overloaded`.
+    /// `None` (the default): only the two limits above bound a body, and nothing bounds all of
+    /// them together. Never serialized.
+    #[serde(skip)]
+    pub body_room: Option<SharedBodyRoom>,
     /// The keep time of a request awaited in a session whose `POST` ended without its answer:
     /// the upstream may still answer it on the listen stream or in another body of the session
     /// for this long ([`crate::label`]). A request whose `POST` is open stays awaited however
@@ -313,6 +324,10 @@ fn default_max_upstream_body_bytes() -> usize {
     DEFAULT_MAX_UPSTREAM_BODY_BYTES
 }
 
+fn default_max_request_body_values() -> usize {
+    crate::request_body::DEFAULT_MAX_BODY_VALUES
+}
+
 fn default_max_request_body_bytes() -> usize {
     DEFAULT_MAX_REQUEST_BODY_BYTES
 }
@@ -337,6 +352,27 @@ fn default_true() -> bool {
     true
 }
 
+/// [`ProxyConfig::body_room`]. Two are equal only when they are the same room.
+#[derive(Clone)]
+pub struct SharedBodyRoom(pub(crate) std::sync::Arc<dyn crate::request_body::BodyRoom>);
+
+impl std::fmt::Debug for SharedBodyRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedBodyRoom")
+    }
+}
+
+impl PartialEq for SharedBodyRoom {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(
+            std::sync::Arc::as_ptr(&self.0),
+            std::sync::Arc::as_ptr(&other.0),
+        )
+    }
+}
+
+impl Eq for SharedBodyRoom {}
+
 impl ProxyConfig {
     /// A config for these upstreams on `listen`, with every other setting at its default.
     pub fn new(listen: SocketAddr, upstreams: Vec<UpstreamConfig>) -> Self {
@@ -347,6 +383,7 @@ impl ProxyConfig {
             require_listed_tools: true,
             max_upstream_body_bytes: DEFAULT_MAX_UPSTREAM_BODY_BYTES,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_request_body_values: crate::request_body::DEFAULT_MAX_BODY_VALUES,
             session_ttl: crate::session::DEFAULT_SESSION_TTL,
             max_sessions: crate::session::DEFAULT_MAX_SESSIONS,
             max_sessions_per_principal: crate::session::DEFAULT_MAX_SESSIONS_PER_PRINCIPAL,
@@ -363,6 +400,7 @@ impl ProxyConfig {
             resource_binding: ResourceBinding::default(),
             upstream_client: None,
             session_pool: None,
+            body_room: None,
             awaited_keep: crate::label::AWAITED_RESULT_TTL,
         }
     }
@@ -370,6 +408,15 @@ impl ProxyConfig {
     /// Set [`ProxyConfig::session_pool`].
     pub fn with_session_pool(mut self, pool: std::sync::Arc<crate::session::SessionPool>) -> Self {
         self.session_pool = Some(pool);
+        self
+    }
+
+    /// Set [`ProxyConfig::body_room`].
+    pub fn with_body_room(
+        mut self,
+        room: std::sync::Arc<dyn crate::request_body::BodyRoom>,
+    ) -> Self {
+        self.body_room = Some(SharedBodyRoom(room));
         self
     }
 
@@ -499,6 +546,12 @@ impl ProxyConfig {
     /// Set [`ProxyConfig::max_request_body_bytes`].
     pub fn with_max_request_body_bytes(mut self, bytes: usize) -> Self {
         self.max_request_body_bytes = bytes;
+        self
+    }
+
+    /// Set [`ProxyConfig::max_request_body_values`].
+    pub fn with_max_request_body_values(mut self, values: usize) -> Self {
+        self.max_request_body_values = values;
         self
     }
 

@@ -685,6 +685,11 @@ mode = "auto"
 # Requests handled at once on the main listener; one more gets 503 overloaded with
 # Retry-After: 1 instead of queueing. /healthz and /readyz are never refused. 0: no cap.
 max_in_flight = 1024
+# Most JSON values in one request body, the keys of objects counted too; more gets 413 before
+# the body is parsed. 100000 takes a table of about 4,700 rows with 10 named columns, or 9,000
+# rows of 10 values without names. All long bodies together may hold a fixed multiple of it:
+# at most about 2 GiB at 100000. Between 1000 and 1000000.
+max_body_values = 100000
 # Seconds for a request's headers to arrive (also the idle time of a kept-alive connection).
 header_read_timeout_seconds = 30
 # Seconds for a request body to arrive once the headers are in; past it, 408.

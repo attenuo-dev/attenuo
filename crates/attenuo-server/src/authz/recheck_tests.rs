@@ -754,6 +754,18 @@ fn stopped(records: &[DecisionRecord]) -> Vec<&DecisionRecord> {
             .position(|r| Some(r.id) == f.decision_id)
             .expect("the follow-up names a record in the log");
         assert_eq!(records[allow].decision, Decision::Allow);
+        // The stop names the call as its allow does, also when the call was kept without its
+        // arguments.
+        assert_eq!(
+            (&f.server, &f.tool, &f.arguments_digest, &f.session_id),
+            (
+                &records[allow].server,
+                &records[allow].tool,
+                &records[allow].arguments_digest,
+                &records[allow].session_id
+            )
+        );
+        assert_eq!(f.leases, records[allow].leases);
         let at = records.iter().position(|r| r.id == f.id).unwrap();
         assert!(at > allow);
     }

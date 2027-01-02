@@ -39,7 +39,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -470,30 +470,12 @@ impl Texts {
         }
     }
 
-    /// [`Self::collect`] for what a string holds.
-    fn collect_inner(&mut self, inner: &Inner, expand: usize) {
-        match inner {
-            Inner::Text(s) => self.string(s, expand),
-            Inner::List(items) => {
-                for v in items {
-                    self.collect_inner(v, expand);
-                }
-            }
-            Inner::Members(members) => {
-                for (name, v) in members {
-                    self.name(name);
-                    self.collect_inner(v, expand);
-                }
-            }
-            Inner::Other => {}
-        }
-    }
-
     fn string(&mut self, s: &str, expand: usize) {
         let trimmed = s.trim_start();
         if self.budget > 0 && expand > 0 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
-            if let Ok(inner) = serde_json::from_str::<Inner>(s) {
-                self.collect_inner(&inner, expand - 1);
+            // Read twice, so that what is no JSON is found before any of it is taken, and nothing
+            // but the texts is ever held of what is.
+            if within(s, None).is_ok() && within(s, Some((self, expand - 1))).is_ok() {
                 return;
             }
         }
@@ -524,8 +506,12 @@ impl Texts {
     /// Take `s`, until the budget has been taken: the string that crosses it is cut at a
     /// character boundary.
     fn take(&mut self, s: &str, is_name: bool) {
+        // An empty one has no fingerprint, and would be kept without a byte of the budget.
+        if s.is_empty() {
+            return;
+        }
         if self.budget == 0 {
-            self.cut |= !s.is_empty();
+            self.cut = true;
             return;
         }
         let mut end = s.len().min(self.budget);
@@ -547,69 +533,88 @@ impl Texts {
     }
 }
 
-/// The JSON that a string holds, with every member of an object, also when two have one name
-/// ([`Value`] keeps the last). An agent reads the text, so it reads them all.
-enum Inner {
-    Text(String),
-    List(Vec<Inner>),
-    Members(Vec<(String, Inner)>),
-    /// A number, a boolean or `null`.
-    Other,
+/// Read the JSON that the string `s` holds, and give its strings and the names of its members to
+/// `texts`, in their order, with how often those may be expanded again. Every member of an object
+/// is read, also when two have one name ([`Value`] keeps the last): an agent reads the text, so
+/// it reads them all.
+fn within(s: &str, texts: Option<(&mut Texts, usize)>) -> Result<(), serde_json::Error> {
+    let mut json = serde_json::Deserializer::from_str(s);
+    Within { texts }.deserialize(&mut json)?;
+    json.end()
 }
 
-impl<'de> Deserialize<'de> for Inner {
-    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
-        json.deserialize_any(InnerVisitor)
+/// Reads one value for [`within`].
+struct Within<'a> {
+    texts: Option<(&'a mut Texts, usize)>,
+}
+
+impl Within<'_> {
+    /// The reader of the next value inside this one.
+    fn inner(&mut self) -> Within<'_> {
+        Within {
+            texts: self
+                .texts
+                .as_mut()
+                .map(|(texts, expand)| (&mut **texts, *expand)),
+        }
     }
 }
 
-struct InnerVisitor;
+impl<'de> DeserializeSeed<'de> for Within<'_> {
+    type Value = ();
 
-impl<'de> Visitor<'de> for InnerVisitor {
-    type Value = Inner;
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> Result<(), D::Error> {
+        json.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Within<'_> {
+    type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("JSON")
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Inner, E> {
-        Ok(Inner::Other)
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<Inner, E> {
-        Ok(Inner::Other)
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<Inner, E> {
-        Ok(Inner::Other)
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<Inner, E> {
-        Ok(Inner::Other)
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_unit<E>(self) -> Result<Inner, E> {
-        Ok(Inner::Other)
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_str<E>(self, s: &str) -> Result<Inner, E> {
-        Ok(Inner::Text(s.to_owned()))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Inner, A::Error> {
-        let mut list = Vec::new();
-        while let Some(v) = items.next_element()? {
-            list.push(v);
+    fn visit_str<E>(self, s: &str) -> Result<(), E> {
+        if let Some((texts, expand)) = self.texts {
+            texts.string(s, expand);
         }
-        Ok(Inner::List(list))
+        Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Inner, A::Error> {
-        let mut list = Vec::new();
-        while let Some(member) = members.next_entry()? {
-            list.push(member);
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        while items.next_element_seed(self.inner())?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut members: A) -> Result<(), A::Error> {
+        while let Some(name) = members.next_key::<String>()? {
+            if let Some((texts, _)) = &mut self.texts {
+                texts.name(&name);
+            }
+            members.next_value_seed(self.inner())?;
         }
-        Ok(Inner::Members(list))
+        Ok(())
     }
 }
 

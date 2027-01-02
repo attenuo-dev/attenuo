@@ -13,6 +13,8 @@
 //! Why not read the rest of the body instead, up to the body limit, and keep the connection:
 //! that is what the proxy avoids on purpose, an unauthenticated caller could make the server
 //! read 4 MiB for every refusal, and the connection is only worth keeping for the one retry.
+//! A short body is another matter on the AuthZEN routes, where a proxy may send the requests of
+//! many PEPs on one connection: it is read off (`crate::routes::extract::read_off`).
 //! The header is not set on HTTP/2, where it is not allowed and an unread stream is reset on
 //! its own.
 

@@ -319,6 +319,7 @@ format = "json"
 
 [limits]
 max_in_flight = 161
+max_body_values = 1611
 header_read_timeout_seconds = 162
 request_body_timeout_seconds = 163
 request_timeout_seconds = 164
@@ -475,6 +476,7 @@ const FULL_CANONICAL: &str = r#"
     "admin_failed_auth_per_minute": 167,
     "authzen_search_requests_per_minute": 169,
     "header_read_timeout_seconds": 162,
+    "max_body_values": 1611,
     "max_in_flight": 161,
     "mcp_requests_per_minute": 168,
     "rate_limit_max_keys": 172,
@@ -674,7 +676,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "21c8f5a21553e7f70e150863f2be72047f917d1e46a3c92bd8328dd21981b666";
+const FULL_DIGEST: &str = "80667d2078753056756fb3c011324a41a202be16076496c055dbc8a2974e2d65";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is
