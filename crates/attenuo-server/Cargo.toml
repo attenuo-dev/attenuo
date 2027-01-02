@@ -157,6 +157,10 @@ name = "token_cache"
 harness = false
 
 [[example]]
+name = "connect_pages"
+required-features = ["testing"]
+
+[[example]]
 name = "console_tenants"
 required-features = ["testing"]
 

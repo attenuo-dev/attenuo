@@ -3089,8 +3089,8 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
         why.ends_with(
             "tenant.toml needs 1025 HTTP clients, one for each file that ca_pem_path, \
              tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
-             in a list, and one for each token broker, upstream provider and export sink with a \
-             ca_pem_path; at most 1024 are allowed"
+             in a list, and one for each token broker, upstream provider, export sink and entry \
+             of [[connect.sign_in]] with a ca_pem_path; at most 1024 are allowed"
         ),
         "{why}"
     );
@@ -3127,6 +3127,25 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
                     client_secret_path = \"ca1.pem\"\nca_pem_path = \"ca0.pem\"\n";
     let why = made(&(keys + &sinks(3) + broker + provider)).unwrap_err();
     assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+
+    // The sign-in pages have a client for each CA file of their providers and one for each entry,
+    // apart from the one that the `[[idps]]` have
+    // (`the_pages_make_a_client_for_each_ca_file_and_one_for_each_entry`).
+    let pages = |n: usize| {
+        let idps = entries("idps", "issuer", n, |i| {
+            format!("ca_pem_path = \"{}\"", names[i % 2])
+        });
+        let idps = idps.replace("issuer = \"", "issuer = \"https://idp.example.com/");
+        let sign_ins = entries("connect.sign_in", "name", n, |i| {
+            format!("idp = \"https://idp.example.com/e{i:05}\"\nclient_id = \"c{i}\"\nclient_secret_path = \"ca1.pem\"")
+        });
+        format!("{idps}[connect]\nenabled = true\n{sign_ins}")
+    };
+    let keys = |n| list("agents", 600, &own) + &peps(n);
+    let why = made(&(keys(420) + &pages(3))).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+    let why = made(&(keys(419) + &pages(3))).unwrap_err();
+    assert!(!why.contains("HTTP clients"), "{why}");
 
     // A state file that the server writes means a client of its own too.
     let states = |n| {

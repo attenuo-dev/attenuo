@@ -4,11 +4,11 @@
 
 use super::turn_tests::{callback_with, callbacks_of, callbacks_of_are, code_of};
 use super::*;
-use crate::console_oidc::places::{NoPlace, REFUSED_CODES_IN_A_ROW};
 use crate::console_oidc::{
     code_refused, day_of, kept_place, BROWSER_COOKIE, CALLBACK_PLACES, KEPT_BURST, KEPT_PLACES,
     KEPT_PLACES_OF_TENANTS, KEPT_PLACES_PER_ACCOUNT, MAX_WAITING_KNOWN, SESSION_COOKIE,
 };
+use crate::oidc_client::places::{NoPlace, REFUSED_CODES_IN_A_ROW};
 
 /// The client address that everyone in a test has.
 const PEER: &str = "198.51.100.7:1";

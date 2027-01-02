@@ -938,6 +938,22 @@ An answer carries the token only while the approval is granted and unexpired and
 
 When the decision's audit record cannot be written, the decision is not kept: the answer is a 500 `server_error` (or the audit store's own code when the record may be in the log). On SQLite the approval is then removed and the agent asks again. On the experimental Postgres store the decision and its record commit in one transaction, so nothing was written: the approval stays pending and can be decided again.
 
+## Connect pages
+
+**Not there yet.** No server mounts these routes, because a start refuses [`[connect]`](config.md#connect). They are the pages on which users will sign in once at each tool behind attenuo ([ADR-0046](../decisions/0046-per-user-upstream-credentials.md) section 8). They answer with HTML and are for a browser.
+
+| Route | Answers |
+|---|---|
+| `GET /connect` | the tools of the user who is signed in, each with its state, or the choice of a sign-in |
+| `GET /connect/sign-in?with=<name>` | `303` to the identity provider of the `[[connect.sign_in]]` entry `name`. `again=1` asks the provider to show its sign-in to a user who is signed in there. `to` and `e` are the two parts of the link the user came with |
+| `GET /connect/signed-in/{name}` | the address the provider sends the browser back to: `303` to `/connect`, or to the link |
+| `POST /connect/sign-out` | ends the session, `303` to `/connect` |
+| `GET /connect/style.css` | the style sheet |
+
+For a tenant other than the default they are `GET /t/{tenant}/connect`, `GET /t/{tenant}/connect/sign-in`, `GET /t/{tenant}/connect/signed-in/{name}`, `POST /t/{tenant}/connect/sign-out` and `GET /t/{tenant}/connect/style.css`.
+
+A refusal is a page too. Its status is `400` for a sign-in that is over or whose answer cannot be used, `403` for a user who cannot be signed in here or a form that did not come from these pages, `404` for a sign-in entry that does not exist, `408` for a form that does not arrive in time, `413` and `415` for a form that is too large or no form, and `503` with `Retry-After` when the provider or the user's connections cannot be reached or too many people sign in at once. When too many wait at the address the provider sends the browser back to, the sign-in is not over, and the same address can be asked for again. The two addresses of a sign-in answer any method but `GET` with `405`, `HEAD` too. The routes are [leader-only](#leader-fencing), and a node that does not lead answers `503 not_leader` in JSON.
+
 ## Admin
 
 All admin routes need `Authorization: Bearer <admin token>`: the `[admin] token` or the token of an `[[admin.operators]]` entry ([config](config.md#admin), [ADR-0016](../decisions/0016-admin-operators.md)). They answer 401 without a bearer or with one that matches no credential (`missing_token`, `invalid_token`), 401 `admin_credential_expired` for an operator's token whose `expires_at` has passed (all three with `WWW-Authenticate: Bearer realm="attenuo-admin"`), 403 `admin_disabled` when no admin credential is configured, and 403 `admin_role_insufficient` when the credential's role is below the route's (`detail` names the role needed, never the token). A peer address with more than `[limits] admin_failed_auth_per_minute` failed sign-ins (60 by default) in its minute is answered 429 `rate_limited`, code `admin_auth_rate_limited`, with `Retry-After`, on every admin route and whatever token it sends, until the minute ends; a request that signs in is never counted. Each failed sign-in is counted in `admin_auth_failures_total` and logged at warn level at most once a minute per address ([config](config.md#limits)). Every admin answer, errors included, carries `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.

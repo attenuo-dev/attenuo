@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 5 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well. Of step 2 three parts are there, and nothing uses them: the table for connections (PR 5), the settings, which are read, checked and refused at start (PR 6b), and the client of a tool, which has no caller (PR 6c). The proxy can tell an agent that its user has to sign in (PR 7a), and no source of the server says so yet.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 5 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well. Of step 2 four parts are there: the table for connections (PR 5), the settings, which are read, checked and refused at start (PR 6b), the client of a tool, which has no caller (PR 6c), and the pages with the sign-in on them, which no server serves, since the settings are refused (PR 6d). The proxy can tell an agent that its user has to sign in (PR 7a), and no source of the server says so yet.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -866,7 +866,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   | the issuer of a workload is accepted; only the same spelling of it is refused | `the_provider_of_a_sign_in_is_one_of_people` |
   | `oid` without `profile` is accepted; no `openid`; `user_key_claim = "oid"` without `oid` in `attribute_claims` | `the_provider_of_a_sign_in_is_one_of_people` |
   | two hosts for one provider are accepted; the port and the scheme are not compared | `upstreams_that_share_a_provider_have_one_origin` |
-  | `http://` to any host is accepted; user info; a fragment | `every_address_is_checked`, `the_pages_need_a_public_url_of_their_own_kind` |
+  | `http://` to any host is accepted; user info; a fragment; a path that begins with two slashes | `every_address_is_checked`, `the_pages_need_a_public_url_of_their_own_kind` |
   | a query is accepted in `public_url` | `the_pages_need_a_public_url_of_their_own_kind` |
   | a query is accepted in `authorize_url`; in `issuer`; `iss_required` without `issuer`; user info in `resource` | `every_address_is_checked` |
   | a key of one kind of provider is accepted with another (`authorize_url` and `token_url`, `client_auth`, `base_url`); an `oauth` entry without its addresses; a `base_url` with a path; `prompt` at GitHub; a scope with a comma at Slack | `github_and_slack_have_the_addresses_of_their_kind` |
@@ -984,7 +984,11 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
     | What | Limit | When it is reached |
     |---|---|---|
     | unfinished sign-ins | 4 in one browser, 10 minutes each | another start removes the cookie that ends first. The server keeps none |
-    | codes sent for one sign-in entry of one tenant | 16 at once | one more waits up to 5 seconds, then `503` |
+    | codes sent for one sign-in entry of one tenant | 16 at once, and 3 in a second after 32 at once | one more waits up to 10 seconds, in turns by client address, then `503` |
+    | codes that wait for their turn there | 32 | with one more, the newest of the address with the most waiting gets `503` at once |
+    | codes sent for that entry after the provider's token endpoint answered `429` or a server error | none for the time it names, 1 to 60 seconds; without one, 5 seconds after a `429` and 1 second after an error | they wait as above |
+    | fetches of a provider's discovery document for one client | 1 at a time, and none for 5 seconds after one that failed | up to 32 requests wait for the one that runs (next row); after a failure `503` |
+    | requests that wait for the discovery document of one client, starts and callbacks together | 32 | one more gets `503` at once |
     | page sessions of a user | 4 | the user's least used one goes, with an unfinished flow or without |
     | page sessions of a tenant | 2,000 | the tenant's least used one with no unfinished flow goes; when there is none, `503`. A flow is unfinished until its callback has ended |
     | page sessions in all | 10,000 | the least used one of the tenant with the most goes, with an unfinished flow or without. Of two tenants with as many, it is the one whose least used session is older |
@@ -996,6 +1000,103 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
 - **Mutations.** Leave the tenant out of the lookup of a session. Leave the issuer out of the user. Do not check `Origin`; accept `null`. Do not check the CSRF token. Leave each part of the sign-in cookie out of its checksum. Do not compare `state`, or the nonce. One redirect address for all sign-in entries. Do not compare the name in the path. Compare `iss` only when the metadata names it. Leave `user_key_claim` out of the digest. Pass over a user's session that has an unfinished flow; the same at the limit in all. Keep the session id at a sign-in. Do not look at `tenant`. Take the user key from `sub` always. Leave one header off the error pages.
 - **Must not break.** The main listener's other routes. The console, also on the same host.
 - **After.** PR 6a, PR 6b, and the method of PR 5 that lists one user's connections without a credential.
+- **As built (2026-12-25).** `connect/mod.rs` has the routes, the rules of a `POST`, the headers and the digest of the settings, `connect/signed_in.rs` the cookie of a sign-in and the callback, `connect/sessions.rs` the sessions, `connect/pages.rs` the HTML. No server mounts the routes. A config accepts the settings only through `Config::accepting_user_connections_for_tests`, which a build without the feature `testing` does not have.
+
+  What differs from the plan, or was left open by it or the ADR:
+  - **One function for the user key:** `user_exchange::user_key_of`. `UserKeys::user_key`, which the proxy asks for a run, calls it too.
+  - **The name of the user's tenant** is in the name of every cookie, `__Host-attenuo-connect.<tenant>` and `__Host-attenuo-connect-in.<tenant>.<16 hex digits>`, because the path of a `__Host-` cookie is always `/`. A tenant's name has no dot. Whose a session is, the server's record says, and the checksum of a sign-in has the tenant in it.
+  - **Terms of the leader.** A session names the term it was made in, and the key of the sign-ins under way is another one in each term. So a node that leads again takes up nothing of before.
+  - **A tenant's place.** The sessions of all tenants are in one list beside the tenants' states, so a state that is built again has them. Each tenant has a `Place` there, which is closed when the tenant has no routes any more (`TenantRegistry::follow_connect_sessions`, called by `forget_unserved`). A closed place takes no session, so a sign-in whose callback was running when its tenant was disabled ends with a page that says so, also when the tenant is served again by then. The lanes for the codes are kept there too, by the name of the entry, so that a reload does not double the places or end a pause.
+  - **The mark of an entry.** A `Place` has 32 random bytes for each sign-in entry with its settings, and they are in the checksum of the cookie. They go when the settings of the entry are no longer in force, and with the place. So a sign-in that had not come back when its tenant was disabled, or when a setting changed, has ended, also when the tenant is served again or the setting is put back before it does. The sign-ins of other entries go on.
+  - **The unfinished flows of a session** are in the list, and count in the limits. Nothing adds one yet (PR 6e). `Flow` has the time it ends.
+  - **The digest** is looked at three times: at each use of a session, when the tenants in force change, and in the callback.
+  - **The headers** are set by a layer around everything the main listener serves, for each path under `/connect` and `/t/<name>/connect`. So the answer of a standby, of a limit and of a method that is not served has them too.
+  - **No list, no way in.** When the store cannot list the user's connections, the page is a `503` that says so. It still has the form to sign out.
+  - **A form of a session that has ended** gets a page that says so, and does nothing.
+  - **The discovery document** is fetched in a task of its own, one at a time for each client, as the keys are (`idp/jwks.rs`). 32 requests wait for it, and one more is refused at once. A failure is the answer for 5 seconds. The console's client is the same code without the limit on those that wait: the console counts its callbacks itself, and a limit that other clients can fill would take the places it keeps for browsers that signed in before.
+  - **The places for the codes** are those of the console, in the same code: `oidc_client/places.rs`, which was `console_oidc/places.rs`. Each sign-in entry of each tenant has one open `Lane`. 16 places and 32 that wait are the pages' own numbers, smaller than the console's because each entry has a lane. The rate, the burst and the wait are the console's, the rate as it is there when it is not set. One address may have every place, as there. The address is that of the connection, never one from a header. There is no kept lane, because the pages have no known browsers. The metrics of the console do not count the lanes of the pages, and the pages have no metric for them. Two things of the console are not here: a callback that has its place does not go on when the client goes away, and two callbacks of one sign-in can be sent at the same time.
+  - **A full queue does not end a sign-in.** When a callback gets no place, for the discovery document or for the code, the code was not sent. The cookie stays, and the same address works until the sign-in's time is over. After any other refusal of a callback the cookie goes.
+  - **`GET` is the only method** on the two addresses of a sign-in. Any other gets `405` with `Allow: GET`, `HEAD` too: it would do what a `GET` does and use the sign-in up.
+  - **A form that does not arrive in time** is `408`, as on the other routes.
+  - **The egress rule.** Each request to the provider is asked about, the `token_endpoint` of the discovery document too. A tenant's build fails when one of its clients was not made under its rule.
+  - **Log lines** have the target `attenuo_server::connect`, those of the shared client too. A refusal has one line with the tenant and one of 19 fixed words. The lines about a provider that fails, or whose tokens cannot be used, name the tenant too, and are bounded for each tenant by itself.
+
+  For the later parts:
+  - PR 6e: `checked_form` is the check of every `POST`. The link of a user goes from `/connect/sign-in?with=<name>&to=<provider>&e=<note>` through the cookie to `/connect/to/<provider>?e=<note>`, a path that does not exist yet.
+  - PR 6e: a flow is added to a session under the lock of `Sessions`, and has to be looked for there again in the callback.
+  - PR 7c: `[admin_ui]` on the same host sets cookies of other names, and neither reads the other's.
+
+  Each mutation was run against `tenancy/connect_tests.rs`, `tenancy/connect_rules_tests.rs`, `connect/sessions_tests.rs`, `connect/signed_in_tests.rs` and `oidc_client/client_tests.rs`.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | a session is looked up without its tenant | `a_session_is_of_one_tenant_and_one_term`, `a_session_of_one_tenant_is_none_at_another` |
+  | the issuer is left out of the user | `a_user_sees_their_own_connections` |
+  | `Origin` is not checked; `null` is accepted; none is accepted; `Sec-Fetch-Site`, the content type or the size of a form is not checked; the CSRF token is not | `a_form_from_elsewhere_is_refused` |
+  | the random bytes, the end time, the entry, the digest, the provider or `e` of a sign-in cookie is left out of its checksum | `a_cookie_with_one_changed_byte_is_refused`, and `each_part_is_under_the_checksum` for all but the provider |
+  | the tenant is left out of the checksum | `a_cookie_is_of_one_tenant_term_and_process` |
+  | the format byte is left out of the checksum | none: the only value that is read is 1, so a changed byte is refused before the checksum matters |
+  | `state` is not compared; the end time is not | `a_cookie_of_a_sign_in_is_good_for_one_sign_in` |
+  | the nonce is not compared | `an_id_token_is_checked` |
+  | one redirect address for all entries | `a_user_signs_in_and_out` |
+  | the name in the path is not compared; `iss` is compared only when the metadata names it; a missing `iss` is accepted when it does | `an_answer_of_another_provider_is_refused` |
+  | `user_key_claim`, `tenant` or the entry is left out of the digest | `changed_settings_end_sessions_and_sign_ins` |
+  | a change of the tenants does not end the sessions of changed settings | the same, `changed_settings_end_a_session` |
+  | a user's session with an unfinished flow is passed over | `a_user_has_four_sessions`, `a_tenant_has_two_thousand_sessions` |
+  | the same at the limit in all | `ten_thousand_sessions_of_others_keep_nobody_out` |
+  | a tenant at its limit loses a session with an unfinished flow | `a_tenant_has_two_thousand_sessions` |
+  | the session id stays at a sign-in; the old session does | `the_session_id_of_before_a_sign_in_is_refused_after_it` |
+  | the flows go on for another user | `a_new_sign_in_takes_the_flows_of_the_same_user` |
+  | `tenant` is not looked at | `an_id_token_of_another_tenant_of_the_provider_is_refused` |
+  | the user key is `sub` always | `the_user_is_told_apart_by_the_claim_of_the_setting` |
+  | a provider with pairwise subjects only is accepted | `a_provider_with_pairwise_subjects_only_is_refused` |
+  | each sign-in has `prompt=login` | `a_user_signs_in_and_out` |
+  | a fifth sign-in removes no cookie | `a_browser_has_four_sign_ins`, `a_browser_has_four_sign_ins_under_way` |
+  | a session does not end without use; after an hour | `a_session_ends_by_the_clock`, `a_session_ends_when_it_is_not_used_and_after_an_hour` |
+  | a session outlives its term; a term that is over makes one | `a_session_is_of_one_tenant_and_one_term` |
+  | the key of the sign-ins is the same in each term | `a_node_that_does_not_lead_serves_no_page`, `a_cookie_is_of_one_tenant_term_and_process` |
+  | a closed place takes a session | `a_disabled_tenant_ends_its_sessions`, `a_tenant_that_is_not_served_has_no_session` |
+  | a state whose place was closed is served | `a_state_whose_place_was_closed_is_built_again` |
+  | the codes of an entry have no limit; the tenants share their places | `a_slow_provider_holds_up_one_tenant` |
+  | one of the six headers is left off the error pages, each alone | `every_answer_has_the_headers` |
+  | text on a page is not escaped | `text_is_escaped`, `a_name_cannot_be_markup` |
+  | `state`, the code or the ID token is in a log line | `no_secret_is_logged` |
+  | the mark is left out of the checksum | `a_cookie_is_under_the_mark_of_its_entry`, `a_sign_in_does_not_outlive_its_tenant_or_its_settings` |
+  | the marks stay when settings change; every mark goes at each change; all marks are the same | `a_mark_goes_with_its_settings`, and one of the pages' tests |
+  | the callback does not compare the digest | none: the mark in the checksum is of these settings, so a cookie of others is refused before |
+  | a tenant that is held without keys keeps its sessions | `a_tenant_held_without_keys_ends_its_sessions_and_sign_ins` |
+  | a tenant's sessions end while it gets new keys; the default tenant's do at a change of the others | `new_keys_of_the_tenants_end_no_session`; `a_rebuilt_tenant_keeps_its_sessions` |
+  | a sign-in from a clock that was ahead is accepted; an empty `code` is sent | `a_sign_in_has_an_end_that_can_be`; `the_query_of_a_callback` |
+  | the cookie of a session that is over, or of a sign-in that failed, stays | `cookies_that_are_of_no_use_go` |
+  | a form of an ended session with its right token is taken | `a_form_of_an_ended_session_is_refused` |
+  | `HEAD` begins a sign-in; it ends one; the `405` of another method names `HEAD` | `only_get_does_something_for_a_sign_in` |
+  | `HEAD` at a tenant without the pages is `405` | `a_tenant_without_the_pages_has_none` |
+  | the egress rule is not asked about the discovery document; about the token endpoint | `the_discovery_address_is_under_the_egress_rule`; `a_code_goes_only_where_the_egress_rule_lets_it` |
+  | a client that was not made under the egress rule is not reported | `a_client_outside_the_egress_rule_is_not_served` |
+  | each caller fetches the discovery document | `all_who_need_the_document_at_once_wait_for_one_fetch` |
+  | a failed fetch is no answer; it is one for 5 minutes; a document is kept for ever | `a_failed_fetch_stands_for_5_seconds_and_a_document_for_300` |
+  | the requests that wait for the discovery document have no limit; they wait for a place; a place is not given back; a document that is there takes one | `only_so_many_wait_for_the_discovery_document_of_the_pages`, `only_so_many_sign_ins_wait_for_the_discovery_document` |
+  | the cookie of a sign-in goes when a queue is full, for the document or for the codes | `a_sign_in_that_met_a_full_queue_can_go_on` |
+  | it stays after a provider that failed, or after each refusal | the same, `cookies_that_are_of_no_use_go` |
+  | a fetch whose task is gone is waited for | `a_fetch_that_stopped_counts_as_failed` |
+  | the waiting codes have no limit; no code waits | `only_so_many_codes_wait_for_a_slow_provider`, `the_codes_of_an_entry_wait_in_a_queue_with_an_end` |
+  | the codes have no rate | `the_codes_of_an_entry_have_a_rate` |
+  | all codes wait under one address | `one_address_does_not_hold_up_another` |
+  | a `429` does not stop the codes | `a_provider_that_asks_for_less_gets_no_code_for_that_time` |
+  | the lane of an entry is another one after a change of its settings; it stays when the entry is gone | `the_places_for_codes_are_the_tenants_own` |
+  | a token endpoint that fails, or that refuses the client, has the page of the other | `each_answer_of_the_token_endpoint_has_its_page` |
+  | an `iss` with one more `/` is accepted | `an_answer_of_another_provider_is_refused` |
+  | a tenant with no room for a session says that the sign-in is over | `a_tenant_with_no_room_for_a_session_says_so` |
+  | a server that does not accept `[connect]` has the routes | `a_tenant_without_the_pages_has_none` |
+  | pairwise subjects are refused with `oid` too | `pairwise_subjects_do_not_matter_with_oid` |
+  | the start of a sign-in reads a query of any length | `the_start_of_a_sign_in_takes_so_much` |
+  | only the first `Sec-Fetch-Site` counts | `each_sec_fetch_site_counts` |
+  | a slow form is `413` | `a_form_that_comes_too_slowly_is_a_408` |
+  | the list has a provider with no upstream; "a new sign-in is needed" is "connected" | `the_list_shows_the_state_of_each_tool` |
+  | a list that cannot be read says "not connected"; its `503` has no `Retry-After` | `a_list_that_cannot_be_read_is_a_503` |
+  | a line about a provider does not name the tenant, or is counted with those of the others; it has the console's target | `the_lines_about_a_provider_name_the_tenant`, `the_lines_of_the_pages_name_the_tenant` |
+  | two providers of one tenant, or two reasons, are counted as one | `the_lines_of_the_pages_name_the_tenant`, `the_lines_about_two_providers_or_two_reasons_are_apart` |
+  | a redirect of the pages has not all headers | `every_answer_has_the_headers` |
 
 ### PR 6e. Connect and disconnect. Security-marked.
 
@@ -1128,6 +1229,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - where a user ends a login at GitHub;
   - that a user whose tool goes on refusing in words that end no connection can disconnect and sign in again;
   - what it means when every link is "made for someone else" or no link ever fits (the claim is wrong, or the provider gives the page another `sub` than attenuo).
+- **The refusal at start.** Take it away in `config/connect.rs`, and do not make `UserConnections::accepted` say yes for it: `check_sealing_keys`, the rule that `[connect]` needs keys to seal with, is passed over by the same switch. A start without `[encryption]` tests it.
 - **Tests.** 5,000 mixed calls of two users, two tenants and two providers at once, with a reload in the middle: each call carries its own user's token. All logs, records, metrics and pages of that run searched for every token, code, `state` and `e`. A start without `[encryption]` is refused. A connection of 181 days is ended although nobody uses it: with `[connect]` on, with it off, with the provider gone, and in a disabled tenant. One that was made under 365 days and is 200 days old stays when the server starts without the value, without `[connect]`, and with the tenant disabled, and ends after its 365 days, also when it was refreshed without the value. One whose row does not open stays. An end by age with another digest deletes the row and asks no tool. A start without `[connect]` warns when there are rows, and not when there are none. A reload that changes a provider, a sign-in entry, `user_key_claim`, or an upstream's host, at each step of a flow and of a refresh. A tenant that is disabled leaves no page session, flow or access token. The pages by hand in two real browsers, and with one MCP client that opens URLs, also for the refused `initialize`. The link in a call's answer begins with `[server] public_url`, whatever `Host`, `Forwarded`, `X-Forwarded-Host`, `Origin` and query the request has: the proxy shows any `https` address that the source gives.
 - **Mutations.** Standard 1 for the tenant. Accept the settings without `[encryption]`. A reload keeps the access tokens of a provider that changed. The daily look runs on a standby, goes by the last change and not by the sign-in, takes 180 days when the file has no value, or runs with `[connect]` on only. A reload keeps the page sessions of a sign-in entry that changed.
 - **Must not break.** Step 1. A server without the new settings: the same routes, metrics and records.

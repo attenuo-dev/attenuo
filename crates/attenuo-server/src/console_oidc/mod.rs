@@ -122,7 +122,6 @@
 //! mappings only ([`roles`]).
 
 pub(crate) mod lookups;
-mod places;
 pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
@@ -148,8 +147,11 @@ use crate::error::ApiError;
 use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::{ConsoleLookup, Metrics};
+use crate::oidc_client::places::{
+    self, Group, Held, Lane, LaneLimits, NoPlace, Place, RefusedCodes, UnderWay,
+};
 use crate::oidc_client::{
-    b64, clear_cookie, cookie, idp_warn_at, random32, set_cookie, sha256, OidcClient,
+    b64, clear_cookie, cookie, idp_warn_at, random32, set_cookie, sha256, Flow, OidcClient,
     ProviderFault, Registration,
 };
 use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
@@ -161,7 +163,6 @@ use attenuo_audit::{
     ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, JoinSettings, StepUp,
 };
 use attenuo_core::display_text::is_invisible;
-use places::{Group, Held, Lane, LaneLimits, NoPlace, Place, RefusedCodes, UnderWay};
 pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 pub use sign_in_cookie::SignInKey;
@@ -438,7 +439,7 @@ impl ConsoleOidc {
             section: section.clone(),
             checked,
             client: Arc::new(OidcClient::new(
-                "console sign-in",
+                Flow::Console,
                 &IDP_LOG,
                 Registration {
                     issuer: section.issuer.clone(),
@@ -914,7 +915,10 @@ impl From<SessionStoreError> for Refusal {
 impl From<ProviderFault> for Refusal {
     fn from(e: ProviderFault) -> Self {
         match e {
-            ProviderFault::Unavailable | ProviderFault::AskLess(_) => Refusal::IdpUnavailable,
+            // The console's client refuses nobody who waits for the discovery document.
+            ProviderFault::Unavailable
+            | ProviderFault::TooManyWaiting
+            | ProviderFault::AskLess(_) => Refusal::IdpUnavailable,
             ProviderFault::CodeRefused | ProviderFault::ClientRefused => Refusal::CodeRefused,
         }
     }
@@ -1101,7 +1105,7 @@ fn warn_unverified_email(
 /// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters and
 /// characters that do not show ([`is_invisible`]) removed, at most [`MAX_OPERATOR_NAME`]
 /// characters.
-fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
+pub(crate) fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .filter(|&c| !c.is_control() && !is_invisible(c))
@@ -1637,7 +1641,9 @@ async fn ask_provider(
             // The kept places go on: their few calls are what the provider should get then.
             ProviderFault::AskLess(pause) => oidc.places.pause(*pause),
             ProviderFault::CodeRefused => code_refused(oidc, known),
-            ProviderFault::ClientRefused | ProviderFault::Unavailable => {}
+            ProviderFault::ClientRefused
+            | ProviderFault::Unavailable
+            | ProviderFault::TooManyWaiting => {}
         })?;
     if let Some(account) = known {
         oidc.refused_codes.taken(&account.tag);
@@ -1882,7 +1888,15 @@ static IDP_LOG: attenuo_core::log_limit::LogLimit =
 /// pace of whoever opens the sign-in page: a warn line a minute per kind and issuer, with the
 /// count left out, and the rest at debug ([`idp_warn_at`]).
 fn idp_warn(what: &'static str, issuer: &str, detail: &dyn std::fmt::Debug, message: &'static str) {
-    idp_warn_at(&IDP_LOG, Instant::now(), what, issuer, detail, message);
+    idp_warn_at(
+        &Flow::Console,
+        &IDP_LOG,
+        Instant::now(),
+        what,
+        issuer,
+        detail,
+        message,
+    );
 }
 
 /// Is an ID token's `auth_time` ahead of the server's clock (`now`, in seconds) by more than
@@ -3016,10 +3030,35 @@ mod idp_log_tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let (a, b) = ("https://a.example", "https://b.example");
         tracing::subscriber::with_default(sub, || {
-            idp_warn_at(&limit, at(0), "discovery", a, &"down", "discovery failed");
-            idp_warn_at(&limit, at(1), "discovery", a, &"down", "discovery failed");
-            idp_warn_at(&limit, at(2), "discovery", b, &"down", "discovery failed");
             idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(0),
+                "discovery",
+                a,
+                &"down",
+                "discovery failed",
+            );
+            idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(1),
+                "discovery",
+                a,
+                &"down",
+                "discovery failed",
+            );
+            idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(2),
+                "discovery",
+                b,
+                &"down",
+                "discovery failed",
+            );
+            idp_warn_at(
+                &Flow::Console,
                 &limit,
                 at(3),
                 "token_endpoint",
@@ -3027,7 +3066,15 @@ mod idp_log_tests {
                 &"down",
                 "token endpoint failed",
             );
-            idp_warn_at(&limit, at(60), "discovery", a, &"down", "discovery failed");
+            idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(60),
+                "discovery",
+                a,
+                &"down",
+                "discovery failed",
+            );
         });
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
@@ -3046,6 +3093,18 @@ mod idp_log_tests {
 #[cfg(test)]
 mod leeway_tests {
     use super::*;
+
+    /// One more than may wait for the provider's discovery document gets the answer for a provider
+    /// that cannot be reached.
+    #[test]
+    fn a_full_queue_is_answered_as_a_provider_that_is_away() {
+        for fault in [ProviderFault::Unavailable, ProviderFault::TooManyWaiting] {
+            let refusal = Refusal::from(fault);
+            assert_eq!(refusal.code(), "console_idp_unavailable");
+            let status = refusal.into_api().status;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 
     /// A fixed clock, a minute after the step-up started.
     const STARTED: i64 = 1_800_000_000;

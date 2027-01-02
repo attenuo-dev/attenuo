@@ -1096,7 +1096,9 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]), and
 /// its users' tokens for its upstreams ([`user_tokens`]): one got with settings that are no
 /// longer in force is not sent from here on, and those of a tenant without routes, a held one too,
-/// are dropped. And let go of every state built for a tenant that
+/// are dropped. The sessions of the connect pages of such a tenant end, and those that came
+/// through a sign-in whose settings are no longer in force
+/// ([`crate::tenant::TenantRegistry::follow_connect_sessions`]). And let go of every state built for a tenant that
 /// it is no longer served from ([`drop_out_of_force`]).
 ///
 /// A request still in flight for such a tenant cannot make them again after this: the tables
@@ -1128,6 +1130,9 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     }
     let served = |name: &str| serves(&others, name);
     let closed_tokens = state.tenants().follow_user_tokens(&state.metrics);
+    if let Some(connect) = &state.connect {
+        state.tenants().follow_connect_sessions(&connect.sessions);
+    }
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);

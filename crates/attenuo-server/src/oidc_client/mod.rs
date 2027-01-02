@@ -1,8 +1,11 @@
 //! The parts of a sign-in at an OpenID Connect provider that do not depend on who signs in: the
 //! provider's discovery document with its checks, the authorization URL, the redemption of a
-//! code, random values, cookies, and the bounded log
-//! lines about a provider that fails. The console's sign-in ([`crate::console_oidc`]) uses them.
-//! The refusals and their codes, the labels and the names of the cookies are the caller's.
+//! code, random values, values made from one secret, cookies, and the bounded log lines about a
+//! provider that fails. The console's sign-in ([`crate::console_oidc`]) and that of the pages
+//! under `/connect` ([`crate::connect`]) use them. The refusals and their codes, the labels and
+//! the names of the cookies are the caller's.
+
+pub(crate) mod places;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,17 +17,61 @@ use base64::Engine;
 use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::idp::jwks;
+use crate::tenancy::egress::ClientEgress;
 
-/// The target of these log lines. It is the path of the module this code was first in, kept
-/// because the target is part of every line and operators filter on it with `RUST_LOG`.
-const LOG_TARGET: &str = "attenuo_server::console_oidc";
+/// Whose sign-in it is: how its log lines begin, and their target, which operators filter on
+/// with `RUST_LOG`. Each target is the path of the caller's module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// The console's.
+    Console,
+    /// That of the pages under `/connect` of `tenant`, which each of its lines names.
+    Connect { tenant: Arc<str> },
+}
+
+impl Flow {
+    /// What signs in, as every log line begins.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Flow::Console => "console sign-in",
+            Flow::Connect { .. } => "sign-in on the connect pages",
+        }
+    }
+
+    /// What the bound on the lines counts under: `what` at the provider `issuer`, by itself for
+    /// each tenant whose pages it is.
+    fn log_key(&self, what: &str, issuer: &str) -> String {
+        match self {
+            Flow::Console => format!("{what}\0{issuer}"),
+            Flow::Connect { tenant } => format!("{what}\0{issuer}\0{tenant}"),
+        }
+    }
+}
+
+/// An event at the target of `$flow`. The target of an event is fixed where it is written, so
+/// there is one for each.
+macro_rules! log {
+    ($flow:expr, $level:ident, $($rest:tt)*) => {
+        match &$flow {
+            Flow::Console => tracing::$level!(target: "attenuo_server::console_oidc", $($rest)*),
+            Flow::Connect { tenant } => tracing::$level!(
+                target: "attenuo_server::connect", %tenant, $($rest)*
+            ),
+        }
+    };
+}
+
 /// How long the discovery document is kept.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 /// How long a failed fetch of the discovery document is the answer before the next one.
 const DISCOVERY_FAILURE_STANDS: Duration = Duration::from_secs(5);
+/// Most requests that wait for the discovery document of one client of the connect pages. One more
+/// is refused at once. The console counts its sign-ins itself ([`crate::console_oidc`]).
+pub(crate) const DISCOVERY_WAITING: usize = 32;
 /// Largest token endpoint answer read.
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -34,6 +81,12 @@ pub(crate) struct Discovery {
     pub(crate) authorization_endpoint: String,
     pub(crate) token_endpoint: String,
     pub(crate) end_session_endpoint: Option<String>,
+    /// The provider says that it names itself in its answers
+    /// (`authorization_response_iss_parameter_supported`, RFC 9207).
+    pub(crate) names_itself: bool,
+    /// The provider has a `sub` of its own for each client and no other kind
+    /// (`subject_types_supported`).
+    pub(crate) pairwise_only: bool,
 }
 
 /// How a fetch of the discovery document ended, and when.
@@ -53,6 +106,9 @@ fn stands(outcome: &Result<Arc<Discovery>, ProviderFault>) -> Duration {
 pub(crate) enum ProviderFault {
     /// The provider cannot be reached, or its discovery document is refused.
     Unavailable,
+    /// [`DISCOVERY_WAITING`] requests wait for the discovery document already. The provider got
+    /// nothing of this one.
+    TooManyWaiting,
     /// The token endpoint refused the code (used, expired, wrong verifier) or sent no ID token.
     CodeRefused,
     /// The token endpoint refused this client (HTTP 401 or `invalid_client`), whatever the code.
@@ -98,8 +154,7 @@ pub(crate) struct Registration {
 /// A client registered at an OpenID Connect provider, and what was fetched from the provider.
 /// The fields are private to this module, so nothing outside it reads the secret.
 pub(crate) struct OidcClient {
-    /// What signs in, as every log line begins: `console sign-in`.
-    flow: &'static str,
+    flow: Flow,
     /// The bound on the lines about a provider that fails ([`idp_warn_at`]).
     log: &'static LogLimit,
     issuer: String,
@@ -108,16 +163,22 @@ pub(crate) struct OidcClient {
     redirect_uri: String,
     scopes: Vec<String>,
     http: jwks::FetchClient,
+    /// The egress rule of the tenant the client was made for. `None` for the platform's.
+    egress: Option<ClientEgress>,
     /// The last fetch of the discovery document, running or ended; `None` before the first
     /// sign-in.
     discovery: Mutex<Option<Shared<BoxFuture<'static, Fetched>>>>,
+    /// The places of those that wait for a fetch, for a client of the connect pages.
+    waiting: Option<Semaphore>,
 }
 
 impl OidcClient {
     /// The client of `registration`, with nothing fetched yet. `flow` begins its log lines, and
-    /// `log` bounds those about a provider that fails.
+    /// `log` bounds those about a provider that fails. Made inside
+    /// [`crate::idp::jwks::with_egress`], as `http` then has to be too, it is the client of that
+    /// tenant, and each address it asks is checked against the tenant's egress rule first.
     pub(crate) fn new(
-        flow: &'static str,
+        flow: Flow,
         log: &'static LogLimit,
         registration: Registration,
         client_secret: Zeroizing<String>,
@@ -129,6 +190,11 @@ impl OidcClient {
             redirect_uri,
             scopes,
         } = registration;
+        let egress = jwks::build_egress().map(|e| e.for_source([issuer.as_str()]));
+        let waiting = match flow {
+            Flow::Console => None,
+            Flow::Connect { .. } => Some(Semaphore::new(DISCOVERY_WAITING)),
+        };
         Self {
             flow,
             log,
@@ -138,8 +204,25 @@ impl OidcClient {
             redirect_uri,
             scopes,
             http,
+            egress,
             discovery: Mutex::new(None),
+            waiting,
         }
+    }
+
+    /// The tenant whose egress rule the client keeps to. `None` for one of the platform's.
+    pub(crate) fn bound_to(&self) -> Option<&str> {
+        self.egress.as_ref().map(ClientEgress::tenant)
+    }
+
+    /// Whether the tenant's egress rule lets the client ask `url`. The reason is in the
+    /// platform's log.
+    fn may_ask(&self, url: &str) -> Result<(), String> {
+        let Some(egress) = &self.egress else {
+            return Ok(());
+        };
+        let url = reqwest::Url::parse(url).map_err(|_| "not a URL".to_owned())?;
+        egress.check_target(&url).map_err(|e| e.to_string())
     }
 
     /// The provider's discovery document, at most [`DISCOVERY_TTL`] old.
@@ -148,7 +231,13 @@ impl OidcClient {
     /// task of its own, so it goes on when those who wait go away. A failed one is the answer
     /// for [`DISCOVERY_FAILURE_STANDS`]. So the number of requests that need the document does
     /// not decide how often the provider is asked for it.
+    ///
+    /// On the connect pages [`DISCOVERY_WAITING`] wait for a fetch, and one more gets
+    /// [`ProviderFault::TooManyWaiting`] at once. An answer that is there takes no place, but for
+    /// the first look at one whose fetch ended with nobody waiting, which takes one for a moment.
     pub(crate) async fn discovery(self: &Arc<Self>) -> Result<Arc<Discovery>, ProviderFault> {
+        // Given back when this ends, also when whoever asked goes away.
+        let mut place = None;
         loop {
             let fetch = {
                 let mut last = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
@@ -157,6 +246,13 @@ impl OidcClient {
                     (_, Some((outcome, at))) if at.elapsed() < stands(outcome) => {
                         return outcome.clone();
                     }
+                    _ => {}
+                }
+                if let (Some(places), None) = (&self.waiting, &place) {
+                    let free = places.try_acquire();
+                    place = Some(free.map_err(|_| ProviderFault::TooManyWaiting)?);
+                }
+                match (&*last, ended) {
                     (Some(running), None) => running.clone(),
                     _ => last.insert(self.start_fetch()).clone(),
                 }
@@ -192,6 +288,10 @@ impl OidcClient {
             "{}/.well-known/openid-configuration",
             self.issuer.trim_end_matches('/')
         );
+        self.may_ask(&url).map_err(|e| {
+            self.warn("discovery", &e, "the provider's discovery failed");
+            ProviderFault::Unavailable
+        })?;
         let doc = jwks::fetch_json(&self.http, &url, jwks::MAX_JWKS_BYTES)
             .await
             .map_err(|e| {
@@ -227,6 +327,16 @@ impl OidcClient {
                 .ok_or("no authorization_endpoint")?,
             token_endpoint: endpoint("token_endpoint")?.ok_or("no token_endpoint")?,
             end_session_endpoint: endpoint("end_session_endpoint")?,
+            names_itself: doc
+                .get("authorization_response_iss_parameter_supported")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            pairwise_only: doc
+                .get("subject_types_supported")
+                .and_then(Value::as_array)
+                .is_some_and(|types| {
+                    types.iter().any(|t| t == "pairwise") && !types.iter().any(|t| t == "public")
+                }),
         })
     }
 
@@ -269,6 +379,11 @@ impl OidcClient {
         code: &str,
         verifier: &str,
     ) -> Result<String, ProviderFault> {
+        let unavailable = |detail: String| {
+            self.warn("token_endpoint", &detail, "the token endpoint failed");
+            ProviderFault::Unavailable
+        };
+        self.may_ask(&d.token_endpoint).map_err(unavailable)?;
         let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
         let secret = Zeroizing::new(enc(&self.client_secret));
         let sent = self
@@ -284,10 +399,6 @@ impl OidcClient {
             ])
             .send()
             .await;
-        let unavailable = |detail: String| {
-            self.warn("token_endpoint", &detail, "the token endpoint failed");
-            ProviderFault::Unavailable
-        };
         let mut resp = sent.map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?;
         if resp.status().is_redirection() {
             return Err(unavailable(format!(
@@ -327,7 +438,7 @@ impl OidcClient {
                 .chars()
                 .take(64)
                 .collect();
-            tracing::info!(target: LOG_TARGET, %status, error = ?error, "{}: the token endpoint refused the code", self.flow);
+            log!(self.flow, info, %status, error = ?error, "{}: the token endpoint refused the code", self.flow.name());
             // RFC 6749 section 5.2.
             if status == StatusCode::UNAUTHORIZED || error == "invalid_client" {
                 return Err(ProviderFault::ClientRefused);
@@ -338,15 +449,21 @@ impl OidcClient {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| {
-                tracing::info!(target: LOG_TARGET, "{}: the token endpoint answered no id_token", self.flow);
+                log!(
+                    self.flow,
+                    info,
+                    "{}: the token endpoint answered no id_token",
+                    self.flow.name()
+                );
                 ProviderFault::CodeRefused
             })
     }
 
     /// [`idp_warn_at`] now, for this client.
     fn warn(&self, what: &'static str, detail: &dyn std::fmt::Debug, message: &'static str) {
-        let message = format!("{}: {message}", self.flow);
+        let message = format!("{}: {message}", self.flow.name());
         idp_warn_at(
+            &self.flow,
             self.log,
             Instant::now(),
             what,
@@ -373,6 +490,16 @@ pub(crate) fn b64(b: &[u8]) -> String {
 
 pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
+}
+
+/// A value of a sign-in made from its `login_secret`: the SHA-256 of `label` and the secret,
+/// base64url (43 characters). One way, and another value under each label; the caller gives a
+/// label of its own to each value it needs.
+pub(crate) fn derived_value(label: &[u8], login_secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(label);
+    h.update(login_secret.as_bytes());
+    b64(&h.finalize())
 }
 
 /// `Set-Cookie` of the cookie `name`: `HttpOnly; Secure; Path=/` with this `SameSite`, and no
@@ -413,11 +540,18 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     found
 }
 
+/// The 32 bytes of a random cookie value, if it is exactly that in base64url.
+pub(crate) fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
+    let v = URL_SAFE_NO_PAD.decode(value).ok()?;
+    v.try_into().ok()
+}
+
 /// Log that the identity provider `issuer` failed (`what`, a fixed key) with `detail`: a warn
 /// line when `limit` allows one at `now`, with the count left out, else a line at debug.
-/// The key is `what` and the issuer of the configuration,
-/// so one provider's outage does not hide another's, and the keys are few.
+/// The key is `what` and the issuer of the configuration, and for the pages the tenant, so one
+/// provider's outage does not hide another's, and the keys are few.
 pub(crate) fn idp_warn_at(
+    flow: &Flow,
     limit: &LogLimit,
     now: Instant,
     what: &'static str,
@@ -425,12 +559,12 @@ pub(crate) fn idp_warn_at(
     detail: &dyn std::fmt::Debug,
     message: &str,
 ) {
-    match limit.allow_at(&format!("{what}\0{issuer}"), now) {
+    match limit.allow_at(&flow.log_key(what, issuer), now) {
         Some(suppressed) => {
-            tracing::warn!(target: LOG_TARGET, issuer = ?issuer, detail = ?detail, suppressed, "{message}");
+            log!(flow, warn, issuer = ?issuer, detail = ?detail, suppressed, "{message}");
         }
         None => {
-            tracing::debug!(target: LOG_TARGET, issuer = ?issuer, detail = ?detail, "{message}")
+            log!(flow, debug, issuer = ?issuer, detail = ?detail, "{message}")
         }
     }
 }

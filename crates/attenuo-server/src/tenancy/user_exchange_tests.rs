@@ -1532,7 +1532,7 @@ async fn a_disabled_tenant_leaves_nothing_behind() {
 }
 
 /// Take the keys of `tenant` away, as every path that holds a tenant does.
-async fn hold(state: &Arc<AppState>, tenant: &'static str) {
+pub(super) async fn hold(state: &Arc<AppState>, tenant: &'static str) {
     state
         .blocking(move |s| {
             {
@@ -1605,7 +1605,7 @@ async fn a_tenant_whose_keys_come_after_the_start_has_its_tokens_then() {
 
 /// The keys of every tenant read again and put in force, each in an entry made anew, as at a
 /// takeover. `between` runs when no tenant has keys, before the last step.
-fn give_new_entries(
+pub(super) fn give_new_entries(
     s: &AppState,
     between: impl FnOnce(&AppState) + 'static,
 ) -> Result<(), crate::error::ApiError> {
