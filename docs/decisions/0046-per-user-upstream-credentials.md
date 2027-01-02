@@ -212,7 +212,7 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 | The user has no connection to the tool, or one that needs a new sign-in (second step) | `200` with `-32042` and the page's address when the client opens URLs, else `-32005`, `upstream_sign_in_required` with the address in the text | Section 8. Mostly seen before the decision. `403` when the client sent no request that can have an answer. |
 | The keys that open the stored login cannot be had (second step) | `503` with `Retry-After`, `encryption_key_unavailable` | Mostly the call is denied with that reason before a token is asked for (ADR-0040 section 4). |
 
-For the second step, read "the tool" for "the broker" in this table. Two things differ: `invalid_grant` ends the connection and gives the row about the sign-in, and there is no statement and no signer.
+For the second step, read "the tool" for "the broker" in this table. Two things differ. There is no statement and no signer. And at a refresh `invalid_grant`, the three codes of OpenID Connect that ask for a sign-in, and the codes with which GitHub and Slack refuse a login end the connection, and give the row about the sign-in. No other code does: `access_denied` and `invalid_request` leave the connection as it is and give `502`, `upstream_credential_unavailable`, because a login that is ended by mistake is lost.
 
 The broker's `error_description` is not shown to the agent. It goes to the log, cut and escaped, because it is text from outside, and not at all when it contains the client secret, as it is or in Base64, or 16 characters in a row of the assertion's signature. An `error` code that is not a registered one is cut and escaped too. None of these answers is a `401`: the agent's attenuo token is fine, and an MCP client would start a new sign-in on a `401`.
 
@@ -587,7 +587,8 @@ They are about the second step. On 2026-12-24 the owner decided 1, 2 and 3 as re
 - **Nothing in section 8 was tried at a real tool, and one thing in a browser.** Chrome 159 sent a form on a loopback page with `Origin: null` under `no-referrer` and with the real origin under `same-origin` (2026-12-24). The published pages of the MCP specification, GitHub, Entra ID, Okta, Slack, Google and Atlassian could not be opened when it was written. For the first four the same text was read in their public source repositories on 2026-12-24, and the published page may differ. For Slack and Google only their client libraries were read. For Atlassian nothing was.
 - Whether MCP clients act on `-32042` in the answer to `initialize`. The specification allows the error for any request and does not speak of this one.
 - That Entra ID's metadata lists pairwise `sub` values only, and that it has no address for RFC 7009.
-- That Slack answers an error with status `200` and `ok: false`, that its token lives 12 hours, and that its refresh token works once.
+- That Slack answers an error with status `200` and `ok: false`, that its token lives 12 hours, and that its refresh token works once: its pages say so, and it was not tried.
+- Whether Slack takes a refresh without the client secret from an app with `pkce = true` that signs in at an `https://` address. Its page says it for the tokens of a desktop redirect.
 - Whether the refresh token at GitHub ends when its access token is ended with GitHub's call.
 - Whether GitHub or Slack sends `iss` in the answer to a sign-in.
 - Which tools end an older login when the same user signs in again, or end the newer one when the older is revoked.
