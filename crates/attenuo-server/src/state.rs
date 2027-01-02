@@ -1167,6 +1167,7 @@ impl AppState {
             body_rooms: Arc::new(crate::body_rooms::BodyRooms::new(
                 usize::try_from(config.limits.max_body_values).unwrap_or(usize::MAX),
                 config.proxy.max_request_body_bytes,
+                config.limits.long_body_rooms,
                 &metrics_for_limits,
             )),
             limits: Arc::new(crate::limits::Limits::new(

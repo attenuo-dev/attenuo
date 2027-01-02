@@ -215,8 +215,7 @@ fn a_form_counts_its_fields_and_the_json_in_them() {
     }
 }
 
-/// A room of `most` units that notes what is held.
-#[derive(Clone)]
+/// A room of `most` units, with what it was asked for.
 struct Room {
     most: u64,
     held: Arc<Mutex<u64>>,
@@ -237,24 +236,40 @@ impl Room {
     }
 }
 
-struct Part(u64, Arc<Mutex<u64>>);
+/// The units of one body, the most of its room, and what the room holds.
+struct Part(u64, u64, Arc<Mutex<u64>>);
+
+impl BodyUnits for Part {
+    fn grow(&mut self, units: u64) -> bool {
+        let mut held = self.2.lock().unwrap();
+        *held -= self.0;
+        let free = *held + units <= self.1;
+        self.0 = if free { units } else { 0 };
+        *held += self.0;
+        free
+    }
+}
 
 impl Drop for Part {
     fn drop(&mut self) {
-        *self.1.lock().unwrap() -= self.0;
+        *self.2.lock().unwrap() -= self.0;
     }
 }
 
 impl BodyRoom for Room {
-    fn take(&self, caller: &str, units: u64) -> Option<Taken> {
-        self.asked.lock().unwrap().push((caller.to_owned(), units));
-        let mut held = self.held.lock().unwrap();
-        (*held + units <= self.most).then(|| {
-            *held += units;
-            Box::new(Part(units, Arc::clone(&self.held))) as Taken
-        })
+    fn take(&self, caller: BodyCaller<'_>, units: u64) -> Option<Taken> {
+        let BodyCaller { run, agent } = caller;
+        let who = format!("{run} {}", agent.unwrap_or("-"));
+        self.asked.lock().unwrap().push((who, units));
+        let mut part = Part(0, self.most, Arc::clone(&self.held));
+        part.grow(units).then(|| Box::new(part) as Taken)
     }
 }
+
+const RUN: BodyCaller<'static> = BodyCaller {
+    run: "run",
+    agent: Some("agent"),
+};
 
 const LIMITS: BodyLimits = BodyLimits {
     bytes: 1 << 20,
@@ -282,7 +297,7 @@ fn pieces(text: &str, piece: usize) -> Body {
 
 async fn read_text(text: &str, room: &Room, declared: bool) -> Result<ReadBody, BodyRefused> {
     let headers = json_headers(declared.then_some(text.len()));
-    read(&headers, pieces(text, 700), LIMITS, Some(room), "run").await
+    read(&headers, pieces(text, 700), LIMITS, Some(room), RUN).await
 }
 
 fn list_of(n: usize) -> String {
@@ -304,16 +319,20 @@ async fn a_short_body_is_free_and_a_longer_one_holds_what_it_costs() {
         ] {
             let read = read_text(&text, &room, declared).await.unwrap();
             assert_eq!(read.bytes, text.as_bytes());
-            assert!(read.taken.is_empty());
+            assert!(read.taken.is_none());
         }
         assert!(room.asked.lock().unwrap().is_empty());
 
         // By its values, and by its bytes alone (600,000 bytes are 4,688 units).
         for (text, units) in [
-            (list_of(3_500), 4_000),
-            // 500 objects: 1,501 values, and two units more for each.
-            (format!("[{}]", vec![r#"{"a":0}"#; 500].join(",")), 3_000),
-            (format!("\"{}\"", "a".repeat(600_000)), 5_000),
+            // 7,000 bytes are 55 units.
+            (list_of(3_500), 3_500 + 55),
+            // 500 objects: 1,501 values, and two units more for each. 4,001 bytes are 32.
+            (
+                format!("[{}]", vec![r#"{"a":0}"#; 500].join(",")),
+                2_501 + 32,
+            ),
+            (format!("\"{}\"", "a".repeat(600_000)), 1 + 4_688),
         ] {
             let read = read_text(&text, &room, declared).await.unwrap();
             assert_eq!(read.bytes, text.as_bytes());
@@ -322,7 +341,7 @@ async fn a_short_body_is_free_and_a_longer_one_holds_what_it_costs() {
             assert_eq!(room.held(), 0);
         }
         let asked = std::mem::take(&mut *room.asked.lock().unwrap());
-        assert!(asked.iter().all(|(caller, _)| caller == "run"));
+        assert!(asked.iter().all(|(caller, _)| caller == "run agent"));
     }
 }
 
@@ -334,11 +353,12 @@ async fn the_largest_body_fits_a_room_of_its_size() {
     let none = "{".repeat(4_999);
     assert_eq!(LIMITS.largest(), 5_000 + 2 * 2_500 + 8_192);
     let room = Room::new(LIMITS.largest());
-    for mut text in [full, none] {
+    // 4,999 values, 2,499 of them objects; the other is cut to the largest.
+    for (mut text, units) in [(full, 4_999 + 2 * 2_499 + 8_192), (none, LIMITS.largest())] {
         text.push_str(&" ".repeat((1 << 20) - text.len()));
         for declared in [true, false] {
             let read = read_text(&text, &room, declared).await.unwrap();
-            assert_eq!(room.held(), LIMITS.largest());
+            assert_eq!(room.held(), units);
             drop(read);
         }
     }
@@ -358,7 +378,8 @@ async fn a_body_past_a_limit_or_without_room_is_refused_and_holds_nothing() {
 
         let small = Room::new(3_999);
         assert!(read_text(&list_of(2_900), &small, declared).await.is_ok());
-        let e = read_text(&list_of(3_500), &small, declared).await;
+        // 3,950 values and 7,900 bytes.
+        let e = read_text(&list_of(3_950), &small, declared).await;
         assert!(matches!(e, Err(BodyRefused::NoRoom)));
         assert_eq!(small.held(), 0);
     }
@@ -367,7 +388,7 @@ async fn a_body_past_a_limit_or_without_room_is_refused_and_holds_nothing() {
     let unread =
         Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
     let headers = json_headers(Some((1 << 20) + 1));
-    let e = read(&headers, unread, LIMITS, Some(&room), "run");
+    let e = read(&headers, unread, LIMITS, Some(&room), RUN);
     let e = futures_util::FutureExt::now_or_never(e).expect("refused at once");
     assert!(matches!(e, Err(BodyRefused::TooManyBytes)));
 
@@ -377,7 +398,7 @@ async fn a_body_past_a_limit_or_without_room_is_refused_and_holds_nothing() {
         bytes: usize::MAX,
         ..LIMITS
     };
-    let e = read(&headers, Body::empty(), limits, None, "run").await;
+    let e = read(&headers, Body::empty(), limits, None, RUN).await;
     assert!(matches!(e, Err(BodyRefused::NoRoom)));
 
     // A body that never ends is given up at the first piece past the limit.
@@ -390,7 +411,7 @@ async fn a_body_past_a_limit_or_without_room_is_refused_and_holds_nothing() {
         Body::from_stream(endless),
         LIMITS,
         Some(&room),
-        "",
+        RUN,
     )
     .await;
     assert!(matches!(e, Err(BodyRefused::TooManyValues)));
@@ -404,16 +425,16 @@ async fn room_is_taken_before_the_bytes_and_comes_back_on_every_way_out() {
     let room = Room::new(5_000);
     let headers = json_headers(Some(600_000));
     let waits = Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
-    let mut reading = Box::pin(read(&headers, waits, LIMITS, Some(&room), "run"));
+    let mut reading = Box::pin(read(&headers, waits, LIMITS, Some(&room), RUN));
     assert!(futures_util::FutureExt::now_or_never(&mut reading).is_none());
-    assert_eq!(room.held(), 5_000);
+    assert_eq!(room.held(), 4_688);
     // Without room, not even a piece is read.
     let unread = Body::from_stream(futures_util::stream::once(async {
         panic!("read without room");
         #[allow(unreachable_code)]
         Ok::<_, std::io::Error>(Bytes::new())
     }));
-    let e = read(&headers, unread, LIMITS, Some(&room), "run").await;
+    let e = read(&headers, unread, LIMITS, Some(&room), RUN).await;
     assert!(matches!(e, Err(BodyRefused::NoRoom)));
     drop(reading);
     assert_eq!(room.held(), 0);
@@ -422,7 +443,7 @@ async fn room_is_taken_before_the_bytes_and_comes_back_on_every_way_out() {
         Ok(Bytes::from_static(b"[")),
         Err(std::io::Error::other("gone")),
     ]));
-    let e = read(&headers, breaks, LIMITS, Some(&room), "run").await;
+    let e = read(&headers, breaks, LIMITS, Some(&room), RUN).await;
     assert!(matches!(e, Err(BodyRefused::Broken(_))));
     assert_eq!(room.held(), 0);
 }
@@ -431,8 +452,56 @@ async fn room_is_taken_before_the_bytes_and_comes_back_on_every_way_out() {
 #[tokio::test]
 async fn without_a_room_the_limits_alone_bind() {
     let headers = json_headers(None);
-    let ok = read(&headers, pieces(&list_of(5_000), 99), LIMITS, None, "").await;
-    assert!(ok.unwrap().taken.is_empty());
-    let e = read(&headers, pieces(&list_of(5_001), 99), LIMITS, None, "").await;
+    let ok = read(&headers, pieces(&list_of(5_000), 99), LIMITS, None, RUN).await;
+    assert!(ok.unwrap().taken.is_none());
+    let e = read(&headers, pieces(&list_of(5_001), 99), LIMITS, None, RUN).await;
     assert!(matches!(e, Err(BodyRefused::TooManyValues)));
+}
+
+/// A body that finds no more room while it arrives gives back all it had at once. What is still
+/// on its way is then read off and kept by nobody, for a second and up to the limit on bytes at
+/// most, so that its client gets to read the answer.
+#[tokio::test(start_paused = true)]
+async fn a_body_refused_halfway_gives_its_units_back_and_is_read_off() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PIECE: usize = 1_000;
+    // (pieces that come, whether the client then goes quiet, pieces read)
+    for (sent, quiet, want) in [
+        (200, false, 200),
+        // 1,048 pieces are within the limit on bytes, and the next one passes it.
+        (5_000, false, 1_049),
+        (200, true, 200),
+    ] {
+        let room = Room::new(3_000);
+        let held = Arc::clone(&room.held);
+        let count = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::clone(&count);
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            let n = polls.load(Ordering::SeqCst);
+            // Each of the first has 500 values and some. With the seventh there is no room.
+            if n >= 7 {
+                assert_eq!(*held.lock().unwrap(), 0, "at once");
+            }
+            if n == sent {
+                return match quiet {
+                    true => std::task::Poll::Pending,
+                    false => std::task::Poll::Ready(None),
+                };
+            }
+            polls.fetch_add(1, Ordering::SeqCst);
+            let piece = if n < 7 {
+                "0,".repeat(PIECE / 2)
+            } else {
+                " ".repeat(PIECE)
+            };
+            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from(piece))))
+        }));
+        let begun = tokio::time::Instant::now();
+        let e = read(&json_headers(None), body, LIMITS, Some(&room), RUN).await;
+        assert!(matches!(e, Err(BodyRefused::NoRoom)));
+        assert_eq!(count.load(Ordering::SeqCst), want);
+        let waited = if quiet { REST_WAIT } else { Duration::ZERO };
+        assert!(begun.elapsed().abs_diff(waited) < Duration::from_millis(50));
+        assert_eq!(room.held(), 0);
+    }
 }

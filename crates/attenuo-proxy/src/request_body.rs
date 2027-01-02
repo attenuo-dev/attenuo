@@ -22,7 +22,9 @@
 //! The server reads the bodies of its other routes with the same function, so this is the one
 //! place where a request body is read.
 
-use axum::body::{Body, Bytes};
+use std::time::Duration;
+
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::http::{header, HeaderMap};
 use futures_util::StreamExt;
 
@@ -35,9 +37,8 @@ pub const BYTES_PER_UNIT: usize = 128;
 /// 120 KiB of text.
 pub const FREE_UNITS: u64 = 1_000;
 
-/// Units are taken in steps of this many, so that a body that arrives in small pieces does not
-/// ask for room at each of them.
-const STEP: u64 = 1_000;
+/// How long the rest of a body that lost its room halfway is read and thrown away.
+const REST_WAIT: Duration = Duration::from_secs(1);
 
 /// Default for the most values in one body ([`BodyLimits::values`]).
 pub const DEFAULT_MAX_BODY_VALUES: usize = 100_000;
@@ -67,13 +68,30 @@ fn units(values: usize, objects: usize, bytes: usize) -> u64 {
     u64::try_from(units).unwrap_or(u64::MAX)
 }
 
-/// Units taken from a [`BodyRoom`], given back when dropped.
-pub type Taken = Box<dyn Send + Sync>;
+/// Whose body it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyCaller<'a> {
+    /// The run (its root lease), or whoever else has a part of the room of its own.
+    pub run: &'a str,
+    /// The agent that acts in it, if it is one.
+    pub agent: Option<&'a str>,
+}
+
+/// The units that one body has taken from a [`BodyRoom`], given back when dropped.
+pub trait BodyUnits: Send + Sync {
+    /// The body needs `units` in all, more than it has: take what is missing. When that is not
+    /// free, it has none any more, and the answer is `false`.
+    #[must_use]
+    fn grow(&mut self, units: u64) -> bool;
+}
+
+/// See [`BodyUnits`].
+pub type Taken = Box<dyn BodyUnits>;
 
 /// The room that the long bodies of several callers share.
 pub trait BodyRoom: Send + Sync {
-    /// Take `units` more for a body of `caller`, or nothing: `None` when they are not free.
-    fn take(&self, caller: &str, units: u64) -> Option<Taken>;
+    /// Take `units` for a body of `caller`, or nothing: `None` when they are not free.
+    fn take(&self, caller: BodyCaller<'_>, units: u64) -> Option<Taken>;
 }
 
 /// Why [`read`] did not give a body.
@@ -94,9 +112,9 @@ pub enum BodyRefused {
 pub struct ReadBody {
     /// The bytes.
     pub bytes: Bytes,
-    /// What it took from the room: empty for a short one. To be held for as long as the values
+    /// What it took from the room: nothing for a short one. To be held for as long as the values
     /// of the body, or anything made of them, are in memory.
-    pub taken: Vec<Taken>,
+    pub taken: Option<Taken>,
 }
 
 /// Read `body`, the body of a request of `caller` with `headers`, within `limits`, and take
@@ -111,7 +129,7 @@ pub async fn read(
     body: Body,
     limits: BodyLimits,
     room: Option<&dyn BodyRoom>,
-    caller: &str,
+    caller: BodyCaller<'_>,
 ) -> Result<ReadBody, BodyRefused> {
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -125,7 +143,7 @@ pub async fn read(
         caller,
         most: limits.largest(),
         units: FREE_UNITS,
-        taken: Vec::new(),
+        taken: None,
     };
     // At most `limits.bytes`, which is a `usize`.
     let declared = declared.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
@@ -146,7 +164,12 @@ pub async fn read(
         if values.count() > limits.values {
             return Err(BodyRefused::TooManyValues);
         }
-        held.reach(values.units(len.max(declared)))?;
+        if let Err(refused) = held.reach(values.units(len.max(declared))) {
+            // The room has its units back, and now the bytes go.
+            drop(bytes);
+            throw_away(frames, limits.bytes - len).await;
+            return Err(refused);
+        }
         bytes.extend_from_slice(&frame);
     }
     Ok(ReadBody {
@@ -155,15 +178,31 @@ pub async fn read(
     })
 }
 
+/// Read on in the body of a request that is refused already, and keep nothing: a client that is
+/// still sending then reads the answer, and does not find its connection closed. At most `most`
+/// bytes, and no longer than [`REST_WAIT`].
+async fn throw_away(mut frames: BodyDataStream, most: usize) {
+    let rest = async {
+        let mut left = most;
+        while let Some(Ok(frame)) = frames.next().await {
+            let Some(less) = left.checked_sub(frame.len()) else {
+                return;
+            };
+            left = less;
+        }
+    };
+    let _ = tokio::time::timeout(REST_WAIT, rest).await;
+}
+
 /// What a body that is being read has taken.
 struct Holding<'a> {
     room: Option<&'a dyn BodyRoom>,
-    caller: &'a str,
+    caller: BodyCaller<'a>,
     /// The units of the largest body.
     most: u64,
     /// The units it may have now, the free ones included.
     units: u64,
-    taken: Vec<Taken>,
+    taken: Option<Taken>,
 }
 
 impl Holding<'_> {
@@ -175,17 +214,17 @@ impl Holding<'_> {
         let Some(room) = self.room.filter(|_| units > self.units) else {
             return Ok(());
         };
-        let want = units
-            .div_ceil(STEP)
-            .saturating_mul(STEP)
-            .min(self.most.max(units));
-        let more = match self.taken.is_empty() {
-            true => want,
-            false => want - self.units,
+        let free = match &mut self.taken {
+            Some(taken) => taken.grow(units),
+            none => {
+                *none = room.take(self.caller, units);
+                none.is_some()
+            }
         };
-        let taken = room.take(self.caller, more).ok_or(BodyRefused::NoRoom)?;
-        self.taken.push(taken);
-        self.units = want;
+        if !free {
+            return Err(BodyRefused::NoRoom);
+        }
+        self.units = units;
         Ok(())
     }
 }

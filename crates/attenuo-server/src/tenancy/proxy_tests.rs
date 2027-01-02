@@ -1851,13 +1851,15 @@ async fn a_full_mcp_rate_table_of_one_tenant_refuses_no_other_tenant() {
 
 /// A tenant whose long request bodies take all of its room gets `overloaded` for one more, at its
 /// proxy and its AuthZEN routes, and its short bodies are read. Another tenant and the default
-/// one read long bodies beside it. `[limits] max_body_values` binds at a tenant's routes too.
+/// one read long bodies beside it. `[limits] max_body_values` binds at a tenant's routes too, and
+/// `long_body_rooms` gives it more places.
 #[tokio::test]
 async fn a_tenant_at_its_room_for_long_bodies_leaves_others_theirs() {
     let fake = FakeMcpServer::new(&["read_file"]);
     let up = upstream(&fake).await;
     let mut f = fixture_at(&up.url("/mcp"));
     f.config.limits.max_body_values = 1_000;
+    f.config.limits.long_body_rooms = 2;
     let (app, state) = f.server();
     let largest = attenuo_proxy::request_body::BodyLimits {
         bytes: f.config.proxy.max_request_body_bytes,
@@ -1865,8 +1867,16 @@ async fn a_tenant_at_its_room_for_long_bodies_leaves_others_theirs() {
     }
     .largest();
     let room = state.body_rooms.known_of(Some("alpha"));
-    let held: Vec<_> = (0..crate::body_rooms::KNOWN.tenant)
-        .map(|i| room.take(&format!("run {i}"), largest).unwrap())
+    let held: Vec<_> = (0..crate::body_rooms::KNOWN.medium.tenant * 2)
+        .map(|i| {
+            let run = format!("run {i}");
+            let caller = attenuo_proxy::BodyCaller {
+                run: &run,
+                agent: None,
+            };
+            let medium = largest / crate::body_rooms::MEDIUM_IN_LARGE;
+            room.take(caller, medium).unwrap()
+        })
         .collect();
 
     let long = |mut body: Value| {
