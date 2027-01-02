@@ -199,8 +199,12 @@ pub mod tenant;
 // The tenant registry from files (ADR-0039, PR 6 of the multi-tenancy plan).
 pub mod tenancy;
 pub(crate) mod tls;
+pub(crate) mod token_endpoint;
 // Used by the integration tests.
 pub mod upstream_credentials;
+// The client of a tool at which users sign in (ADR-0046 section 8); not reachable from a running
+// server yet.
+pub mod upstream_provider;
 pub mod user_exchange;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
