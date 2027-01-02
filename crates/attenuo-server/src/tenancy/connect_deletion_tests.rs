@@ -1084,6 +1084,32 @@ async fn a_sign_in_before_the_delete_has_ended_is_deleted_too() {
     assert!(it.opened("alpha", ALICE).await.is_some());
 }
 
+/// The user signs in anew while the delete is tried again. The next try closes the new entry before
+/// it deletes the rows: while that delete is under way no call has the token.
+#[tokio::test]
+async fn an_entry_that_opened_since_is_closed_before_its_row_goes() {
+    let it = Flows::of("github", "").await;
+    let mut alice = it.signed_in("alpha", ALICE).await;
+    it.connect(&mut alice, "alpha").await;
+    it.no_delete();
+    let answer = it.delete_all("alpha", ALICE).await;
+    assert!(answer.status.is_server_error(), "{}", answer.json());
+    it.next_second();
+    // The first try after this comes later than the sign-in.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    it.sql("DROP TRIGGER stays");
+    AT_DELETION.set(Some(AtDeletion::AnswerIsSlow));
+    let mut alice = it.signed_in("alpha", ALICE).await;
+    it.connect(&mut alice, "alpha").await;
+    assert!(it.opened("alpha", ALICE).await.is_some());
+    until("the rows go", async || it.rows_there() == 0).await;
+    let tries = it.deletions("alpha").await;
+    assert_ne!(tries.last().unwrap().reason, REASON_ADMIN_ACTION);
+    assert!(it.opened("alpha", ALICE).await.is_none());
+    assert!(it.is_closed("alpha", ALICE).await);
+    it.assert_nothing_is_left("alpha", ALICE).await;
+}
+
 /// The node loses the lead, or the tenant is not served any more, while the delete is tried again:
 /// the tries end with a line in the log.
 #[tokio::test]

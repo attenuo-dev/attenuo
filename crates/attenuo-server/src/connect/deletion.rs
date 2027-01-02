@@ -84,6 +84,8 @@ pub(crate) enum AtDeletion {
     AnswerIsLost,
     /// They are there, and the store seems not to have answered.
     AnswerIsLostAndRowsStay,
+    /// The answer comes two seconds after the rows have gone.
+    AnswerIsSlow,
     /// The tenant is not served any more right after it.
     TenantGoes,
 }
@@ -323,6 +325,10 @@ impl Deleting {
                 AtDeletion::AnswerIsLostAndRowsStay => Vec::new(),
                 _ => delete().await.unwrap(),
             };
+            if matches!(what, AtDeletion::AnswerIsSlow) {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                return Ok(deleted);
+            }
             if matches!(what, AtDeletion::TenantGoes) {
                 self.connections.shut_down();
                 return Ok(deleted);
