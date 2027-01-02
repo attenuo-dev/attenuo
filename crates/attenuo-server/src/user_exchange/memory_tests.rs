@@ -47,7 +47,9 @@ impl UserCredentialSource for BySubject {
     fn to_search_for(&self, _: &CredentialUser) -> SearchList {
         SearchList::default()
     }
-    fn refused(&self, _: &UserCredential) {}
+    fn refused(&self, _: &UserCredential) -> Option<attenuo_proxy::SignIn> {
+        None
+    }
 }
 
 pub(in crate::user_exchange) fn full_key(
@@ -817,7 +819,7 @@ async fn a_key_rests_for_10_seconds_after_a_failure() {
             sleep(secs(8)).await;
             Err(error)
         });
-        assert_eq!(bed.get(&alice()).await, Err(first), "{error:?}");
+        assert_eq!(bed.get(&alice()).await, Err(first.clone()), "{error:?}");
         // Another user's call is not held up, unless the broker is paused.
         if !matches!(error, FetchError::NoConnection | FetchError::TimedOut) {
             drop(bed.call(&bob()));
@@ -827,7 +829,7 @@ async fn a_key_rests_for_10_seconds_after_a_failure() {
         advance(secs(1)).await;
         assert_eq!(bed.get(&alice()).await, Err(after_a_second), "{error:?}");
         advance(secs(rest - 1) - Duration::from_millis(1)).await;
-        let last = match first {
+        let last = match first.clone() {
             UserCredentialError::Unavailable { .. } => wait_for(1),
             SignerUnavailable { .. } => signer(1),
             refusal => refusal,

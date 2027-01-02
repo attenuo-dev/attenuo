@@ -268,8 +268,8 @@ pub use proxy::{
     REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_AWAITED, REASON_TOO_MANY_SESSIONS,
     REASON_UPSTREAM_AUTH_REFUSED, REASON_UPSTREAM_BODY_TOO_LARGE,
     REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE, REASON_UPSTREAM_NOT_EVENT_STREAM,
-    REASON_UPSTREAM_REQUEST_REFUSED, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
-    REASON_UPSTREAM_USER_NOT_ELIGIBLE, REASON_UPSTREAM_USER_REFUSED,
+    REASON_UPSTREAM_REQUEST_REFUSED, REASON_UPSTREAM_SIGN_IN_REQUIRED, REASON_UPSTREAM_TIMEOUT,
+    REASON_UPSTREAM_UNREACHABLE, REASON_UPSTREAM_USER_NOT_ELIGIBLE, REASON_UPSTREAM_USER_REFUSED,
 };
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
@@ -278,6 +278,7 @@ pub use stage::Stage;
 pub use subject_log::{LoggedSubject, SubjectLog};
 pub use traceparent::{otel_int, TraceHook, TraceParent, OTEL_TARGET};
 pub use user_credential::{
-    CredentialKey, CredentialUser, InvalidUserToken, Obtained, SearchList, UserCredential,
-    UserCredentialError, UserCredentialSource, UserCredentialSourceError, UserCredentialSources,
+    CredentialKey, CredentialUser, InvalidSignIn, InvalidUserToken, Obtained, SearchList, SignIn,
+    UserCredential, UserCredentialError, UserCredentialSource, UserCredentialSourceError,
+    UserCredentialSources,
 };

@@ -654,6 +654,24 @@ impl Authorizer for ServerAuthorizer {
         self.pipeline.room_to_record().await
     }
 
+    async fn stop_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> Vec<AuthDecision> {
+        let (chain, allowed) = (chain.clone(), allowed.to_vec());
+        on_blocking_pool(&self.pipeline, move |p| {
+            p.stop_all_allowed(&chain, &allowed, reason, why, now)
+        })
+        .await
+        .into_iter()
+        .map(auth_decision)
+        .collect()
+    }
+
     async fn record_result(
         &self,
         call: &ResultCall,

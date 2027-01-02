@@ -336,8 +336,11 @@ async fn a_credential_made_for_another_user_is_not_sent() {
         fn to_search_for(&self, user: &attenuo_proxy::CredentialUser) -> attenuo_proxy::SearchList {
             self.0.to_search_for(user)
         }
-        fn refused(&self, credential: &attenuo_proxy::UserCredential) {
-            self.0.refused(credential);
+        fn refused(
+            &self,
+            credential: &attenuo_proxy::UserCredential,
+        ) -> Option<attenuo_proxy::SignIn> {
+            self.0.refused(credential)
         }
     }
 
@@ -617,7 +620,7 @@ async fn a_source_that_fails_sends_nothing_and_keeps_no_id() {
     s.initialize().await;
     for (error, status, code, reason, retry_after) in failures() {
         s.source.expire_all();
-        s.source.fail(Some(error));
+        s.source.fail(Some(error.clone()));
         let before = s.upstream.seen().len();
         let answer = s.post(Some(SESSION), &call(7, "read_it")).await;
         assert_eq!(answer.status.as_u16(), status, "{error:?}");
@@ -715,7 +718,7 @@ async fn a_source_that_fails_keeps_the_charge_and_the_approval_used() {
     let failures = failures().map(|(error, _, _, reason, _)| (Some(error), reason));
     for (error, reason) in failures.into_iter().chain([(None, "upstream_unreachable")]) {
         let source = MemorySource::new(ISSUER);
-        source.fail(error);
+        source.fail(error.clone());
         let url = error.map_or_else(|| down.clone(), |_| task.url("/mcp"));
         let config = ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),

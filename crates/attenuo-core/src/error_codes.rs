@@ -61,7 +61,7 @@ use crate::jsonrpc::{
     CODE_INVALID_PARAMS as INVALID_PARAMS, CODE_INVALID_REQUEST as INVALID_REQUEST,
     CODE_PARSE_ERROR as PARSE, CODE_TOO_MANY as TOO_MANY, CODE_UNAUTHORIZED as UNAUTHORIZED,
     CODE_UNAVAILABLE as UNAVAILABLE, CODE_UNKNOWN_SERVER as UNKNOWN_SERVER,
-    CODE_UPSTREAM as UPSTREAM,
+    CODE_UPSTREAM as UPSTREAM, CODE_URL_ELICITATION_REQUIRED as OPEN_URL,
 };
 
 const fn r(status: u16, error: &'static str) -> Rest {
@@ -412,6 +412,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("upstream_invalid_response", NONE, &[j(UPSTREAM, 502)], "The upstream's answer is not one the proxy can filter or label."),
     e("upstream_not_event_stream", NONE, &[j(UPSTREAM, 502)], "The upstream answered a `GET` with something other than an event stream."),
     d("upstream_request_refused", NONE, DENY, "An upstream sent a `sampling/` or `elicitation/` request, or an error answer asking for URL elicitation (`-32042`), that its `[[upstreams]]` entry does not allow. It is recorded and never relayed to the client: the upstream gets this error for a request, and the client gets it in place of the error answer."),
+    e("upstream_sign_in_required", NONE, &[j(OPEN_URL, 200), j(UPSTREAM, 200), j(UPSTREAM, 403)], "The upstream is called with the user's own sign-in ([ADR-0046](../decisions/0046-per-user-upstream-credentials.md) section 8), and the user has none that can be used. No setting turns such an upstream on yet. `-32042` goes to a client that said at `initialize` that it opens URLs, with the page in `data.elicitations`; any other client gets `-32005`, with the page's address, when there is one, in `data.url` and in the message. HTTP 403: the client sent no request that can have an answer. Found before the decision, it is recorded once and nothing is decided. Found later, each allowed call gets a second record that names its allow, unless the upstream got the call and refused the sign-in itself."),
     e("upstream_stream_end_shape", NONE, &[j(UPSTREAM, 200)], "The upstream sent an error in the shape of the proxy's stream end; the original is in `data.upstream_error`."),
     e("upstream_timeout", NONE, &[j(UPSTREAM, 504)], "The upstream did not answer in time; it may have acted on the request."),
     e("upstream_unreachable", NONE, &[j(UPSTREAM, 502)], "The upstream could not be reached; nothing was sent."),

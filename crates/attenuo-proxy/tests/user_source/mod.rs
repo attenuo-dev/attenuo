@@ -5,14 +5,16 @@
 // Each test binary uses its own part of this module.
 #![allow(dead_code)]
 
+pub mod sign_in;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use attenuo_core::DelegationChain;
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_proxy::{
-    CredentialKey, CredentialUser, Obtained, SearchList, UserCredential, UserCredentialError,
-    UserCredentialSource,
+    CredentialKey, CredentialUser, Obtained, SearchList, SignIn, UserCredential,
+    UserCredentialError, UserCredentialSource,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -230,7 +232,7 @@ impl UserCredentialSource for MemorySource {
         let mut held = self.held.subscribe();
         held.wait_for(|held| !held).await.unwrap();
         tokio::task::yield_now().await;
-        if let Some(error) = self.state().fail {
+        if let Some(error) = self.state().fail.clone() {
             return Err(error);
         }
         Ok(Obtained::after_waiting(self.make(key).1))
@@ -245,12 +247,13 @@ impl UserCredentialSource for MemorySource {
         state.got.get(user).into_iter().flatten().cloned().collect()
     }
 
-    fn refused(&self, credential: &UserCredential) {
+    fn refused(&self, credential: &UserCredential) -> Option<SignIn> {
         let mut state = self.state();
         state.refused.push(credential.clone());
         state.to_send.retain(|_, c| c != credential);
         drop(state);
         self.refusals.send_modify(|n| *n += 1);
+        None
     }
 }
 

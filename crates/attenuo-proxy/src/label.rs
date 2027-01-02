@@ -146,7 +146,7 @@ use uuid::Uuid;
 use crate::auth::{Authorizer, REASON_LABEL_ERROR};
 use crate::filter::{same_id, ListKind};
 use crate::jsonrpc::{self, attenuo_error, denied_response, error_response, id_of, CODE_DENIED};
-use crate::proxy::upstream_requests::UpstreamRequests;
+use crate::proxy::upstream_requests::{is_sign_in_lookalike, UpstreamRequests};
 
 /// "Method not found" of JSON-RPC 2.0, section 5.1 ([`method_not_found`]).
 const CODE_METHOD_NOT_FOUND: i64 = -32601;
@@ -1912,12 +1912,15 @@ enum Labelled {
     /// Dropped (`null`): an error with a null or missing id in a body that answers no request
     /// ([`Labeller::dropping_errors_without_id`]).
     Dropped,
+    /// Relayed without what made it read as the proxy's own answer for a user who has to sign
+    /// in ([`UpstreamRequests::disown_sign_in`]).
+    Disowned,
 }
 
 /// How many messages of a body [`Labeller::label_value`] changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Changes {
-    /// Withheld or replaced, for any reason.
+    /// Withheld, replaced or relayed in part, for any reason.
     pub(crate) changed: usize,
     /// Of those, the ones withheld or replaced because they could not be labelled.
     pub(crate) withheld: usize,
@@ -1931,7 +1934,9 @@ impl Changes {
                 self.changed += 1;
                 self.withheld += 1;
             }
-            Labelled::Rewritten | Labelled::Refused | Labelled::Dropped => self.changed += 1,
+            Labelled::Rewritten | Labelled::Refused | Labelled::Dropped | Labelled::Disowned => {
+                self.changed += 1;
+            }
         }
     }
 }
@@ -2012,7 +2017,7 @@ impl Labeller {
         }
         let id = id_of(msg);
         if !self.record_message(msg).await {
-            return Labelled::Kept;
+            return self.disown_sign_in(msg);
         }
         // As for a call the proxy answered itself: the upstream's answer, sent again on a
         // resumed stream, must not pass for it.
@@ -2055,6 +2060,18 @@ impl Labeller {
     async fn refuse_url_elicitation(&self, msg: &mut Value) {
         if let Some(origin) = &self.origin {
             *msg = origin.requests.refuse_url_elicitation(msg).await;
+        }
+    }
+
+    /// Take what reads as the proxy's own answer for a user who has to sign in out of `msg`, an
+    /// answer that is relayed ([`UpstreamRequests::disown_sign_in`]).
+    fn disown_sign_in(&self, msg: &mut Value) -> Labelled {
+        match &self.origin {
+            Some(origin) if is_sign_in_lookalike(msg) => {
+                origin.requests.disown_sign_in(msg);
+                Labelled::Disowned
+            }
+            _ => Labelled::Kept,
         }
     }
 
@@ -2149,6 +2166,7 @@ impl Labeller {
                 || self.matches(m)
                 || self.refuses_url_elicitation(m)
                 || self.is_undecided_error(m)
+                || is_sign_in_lookalike(m)
         };
         match body {
             Value::Array(items) => items.iter().any(labelled),
@@ -2161,8 +2179,10 @@ impl Labeller {
     /// missing id, is recorded as such, and becomes `null` when that fails. So is an error
     /// answer to a request that got no decision
     /// ([`label_undecided_error`](Self::label_undecided_error)). An error answer asking for URL
-    /// elicitation that the upstream may not send is replaced by the proxy's refusal, after it is recorded as the answer of the call it answers, if any. Returns
-    /// what became of it.
+    /// elicitation that the upstream may not send is replaced by the proxy's refusal, after it is
+    /// recorded as the answer of the call it answers, if any. Any other error answer that reads as
+    /// the proxy's own for a user who has to sign in is relayed without what makes it so, after it
+    /// is recorded. Returns what became of it.
     async fn label_message(&self, msg: &mut Value) -> Labelled {
         if self.is_upstream_message(msg) {
             if self.refuse_request(msg).await {
@@ -2188,12 +2208,12 @@ impl Labeller {
                 if self.record_message(msg).await {
                     return Labelled::Withheld;
                 }
-                return Labelled::Kept;
+                return self.disown_sign_in(msg);
             }
             if self.is_undecided_error(msg) {
                 return self.label_undecided_error(msg).await;
             }
-            return Labelled::Kept;
+            return self.disown_sign_in(msg);
         };
         // The exported `attenuo.record_result` span: a child of the response span when the
         // body is buffered, or (on a stream, after the request returned) a new span linked to
@@ -2230,7 +2250,7 @@ impl Labeller {
                 self.refuse_url_elicitation(msg).await;
                 Labelled::Refused
             }
-            Ok(()) => Labelled::Kept,
+            Ok(()) => self.disown_sign_in(msg),
             Err(reason) => {
                 span.record("attenuo.reason", reason.as_str());
                 // The tool name is the caller's: Debug-format it (SR-18).
