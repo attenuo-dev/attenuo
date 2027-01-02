@@ -190,6 +190,19 @@ fn a_form_counts_its_fields_and_the_json_in_them() {
     assert!(form("Application/X-WWW-Form-Urlencoded ; charset=utf-8"));
     assert!(!form("application/json"));
     assert!(!is_form(&HeaderMap::new()));
+
+    // The content type says how a body is counted, and braces are objects in both.
+    for (of, name, want) in [
+        ("application/x-www-form-urlencoded", "a={%7B", 2 + 2 + 2 * 2),
+        ("application/json", "[{},{}]", 5 + 2 * 2),
+        ("application/json", r#""a&b&c""#, 1),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, of.parse().unwrap());
+        let mut values = Values::of(&h);
+        values.read(name.as_bytes());
+        assert_eq!(values.units(0), want, "{name}");
+    }
 }
 
 /// A room of `most` units that notes what is held.
@@ -339,6 +352,14 @@ async fn a_body_past_a_limit_or_without_room_is_refused_and_holds_nothing() {
         assert!(matches!(e, Err(BodyRefused::NoRoom)));
         assert_eq!(small.held(), 0);
     }
+
+    // One that says it is too long is refused before any of it is read.
+    let unread =
+        Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+    let headers = json_headers(Some((1 << 20) + 1));
+    let e = read(&headers, unread, LIMITS, Some(&room), "run");
+    let e = futures_util::FutureExt::now_or_never(e).expect("refused at once");
+    assert!(matches!(e, Err(BodyRefused::TooManyBytes)));
 
     // A body that never ends is given up at the first piece past the limit.
     let endless = futures_util::stream::iter(0..).map(|i| {

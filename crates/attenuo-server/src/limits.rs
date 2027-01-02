@@ -2750,6 +2750,20 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    /// A request has a place to keep what it takes on a listener with the deadlines alone, as the
+    /// admin listener and the console are for their platform routes.
+    #[tokio::test]
+    async fn a_request_has_a_place_without_a_cap() {
+        let (limits, _) = limits(|_| {});
+        let held = || async { crate::place::current().is_some().to_string() };
+        let app = axum::Router::new()
+            .route("/place", axum::routing::get(held))
+            .layer(axum::middleware::from_fn_with_state(limits, deadlines));
+        let answer = send(&app, "GET", "/place").await;
+        let text = axum::body::to_bytes(answer.into_body(), 100).await.unwrap();
+        assert_eq!(text, "true");
+    }
+
     /// SR-109: a full peer table does not refuse agents. Requests that authenticate an agent
     /// are never counted against their peer address, so an agent's address is never in the
     /// table. Once `rate_limit_max_keys` other addresses each sent one unauthenticated request

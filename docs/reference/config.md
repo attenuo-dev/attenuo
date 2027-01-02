@@ -1404,7 +1404,7 @@ The largest body that the limits allow, in values and in bytes (`[proxy] max_req
 | Known: a run (the chain's root lease) at the proxy, the gateway route and the AuthZEN routes, or an operator at the admin routes | 4 | 3 | 2 | 1 |
 | Not known before the body is read: `POST /token`, and AuthZEN requests with an unsigned chain, by peer address (IPv6 by /64) | 3 | 2 | 1 | 1 |
 
-So requests nobody has signed in for take no room of those who have. At the default limits all of these together take at most about 2 GiB, and with every place of `max_in_flight` taken by a body just under the 1,000 units, the request bodies of the whole server take at most about 3.2 GiB. The room grows with `max_body_values` and `[proxy] max_request_body_bytes`: with 200,000 values it is about 3.6 GiB for the long ones. What upstreams answer is not counted here ([`[proxy] max_upstream_body_bytes`](#proxy)).
+So requests nobody has signed in for take no room of those who have. At the default limits all of these together take at most about 2 GiB, and with every place of `max_in_flight` taken by a body just under the 1,000 units, the request bodies of the whole server take at most about 3.2 GiB. That is the sum if every body is of the dearest kind and all of them are decided at the same moment: a server (Linux, glibc) with all of these places in use by tool calls and token requests was measured at 1.4 GiB. The room grows with `max_body_values` and `[proxy] max_request_body_bytes`: with 200,000 values it is about 3.6 GiB for the long ones. What upstreams answer is not counted here ([`[proxy] max_upstream_body_bytes`](#proxy)).
 
 ## `[dev]`
 

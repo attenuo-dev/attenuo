@@ -159,3 +159,43 @@ async fn a_batch_does_not_hold_its_defaults_for_each_entry() {
     println!("one entry {one}, 64 entries {all}, {} a unit", all / units);
     assert!(all < one + one / 4, "{one} {all}");
 }
+
+/// Entries under one chain keep it once, and each is checked under its own.
+#[test]
+fn entries_under_one_chain_keep_it_once() {
+    let now = time::OffsetDateTime::now_utc();
+    let chain = |lease: &str| {
+        DelegationChain::root(
+            attenuo_core::OriginatingUser {
+                subject: "alice".into(),
+                issuer: "idp".into(),
+                authenticated_at: now,
+                attributes: Default::default(),
+            },
+            attenuo_core::AgentId::new("planner"),
+            attenuo_core::CapabilitySet::from_iter([attenuo_core::Capability::new(
+                "github",
+                "read_file",
+            )]),
+            now,
+            time::Duration::hours(1),
+            attenuo_core::LeaseId::new(lease),
+        )
+        .unwrap()
+    };
+    let (one, other) = (chain("l1"), chain("l2"));
+    let mut kept = Vec::new();
+    for (i, chain) in [&one, &other, &one, &other].into_iter().enumerate() {
+        let allowed = Allowed {
+            chain: chain.clone(),
+            call: ToolCall::new("github", "read_file", json!({})),
+            decision_id: uuid::Uuid::new_v4(),
+            pep_authenticated: false,
+        };
+        let allowed = allowed.keep(&kept);
+        assert_eq!(*allowed.chain, *chain);
+        kept.push((i, allowed));
+    }
+    assert!(Arc::ptr_eq(&kept[0].1.chain, &kept[2].1.chain));
+    assert!(Arc::ptr_eq(&kept[1].1.chain, &kept[3].1.chain));
+}

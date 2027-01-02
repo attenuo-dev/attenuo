@@ -133,7 +133,33 @@ impl Harness {
         conn
     }
 
-    /// Ask until the answer is one of `want`, for what other requests take or give back.
+    /// A [`stalled`](Self::stalled) request that holds room, and the answer of a long one beside
+    /// it. Whichever of the two comes first has the room, so a stalled one that was refused is
+    /// sent again.
+    async fn filled(
+        &self,
+        stalled: (&str, Option<&str>),
+        path: &str,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> (TcpStream, Value) {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let mut conn = self.stalled(stalled.0, stalled.1).await;
+        loop {
+            let (status, v) = self.post(path, bearer, body.to_owned()).await;
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                return (conn, v);
+            }
+            assert!(std::time::Instant::now() < end, "{path}: {status} {v}");
+            let answered = conn.try_read(&mut [0; 1]).is_ok();
+            if answered {
+                conn = self.stalled(stalled.0, stalled.1).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Ask until the answer is `want`, for what other requests take or give back.
     async fn until(&self, want: StatusCode, path: &str, bearer: Option<&str>, body: &str) -> Value {
         let end = std::time::Instant::now() + Duration::from_secs(20);
         loop {
@@ -202,15 +228,8 @@ async fn a_run_at_its_room_leaves_the_room_of_others() {
     let h = Harness::start(|_| {}).await;
     let (alice, bob) = (h.root("alice").await, h.root("bob").await);
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
-    let stalled = h.stalled("/mcp/github", Some(&alice)).await;
-    let v = h
-        .until(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "/mcp/github",
-            Some(&alice),
-            &long(&list),
-        )
-        .await;
+    let mcp = ("/mcp/github", Some(alice.as_str()));
+    let (stalled, v) = h.filled(mcp, mcp.0, mcp.1, &long(&list)).await;
     assert_eq!(v["error"]["code"], -32006, "{v}");
     assert_eq!(v["error"]["data"]["reason"], "overloaded", "{v}");
     assert!(h.shed() >= 1);
@@ -234,9 +253,8 @@ async fn a_run_at_its_room_leaves_the_room_of_others() {
 async fn callers_nobody_knows_take_no_room_of_those_who_are_known() {
     let h = Harness::start(|_| {}).await;
     let root = h.root("alice").await;
-    let stalled = h.stalled("/token", None).await;
-    let v = h
-        .until(StatusCode::SERVICE_UNAVAILABLE, "/token", None, &long("{}"))
+    let (stalled, v) = h
+        .filled(("/token", None), "/token", None, &long("{}"))
         .await;
     assert_eq!(v["error"], "temporarily_unavailable", "{v}");
     assert_eq!(v["error_description"], "overloaded", "{v}");
@@ -305,14 +323,8 @@ async fn an_unsigned_chain_is_read_as_an_unknown_callers() {
     })
     .await;
     let root = h.root("alice").await;
-    let stalled = h.stalled(AUTHZEN[1], None).await;
-    let v = h
-        .until(
-            StatusCode::SERVICE_UNAVAILABLE,
-            AUTHZEN[0],
-            None,
-            &long(&evaluation()),
-        )
+    let (stalled, v) = h
+        .filled((AUTHZEN[1], None), AUTHZEN[0], None, &long(&evaluation()))
         .await;
     assert_eq!(v["error_description"], "overloaded", "{v}");
     let (status, v) = h.post(AUTHZEN[0], Some(&root), long(&evaluation())).await;
