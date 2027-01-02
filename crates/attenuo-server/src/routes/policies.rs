@@ -373,7 +373,9 @@ fn dry_run(tenant: &TenantCtx, body: &Bytes, now: OffsetDateTime) -> Result<Json
     };
     let mut o = tenant
         .pipeline
-        .evaluate_policy(engine, &chain, &call, &labels, now);
+        .evaluate_policy(engine, &chain, &call, &labels, now)
+        // The request went while this waited for its turn: nobody is answered.
+        .ok_or_else(crate::error::overloaded)?;
     if let Some(Err(reason)) = resources
         .as_ref()
         .map(|r| tenant.resource_indicators.binding().check(&call.server, r))

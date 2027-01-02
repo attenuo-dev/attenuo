@@ -1,6 +1,7 @@
 //! Turns for work that only computes and holds much memory while it does: no more of it runs at
 //! once than the machine has cores. More threads would finish none of it sooner, and each would
-//! hold what it works on meanwhile.
+//! hold what it works on meanwhile. With tenancy on the turns of the tenants
+//! (`crate::authz::turns`) are for this too, and these are not asked for.
 
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 

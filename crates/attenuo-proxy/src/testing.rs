@@ -1071,6 +1071,8 @@ pub struct StaticAuthorizer {
     catalog: Option<std::collections::HashSet<(String, String)>>,
     results: Arc<Mutex<Vec<RecordedResult>>>,
     fail_results: Arc<std::sync::atomic::AtomicBool>,
+    room: Option<Arc<tokio::sync::Semaphore>>,
+    rooms_held: Arc<Mutex<Vec<bool>>>,
     hints: Arc<Mutex<Vec<ObservedHints>>>,
     ask_for: std::collections::HashSet<String>,
     contexts: Arc<Mutex<Vec<crate::auth::CallContext>>>,
@@ -1310,6 +1312,23 @@ impl StaticAuthorizer {
         } else {
             failing.remove(method);
         }
+    }
+
+    /// Have room for the messages of streams only as far as `places` has permits
+    /// ([`Authorizer::room_to_record`]).
+    pub fn with_room(mut self, places: Arc<tokio::sync::Semaphore>) -> Self {
+        self.room = Some(places);
+        self
+    }
+
+    /// For each result and message reported, in order: did it have the room of its stream?
+    pub fn rooms_held(&self) -> Vec<bool> {
+        self.rooms_held.lock().expect("rooms mutex").clone()
+    }
+
+    fn note_room(&self) {
+        let has = crate::auth::Room::current().is_some();
+        self.rooms_held.lock().expect("rooms mutex").push(has);
     }
 
     /// Make [`Authorizer::record_result`] fail with `label_error` (or succeed again).
@@ -1592,21 +1611,28 @@ impl Authorizer for StaticAuthorizer {
         ));
     }
 
+    async fn room_to_record(&self) -> Option<crate::auth::Room> {
+        let places = Arc::clone(self.room.as_ref()?);
+        let place = places.acquire_owned().await;
+        Some(crate::auth::Room::new(place))
+    }
+
     async fn record_result(
         &self,
         call: &attenuo_core::ResultCall,
         decision_id: uuid::Uuid,
-        result: &Value,
+        result: &Arc<Value>,
         is_error: bool,
         _now: OffsetDateTime,
     ) -> Result<(), String> {
+        self.note_room();
         self.results
             .lock()
             .expect("results mutex")
             .push(RecordedResult {
                 call: call.clone(),
                 decision_id,
-                result: result.clone(),
+                result: Value::clone(result),
                 is_error,
             });
         if self.fail_results.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1619,15 +1645,16 @@ impl Authorizer for StaticAuthorizer {
     async fn record_upstream_message(
         &self,
         message: &attenuo_core::ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         _now: OffsetDateTime,
     ) -> Result<(), String> {
+        self.note_room();
         self.messages
             .lock()
             .expect("messages mutex")
             .push(RecordedMessage {
                 message: message.clone(),
-                value: value.clone(),
+                value: Value::clone(value),
             });
         let failing = self.fail_messages.lock().expect("fail messages mutex");
         if failing.contains(&message.tool) {

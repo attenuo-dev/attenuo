@@ -105,7 +105,13 @@ impl Cutter {
             ));
         }
         self.scan -= end;
-        Ok(self.buf.drain(..end).collect())
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        // The buffer itself goes on, so that a large event is not there twice and its memory
+        // does not stay with the stream.
+        let rest = self.buf.split_off(end);
+        Ok(std::mem::replace(&mut self.buf, rest))
     }
 }
 
@@ -309,9 +315,12 @@ pub(crate) fn rewrite_event(
     let text = relayed(event)?;
     let lines = split_lines(&text);
     let data = data_lines(&lines);
-    let parsed = (!data.is_empty())
-        .then(|| parse_data(&data.join("\n")))
-        .flatten();
+    // A large event is not copied more than it has to be: almost all have one line of data.
+    let parsed = match data[..] {
+        [] => None,
+        [one] => parse_data(one),
+        _ => parse_data(&data.join("\n")),
+    };
     let Some(mut message) = parsed else {
         if data.is_empty() {
             out.extend_from_slice(text.as_bytes());
@@ -346,8 +355,7 @@ pub(crate) fn rewrite_event(
         }
         return Ok(());
     }
-    let encoded = serde_json::to_string(&message)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    out.reserve(text.len() + 16);
     let mut wrote_data = false;
     for line in lines.iter().filter(|l| !l.is_empty()) {
         let is_data = line
@@ -355,7 +363,10 @@ pub(crate) fn rewrite_event(
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
         if is_data {
             if !wrote_data {
-                out.extend_from_slice(format!("data: {encoded}\n").as_bytes());
+                out.extend_from_slice(b"data: ");
+                serde_json::to_writer(&mut *out, &message)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                out.push(b'\n');
                 wrote_data = true;
             }
         } else {
@@ -524,6 +535,20 @@ mod tests {
             out.extend(r.push(c, &mut f).unwrap());
         }
         String::from_utf8(out).unwrap()
+    }
+
+    /// The memory of a large event goes on with it: the stream keeps only what came after.
+    #[test]
+    fn a_large_event_leaves_no_large_buffer() {
+        let mut cut = Cutter::new(MAX_EVENT_BYTES);
+        let event = format!("data: {}\n\n", "x".repeat(1 << 20)).into_bytes();
+        let (first, rest) = event.split_at(event.len() / 2);
+        assert!(cut.push(first).unwrap().is_empty());
+        let out = cut.push(&[rest, b"data: n"].concat()).unwrap();
+        assert!(out == event);
+        assert_eq!(cut.buf, b"data: n");
+        assert!(cut.buf.capacity() < 1 << 10);
+        assert_eq!(cut.push(b"ext\n\n").unwrap(), b"data: next\n\n");
     }
 
     #[test]

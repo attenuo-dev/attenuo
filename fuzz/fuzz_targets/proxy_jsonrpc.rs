@@ -181,7 +181,7 @@ impl Authorizer for FuzzAuth {
         &self,
         call: &ResultCall,
         _decision_id: uuid::Uuid,
-        _result: &Value,
+        _result: &Arc<Value>,
         _is_error: bool,
         _now: OffsetDateTime,
     ) -> std::result::Result<(), String> {
@@ -201,13 +201,13 @@ impl Authorizer for FuzzAuth {
     async fn record_upstream_message(
         &self,
         _message: &ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         _now: OffsetDateTime,
     ) -> std::result::Result<(), String> {
         if value.pointer("/error/code") == Some(&json!(FAILING_CODE)) {
             return Err(REASON_LABEL_ERROR.into());
         }
-        upstream_messages().lock().unwrap().push(value.clone());
+        upstream_messages().lock().unwrap().push(Value::clone(value));
         Ok(())
     }
 }

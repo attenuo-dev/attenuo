@@ -1749,6 +1749,25 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
+/// The place of [`result_part`] in `msg`, and its second answer.
+fn result_slot(msg: &mut Value) -> (&mut Value, bool) {
+    let (part, is_error) = result_part(msg);
+    let name = match () {
+        () if std::ptr::eq(part, msg) => return (msg, is_error),
+        () if is_error => "error",
+        () => "result",
+    };
+    (&mut msg[name], is_error)
+}
+
+/// The place of [`message_part`] in `msg`. `None`: it has no `params`, and the part is `null`.
+fn message_slot(msg: &mut Value) -> Option<&mut Value> {
+    if std::ptr::eq(message_part(msg), msg) {
+        return Some(msg);
+    }
+    msg.get_mut("params")
+}
+
 /// Is `msg` a response that names no request: no string `method`, and an `id` that is `null` or
 /// missing? No entry is ever awaited under such an id, so it is the answer to no call, yet a
 /// client may take it for the answer to the one request it waits for. The proxy records it as
@@ -2069,10 +2088,17 @@ impl Labeller {
             return false;
         }
         let message = origin.message(method);
+        // Lent for the call and put back: the authorizer may read it on another thread, and a
+        // copy would cost as much as the message is long.
+        let mut slot = message_slot(msg);
+        let part = Arc::new(slot.as_deref_mut().map_or(Value::Null, Value::take));
         let recorded = self
             .authorizer
-            .record_upstream_message(&message, message_part(msg), OffsetDateTime::now_utc())
+            .record_upstream_message(&message, &part, OffsetDateTime::now_utc())
             .await;
+        if let Some(slot) = slot {
+            *slot = Arc::unwrap_or_clone(part);
+        }
         match recorded {
             Ok(()) => false,
             Err(reason) if reason == attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD => {
@@ -2189,7 +2215,6 @@ impl Labeller {
             }
             return self.disown_sign_in(msg);
         };
-        let (part, is_error) = result_part(msg);
         // The exported `attenuo.record_result` span: a child of the response span when the
         // body is buffered, or (on a stream, after the request returned) a new span linked to
         // the request that made the call. The authorizer fills in the label and the audit seq.
@@ -2204,17 +2229,21 @@ impl Labeller {
         if let (Some(hook), Some(origin)) = (self.authorizer.trace(), pending.origin) {
             hook.link_detached(&span, origin);
         }
+        // Lent for the call and put back, as in `record_message`.
+        let (slot, is_error) = result_slot(msg);
+        let part = Arc::new(slot.take());
         let recorded = self
             .authorizer
             .record_result(
                 &pending.call,
                 pending.decision_id,
-                part,
+                &part,
                 is_error,
                 OffsetDateTime::now_utc(),
             )
             .instrument(span.clone())
             .await;
+        *slot = Arc::unwrap_or_clone(part);
         match recorded {
             Ok(()) if refuse => {
                 // Recorded as the call's answer, which it is; the client gets the refusal.
@@ -2269,15 +2298,29 @@ impl Labeller {
     /// or missing id, is recorded; if any of its messages had to be replaced or withheld it is
     /// emitted again as one `message` event with the new data (not at all when none is left),
     /// otherwise byte for byte. An event with data the proxy cannot parse is dropped (SR-79).
+    /// An event with data has the authorizer's room before it is parsed here
+    /// ([`Authorizer::room_to_record`]).
     pub(crate) async fn label_events(&self, chunk: &[u8]) -> Vec<u8> {
         if !self.may_answer() {
             return chunk.to_vec();
         }
-        let mut out = Vec::with_capacity(chunk.len());
+        let mut out = Vec::new();
         for event in crate::sse::split_events(chunk) {
+            // Before the event is parsed here: see `Authorizer::room_to_record`. An event that names
+            // no data (a heartbeat) holds nothing to record and does not wait.
+            let room = if event.windows(4).any(|w| w == b"data") {
+                self.authorizer.room_to_record().await
+            } else {
+                None
+            };
             match crate::sse::event_json(event) {
                 Some(mut v) if self.answers_any(&v) => {
-                    if self.label_value(&mut v).await.changed > 0 {
+                    let labelled = self.label_value(&mut v);
+                    let changes = match room {
+                        Some(room) => room.hold(labelled).await,
+                        None => labelled.await,
+                    };
+                    if changes.changed > 0 {
                         if !v.is_null() {
                             out.extend_from_slice(&crate::sse::message_event(&v));
                         }
@@ -2470,27 +2513,48 @@ mod tests {
     }
 
     fn labeller(auth: Arc<StaticAuthorizer>) -> Labeller {
+        labeller_of(auth, 1)
+    }
+
+    /// The labeller of a `POST` with the calls 1 to `calls`.
+    fn labeller_of(auth: Arc<StaticAuthorizer>, calls: usize) -> Labeller {
         let chain = test_chain("user:a", "agent:a", [Capability::new("s", "*")]);
-        let call = PendingResult {
-            id: json!(1),
+        let ids: Vec<Value> = (1..=calls).map(|id| json!(id)).collect();
+        let call = |id: &Value| PendingResult {
+            id: id.clone(),
             call: ToolCall::new("s", "read", json!({})),
             decision_id: Uuid::nil(),
             origin: None,
         };
-        Labeller::new(
-            auth,
-            Arc::new(BodyAnswers::post(
-                vec![json!(1)],
-                vec![kept(&call, &chain)],
-                Vec::new(),
-            )),
-        )
+        let own = ids.iter().map(|id| kept(&call(id), &chain)).collect();
+        Labeller::new(auth, Arc::new(BodyAnswers::post(ids, own, Vec::new())))
     }
 
     /// `body` as the labeller of `l` gets it: its responses admitted first, as on every path.
     fn admitted(l: &Labeller, mut body: Value) -> Value {
         l.answers.admit_body(&mut body);
         body
+    }
+
+    /// What is lent to the authorizer is the part that is read, in each form of a message.
+    #[test]
+    fn the_slots_are_the_places_of_the_parts() {
+        for msg in [
+            json!({"id": 1, "result": {"a": 1}}),
+            json!({"id": 1, "error": {"code": 1}}),
+            json!({"id": 1, "error": {"code": 1}, "params": ["x"]}),
+            json!({"id": 1, "result": 1, "error": 2}),
+            json!({"id": 1, "result": {}, "method": ["x"]}),
+            json!({"method": "notifications/message", "params": {"data": "x"}}),
+            json!({"method": "notifications/message"}),
+            json!({"method": "notifications/message", "other": "x"}),
+            json!("text"),
+        ] {
+            let (part, is_error) = result_part(&msg);
+            assert_eq!(result_slot(&mut msg.clone()), (&mut part.clone(), is_error));
+            let slot = message_slot(&mut msg.clone()).map(|s| s.clone());
+            assert_eq!(slot.unwrap_or(Value::Null), *message_part(&msg), "{msg}");
+        }
     }
 
     #[test]
@@ -2569,6 +2633,60 @@ mod tests {
             "withheld when the label fails"
         );
         assert_eq!(msg["error"]["data"]["reason"], REASON_LABEL_ERROR);
+    }
+
+    /// A message of a stream waits for the authorizer's room before it is parsed here and before
+    /// more is read from the upstream, has it while it is recorded, and is not recorded when
+    /// its client goes before. What holds no data does not wait.
+    #[tokio::test]
+    async fn a_message_waits_for_room_at_its_stream() {
+        use futures_util::{FutureExt as _, StreamExt as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        let answer = |n: usize| json!({"jsonrpc": "2.0", "id": n, "result": {}});
+        let message = |n| Bytes::from(crate::sse::message_event(&answer(n)));
+        let places = Arc::new(Semaphore::new(0));
+        let auth = Arc::new(StaticAuthorizer::new().with_room(Arc::clone(&places)));
+        let read = Arc::new(AtomicUsize::new(0));
+        let chunks = [
+            Bytes::from_static(b": still here\n\n"),
+            message(1),
+            message(2),
+            Bytes::from_static(b"data: {not json\n\n"),
+            Bytes::from_static(b": still here\n\n"),
+        ];
+        let count = Arc::clone(&read);
+        let upstream = futures_util::stream::iter(chunks.clone()).map(move |c| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(c)
+        });
+        let l = labeller_of(auth.clone(), 3);
+        for n in [1, 2] {
+            admitted(&l, answer(n));
+        }
+        let mut relayed = Box::pin(label_stream(upstream, l));
+        let beat = relayed.next().now_or_never().expect("no wait");
+        assert_eq!(beat.unwrap().unwrap(), chunks[0]);
+        for (n, chunk) in [(1, &chunks[1]), (2, &chunks[2])] {
+            assert!(relayed.next().now_or_never().is_none(), "{n} waits");
+            assert_eq!(read.load(Ordering::SeqCst), n + 1, "nothing more is read");
+            assert_eq!(auth.recorded_results().len(), n - 1);
+            places.add_permits(1);
+            let out = relayed.next().now_or_never().expect("there is room");
+            assert_eq!(out.unwrap().unwrap(), *chunk);
+            assert_eq!(auth.recorded_results().len(), n);
+            assert_eq!(places.available_permits(), 1, "the room is free again");
+            places.forget_permits(1);
+        }
+        assert_eq!(auth.rooms_held(), [true, true]);
+        // What cannot be parsed waits too: nobody has tried yet.
+        assert!(relayed.next().now_or_never().is_none());
+        // The client goes.
+        drop(relayed);
+        places.add_permits(1);
+        assert_eq!(read.load(Ordering::SeqCst), 4);
+        assert_eq!(auth.recorded_results().len(), 2);
     }
 
     #[tokio::test]

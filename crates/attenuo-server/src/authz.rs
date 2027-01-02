@@ -36,7 +36,10 @@
 //!    lease, same call hash) whose holder binding the request proves (the DPoP key or TLS
 //!    client certificate of the request that asked for it, if any; ADR-0027) is taken from the
 //!    lease store and marked consumed (`ApprovalStore::take_approval`); Cedar then sees
-//!    `context.approval.present` and `by`. A granted one the request does not prove the
+//!    `context.approval.present` and `by`. With tenancy on the approval is only read here, and
+//!    taken once the policy has allowed the call, so that nothing is taken while the call waits
+//!    for its turn (`turns`). If another call took it meanwhile, the call is decided again
+//!    without it. A granted one the request does not prove the
 //!    binding of denies the call with `approval_invalid` and stays granted.
 //!    When the call presents a signed approval token ([`CallContext::approval_token`]), that
 //!    token decides instead: its signature, `typ` and `exp` must verify under the issuer key,
@@ -45,7 +48,8 @@
 //!    names (`jti`) is taken by id (`ApprovalStore::take_approval_by_id`), which checks the
 //!    approval's binding again. A token that fails any of this, or
 //!    names an approval that is consumed, declined, expired or bound to a dead lease, denies
-//!    the call with `approval_invalid` before the policy runs.
+//!    the call with `approval_invalid` before the policy runs (with tenancy on also after it,
+//!    when another call took the approval meanwhile).
 //! 4. **Policy.** `PolicyEngine::authorize_labelled`: the capability stage (including the
 //!    limit check: a call that would take any matching counter past its `max` is denied with
 //!    `budget_exhausted`, before Cedar), then Cedar, with the run's labels as
@@ -68,8 +72,8 @@
 //!    the run charged (SR-55).
 //! 6. **Audit.** A [`DecisionRecord`] is appended to the hash-chained log, and its id is the
 //!    decision id returned to the caller. If the append fails the call is denied with
-//!    `audit_error`: an action that cannot be recorded does not happen. An approval taken in
-//!    step 3 is given back when the call is not allowed or its record cannot be written, so
+//!    `audit_error`: an action that cannot be recorded does not happen. An approval taken for
+//!    the call is given back when the call is not allowed or its record cannot be written, so
 //!    it is spent exactly when an allowed decision that names it is in the log. A charge made
 //!    in step 5 is refunded the same way when the append fails (`RunLimits::refund`).
 //! 7. **Pending approval.** For `approval_required`, a pending approval is stored (or the
@@ -95,6 +99,7 @@ mod labels;
 mod pipeline;
 pub(crate) mod quarantine;
 mod shared_policy;
+pub(crate) mod turns;
 mod usage;
 mod windows;
 
@@ -114,8 +119,9 @@ pub(crate) use pipeline::SHORT_TEXTS;
 pub(crate) use pipeline::{issued_here, CHAIN_NOT_ISSUED_DETAIL};
 pub use pipeline::{
     Pipeline, PipelineDecision, DIAG_TENANT_QUOTA_EXCEEDED, DIAG_TOO_MANY_PENDING_APPROVALS,
-    REASON_AUDIT_ERROR, REASON_CHAIN_NOT_ISSUED, REASON_KEY_UNAVAILABLE, REASON_LABEL_ERROR,
-    REASON_LEASE_ERROR, REASON_LEASE_EXPIRED, REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN,
+    REASON_AUDIT_ERROR, REASON_CHAIN_NOT_ISSUED, REASON_DECISION_WAIT_EXCEEDED,
+    REASON_KEY_UNAVAILABLE, REASON_LABEL_ERROR, REASON_LEASE_ERROR, REASON_LEASE_EXPIRED,
+    REASON_LEASE_REVOKED, REASON_LEASE_UNKNOWN,
 };
 pub use shared_policy::SharedPolicy;
 pub use usage::{result_digest, usage_json, UNREADABLE_USAGE};
@@ -144,6 +150,9 @@ mod arg_taint_tests;
 /// be made to fail.
 #[cfg(test)]
 mod budget_tests;
+/// Whole decisions and results that wait for a turn.
+#[cfg(test)]
+pub(crate) mod decision_turn_tests;
 /// Runs that have read more than their span index holds.
 #[cfg(test)]
 mod index_incomplete_tests;

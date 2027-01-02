@@ -30,8 +30,7 @@ struct Args {
     accept_cluster_digests: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let path = args
         .config
@@ -44,6 +43,18 @@ async fn main() -> anyhow::Result<()> {
     config.apply_env();
     // A flag, never a key of the file: an acceptance stays one start's.
     config.store.accept_cluster_digests = args.accept_cluster_digests;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(attenuo_server::blocking_threads(&config))
+        .build()?
+        .block_on(run(&path, config, &overridden))
+}
+
+async fn run(
+    path: &std::path::Path,
+    config: Config,
+    overridden: &[attenuo_server::config::EnvOverride],
+) -> anyhow::Result<()> {
     // Before the first client is made: the span exporter's, below.
     config.outgoing_tls.apply()?;
     // The subscriber needs `[logging]` and `[telemetry]`, so it is installed once the file is

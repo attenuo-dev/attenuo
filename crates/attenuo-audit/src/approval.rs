@@ -377,6 +377,37 @@ pub(crate) fn check_cnf(cnf: Option<&attenuo_token::Confirmation>) -> Result<(),
     }
 }
 
+impl Approval {
+    /// The one of `candidates` (approvals for one call, as
+    /// [`crate::ApprovalStore::approvals_for_call`] reads them) that
+    /// [`crate::ApprovalStore::take_approval`] would take at `now` for the hop `lease` of the
+    /// run `chain_id` and for `holder`. Nothing is taken, and whether the lease is live is not
+    /// looked at.
+    ///
+    /// # Errors
+    ///
+    /// The id that [`ApprovalTake::OtherHolder`] would name: there is a usable approval, and
+    /// `holder` did not prove its binding.
+    pub fn to_take<'a>(
+        candidates: &'a [Approval],
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        holder: Holder<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<&'a Approval>, String> {
+        let usable = candidates
+            .iter()
+            .map(ApprovalFacts::of)
+            .enumerate()
+            .filter(|(_, a)| rules::usable_by_hop(a, chain_id, lease, now));
+        match rules::pick(usable, holder) {
+            Ok(i) => Ok(candidates.get(i)),
+            Err(ApprovalTake::OtherHolder(id)) => Err(id),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 /// What taking an approval for a call found ([`crate::ApprovalStore::take_approval`],
 /// [`crate::ApprovalStore::take_approval_by_id`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

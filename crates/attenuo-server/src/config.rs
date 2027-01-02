@@ -3718,6 +3718,18 @@ pub struct LimitsSection {
     /// ([`crate::body_rooms`]). Default 100000, between 1000 and 1000000.
     #[serde(default = "default_max_body_values")]
     pub max_body_values: u64,
+    /// With `[tenancy]` on: how many pieces of policy work run at once (evaluations of the
+    /// policy, and the digests and fingerprints of results), and one more for each tenant that
+    /// has none running. When all turns are taken the next one goes round the tenants that
+    /// wait, one each. Unset (the default): twice the cores the process may use, at least 4. Between 1 and 4096. Without tenancy
+    /// it has no effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_decisions_at_once: Option<u64>,
+    /// With `[tenancy]` on: how long, in seconds, a call waits for its turn and for the calls of
+    /// its run before it, both together. Past it the call is denied with the reason
+    /// `decision_wait_exceeded`. Default 10, between 1 and 60.
+    #[serde(default = "default_decision_wait_seconds")]
+    pub decision_wait_seconds: u64,
     /// How long, in seconds, a connection may take to send a request's headers, or stay idle
     /// between requests. Default 30, between 1 and 300.
     #[serde(default = "default_header_read_timeout_seconds")]
@@ -3793,6 +3805,8 @@ pub const DEFAULT_MAX_BODY_VALUES: u64 =
     attenuo_proxy::request_body::DEFAULT_MAX_BODY_VALUES as u64;
 /// Smallest `[limits] max_body_values`.
 pub const MIN_BODY_VALUES: u64 = 1_000;
+/// Default `[limits] decision_wait_seconds`.
+pub const DEFAULT_DECISION_WAIT_SECONDS: u64 = 10;
 /// Default `[limits] header_read_timeout_seconds` (hyper's own default).
 pub const DEFAULT_HEADER_READ_TIMEOUT_SECONDS: u64 = 30;
 /// Default `[limits] request_body_timeout_seconds`.
@@ -3827,6 +3841,10 @@ fn default_max_in_flight() -> u64 {
 
 fn default_max_body_values() -> u64 {
     DEFAULT_MAX_BODY_VALUES
+}
+
+fn default_decision_wait_seconds() -> u64 {
+    DEFAULT_DECISION_WAIT_SECONDS
 }
 
 fn default_header_read_timeout_seconds() -> u64 {
@@ -3866,6 +3884,8 @@ impl Default for LimitsSection {
         Self {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             max_body_values: DEFAULT_MAX_BODY_VALUES,
+            max_decisions_at_once: None,
+            decision_wait_seconds: DEFAULT_DECISION_WAIT_SECONDS,
             header_read_timeout_seconds: DEFAULT_HEADER_READ_TIMEOUT_SECONDS,
             request_body_timeout_seconds: DEFAULT_REQUEST_BODY_TIMEOUT_SECONDS,
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -3883,12 +3903,23 @@ impl Default for LimitsSection {
 }
 
 impl LimitsSection {
+    /// The line of turns for policy work with tenancy on (`max_decisions_at_once`).
+    pub(crate) fn turns(&self) -> std::sync::Arc<crate::authz::turns::Turns> {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let places = self.max_decisions_at_once.map_or((2 * cores).max(4), |n| {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        });
+        let wait = std::time::Duration::from_secs(self.decision_wait_seconds);
+        crate::authz::turns::Turns::new(places, wait)
+    }
+
     /// Check every key's range. Called at startup.
     ///
     /// # Errors
     ///
-    /// When a timeout is outside its range (`header_read_timeout_seconds` 1 to 300, the other
-    /// two 1 to 3600), `max_in_flight` or a rate is over 1000000, `rate_limit_max_keys` is
+    /// When a timeout is outside its range (`header_read_timeout_seconds` 1 to 300,
+    /// `decision_wait_seconds` 1 to 60, the other two 1 to 3600), `max_decisions_at_once` is
+    /// outside 1 to 4096, `max_in_flight` or a rate is over 1000000, `rate_limit_max_keys` is
     /// outside 100 to 1000000, or `max_body_values` is outside 1000 to 1000000; the message
     /// names the first.
     pub fn check(&self) -> anyhow::Result<()> {
@@ -3900,6 +3931,13 @@ impl LimitsSection {
                 MIN_BODY_VALUES,
                 MAX_LIMITS_COUNT,
             ),
+            (
+                "max_decisions_at_once",
+                self.max_decisions_at_once.unwrap_or(1),
+                1,
+                4_096,
+            ),
+            ("decision_wait_seconds", self.decision_wait_seconds, 1, 60),
             (
                 "header_read_timeout_seconds",
                 self.header_read_timeout_seconds,
@@ -6282,6 +6320,10 @@ mod tests {
             (1_024, 30, 30, 60)
         );
         assert_eq!(
+            (l.max_decisions_at_once, l.decision_wait_seconds),
+            (None, 10)
+        );
+        assert_eq!(
             (
                 l.token_requests_per_minute,
                 l.token_unauthenticated_requests_per_minute,
@@ -6312,6 +6354,44 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("admin_failed_auth_per_minute"));
+    }
+
+    /// The turns for policy work: both keys have a range, and the turns are those of the key or
+    /// else twice the cores, never under four.
+    #[test]
+    fn the_turns_for_policy_work_follow_their_keys() {
+        let limits = |text: &str| Config::from_toml(text).unwrap().limits;
+        for (key, good, bad) in [
+            ("max_decisions_at_once", [1, 4_096], [0, 4_097]),
+            ("decision_wait_seconds", [1, 60], [0, 61]),
+        ] {
+            for n in good {
+                limits(&format!("[limits]\n{key} = {n}\n")).check().unwrap();
+            }
+            for n in bad {
+                let e = limits(&format!("[limits]\n{key} = {n}\n")).check();
+                assert!(e.unwrap_err().to_string().contains(key), "{key} = {n}");
+            }
+        }
+        let set = limits("[limits]\nmax_decisions_at_once = 3\ndecision_wait_seconds = 7\n");
+        let turns = set.turns();
+        assert_eq!((turns.free(), turns.wait().as_secs()), (3, 7));
+        let cores = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(limits("").turns().free(), (2 * cores).max(4));
+    }
+
+    /// A thread for each request that may wait for its turn, with tenancy on alone.
+    #[test]
+    fn the_threads_for_blocking_work_follow_the_requests_at_once() {
+        let threads = |text: &str| crate::blocking_threads(&Config::from_toml(text).unwrap());
+        assert_eq!(threads(""), 512);
+        assert_eq!(threads("[limits]\nmax_in_flight = 5000\n"), 512);
+        let on = "[tenancy]\nenabled = true\ndirectory = \"/t\"\nkeys_directory = \"/k\"\n";
+        assert_eq!(threads(on), 1_536);
+        for (n, want) in [(1, 513), (9_488, 10_000), (9_489, 10_000), (0, 10_000)] {
+            let text = format!("{on}[limits]\nmax_in_flight = {n}\n");
+            assert_eq!(threads(&text), want, "{n}");
+        }
     }
 
     /// The section digests an agents reload compares: the example (every section in use)

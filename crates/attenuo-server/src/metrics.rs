@@ -505,6 +505,7 @@ pub struct Metrics {
     /// SR-55: time to acquire a run's lock, observed once per guarded decision (its count is
     /// the guarded decisions).
     run_lock_wait: Histogram,
+    turn_wait: Histogram,
     /// The background WAL checkpointer of the audit store, when there is one.
     wal: OnceLock<WalSource>,
     /// The audit store's shed appends (the SQLite store's `append_stats`, set at start).
@@ -743,6 +744,7 @@ impl Default for Metrics {
             taint_matches: Default::default(),
             index_incomplete: Default::default(),
             run_lock_wait: Histogram::new(&STAGE_BUCKETS),
+            turn_wait: Histogram::new(&STAGE_BUCKETS),
             wal: OnceLock::new(),
             append: OnceLock::new(),
             signer: OnceLock::new(),
@@ -1841,6 +1843,17 @@ impl Metrics {
         self.index_incomplete[usize::from(!allowed)].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record how long a piece of policy work waited for its turn.
+    pub(crate) fn observe_turn_wait(&self, d: Duration) {
+        self.turn_wait.observe(d);
+    }
+
+    /// How many waits for a turn were recorded.
+    #[cfg(test)]
+    pub(crate) fn turn_waits(&self) -> u64 {
+        self.turn_wait.count.load(Ordering::Relaxed)
+    }
+
     /// Record how long a guarded decision waited for its run's lock (SR-55).
     pub fn observe_run_lock_wait(&self, d: Duration) {
         self.run_lock_wait.observe(d);
@@ -2641,6 +2654,12 @@ impl Metrics {
             "run_lock_wait_seconds",
             "Time a decision waited for its delegation run's lock (SR-55); only decisions whose \
              policy input includes run limits or run usage take it.",
+        );
+        self.turn_wait.render(
+            &mut out,
+            "turn_wait_seconds",
+            "With tenancy on: time a piece of policy work (the evaluation of a call, or the \
+             digest and fingerprints of a result) waited for its turn while other work of its tenant ran.",
         );
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
@@ -4409,6 +4428,7 @@ mod tests {
         assert!(text
             .contains("attenuo_approvals_decided_total{outcome=\"declined\",by=\"operator\"} 0\n"));
         assert!(text.contains("attenuo_run_lock_wait_seconds_count 0\n"));
+        assert!(text.contains("attenuo_turn_wait_seconds_count 0\n"));
         assert!(text.contains("attenuo_audit_checkpoint_last_timestamp_seconds 0\n"));
         // No WAL source, no WAL series.
         assert!(!text.contains("audit_wal_"));
