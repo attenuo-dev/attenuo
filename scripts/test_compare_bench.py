@@ -1,6 +1,8 @@
 """Exercise the proxy report comparison without starting a server."""
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +34,7 @@ class CompareBench(unittest.TestCase):
                     {
                         "audit_group": "file",
                         "concurrency": 8,
+                        "seconds": 2,
                         "unexpected": 0,
                         "requests": 500,
                     }
@@ -42,6 +45,7 @@ class CompareBench(unittest.TestCase):
                         "concurrency": 8,
                         "depth": 3,
                         "outcome": outcome,
+                        "seconds": 2,
                         "unexpected": 0,
                         "requests": rps * 2,
                         "rps": rps,
@@ -73,6 +77,65 @@ class CompareBench(unittest.TestCase):
         self.assertIn("(-25.0%)", lines[3])
         self.assertIn("deny_policy", lines[4])
         self.assertEqual(len(list(summary(self.base))), 7)
+
+    def compare(self, *options):
+        return subprocess.run(
+            [
+                sys.executable,
+                Path(__file__).with_name("compare_bench.py"),
+                *self.base,
+                *options,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_exact_limits_pass_and_each_failure_is_named(self):
+        for path in self.new:
+            report = json.loads(path.read_text())
+            for row in report["results"]:
+                row.update(rps=90, p99_us=24)
+            path.write_text(json.dumps(report))
+        args = ["--candidate", *self.new, "--min-seconds", "2"]
+        ok = self.compare(*args, "--max-rps-drop-pct", "10", "--max-p99-rise-pct", "20")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        fail = self.compare(
+            *args, "--max-rps-drop-pct", "9", "--max-p99-rise-pct", "19"
+        )
+        self.assertEqual(fail.returncode, 1)
+        self.assertEqual(fail.stdout, ok.stdout)
+        self.assertEqual(fail.stderr.count("exceeds"), 4)
+        self.assertIn("deny_policy clients=8: p99", fail.stderr)
+        self.assertIn("allow clients=8: requests/s", fail.stderr)
+        self.assertEqual(self.compare(*args).returncode, 0)
+
+    def test_zero_budget_and_unrounded_median(self):
+        args = ["--candidate", *self.new, "--max-rps-drop-pct", "0"]
+        self.assertEqual(self.compare(*args).returncode, 0)
+        for path in self.new:
+            report = json.loads(path.read_text())
+            for row in report["results"]:
+                row.update(rps=99.999)
+            path.write_text(json.dumps(report))
+        self.assertEqual(self.compare(*args).returncode, 1)
+
+    def test_invalid_limits_and_short_samples_are_input_errors(self):
+        for option, value in [
+            ("--max-rps-drop-pct", "1"),  # no candidate
+            ("--min-seconds", "0"),
+            ("--min-seconds", "3"),
+            ("--max-p99-rise-pct", "nan"),
+        ]:
+            with self.subTest(option=option, value=value):
+                self.assertEqual(self.compare(option, value).returncode, 2)
+        path = self.new[-1]
+        report = json.loads(path.read_text())
+        report["results"][0]["seconds"] = 1.9
+        path.write_text(json.dumps(report))
+        result = self.compare("--candidate", *self.new, "--min-seconds", "2")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(path), result.stderr)
 
     def test_distinct_runs_of_one_revision(self):
         for paths in [self.base[:2], self.base + self.new, self.base + self.base]:
