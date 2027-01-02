@@ -71,6 +71,7 @@ mod recorded;
 mod replaced_keys;
 mod replaced_keys_owner;
 mod replication;
+mod restored;
 mod row_security;
 mod sealed_opening;
 mod sealed_writer;

@@ -743,6 +743,36 @@ impl ClusterStore {
         })
     }
 
+    /// [`PostgresLeaseStore::end_restored_sign_ins`] on this node's store, for the takeover.
+    ///
+    /// # Errors
+    ///
+    /// As that method.
+    pub fn end_restored_sign_ins(
+        &self,
+        now: time::OffsetDateTime,
+        needed: bool,
+        within: std::time::Duration,
+    ) -> Result<super::SignInsAtTakeover, AuditError> {
+        self.store.end_restored_sign_ins(now, needed, within)
+    }
+
+    /// [`PostgresLeaseStore::forget_ended_sign_ins`] on this node's store.
+    ///
+    /// # Errors
+    ///
+    /// As that method.
+    pub fn forget_ended_sign_ins(&self) -> Result<(), AuditError> {
+        self.store.forget_ended_sign_ins()
+    }
+
+    /// Tests: [`PostgresLeaseStore::withhold_from_place_for_tests`] on this node's store.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn withhold_from_place_for_tests(&self, cluster: bool, timeline: bool) {
+        self.store.withhold_from_place_for_tests(cluster, timeline);
+    }
+
     /// Compare `budget_meta` at a takeover with the keys `leases` read at its open, and not
     /// with this store's own: the node charges caps, run limits and windows through
     /// `leases`, which opens after this store, so an import between the two opens would

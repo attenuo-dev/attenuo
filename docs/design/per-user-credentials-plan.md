@@ -65,7 +65,8 @@ PR 5, PR 6a, PR 6b -----> PR 6d (pages, sign-in on them)
 PR 5, PR 6c, PR 7a -----> PR 7b (use and refresh)
 PR 6c, PR 6d, PR 7b ----> PR 6e (connect, disconnect)
 PR 6e ------------------> PR 8a (an operator deletes all of a user)
-PR 8a, encryption at rest can be turned on --> PR 7c (turn it on) --> PR 8b (the other operator tools)
+PR 5, PR 8a ------------> PR 8c (the mark of the place)
+PR 8a, PR 8c, encryption at rest can be turned on --> PR 7c (turn it on) --> PR 8b (the other operator tools)
 Later:
 PR 9 (the company's provider as a source): its own decision
 ```
@@ -1520,6 +1521,47 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   | the answer says of every issuer that it is in force | `an_issuer_that_is_not_in_the_settings_is_said` |
 
   Some mutations are found by no test. The wait between the tries is not doubled or has no bound, the record takes the slack at the bound of unsigned entries, the fault of a read has no line in the log, a connection is read twice, and the ids that are not known are kept after a fault of a key as well: none of them lets a connection stay or be used.
+
+### PR 8c. The mark of the place. Security-marked.
+
+Before PR 7c: no server that stores sign-ins may come before it, as an older one does not read the mark.
+
+- **Scope.** The mark of the place. No migration. The leader ends the sign-ins of a restored database before it serves. The mark is one row of `audit_meta`, `user_connections_place`, with the system identifier, the object ids of the database and the table, and the timeline. `attenuo store import` writes it for the rows that it copies, and refuses them when it cannot read the system identifier.
+- **As built.** `PostgresLeaseStore::end_restored_sign_ins` and `forget_ended_sign_ins` (`crates/attenuo-audit/src/postgres/restored.rs`), called by the takeover through `crates/attenuo-server/src/restored.rs`: after the rollback check and the rules of encryption, before the reload. The rows and the mark go in one transaction with half of the takeover's time that is left, in place of the store's own timeouts. What was ended stays in the mark until its record is written, after the promotion record. Two ends with no record between them give one record with both numbers.
+  - On a later timeline alone the sign-ins stay under two conditions: the replication mode is not `async_accepted`, and this process saw the timeline of the mark and its lease passed the check on the new one. When the pool reaches the new timeline before the lease has checked it, the takeover is refused and tried again.
+  - A new timeline under the lease's connection ends the term, as a lapse does. So a leader that lives through a short failover looks at the mark again.
+  - A database that does not give the system identifier to the runtime login: with `[connect]` on the takeover is refused and names the `GRANT`; without it the sign-ins end at each takeover and no mark is kept. A record that cannot be written then is lost, and the log says so with what it would have held.
+  - The import says before it copies when its login may not read the place: a refusal (`place_unreadable`) for the system identifier, as all it copies would be deleted, and a line for the timeline, as some servers cannot read that either and then lose nothing by it.
+  - The reason of the record is `restored_sign_ins_ended`, as leases and console sessions are not ended. The log and the guide say that the place is another one, and that a failover can be the cause.
+- **Mutations.** Each was made, and the named test failed. The tests are in `crates/attenuo-audit`: `tests/postgres/restored.rs`, `tests/postgres/import_keys.rs`, and `tests/postgres_standby.rs` with a real promotion. Those of the server are in `crates/attenuo-server/src/restored_cluster_tests.rs`.
+
+  | Mutation | Test that fails |
+  |---|---|
+  | The system identifier, the database, the table or the timeline is left out of the comparison (one each) | `another_place_ends_the_sign_ins_of_every_tenant_once`; for the database also `a_copy_of_the_database_has_no_sign_in_after_its_first_takeover` |
+  | Rows without a mark count as new | `another_place_ends_the_sign_ins_of_every_tenant_once` |
+  | The mark moves although the rows could not be deleted | `an_end_that_fails_changes_nothing` |
+  | The rows of one tenant are passed over | `another_place_ends_the_sign_ins_of_every_tenant_once` |
+  | The rows stay on a new timeline without the old one having been seen | `a_new_node_after_a_failover_ends_the_sign_ins` |
+  | The rows stay on a new timeline with `async_accepted` | `with_async_accepted_a_failover_ends_the_sign_ins` |
+  | The timeline is the one that `pg_control_checkpoint()` names | `a_new_node_after_a_failover_ends_the_sign_ins` |
+  | A new timeline does not end the term | `a_node_that_lives_through_a_failover_keeps_the_sign_ins` |
+  | The store's own statement timeout stays | `an_end_that_fails_changes_nothing` |
+  | The import writes no mark | `the_keys_go_over_under_row_level_security` |
+  | The rows stay on an earlier timeline that this process saw | `a_new_timeline_keeps_the_sign_ins_for_a_node_that_saw_the_old_one` |
+  | The rows stay on a new timeline with no replication mode set | `a_new_timeline_keeps_the_sign_ins_for_a_node_that_saw_the_old_one` |
+  | The table is not locked before the deletes | `a_write_at_its_commit_is_ended_too` |
+  | Every error of the database counts as "may not be read" | `only_a_refusal_of_the_server_makes_the_place_unreadable` |
+  | The numbers of two ends are added without a bound | `a_number_that_is_full_stops_no_end` |
+  | The import does not refuse without the system identifier, or says nothing of the timeline (one each) | `sign_ins_are_imported_only_with_their_place` |
+  | Server: `ended` is taken out of the mark before the record | `a_takeover_in_another_database_ends_the_sign_ins_with_one_record` |
+  | Server: the step runs after the node serves | `a_takeover_in_another_database_ends_the_sign_ins_with_one_record` |
+  | Server: no refusal without the system identifier | `a_login_that_may_not_read_the_place_leads_only_without_sign_ins` |
+  | Server: the record goes to the default chain with tenancy on | `with_tenancy_on_the_record_is_in_the_platform_chain` |
+  | Server: no warning about the timeline | `a_timeline_that_cannot_be_read_is_told_where_sign_ins_are_used` |
+  | Server: the error does not say that the time was over | `sign_ins_that_do_not_go_in_time_need_the_operator` |
+  | Server: a lost record is promised for the next takeover | `a_record_that_nothing_remembers_is_not_promised` |
+- **Does not notice.** The five cases in the [guide](../guides/backup-restore.md#users-sign-ins-at-tools-in-a-restored-database).
+- **Must not break.** A start on a new store writes the mark and no record. SQLite: nothing changes.
 
 ### PR 8b. The other operator tools
 

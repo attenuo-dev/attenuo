@@ -698,8 +698,9 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/mod.rs",
         "Scope::Platform",
-        4,
-        "the scope's three methods below, and a test hook built only with the `testing` feature",
+        5,
+        "the scope's four methods below (that of a write with a time of its own is called at a \
+         takeover only, by `restored.rs`), and a test hook built only with the `testing` feature",
     ),
     (
         "attenuo-audit/src/postgres/mod.rs",
@@ -716,8 +717,8 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/mod.rs",
         "platform_write_with",
-        1,
-        "its definition",
+        2,
+        "its definition, and that of `platform_write_within`, whose name begins with it",
     ),
     (
         "attenuo-audit/src/postgres/names.rs",
@@ -742,6 +743,20 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "the insert of a served name (`tenant_names` only); the retire of a name, whose \
          update of the tenant's export cursors runs in that tenant's own scope (`retire_in`); \
          and the locked read of one name's row (`tenant_names` only), which is rolled back",
+    ),
+    (
+        "attenuo-audit/src/postgres/restored.rs",
+        "Scope::Platform",
+        1,
+        "the end of the sign-ins that were written in another place: the name of the next tenant \
+         that has any is read there, and its rows are deleted in that tenant's own scope",
+    ),
+    (
+        "attenuo-audit/src/postgres/restored.rs",
+        "platform_write_with",
+        1,
+        "that end, with its own time limit (`platform_write_within`): it writes `audit_meta`, and \
+         the sign-ins of each tenant in that tenant's own scope",
     ),
     (
         "attenuo-audit/src/postgres/retention.rs",

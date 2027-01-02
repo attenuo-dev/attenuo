@@ -38,7 +38,9 @@
 //! onto a database that lost commits), and takes the DPoP fence (section 2, step 5): it reads the
 //! liveness marker the last leader left, refuses every proof with `iat` at or before it, and writes
 //! its own marker. Any of them failing fails the takeover before anything is written. A DPoP fence
-//! raised by a takeover that fails later stays raised: it only refuses more.
+//! raised by a takeover that fails later stays raised: it only refuses more. The users' sign-ins at
+//! tools end before the reload too, where the database is in another place than the one they were
+//! written in (`crate::restored::end_sign_ins`, on Postgres), and they stay ended.
 //!
 //! **A refused takeover changes nothing in memory.** Any refusal fails the takeover, and so do a
 //! panic and a reload cut off at its time limit: the stores' admission is withdrawn, then what the
@@ -106,6 +108,11 @@ pub(crate) fn install(state: &Arc<AppState>) {
             let keyless = crate::cluster_status::KeylessToTell::new(&state);
             let rollback_check = crate::cluster_status::takeover_rollback_check(&state).await?;
             check_encryption_again(&state).await?;
+            // Then the users' sign-ins at tools, which end where the database is in another place
+            // than the one they were written in (ADR-0046): before the node serves one, and written
+            // down only once the promotion is.
+            #[cfg(feature = "postgres")]
+            let ended_sign_ins = crate::restored::end_sign_ins(&state).await?;
             // The platform key is read and held to the rules here, and put on the platform
             // chain only at the promotion, once every digest was compared.
             let platform = crate::tenancy::platform::at_takeover(&state).await?;
@@ -130,6 +137,10 @@ pub(crate) fn install(state: &Arc<AppState>) {
                 return Err(e);
             }
             crate::cluster_status::promote(&state, pair, rollback_check, platform).await?;
+            #[cfg(feature = "postgres")]
+            if let Some(ended) = ended_sign_ins {
+                crate::restored::record_ended_sign_ins(&state, ended).await;
+            }
             take_token_keys(&state).await;
             Ok(())
         })

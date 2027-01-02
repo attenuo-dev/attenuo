@@ -183,6 +183,9 @@ pub struct ImportOptions {
     /// Tests: how long one statement of the import may take, in place of the default.
     #[cfg(any(test, feature = "testing"))]
     budget: Option<Duration>,
+    /// Tests: what the place of the target is asked for with.
+    #[cfg(any(test, feature = "testing"))]
+    place_asked: super::restored::Ask,
 }
 
 // The options can be shared between threads. The hook of the tests cannot.
@@ -212,6 +215,8 @@ impl Default for ImportOptions {
             reader: None,
             #[cfg(any(test, feature = "testing"))]
             budget: None,
+            #[cfg(any(test, feature = "testing"))]
+            place_asked: super::restored::ASK,
         }
     }
 }
@@ -242,6 +247,25 @@ impl ImportOptions {
             return r;
         }
         crate::READER_VERSION
+    }
+
+    /// Tests: the target withholds its system identifier, its timeline, or both.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn withhold_place_for_tests(mut self, cluster: bool, timeline: bool) -> Self {
+        self.place_asked = super::restored::Ask::withheld(cluster, timeline);
+        self
+    }
+
+    #[allow(clippy::unused_self)]
+    fn place_asked(&self) -> super::restored::Ask {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.place_asked
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        super::restored::ASK
     }
 
     /// Tests: give each statement, and each batch of rows, `budget`.
@@ -295,8 +319,9 @@ impl ImportOptions {
     }
 
     /// Call `notice` with a line for the operator before a step that may take long: the check of
-    /// a source's encryption keys, which says how many keys it asks for and how long at most.
-    /// Any other import gives no line.
+    /// a source's encryption keys, which says how many keys it asks for and how long at most. Also
+    /// with one before anything is written when the source holds users' sign-ins and the login may
+    /// not read the timeline of the target. Any other import gives no line.
     pub fn on_notice(mut self, notice: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.notice = Some(Box::new(notice));
         self
@@ -940,6 +965,7 @@ pub fn import_sqlite(
         let mut tx = begin(&mut conn, &target.schema, budget)?;
         let marked = (|| -> Result<(), ImportError> {
             check_target(&mut tx, options.reader())?;
+            check_place(&mut tx, &source, &options)?;
             let marker = serde_json::json!({
                 "state": "pending",
                 "source_head_seq": head.as_ref().map(|h| h.0),
@@ -1252,6 +1278,29 @@ fn check_target(tx: &mut Tx<'_>, reader: u32) -> Result<(), ImportError> {
     Ok(())
 }
 
+/// Refuse a source with users' sign-ins when the login may not read the place that they would be
+/// written in, and say so when it may not read the timeline (`super::restored`).
+fn check_place(
+    tx: &mut Tx<'_>,
+    source: &Source,
+    options: &ImportOptions,
+) -> Result<(), ImportError> {
+    use super::restored::ImportPlace;
+    if source.count(&USER_CONNECTIONS)? == 0 {
+        return Ok(());
+    }
+    match super::restored::import_place(tx, options.place_asked())? {
+        ImportPlace::Readable => {}
+        ImportPlace::NoTimeline(line) => {
+            if let Some(notice) = &options.notice {
+                notice(&line);
+            }
+        }
+        ImportPlace::Unreadable(why) => return Err(refuse("place_unreadable", why)),
+    }
+    Ok(())
+}
+
 /// Step 4 and 5 (module docs): the copy and its check, committed (or rolled back in a dry
 /// run). Answers the report without its lease figures, and the time it took.
 #[allow(clippy::too_many_arguments)]
@@ -1271,6 +1320,9 @@ fn copy(
     let mut tx = begin(conn, &target.schema, budget)?;
     let out = (|| -> Result<ImportReport, ImportError> {
         check_target(&mut tx, options.reader())?;
+        if options.dry_run {
+            check_place(&mut tx, source, options)?;
+        }
         // A takeover waits for the copy: it updates these rows, locked here to the copy's end.
         // (It then refuses the `pending` or imported schema: the marker, the budget keys.)
         tx.execute("SELECT 1 FROM cluster_epoch WHERE id = 1 FOR UPDATE", &[])?;
@@ -1481,12 +1533,16 @@ fn copy(
         let last: Option<i64> = tx
             .query_one("SELECT max(position) FROM user_connections", &[])
             .and_then(|r| get(&r, 0))?;
+        let copied_sign_ins = last.is_some();
         let last = last.max(source.connections_sequence);
         if let Some(position) = last.filter(|&p| p >= 1 && !options.dry_run) {
             tx.execute(
                 "SELECT setval(pg_get_serial_sequence('user_connections', 'position'), $1, true)",
                 &[&position],
             )?;
+        }
+        if copied_sign_ins && !options.dry_run {
+            super::restored::mark_imported(&mut tx, options.place_asked())?;
         }
         if let Some(v) = &source.dpop_max_iat {
             tx.execute(

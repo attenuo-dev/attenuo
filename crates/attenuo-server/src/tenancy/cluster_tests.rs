@@ -211,7 +211,7 @@ impl Db {
     /// A node named `name` from the shared files, with tenancy on over the tenants directory
     /// and the tenants' keys in files under [`keys`](Self::keys) (the config file itself has
     /// no `[tenancy]`).
-    async fn node_with_key_files(&self, name: &str) -> Node {
+    pub(crate) async fn node_with_key_files(&self, name: &str) -> Node {
         self.node_in(
             name,
             TenancySection {
@@ -308,6 +308,14 @@ impl Db {
         .expect("a node on Postgres with tenancy");
         crate::takeover::install(&state);
         Node { state: Some(state) }
+    }
+
+    /// The schema through the server's own login, whom row-level security holds.
+    pub(crate) fn runtime_config(&self) -> PostgresConfig {
+        let mut config = self.config.clone();
+        config.url = self.runtime.url.clone();
+        config.password = PasswordSource::File(self.runtime.password_file.clone());
+        config
     }
 
     pub(crate) fn run_out(&self) {
@@ -823,11 +831,11 @@ async fn a_takeover_with_another_guard_file_is_refused() {
     );
 }
 
-fn refuse(db: &Db, table: &str, when: &str) {
+pub(crate) fn refuse(db: &Db, table: &str, when: &str) {
     refuse_as(db, "test_refuse", table, when);
 }
 
-fn unrefuse(db: &Db, table: &str) {
+pub(crate) fn unrefuse(db: &Db, table: &str) {
     unrefuse_as(db, "test_refuse", table);
 }
 
