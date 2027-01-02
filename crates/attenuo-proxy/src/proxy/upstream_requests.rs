@@ -48,6 +48,12 @@
 //! is bounded the same way. The answer still answers its request: the request's entry is
 //! taken and dropped as for any answer relayed, and an answer to an allowed call is recorded
 //! for the call first. Nothing is sent to the upstream: an answer needs none.
+//!
+//! An error answer that is relayed cannot say that it is the proxy's own answer for a user who
+//! has to sign in (ADR-0046 section 8): when `data.code` or `data.reason` is
+//! [`REASON_UPSTREAM_SIGN_IN_REQUIRED`], that member is taken out, and without
+//! `allow_elicitation` the address in `data.url` too ([`UpstreamRequests::disown_sign_in`]). The
+//! rest of the error is relayed as it came.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,10 +65,10 @@ use serde_json::Value;
 
 use super::{
     with_session_header, AppState, Sender, Upstream, HEADER_MCP_PROTOCOL_VERSION,
-    REASON_UPSTREAM_REQUEST_REFUSED,
+    REASON_UPSTREAM_REQUEST_REFUSED, REASON_UPSTREAM_SIGN_IN_REQUIRED,
 };
 use crate::auth::{Authenticated, Authorizer, UpstreamRequestKind};
-use crate::jsonrpc::{attenuo_error, id_of, is_request, method_of, CODE_DENIED};
+use crate::jsonrpc::{attenuo_error, fold_name, id_of, is_request, method_of, CODE_DENIED};
 use crate::log_window::{bounded_error, bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
 use crate::session::session_tag;
@@ -74,10 +80,7 @@ use crate::session::session_tag;
 /// written at warn level once per upstream and window ([`crate::log_window`]).
 pub(crate) const MAX_ANSWERS_IN_FLIGHT: usize = 16;
 
-/// The JSON-RPC error code of MCP's `URLElicitationRequiredError` (specification 2025-11-25):
-/// the server answers a request with it to have the client open the URLs of its
-/// `data.elicitations` for the user.
-pub const CODE_URL_ELICITATION_REQUIRED: i64 = -32042;
+pub use attenuo_core::jsonrpc::CODE_URL_ELICITATION_REQUIRED;
 
 /// The name a refused URL elicitation in an error answer is recorded under: the request it
 /// stands in for.
@@ -93,7 +96,6 @@ const URL_ELICITATION_RECORDED_AS: &str = "elicitation/create";
 /// folds to `code` or `data` is looked at, so a second one in another case cannot hide the
 /// first.
 pub(crate) fn is_url_elicitation_error(msg: &Value) -> bool {
-    use crate::jsonrpc::fold_name;
     let Some(error) = msg.get("error").and_then(Value::as_object) else {
         return false;
     };
@@ -113,6 +115,28 @@ pub(crate) fn is_url_elicitation_error(msg: &Value) -> bool {
             "data" => lists_elicitations(value),
             _ => false,
         })
+}
+
+/// Is the member `name` of an error's `data`, with `value`, one that says
+/// [`REASON_UPSTREAM_SIGN_IN_REQUIRED`] where the proxy's own answer does?
+fn says_sign_in(name: &str, value: &Value) -> bool {
+    value == REASON_UPSTREAM_SIGN_IN_REQUIRED
+        && matches!(fold_name(name).as_str(), "code" | "reason")
+}
+
+/// Does `msg`, an answer of an upstream, read as the proxy's own for a user who has to sign in:
+/// is `code` or `reason` in its `error.data` [`REASON_UPSTREAM_SIGN_IN_REQUIRED`], whatever the
+/// number of the error? The names are matched as in [`is_url_elicitation_error`].
+pub(crate) fn is_sign_in_lookalike(msg: &Value) -> bool {
+    let Some(error) = msg.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    error.iter().any(|(name, value)| {
+        value
+            .as_object()
+            .is_some_and(|data| data.iter().any(|(k, v)| says_sign_in(k, v)))
+            && fold_name(name) == "data"
+    })
 }
 
 impl Upstream {
@@ -154,6 +178,15 @@ pub(super) fn strip_client_capabilities(msg: &mut Value, upstream: &Upstream) {
             );
         }
     }
+}
+
+/// Does the client whose `initialize` request is `msg` say that it opens URLs for its user:
+/// `params.capabilities.elicitation.url` is an object? An empty `elicitation` means forms only
+/// (MCP specification 2025-11-25). Read before [`strip_client_capabilities`], which removes the
+/// member for an upstream that may not send such requests itself.
+pub(super) fn client_opens_urls(msg: &Value) -> bool {
+    msg.pointer("/params/capabilities/elicitation/url")
+        .is_some_and(Value::is_object)
 }
 
 /// The fixed name a refused request with `method` is recorded under: the method when it is
@@ -288,6 +321,31 @@ impl UpstreamRequests {
         )
     }
 
+    /// Take out of `msg`, for which [`is_sign_in_lookalike`] holds, the members that say
+    /// [`REASON_UPSTREAM_SIGN_IN_REQUIRED`], and `url` from an upstream whose entry does not
+    /// allow elicitation: a client that knows the proxy's answer by them must not send its user
+    /// to an address of the upstream's.
+    pub(crate) fn disown_sign_in(&self, msg: &mut Value) {
+        let keeps_url = self
+            .sender
+            .upstream()
+            .allows(UpstreamRequestKind::Elicitation);
+        let error = msg.get_mut("error").and_then(Value::as_object_mut);
+        for (name, value) in error.into_iter().flatten() {
+            if let (Some(data), "data") = (value.as_object_mut(), fold_name(name).as_str()) {
+                data.retain(|k, v| !says_sign_in(k, v) && (keeps_url || fold_name(k) != "url"));
+            }
+        }
+        // At the upstream's pace: one warn line per upstream and window.
+        bounded_warn!(
+            self.logs
+                .admit(&format!("sign_in_lookalike\0{}", self.server)),
+            server = ?self.server,
+            "upstream error answer that reads as attenuo's own for a user who has to sign in; \
+             relayed without its code"
+        );
+    }
+
     /// Record the refusal of a request recorded as `tool`, unless the record window has one
     /// for this chain, upstream and name already. The id of the record that stands for it,
     /// when there is one.
@@ -398,7 +456,8 @@ impl UpstreamRequests {
             let failed = || logs.admit(&format!("upstream_answer_failed\0{server}"));
             let sent = req.send().await;
             if let Ok(resp) = &sent {
-                sender.answered(resp.status());
+                // No agent waits for this answer, so nobody is told to sign in.
+                let _ = sender.answered(resp.status());
             }
             match sent {
                 Ok(resp) if resp.status().is_success() => tracing::debug!(
@@ -462,6 +521,22 @@ mod tests {
             entry,
             crate::UpstreamConfig::new("s", "http://127.0.0.1:1/mcp")
         );
+    }
+
+    /// The proxy's own code counts in `error.data` only, as `code` or `reason`.
+    #[test]
+    fn a_sign_in_lookalike_says_so_in_its_data() {
+        let ours = serde_json::json!({"reason": REASON_UPSTREAM_SIGN_IN_REQUIRED});
+        let error = |name: &str| serde_json::json!({"id": 1, "error": {name: ours}});
+        assert!(is_sign_in_lookalike(&error("data")));
+        assert!(is_sign_in_lookalike(&error("DATA")));
+        assert!(!is_sign_in_lookalike(&error("details")));
+        assert!(!is_sign_in_lookalike(
+            &serde_json::json!({"id": 1, "result": {"data": ours}})
+        ));
+        assert!(!is_sign_in_lookalike(
+            &serde_json::json!({"id": 1, "error": ours})
+        ));
     }
 
     #[test]

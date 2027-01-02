@@ -582,6 +582,34 @@ pub trait Authorizer: Send + Sync {
             .collect())
     }
 
+    /// Stop allowed calls of `chain` that will not be sent after all, for a `reason` that has
+    /// nothing to do with the leases: the user has to sign in for the upstream first
+    /// ([`crate::REASON_UPSTREAM_SIGN_IN_REQUIRED`]). `allowed` pairs each call with the
+    /// decision id its allow returned, and `why` says in the record what stopped them. Answers
+    /// one denial per call, in order, with the id of the record that stops it.
+    ///
+    /// Implementations that keep an audit log must append, for each call, a `deny` record
+    /// whose `decision_id` names the allow, as for [`Authorizer::recheck_allowed`]. The default
+    /// calls [`Authorizer::record_rejection`] for each call: the log then has a `deny` record of
+    /// it, which does not name the allow or say `why`. The calls are not sent, whatever this
+    /// answers.
+    async fn stop_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> Vec<AuthDecision> {
+        let _ = why;
+        let mut stops = Vec::with_capacity(allowed.len());
+        for (call, _) in allowed {
+            let id = self.record_rejection(chain, call, reason, now).await;
+            stops.push(AuthDecision::deny(reason, id));
+        }
+        stops
+    }
+
     /// How user subjects are written into the proxy's log lines (`[logging]
     /// redact_subjects`). The default writes them as they are.
     fn subject_log(&self) -> &crate::SubjectLog {

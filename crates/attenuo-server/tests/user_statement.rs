@@ -308,7 +308,9 @@ impl UserCredentialSource for Broker {
     fn to_search_for(&self, _user: &CredentialUser) -> SearchList {
         SearchList::default()
     }
-    fn refused(&self, _credential: &UserCredential) {}
+    fn refused(&self, _credential: &UserCredential) -> Option<attenuo_proxy::SignIn> {
+        None
+    }
 }
 
 /// The configuration of a broker for the users of `https://idp.test`, who are known by
@@ -570,7 +572,9 @@ fn a_key_of_another_provider_gives_no_statement() {
         fn to_search_for(&self, _: &CredentialUser) -> SearchList {
             SearchList::default()
         }
-        fn refused(&self, _: &UserCredential) {}
+        fn refused(&self, _: &UserCredential) -> Option<attenuo_proxy::SignIn> {
+            None
+        }
     }
     let keys = user_keys("sub");
     let key_at = |idp: &str| {

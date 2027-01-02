@@ -14,7 +14,7 @@ use attenuo_core::{Capability, DelegationChain, ManualClock};
 use attenuo_proxy::testing::{spawn_router, test_chain, StaticAuthorizer};
 use attenuo_proxy::{
     router, router_with_clock, CredentialKey, CredentialUser, Obtained, ProxyConfig, SearchList,
-    UpstreamConfig, UserCredential, UserCredentialError, UserCredentialSource,
+    SignIn, UpstreamConfig, UserCredential, UserCredentialError, UserCredentialSource,
 };
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -63,7 +63,9 @@ impl UserCredentialSource for Mixed {
     fn to_search_for(&self, _user: &CredentialUser) -> SearchList {
         SearchList::default()
     }
-    fn refused(&self, _credential: &UserCredential) {}
+    fn refused(&self, _credential: &UserCredential) -> Option<SignIn> {
+        None
+    }
 }
 
 // One thread, so the proxy, the upstream and the client log where the subscriber is set.

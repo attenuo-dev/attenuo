@@ -952,7 +952,7 @@ impl State {
             return Some(Ok(credential));
         }
         let (until, error) = self.rests.get(key)?;
-        (now < until).then(|| Err(for_the_time_left(*error, until - now)))
+        (now < until).then(|| Err(for_the_time_left(error.clone(), until - now)))
     }
 
     /// What a call for `key` gets or does. After [`Look::Ask`] the key is taken: the caller has
@@ -1100,7 +1100,7 @@ impl State {
         if !in_force {
             return (Err(unavailable(Duration::ZERO)), outcome);
         }
-        self.rests.insert(key.clone(), now + rest, error);
+        self.rests.insert(key.clone(), now + rest, error.clone());
         (token.ok_or(error), outcome)
     }
 
@@ -1217,7 +1217,10 @@ fn for_the_time_left(error: UserCredentialError, left: Duration) -> UserCredenti
         UserCredentialError::SignerUnavailable { .. } => UserCredentialError::SignerUnavailable {
             retry_after_seconds: seconds_left(left),
         },
-        UserCredentialError::UserRefused | UserCredentialError::BrokerUnusable => error,
+        // The exchange itself asks for no sign-in.
+        UserCredentialError::UserRefused
+        | UserCredentialError::BrokerUnusable
+        | UserCredentialError::SignInRequired(_) => error,
     }
 }
 

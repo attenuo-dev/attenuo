@@ -108,7 +108,8 @@ impl Pipeline {
     /// Stop every call of `allowed` (given with the decision id of its allow) for `reason`,
     /// without a lease read: as [`Pipeline::recheck_allowed`] when the chain is not live, for
     /// a reason found apart from the leases (a tenant's state that is no longer in force,
-    /// `tenant_changed`). `why` says in the follow-up record's diagnostics
+    /// `tenant_changed`; a user who has to sign in for the upstream first,
+    /// `upstream_sign_in_required`). `why` says in the follow-up record's diagnostics
     /// what stopped them. Returns the decisions the calls are answered with, one per call, in
     /// order.
     pub fn stop_all_allowed(

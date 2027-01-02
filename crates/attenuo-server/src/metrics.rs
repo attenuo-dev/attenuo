@@ -1015,9 +1015,10 @@ impl Metrics {
         self.pod_label_patches[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one allowed call that the lease re-check after the append stopped, whose
-    /// follow-up `deny` record could not be written (`lease_recheck_unrecorded_total`,
-    /// ADR-0037 section 11). The call was still refused.
+    /// Count one allowed call that was stopped after its append (by the lease re-check, or
+    /// because its user has to sign in for the upstream first), whose follow-up `deny` record
+    /// could not be written (`lease_recheck_unrecorded_total`, ADR-0037 section 11). The call
+    /// was still refused.
     pub fn lease_recheck_unrecorded(&self) {
         self.lease_recheck_unrecorded
             .fetch_add(1, Ordering::Relaxed);
@@ -2161,8 +2162,8 @@ impl Metrics {
         simple_counter(
             &mut out,
             "lease_recheck_unrecorded_total",
-            "Allowed calls stopped by the lease re-check after the append whose follow-up deny \
-             record could not be written; each was still refused.",
+            "Allowed calls stopped after the append, by the lease re-check or for a sign-in of \
+             the user, whose follow-up deny record could not be written; each was still refused.",
             &self.lease_recheck_unrecorded,
         );
         header_lines(
