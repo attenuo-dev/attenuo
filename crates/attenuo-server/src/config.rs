@@ -3685,7 +3685,7 @@ impl ProxySection {
 ///   once its headers are sent.
 /// - `max_body_values` bounds the JSON values of one request body on every listener but the
 ///   identity provider's, before it is parsed (`413`), and with them what all long bodies hold
-///   together (`503`, [`crate::body_rooms`]).
+///   together (`503`, `crate::body_rooms`).
 /// - `header_read_timeout_seconds` bounds the wait for a request's headers on every listener,
 ///   the idle time of a kept-alive connection included; past it the connection is closed.
 /// - `request_body_timeout_seconds` bounds the read of a request body, from the moment its
@@ -3715,7 +3715,7 @@ pub struct LimitsSection {
     /// Most JSON values, the keys of objects included, in one request body; more gets `413`
     /// `request_too_large` before the body is parsed. The room that all long bodies share, and
     /// with it the memory of the server, is a fixed multiple of it
-    /// ([`crate::body_rooms`]). Default 100000, between 1000 and 1000000.
+    /// (`crate::body_rooms`). Default 100000, between 1000 and 1000000.
     #[serde(default = "default_max_body_values")]
     pub max_body_values: u64,
     /// With `[tenancy]` on: how many pieces of policy work run at once (evaluations of the

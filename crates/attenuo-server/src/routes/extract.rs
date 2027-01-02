@@ -11,7 +11,7 @@
 //! | a query parameter that does not parse | 400 | `invalid_request` |
 //! | a path parameter that does not parse or is not UTF-8 | 400 | `invalid_request` |
 //! | a body over the limit (2 MiB), or with more than `[limits] max_body_values` JSON values | 413 | `request_too_large` |
-//! | a long body while there is no room for it ([`crate::body_rooms`]) | 503 | `temporarily_unavailable` |
+//! | a long body while there is no room for it (`crate::body_rooms`) | 503 | `temporarily_unavailable` |
 //! | a body that cannot be read | 400 | `invalid_request` |
 //! | a body not read within `[limits] request_body_timeout_seconds` | 408 | `request_timeout` |
 //! | a tenant route whose tenant was reloaded while its body was read | 503 | `temporarily_unavailable` |
