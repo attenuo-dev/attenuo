@@ -1542,7 +1542,7 @@ pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 
 /// How many threads the server's runtime may start for blocking work (they start when needed
 /// and end when idle). Tokio's own 512, and with tenancy on one more for each request that
-/// `[limits] max_in_flight` lets in: a call waits for its turn among the tenants on a thread of
+/// `[limits] max_in_flight` lets in: a call waits for its turn on a thread of
 /// its own (`authz::turns`), and with fewer threads than such calls one tenant's could keep
 /// every thread from the others. The 512 are for what does not count there: the records of
 /// streamed answers, of which a tenant has at most 64 at once, and the console's and the

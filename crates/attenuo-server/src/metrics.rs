@@ -2657,7 +2657,7 @@ impl Metrics {
             &mut out,
             "turn_wait_seconds",
             "With tenancy on: time a piece of policy work (the evaluation of a call, or the \
-             digest and fingerprints of a result) waited for its turn among the tenants.",
+             digest and fingerprints of a result) waited for its turn while other work of its tenant ran.",
         );
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
