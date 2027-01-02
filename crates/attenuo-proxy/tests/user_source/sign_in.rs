@@ -4,10 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use attenuo_core::{Capability, DelegationChain};
+use attenuo_core::{Capability, DelegationChain, ManualClock};
+use attenuo_proxy::proxy::router_with_clock;
+use attenuo_proxy::records::DEFAULT_RECORD_WINDOW;
 use attenuo_proxy::testing::{spawn_router, test_chain, Spawned, StaticAuthorizer};
 use attenuo_proxy::{
-    router, Authorizer, CredentialKey, CredentialUser, Obtained, ProxyConfig, SearchList, SignIn,
+    Authorizer, CredentialKey, CredentialUser, Obtained, ProxyConfig, SearchList, SignIn,
     UpstreamConfig, UserCredential, UserCredentialError, UserCredentialSource,
 };
 use axum::http::StatusCode;
@@ -18,6 +20,10 @@ use super::{MemorySource, Upstream};
 
 pub const ISSUER: &str = "https://idp.test";
 pub const SERVER: &str = "tracker";
+/// A second upstream, with the same source and the same server behind it.
+pub const OTHER_SERVER: &str = "wiki";
+/// The bearer of a second run of Alice.
+pub const ALICE_AGAIN: &str = "alice-again";
 pub const TEXT: &str = "Sign in to the tracker, so that your agents can use it.";
 
 /// Where a user without a sign-in is noticed.
@@ -224,13 +230,13 @@ impl UserCredentialSource for Silent {
 }
 
 /// `user` through the agent `planner`: may call every `read_*` tool at every server. The bearer
-/// is the user's name.
+/// is the user's name, or that of a run.
 pub fn people() -> StaticAuthorizer {
     let mut authorizer = StaticAuthorizer::new().with_rechecks_after_append();
-    for user in ["alice", "bob"] {
+    for (bearer, user) in [("alice", "alice"), ("bob", "bob"), (ALICE_AGAIN, "alice")] {
         let mut chain = test_chain(user, "planner", [Capability::new("*", "read_*")]);
-        chain.hops[0].lease = attenuo_core::LeaseId::new(format!("lease-{user}"));
-        authorizer.insert(user, chain);
+        chain.hops[0].lease = attenuo_core::LeaseId::new(format!("lease-{bearer}"));
+        authorizer.insert(bearer, chain);
     }
     authorizer
 }
@@ -242,6 +248,8 @@ pub struct Site<A> {
     pub authorizer: Arc<A>,
     pub proxy: Spawned,
     pub client: reqwest::Client,
+    /// The time of the proxy. It stands still.
+    pub clock: Arc<ManualClock>,
     _upstream_task: Spawned,
 }
 
@@ -266,21 +274,32 @@ impl<A: Authorizer + 'static> Site<A> {
     ) -> Self {
         let upstream = Upstream::default();
         let upstream_task = upstream.spawn().await;
-        let entry = UpstreamConfig::new(SERVER, upstream_task.url("/mcp"))
-            .with_allow_elicitation(allow_elicitation);
-        let config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), vec![entry])
-            .with_user_credential_source(SERVER, given)
+        let entry = |name| {
+            UpstreamConfig::new(name, upstream_task.url("/mcp"))
+                .with_allow_elicitation(allow_elicitation)
+        };
+        let entries = vec![entry(SERVER), entry(OTHER_SERVER)];
+        let config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), entries)
+            .with_user_credential_source(SERVER, given.clone())
+            .and_then(|config| config.with_user_credential_source(OTHER_SERVER, given))
             .unwrap();
         let authorizer = Arc::new(authorizer);
-        let app = router(config, authorizer.clone());
+        let clock = ManualClock::new();
+        let app = router_with_clock(config, authorizer.clone(), clock.clone());
         Self {
             source,
             upstream,
             authorizer,
             proxy: spawn_router(app).await.unwrap(),
             client: reqwest::Client::new(),
+            clock,
             _upstream_task: upstream_task,
         }
+    }
+
+    /// Go on until the record windows of now are over.
+    pub fn next_window(&self) {
+        self.clock.advance(DEFAULT_RECORD_WINDOW);
     }
 
     /// A request of Alice.
@@ -300,7 +319,18 @@ impl<A: Authorizer + 'static> Site<A> {
         session: Option<&str>,
         body: Option<&Value>,
     ) -> Answer {
-        let url = self.proxy.url(&format!("/mcp/{SERVER}"));
+        self.send_to(SERVER, user, method, session, body).await
+    }
+
+    pub async fn send_to(
+        &self,
+        server: &str,
+        user: &str,
+        method: reqwest::Method,
+        session: Option<&str>,
+        body: Option<&Value>,
+    ) -> Answer {
+        let url = self.proxy.url(&format!("/mcp/{server}"));
         let mut request = self
             .client
             .request(method, url)

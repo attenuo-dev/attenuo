@@ -191,6 +191,11 @@ pub const REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE: &str = "upstream_credential_un
 /// upstream.
 pub const REASON_SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
+/// Reason code (HTTP 503 with `Retry-After`) when the keys that open what is stored for the user
+/// cannot be had now ([`crate::UserCredentialError::KeysUnavailable`]). Nothing was sent to the
+/// upstream.
+pub const REASON_ENCRYPTION_KEY_UNAVAILABLE: &str = "encryption_key_unavailable";
+
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 
 /// Reason code of a request to an upstream with a credential from a token that holds no
@@ -387,6 +392,9 @@ struct AppState {
     /// The bound on the records of upstream requests refused for their kind
     /// ([`upstream_requests`]): the same window and capacity, in a table of its own.
     upstream_request_records: Arc<RecordWindow>,
+    /// The bound on the records of requests whose user has to sign in first ([`sign_in_gate`]):
+    /// the same window and capacity, in a table of its own.
+    sign_in_records: RecordWindow,
     /// The time of the request checks: token and lease expiry, session TTL, record windows
     /// ([`router_with_clock`]), and of each stream re-check ([`StreamGuard::with_clock`]).
     /// Awaited results read the system clock.
@@ -628,6 +636,7 @@ pub fn router_with_clock(
             record_window,
             record_window_max_keys,
         )),
+        sign_in_records: RecordWindow::with_max_keys(record_window, record_window_max_keys),
         logs,
         clock,
         ext_authz,
@@ -1407,20 +1416,31 @@ async fn record_refused_request(
     reason: &str,
     now: OffsetDateTime,
 ) -> Uuid {
-    let mut call = ToolCall::new(server, format!("http.{method}"), serde_json::json!({}))
-        .with_dpop_bound(who.dpop_bound)
-        .with_cert_bound(who.cert_bound);
-    if let Some(sid) = session_id {
-        call = call.with_session(session_tag(sid));
-    }
+    let call = refused_request(who, server, method, session_id);
     state
         .authorizer
         .record_rejection(&who.chain, &call, reason, now)
         .await
 }
 
+/// A request that is refused whole, as its record names it: tool `http.<METHOD>`.
+fn refused_request(
+    who: &Authenticated,
+    server: &str,
+    method: &Method,
+    session_id: Option<&str>,
+) -> ToolCall {
+    let call = ToolCall::new(server, format!("http.{method}"), serde_json::json!({}))
+        .with_dpop_bound(who.dpop_bound)
+        .with_cert_bound(who.cert_bound);
+    match session_id {
+        Some(sid) => call.with_session(session_tag(sid)),
+        None => call,
+    }
+}
+
 /// The question before the decision (ADR-0046 section 8): the sign-in that the user of `caller`
-/// needs before a request can be sent, and the id of the `deny` record written for it. `None`
+/// needs before a request can be sent, and the id of the `deny` record that stands for it. `None`
 /// when none is needed, when the source cannot tell, and when the chain's leases are not live:
 /// the request then goes on, and gets the answer of its lease.
 async fn sign_in_gate(
@@ -1430,14 +1450,74 @@ async fn sign_in_gate(
     server: &str,
     method: &Method,
     session_id: Option<&str>,
-) -> Option<(SignIn, Uuid)> {
+) -> Option<(SignIn, Option<Uuid>)> {
     let sign_in = caller.sign_in_needed().await?;
     let now = state.clock.now_utc();
     state.authorizer.check_active(&who.chain, now).await.ok()?;
-    let reason = REASON_UPSTREAM_SIGN_IN_REQUIRED;
-    let id = record_refused_request(state, who, server, method, session_id, reason, now).await;
+    let id = record_sign_in(state, who, server, method, session_id, now).await;
     warn_sign_in(&state.logs, server, "before the decision");
     Some((sign_in, id))
+}
+
+/// The `deny` record of a request whose user has to sign in first. Nothing is charged for such a
+/// request, so a client can repeat it at will: only the first one of a delegation chain at an
+/// upstream in [`ProxyConfig::record_window`] is recorded, whatever its method. The later ones get
+/// the same answer. The id of the record that stands for this request; `None` when that one is
+/// still being written or could not be written.
+async fn record_sign_in(
+    state: &AppState,
+    who: &Authenticated,
+    server: &str,
+    method: &Method,
+    session_id: Option<&str>,
+    now: OffsetDateTime,
+) -> Option<Uuid> {
+    const TOOL: &str = "sign_in";
+    let reason = REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    // The digest is hex and a server name has no NUL, so keys cannot run together.
+    let key = format!("{}\0{server}", who.chain.digest());
+    let records = &state.sign_in_records;
+    match records.admit(&key, TOOL, reason, state.clock.now()) {
+        Admission::Suppress { first } => {
+            tracing::debug!(
+                server = ?server,
+                %method,
+                reason,
+                decision_id = ?first.map(|id| id.to_string()),
+                record_suppressed = true,
+                "request refused, not recorded: its user has to sign in, recorded earlier in the \
+                 window"
+            );
+            return first;
+        }
+        Admission::Record { suppressed_before } if suppressed_before > 0 => {
+            tracing::info!(
+                server = ?server,
+                reason,
+                suppressed = suppressed_before,
+                "sign-in refusal records suppressed in the previous window"
+            );
+        }
+        Admission::Record { .. } => {}
+    }
+    let call = refused_request(who, server, method, session_id);
+    let id = state
+        .authorizer
+        .record_rejection_checked(&who.chain, &call, reason, now)
+        .await;
+    match id {
+        Some(id) => records.recorded(&key, TOOL, reason, id),
+        // Not in the log: no window opens on it, so the next one is recorded.
+        None => {
+            records.forget(&key, TOOL, reason);
+            bounded_warn!(
+                state.logs.admit(&format!("sign_in_unrecorded\0{server}")),
+                server = ?server,
+                "request refused, record not written: its user has to sign in"
+            );
+        }
+    }
+    id
 }
 
 /// The log line of a request that waits for a sign-in of its user, bounded per upstream and
@@ -1455,8 +1535,8 @@ fn warn_sign_in(logs: &LogWindow, server: &str, found: &'static str) {
 /// The error with `id` that says the user has to sign in (ADR-0046 section 8). For a client that
 /// opens URLs (`opens_urls`), and a sign-in with a page, it is MCP's
 /// `URLElicitationRequiredError`. For any other it is a plain error with the address, when there
-/// is one, in `data.url` and in the message. `decision_id` is that of the `deny` record written
-/// for the request.
+/// is one, in `data.url` and in the message. `decision_id` is that of the `deny` record that
+/// stands for the request.
 fn sign_in_error(
     id: Value,
     sign_in: &SignIn,
@@ -2219,7 +2299,7 @@ async fn passthrough_request(
         if let Some((sign_in, record)) =
             sign_in_gate(&state, &caller, &who, &server, &method, id).await
         {
-            return sign_in_refusal(&sign_in, Some(record), &[record]);
+            return sign_in_refusal(&sign_in, record, record.as_slice());
         }
         // Before the check below, as it may take seconds (ADR-0046 section 4). Without it
         // nothing is sent, and a `DELETE` leaves the binding, so the client can try again. A
@@ -2324,7 +2404,8 @@ async fn passthrough_request(
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone())
-                    .ending_at(sender.stream_end());
+                    .ending_at(sender.stream_end())
+                    .ending_when(sender.stream_ends_when());
                 let filter = listen_list_filter(&state, &chain, &server, answers);
                 let screen = state.screen_lists.then(|| StreamScreen {
                     authorizer: state.authorizer.clone(),
@@ -2597,6 +2678,13 @@ fn user_credential_failed(
             REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE,
             Some(*retry_after_seconds),
             "attenuo: the user's credential for the upstream cannot be had now; retry later",
+        ),
+        UserCredentialError::KeysUnavailable {
+            retry_after_seconds,
+        } => (
+            REASON_ENCRYPTION_KEY_UNAVAILABLE,
+            Some(*retry_after_seconds),
+            "attenuo: the keys that open the user's stored login are unavailable; retry later",
         ),
         UserCredentialError::SignerUnavailable {
             retry_after_seconds,
@@ -3131,12 +3219,12 @@ async fn handle_post_inner(
             let errors = messages
                 .iter()
                 .filter(|m| asks(m))
-                .map(|m| sign_in_error(id_of(m), &sign_in, opens_urls, Some(record)));
+                .map(|m| sign_in_error(id_of(m), &sign_in, opens_urls, record));
             screened.replies.extend(errors);
             if screened.replies.is_empty() {
-                return sign_in_refusal(&sign_in, Some(record), &[record]);
+                return sign_in_refusal(&sign_in, record, record.as_slice());
             }
-            screened.decision_ids.push(record);
+            screened.decision_ids.extend(record);
             return local_answer(screened, is_batch, session_id);
         }
         // The answer may have taken a while: a lease check from before it is not the last one.

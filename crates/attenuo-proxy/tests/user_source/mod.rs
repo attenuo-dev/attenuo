@@ -53,6 +53,7 @@ struct State {
     made: Vec<(String, UserCredential)>,
     asked: Vec<CredentialKey>,
     refused: Vec<UserCredential>,
+    withdrawn: Vec<UserCredential>,
     fail: Option<UserCredentialError>,
     stream_end: Option<OffsetDateTime>,
     /// Drop the token to send after this many answers.
@@ -84,6 +85,15 @@ impl MemorySource {
     /// The stream end of the tokens made from now on.
     pub fn set_stream_end(&self, at: Option<OffsetDateTime>) {
         self.state().stream_end = at;
+    }
+
+    /// Withdraw `token` before its time. It is still searched for.
+    pub fn withdraw(&self, token: &str) {
+        let mut state = self.state();
+        let made = state.made.iter().find(|(t, _)| t == token);
+        let credential = made.expect("a token of this source").1.clone();
+        state.to_send.retain(|_, c| *c != credential);
+        state.withdrawn.push(credential);
     }
 
     /// Forget the token to send after every `n` answers, so that many fetches happen.
@@ -245,6 +255,10 @@ impl UserCredentialSource for MemorySource {
     fn to_search_for(&self, user: &CredentialUser) -> SearchList {
         let state = self.state();
         state.got.get(user).into_iter().flatten().cloned().collect()
+    }
+
+    fn is_still_good(&self, credential: &UserCredential) -> bool {
+        !self.state().withdrawn.contains(credential)
     }
 
     fn refused(&self, credential: &UserCredential) -> Option<SignIn> {

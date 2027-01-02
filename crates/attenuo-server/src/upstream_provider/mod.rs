@@ -169,10 +169,13 @@ pub enum AskError {
     /// No connection, so nothing was sent. Try later.
     #[error("there is no connection to the tool")]
     NoConnection,
-    /// The request was sent, or a part of it, and no whole answer came: the time was over, or the
-    /// connection closed, also in the middle of an answer with status 200.
+    /// The request was sent, or a part of it, and the connection closed before a whole answer, also
+    /// in the middle of an answer with status 200.
     #[error("the tool gave no answer")]
     NoAnswer,
+    /// As [`NoAnswer`](Self::NoAnswer), but the time was over.
+    #[error("the tool gave no answer in time")]
+    TimedOut,
 }
 
 impl AskError {
@@ -182,7 +185,7 @@ impl AskError {
     pub fn may_have_been_used(self) -> bool {
         match self {
             Self::Refused | Self::NotAccepted | Self::NoConnection => false,
-            Self::Unreadable | Self::Busy { .. } | Self::NoAnswer => true,
+            Self::Unreadable | Self::Busy { .. } | Self::NoAnswer | Self::TimedOut => true,
         }
     }
 }
@@ -839,7 +842,8 @@ impl ProviderClient {
                 retry_after_seconds: *retry_after_seconds,
             },
             Failure::NoConnection(_) => AskError::NoConnection,
-            Failure::TimedOut(_) | Failure::Closed(_) => AskError::NoAnswer,
+            Failure::TimedOut(_) => AskError::TimedOut,
+            Failure::Closed(_) => AskError::NoAnswer,
         }
     }
 

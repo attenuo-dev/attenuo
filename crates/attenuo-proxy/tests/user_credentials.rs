@@ -580,7 +580,7 @@ fn failures() -> [(
     i64,
     &'static str,
     Option<&'static str>,
-); 4] {
+); 5] {
     use UserCredentialError as E;
     [
         (E::UserRefused, 502, -32005, "upstream_user_refused", None),
@@ -608,6 +608,15 @@ fn failures() -> [(
             -32006,
             "signer_unavailable",
             Some("1"),
+        ),
+        (
+            E::KeysUnavailable {
+                retry_after_seconds: 5,
+            },
+            503,
+            -32006,
+            "encryption_key_unavailable",
+            Some("5"),
         ),
     ]
 }
@@ -1111,6 +1120,38 @@ async fn a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not(
         .event(&json!({"jsonrpc": "2.0", "id": 1, "result": {"done": true}}));
     let (text, ended) = read_stream(running, |t| t.contains("done")).await;
     assert!(!ended && !text.contains("error"), "{text}");
+    assert!(s.denies().is_empty(), "{:?}", s.denies());
+}
+
+/// A credential that is withdrawn before its time ends the listen streams that were opened with
+/// it, at the next look and in the same way, and no other stream.
+#[tokio::test]
+async fn a_listen_stream_ends_when_its_credential_is_withdrawn() {
+    let s = setup().await;
+    let withdrawn = s.request(Method::GET, None).send().await.unwrap();
+    let first = s.source.tokens().pop().unwrap();
+    s.source.expire_all();
+    let mut other = s.request(Method::GET, None).send().await.unwrap();
+    assert_eq!(s.source.tokens().len(), 2);
+    s.upstream.event(&note("before"));
+    let (text, ended) = {
+        let mut withdrawn = withdrawn;
+        let chunk = tokio::time::timeout(PATIENCE, withdrawn.chunk()).await;
+        assert!(chunk.unwrap().unwrap().is_some(), "the stream is open");
+        s.source.withdraw(&first);
+        read_stream(withdrawn, |_| false).await
+    };
+    assert!(ended, "{text}");
+    assert_eq!(text, "", "an event at the end");
+    let causes = s.authorizer.stream_ends();
+    assert_eq!(causes, [StreamEndCause::UpstreamCredentialExpired]);
+    s.upstream.event(&note("after"));
+    let mut text = String::new();
+    while !text.contains("after") {
+        let chunk = tokio::time::timeout(PATIENCE, other.chunk()).await;
+        let chunk = chunk.unwrap().unwrap().expect("the other stream is open");
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
     assert!(s.denies().is_empty(), "{:?}", s.denies());
 }
 

@@ -122,6 +122,16 @@ pub trait UserCredentialSource: Send + Sync {
     /// the credential the request itself carried too.
     fn to_search_for(&self, user: &CredentialUser) -> SearchList;
 
+    /// May a stream that was opened with `credential` go on? Asked at each look at the stream
+    /// ([`crate::ProxyConfig::stream_recheck`]). With `false` the stream ends as it does when its
+    /// credential ends: without an error event and without a record, and the client opens it
+    /// again. For a credential that was withdrawn before its time, because the user ended what it
+    /// came from. The default is `true`.
+    fn is_still_good(&self, credential: &UserCredential) -> bool {
+        let _ = credential;
+        true
+    }
+
     /// The upstream answered `401` or `407` to a request that carried `credential`. The source
     /// drops that one, and not a newer one it may hold by now. The request is not sent again.
     ///
@@ -290,6 +300,12 @@ impl UserCredential {
     /// When a `GET` listen stream opened with it must end.
     pub fn stream_end(&self) -> Option<OffsetDateTime> {
         self.0.stream_end
+    }
+
+    /// Has `other` the same token, whatever user, agents and upstream the two are for? For the
+    /// memory of a source, which counts one token once.
+    pub fn has_same_token(&self, other: &Self) -> bool {
+        self.0.credential.secret() == other.0.credential.secret()
     }
 
     /// The header and value, for the request to the upstream only.
@@ -500,6 +516,13 @@ pub enum UserCredentialError {
     /// [`crate::REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE`].
     #[error("no credential can be had now")]
     Unavailable {
+        /// `Retry-After`, in seconds (at least 1 is sent).
+        retry_after_seconds: u64,
+    },
+    /// The keys that open what is stored for the user cannot be had now. `503` with
+    /// `Retry-After`, [`crate::REASON_ENCRYPTION_KEY_UNAVAILABLE`].
+    #[error("the keys of the stored credential are unavailable")]
+    KeysUnavailable {
         /// `Retry-After`, in seconds (at least 1 is sent).
         retry_after_seconds: u64,
     },

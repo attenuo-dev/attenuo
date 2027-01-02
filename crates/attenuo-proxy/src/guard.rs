@@ -201,6 +201,18 @@ pub struct StreamGuard {
     pub origin: Option<TraceParent>,
     /// When the stream ends although its chain is still live ([`StreamGuard::ending_at`]).
     pub ends_at: Option<OffsetDateTime>,
+    /// The other reason for such an end ([`StreamGuard::ending_when`]).
+    pub ends_when: Option<EndsWhen>,
+}
+
+/// Asked at each re-check of a stream: has the credential it was opened with ended?
+#[derive(Clone)]
+pub struct EndsWhen(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for EndsWhen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EndsWhen")
+    }
 }
 
 /// Where a guarded stream goes, for the audit record written when the proxy ends it.
@@ -265,6 +277,7 @@ impl StreamGuard {
             clock: system_clock(),
             origin,
             ends_at: None,
+            ends_when: None,
         }
     }
 
@@ -276,9 +289,19 @@ impl StreamGuard {
         self
     }
 
-    /// Has [`StreamGuard::ends_at`] come?
+    /// End the stream at the first re-check at which `ended` says so, because the credential it
+    /// was opened with was withdrawn before its time. The body ends as for
+    /// [`ending_at`](Self::ending_at).
+    pub fn ending_when(mut self, ended: Option<EndsWhen>) -> Self {
+        self.ends_when = ended;
+        self
+    }
+
+    /// Has the credential that the stream was opened with ended ([`StreamGuard::ends_at`],
+    /// [`StreamGuard::ends_when`])?
     fn has_ended(&self, now: OffsetDateTime) -> bool {
         self.ends_at.is_some_and(|at| at <= now)
+            || self.ends_when.as_ref().is_some_and(|ended| ended.0())
     }
 
     /// Read the time of each re-check from `clock` (the proxy passes its own, so a test's

@@ -19,7 +19,8 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 use user_source::sign_in::{
-    call, initialize, opens_urls, page_of, people, Answer, Noticed, Site, SERVER, TEXT,
+    call, initialize, opens_urls, page_of, people, Answer, Noticed, Site, ALICE_AGAIN,
+    OTHER_SERVER, SERVER, TEXT,
 };
 use user_source::{json_answer, results, SESSION};
 
@@ -474,6 +475,7 @@ async fn what_can_have_no_answer_gets_403() {
             (Method::POST, Some(notification.clone()), "http.POST"),
             (Method::POST, Some(json!([notification])), "http.POST"),
         ] {
+            site.next_window();
             let before = denies(&site).len();
             let answer = site.send(method, Some(SESSION), body.as_ref()).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN, "{answer:?}");
@@ -494,6 +496,97 @@ async fn what_can_have_no_answer_gets_403() {
         let answer = site.post(Some(SESSION), &call(1, "read_it")).await;
         assert_eq!(answer.body["result"], json!({}), "{answer:?}");
     }
+}
+
+/// A client can repeat a request that its user has to sign in for at no cost. The first one of a
+/// run at an upstream in the record window is recorded, whatever its method, and the later ones
+/// get the same answer with the id of that record. Another run has a record of its own, that of
+/// another user and a second one of the same user, and so has the same run at another upstream.
+#[tokio::test]
+async fn the_records_of_the_question_are_bounded() {
+    let site = site(Noticed::First).await;
+    open_session(&site, opens_urls()).await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        for n in 0..5 {
+            let answer = site.post(Some(SESSION), &call(n, "read_it")).await;
+            assert_eq!(answer.status, StatusCode::OK);
+            assert_eq!(answer.body["id"], n);
+            let error = &answer.body["error"];
+            assert_opens_page(&site, error);
+            assert_eq!(
+                error["data"]["decision_id"].as_str(),
+                answer.decision_ids.as_deref()
+            );
+            ids.extend(answer.decision_ids);
+            let answer = site.send(Method::GET, Some(SESSION), None).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN);
+            assert_plain(&site, &answer.body["error"]);
+            ids.extend(answer.decision_ids);
+        }
+        site.next_window();
+    }
+    let records = denies(&site);
+    let recorded: Vec<_> = records.iter().map(|r| r.id.to_string()).collect();
+    assert_eq!(recorded.len(), 2, "{records:?}");
+    assert_eq!(ids[..10], vec![recorded[0].clone(); 10]);
+    assert_eq!(ids[10..], vec![recorded[1].clone(); 10]);
+    assert!(records
+        .iter()
+        .all(|r| r.reason == REASON && r.tool == "http.POST"));
+
+    let first = site.post(None, &call(1, "read_it")).await.decision_ids;
+    let body = call(1, "read_it");
+    let bob = site.send_as("bob", Method::POST, None, Some(&body)).await;
+    let again = site.send_as(ALICE_AGAIN, Method::POST, None, Some(&body));
+    let again = again.await;
+    let elsewhere = site.send_to(OTHER_SERVER, "alice", Method::POST, None, Some(&body));
+    let elsewhere = elsewhere.await;
+    let records = denies(&site).split_off(2);
+    let recorded: Vec<_> = records.iter().map(|r| Some(r.id.to_string())).collect();
+    let told = [first.clone(), bob.decision_ids, again.decision_ids];
+    assert_eq!(recorded[..3], told);
+    assert_eq!(recorded[3..], [elsewhere.decision_ids]);
+    let servers: Vec<_> = records.iter().map(|r| r.server.as_str()).collect();
+    assert_eq!(servers, [SERVER, SERVER, SERVER, OTHER_SERVER]);
+    // Another client of the same run is told no new id, and a later one is not recorded either.
+    assert_eq!(
+        site.post(None, &initialize(opens_urls()))
+            .await
+            .decision_ids,
+        first
+    );
+    assert_eq!(denies(&site).len(), 6);
+}
+
+/// A record that cannot be written opens no window, and the request is refused all the same,
+/// with no id.
+#[tokio::test]
+async fn a_record_of_the_question_that_is_not_written_opens_no_window() {
+    let site = site(Noticed::First).await;
+    site.authorizer.fail_rejections(true);
+    for n in 0..2 {
+        let answer = site.post(None, &initialize(opens_urls())).await;
+        assert_eq!(
+            (answer.status, answer.decision_ids.as_ref()),
+            (StatusCode::OK, None)
+        );
+        assert_opens_page(&site, &answer.body["error"]);
+        assert_eq!(answer.body["error"]["data"].get("decision_id"), None);
+        assert_eq!(site.authorizer.rejection_attempts(), n + 1);
+    }
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}});
+    let answer = site.post(None, &notification).await;
+    assert_eq!(
+        (answer.status, answer.decision_ids),
+        (StatusCode::FORBIDDEN, None)
+    );
+    assert!(site.upstream.seen().is_empty(), "something was sent");
+    site.authorizer.fail_rejections(false);
+    let answer = site.post(None, &initialize(opens_urls())).await;
+    let records = denies(&site);
+    assert_eq!(records.len(), 1);
+    assert_eq!(answer.decision_ids, Some(records[0].id.to_string()));
 }
 
 /// People whose calls cost one of `calls`, and `read_gated` also one of `approvals`.
@@ -805,7 +898,9 @@ async fn the_record_of_the_question_names_the_session_by_its_tag() {
     let site = site(Noticed::First).await;
     open_session(&site, opens_urls()).await;
     site.post(Some(SESSION), &call(1, "read_it")).await;
+    site.next_window();
     site.send(Method::GET, Some(SESSION), None).await;
+    site.next_window();
     site.post(None, &call(1, "read_it")).await;
     let sessions: Vec<_> = denies(&site).into_iter().map(|r| r.session_id).collect();
     let tag = Some(session_tag(SESSION));

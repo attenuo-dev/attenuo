@@ -1392,7 +1392,7 @@ async fn a_tool_that_hangs_is_waited_for_ten_seconds() {
         tokio::task::yield_now().await;
     }
     drop(keep);
-    assert_eq!(asked.await.unwrap(), Err(AskError::NoAnswer));
+    assert_eq!(asked.await.unwrap(), Err(AskError::TimedOut));
     let waited = before.elapsed();
     let ten = Duration::from_secs(10);
     assert!(waited >= ten && waited < ten * 2, "{waited:?}");

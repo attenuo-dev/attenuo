@@ -4,7 +4,7 @@
 //! There are two lists. The first holds the tokens to send, one for each [`CredentialKey`]. The
 //! second holds the tokens to search an upstream's answers for: every token that was fetched,
 //! until the token itself expires. Both change under one lock, so a token that can be sent is
-//! always searched for too.
+//! always searched for too. The second is the one of [`crate::searched_tokens`].
 //!
 //! The first list has a whole [`CredentialKey`] as its key, and a [`UserCredential`] keeps the key
 //! it was made for. The second has the user and the name of the upstream ([`UserAtUpstream`]).
@@ -79,7 +79,7 @@
 //! step for each token of that one user at that one upstream, and is made only after a change.
 //! What it needs for the search of an answer is made by the first search, outside the lock.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -94,6 +94,10 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use super::fetch::{Fetch, FetchError, Fetched};
 use super::settings::{BrokerSettings, RouteSettings, Settings};
+use crate::searched_tokens::{
+    ByEnd, Known, KnownToken, MAX_OLDER, MAX_OLDER_BYTES, MAX_OLDER_PER_USER,
+};
+use crate::unanswered::Unanswered;
 
 /// How long a key rests after a fetch.
 const REST: Duration = Duration::from_secs(10);
@@ -129,12 +133,6 @@ const LONGEST_LIFE: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 const MAX_TO_SEND: usize = 10_000;
 /// Bytes of tokens to send at once.
 const MAX_TO_SEND_BYTES: usize = 64 * 1024 * 1024;
-/// Tokens to search for that are no longer sent, for one user at one upstream.
-const MAX_OLDER_PER_USER: usize = 64;
-/// Tokens to search for that are no longer sent, in all.
-const MAX_OLDER: usize = 50_000;
-/// Bytes of tokens to search for that are no longer sent, in all.
-const MAX_OLDER_BYTES: usize = 64 * 1024 * 1024;
 
 /// How many ended entries of each kind one call drops.
 const SWEEP: usize = 16;
@@ -768,7 +766,7 @@ struct State {
     brokers: HashMap<u64, BrokerState>,
     next_number: u64,
     /// The second list.
-    known: Known,
+    known: Known<UserAtUpstream>,
     next_id: u64,
     notes: Vec<Note>,
     /// When a [`Note`] of each kind was last logged.
@@ -795,7 +793,7 @@ struct BrokerState {
     paused_until: Duration,
     /// How many requests this broker answered.
     answers: u64,
-    unanswered: Unanswered,
+    unanswered: Unanswered<UserAtBroker>,
     /// With the number of [`PlacesOfUser`] of each. The last one takes the entry away.
     places_of_users: HashMap<UserAtBroker, (Arc<Semaphore>, usize)>,
 }
@@ -809,27 +807,6 @@ impl BrokerState {
             answers: 0,
             unanswered: Unanswered::NoUser,
             places_of_users: HashMap::new(),
-        }
-    }
-}
-
-/// Whose requests to a broker timed out since it last answered one. The first user is enough to
-/// tell whether there was a second.
-#[derive(Default, PartialEq)]
-enum Unanswered {
-    #[default]
-    NoUser,
-    OneUser(UserAtBroker),
-    SeveralUsers,
-}
-
-impl Unanswered {
-    /// With one more request, of `user`.
-    fn and(self, user: &UserAtBroker) -> Self {
-        match self {
-            Self::NoUser => Self::OneUser(user.clone()),
-            Self::OneUser(first) if first == *user => Self::OneUser(first),
-            Self::OneUser(_) | Self::SeveralUsers => Self::SeveralUsers,
         }
     }
 }
@@ -1217,9 +1194,10 @@ fn for_the_time_left(error: UserCredentialError, left: Duration) -> UserCredenti
         UserCredentialError::SignerUnavailable { .. } => UserCredentialError::SignerUnavailable {
             retry_after_seconds: seconds_left(left),
         },
-        // The exchange itself asks for no sign-in.
+        // The exchange itself asks for no sign-in and stores nothing.
         UserCredentialError::UserRefused
         | UserCredentialError::BrokerUnusable
+        | UserCredentialError::KeysUnavailable { .. }
         | UserCredentialError::SignInRequired(_) => error,
     }
 }
@@ -1264,16 +1242,6 @@ impl Note {
     }
 }
 
-/// The second list: every token that may still be valid.
-struct Known {
-    users: HashMap<UserAtUpstream, OfUser>,
-    /// The user of each token, by the time the token expires.
-    users_of: ByEnd<u64, UserAtUpstream>,
-    /// The tokens that are not in the first list. A lower number was fetched earlier.
-    older: BTreeMap<u64, UserAtUpstream>,
-    older_bytes: usize,
-}
-
 /// A user at the upstream of this name, at whatever URL. A token is sent to the URL it was got
 /// for and to no other. But an upstream that moved to another URL may be the same server, so its
 /// answers are searched for the tokens from before too.
@@ -1300,200 +1268,18 @@ impl Hash for UserAtUpstream {
     }
 }
 
-/// The tokens of one user at one upstream, through all agents.
-#[derive(Default)]
-struct OfUser {
-    sending: BTreeMap<u64, KnownToken>,
-    older: BTreeMap<u64, KnownToken>,
-    /// The list as last asked for, and the time from which one of its tokens is expired. `None`
-    /// after a change.
-    list: Option<(SearchList, Duration)>,
-}
-
-struct KnownToken {
-    credential: UserCredential,
-    bytes: usize,
-    until: Duration,
-}
-
-impl Known {
-    fn new() -> Self {
-        Self {
-            users: HashMap::new(),
-            users_of: ByEnd::new(),
-            older: BTreeMap::new(),
-            older_bytes: 0,
-        }
-    }
-
-    /// Add a token that is in the first list. A broker may give the same token again: then the
-    /// entry it has goes, so that one token does not take the room of others.
-    fn add(&mut self, id: u64, mut token: KnownToken) {
+impl Known<UserAtUpstream> {
+    /// Add a token that is in the first list ([`Known::add_for`]). The same token for the same
+    /// [`CredentialKey`] is one.
+    fn add(&mut self, id: u64, token: KnownToken) {
         let user = UserAtUpstream(token.credential.key().user().clone());
-        let same: Vec<(u64, Duration)> = self
-            .users
-            .get(&user)
-            .into_iter()
-            .flat_map(OfUser::tokens)
-            .filter(|(_, old)| old.credential == token.credential)
-            .map(|(&id, old)| (id, old.until))
-            .collect();
-        for (old, until) in same {
-            token.until = token.until.max(until);
-            self.forget(old);
-        }
-        self.users_of.insert(id, token.until, user.clone());
-        let of = self.users.entry(user).or_default();
-        of.sending.insert(id, token);
-        of.list = None;
-    }
-
-    /// The token `id` is no longer in the first list, so the limits hold for it. Did one of them
-    /// drop a token?
-    fn older(&mut self, id: u64) -> bool {
-        let Some((_, user)) = self.users_of.get(&id) else {
-            return false;
-        };
-        let user = user.clone();
-        let Some(of) = self.users.get_mut(&user) else {
-            return false;
-        };
-        let Some(token) = of.sending.remove(&id) else {
-            return false;
-        };
-        self.older_bytes += token.bytes;
-        of.older.insert(id, token);
-        self.older.insert(id, user);
-        let mut dropped = false;
-        if of.older.len() > MAX_OLDER_PER_USER {
-            if let Some(&oldest) = of.older.keys().next() {
-                self.forget(oldest);
-                dropped = true;
-            }
-        }
-        while self.older.len() > MAX_OLDER || self.older_bytes > MAX_OLDER_BYTES {
-            let Some(&oldest) = self.older.keys().next() else {
-                break;
-            };
-            self.forget(oldest);
-            dropped = true;
-        }
-        dropped
-    }
-
-    /// Drop the token `id`.
-    fn forget(&mut self, id: u64) {
-        let Some(user) = self.users_of.remove(&id) else {
-            return;
-        };
-        self.older.remove(&id);
-        let Some(of) = self.users.get_mut(&user) else {
-            return;
-        };
-        of.sending.remove(&id);
-        if let Some(token) = of.older.remove(&id) {
-            self.older_bytes -= token.bytes;
-        }
-        of.list = None;
-        if of.sending.is_empty() && of.older.is_empty() {
-            self.users.remove(&user);
-        }
+        let same = token.credential.clone();
+        self.add_for(user, id, token, |old| *old == same);
     }
 
     /// The tokens of `user` to search for.
     fn list(&mut self, user: &CredentialUser, now: Duration) -> SearchList {
-        let user = &UserAtUpstream(user.clone());
-        let Some(of) = self.users.get(user) else {
-            return SearchList::default();
-        };
-        if let Some((list, until)) = &of.list {
-            if now < *until {
-                return list.clone();
-            }
-        }
-        let expired: Vec<u64> = of
-            .tokens()
-            .filter(|(_, token)| token.until <= now)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in expired {
-            self.forget(id);
-        }
-        let Some(of) = self.users.get_mut(user) else {
-            return SearchList::default();
-        };
-        let list: SearchList = of.tokens().map(|(_, t)| t.credential.clone()).collect();
-        let until = of.tokens().map(|(_, t)| t.until).min().unwrap_or(now);
-        of.list = Some((list.clone(), until));
-        list
-    }
-}
-
-impl OfUser {
-    fn tokens(&self) -> impl Iterator<Item = (&u64, &KnownToken)> {
-        self.sending.iter().chain(&self.older)
-    }
-}
-
-/// A map whose entries each end at a time. An entry that has ended is still there until it is
-/// removed.
-struct ByEnd<K, V> {
-    entries: HashMap<K, (Duration, u64, V)>,
-    /// The number tells entries that end at the same time apart, in the order they came.
-    order: BTreeMap<(Duration, u64), K>,
-    next: u64,
-}
-
-impl<K: Clone + Eq + Hash, V> ByEnd<K, V> {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: BTreeMap::new(),
-            next: 0,
-        }
-    }
-
-    /// Takes the place of an entry that `key` has.
-    fn insert(&mut self, key: K, end: Duration, value: V) {
-        self.remove(&key);
-        let number = self.next;
-        self.next += 1;
-        self.order.insert((end, number), key.clone());
-        self.entries.insert(key, (end, number, value));
-    }
-
-    /// The end and the value of `key`, also when it has ended.
-    fn get(&self, key: &K) -> Option<(Duration, &V)> {
-        self.entries.get(key).map(|(end, _, value)| (*end, value))
-    }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.entries.get_mut(key).map(|(_, _, value)| value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<V> {
-        let (end, number, value) = self.entries.remove(key)?;
-        self.order.remove(&(end, number));
-        Some(value)
-    }
-
-    /// The key that ends first.
-    fn first(&self) -> Option<&K> {
-        self.order.values().next()
-    }
-
-    /// The key that ends first, when it has ended.
-    fn first_ended(&self, now: Duration) -> Option<&K> {
-        let ((end, _), key) = self.order.iter().next()?;
-        (*end <= now).then_some(key)
-    }
-
-    fn keys(&self) -> impl Iterator<Item = &K> {
-        self.entries.keys()
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
+        self.list_for(&UserAtUpstream(user.clone()), now)
     }
 }
 

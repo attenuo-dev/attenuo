@@ -191,6 +191,8 @@ pub(crate) mod body_rooms;
 pub(crate) mod session_shares;
 // The listener that the console's identity provider calls (ADR-0045).
 pub(crate) mod scim;
+// Used by the two sources of users' tokens.
+pub(crate) mod searched_tokens;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
@@ -207,6 +209,12 @@ pub mod upstream_credentials;
 // The client of a tool at which users sign in (ADR-0046 section 8); not reachable from a running
 // server yet.
 pub mod upstream_provider;
+// Used by the two sources of users' tokens.
+pub(crate) mod unanswered;
+// The logins that users left at the tools, and the access tokens got with them (ADR-0046 section
+// 8); not reachable from a running server yet.
+#[allow(dead_code)]
+pub(crate) mod user_connection;
 pub mod user_exchange;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
