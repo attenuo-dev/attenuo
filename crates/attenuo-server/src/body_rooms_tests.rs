@@ -114,6 +114,27 @@ fn it_takes_eight_tenants_to_fill_the_places_of_the_tenants() {
     }
 }
 
+/// What one address can have of the places of callers not known yet, as the config reference says:
+/// it is counted at each tenant for itself. The default tenant has medium places left then, and
+/// shares the large one.
+#[test]
+fn one_address_is_counted_at_each_tenant() {
+    let room = room_times(UNKNOWN, 1);
+    let of = |tenant: Option<&str>| BodyRooms::of(&room, tenant);
+    let tenants: Vec<String> = (0..8).map(|t| format!("t{t}")).collect();
+    let take = |t: &String| of(Some(t)).take(run("address"), MEDIUM);
+    let mut held: Vec<Taken> = tenants[..7].iter().map(|t| take(t).unwrap()).collect();
+    assert!(of(Some("honest")).take(run("other"), 20).is_some());
+    held.push(take(&tenants[7]).unwrap());
+    assert!(of(Some("honest")).take(run("other"), 20).is_none());
+    assert!(of(None).take(run("other"), MEDIUM).is_some());
+
+    let large = of(Some("t0")).take(run("address"), LARGE).unwrap();
+    assert!(of(None).take(run("other"), LARGE).is_none());
+    drop(large);
+    assert!(of(None).take(run("other"), LARGE).is_some());
+}
+
 /// The runs of one agent leave a quarter of what their tenant may have to its other agents,
 /// and one of its largest bodies always fits.
 #[test]
@@ -132,13 +153,8 @@ fn an_agent_has_three_quarters_of_what_its_tenant_has() {
         ] {
             let room = room_times(KNOWN, times);
             let of = BodyRooms::of(&room, tenant);
-            // A quarter of a place more than the smaller half, so each is of this size.
+            // Four of them are one place. A quarter of a large one is still over a medium one.
             let piece = units / 4;
-            let piece = if units == LARGE {
-                piece
-            } else {
-                piece.min(MEDIUM)
-            };
             let all = |agent: &str| -> Vec<Taken> {
                 (0..)
                     .map_while(|i| of.take(of_agent(&format!("{agent}{i}"), agent), piece))
@@ -311,6 +327,7 @@ fn the_config_reference_states_the_places() {
     // How many tenants it takes, and the memory at 1.25 KiB for each unit.
     assert!(text.contains("It takes 8 tenants"));
     assert!(text.contains("and 2 to fill the large ones of known callers, or 2 for each step"));
+    assert!(text.contains("at 8 tenants the medium ones of all tenants together, and the one large place of the server, the default tenant's too"));
     assert!(text.contains("hold 7 largest bodies for each step of `long_body_rooms`: about 2 GiB with the defaults, by calculation, and about 4 GiB at `2`"));
     for times in [1, 2, 64] {
         let rooms = new(times);

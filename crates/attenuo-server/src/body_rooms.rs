@@ -20,8 +20,10 @@
 //! **medium** place is a tenth of L, for bodies of at most that, and a **large** one is L. The
 //! tables are [`KNOWN`] and [`UNKNOWN`]: what the server has, and of it all tenants other than
 //! the default together, one of these and one caller. The runs of one agent have three quarters
-//! of what its tenant may hold. A caller with nothing in progress always fits its own part, and
-//! bodies share a place: what is counted is units.
+//! of what its tenant may hold, and always enough for one L. A caller with nothing in progress
+//! always fits its own part, and bodies share a place: what is counted is units. An address is a
+//! caller of its own at each tenant, and the one large place of callers not known yet is for the
+//! default tenant too.
 //!
 //! Two keys move the rooms: `max_body_values`, with `[proxy] max_request_body_bytes`, is the size
 //! of L, and `long_body_rooms` the number of places.

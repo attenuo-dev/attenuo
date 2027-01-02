@@ -166,7 +166,7 @@ pub async fn read(
         }
         if let Err(refused) = held.reach(values.units(len.max(declared))) {
             // The room has its units back, and now the bytes go.
-            drop(bytes);
+            drop((bytes, frame));
             throw_away(frames, limits.bytes - len).await;
             return Err(refused);
         }
