@@ -534,8 +534,8 @@ impl ReadTenant {
 /// Why a load for a tenant's own route ([`read_for_tenant_route`]) refused the tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RouteLoadError {
-    /// `tenant.toml` is not the one whose digest the route checked: the files changed while
-    /// it ran. Nothing else is said.
+    /// `tenant.toml` is not the one whose digest the route checked, or a file changed while it
+    /// was read: the files changed while the route ran. Nothing else is said.
     FilesChanged,
     /// The tenant does not load. The text names no reason of the egress rule: a URL the rule
     /// refuses reads as [`crate::tenancy::egress::REFUSED`], and the reason is in the
@@ -550,7 +550,8 @@ struct LoadMode {
     /// before anything in them is used, so the load works from the one read the caller
     /// checked.
     tenant_file_sha256: Option<ContentSha256>,
-    /// Set when `tenant.toml` did not have [`tenant_file_sha256`](Self::tenant_file_sha256).
+    /// Set when `tenant.toml` did not have [`tenant_file_sha256`](Self::tenant_file_sha256), or
+    /// a file changed while it was read ([`TenantDir::changed`]).
     files_changed: std::cell::Cell<bool>,
     /// A URL the egress rule refuses reads as the fixed text, its reason logged.
     redact_egress: bool,
@@ -572,7 +573,8 @@ struct LoadMode {
 ///
 /// # Errors
 ///
-/// [`RouteLoadError::FilesChanged`] when `tenant.toml` is not that one, else
+/// [`RouteLoadError::FilesChanged`] when `tenant.toml` is not that one or a file changed while
+/// it was read, else
 /// [`RouteLoadError::Refused`] with why it does not load.
 pub(crate) fn read_for_tenant_route(
     parent: &Path,
@@ -785,17 +787,23 @@ fn read_inner(
     cx: &LoadContext<'_>,
     mode: &LoadMode,
 ) -> Result<ReadTenant, String> {
-    read_files(parent, id, cx, mode).map_err(|e| short(e, parent))
+    let mut dir = TenantDir::open(parent, id.clone()).map_err(|e| short(e, parent))?;
+    read_files(&mut dir, parent, id, cx, mode).map_err(|e| {
+        if dir.changed() {
+            mode.files_changed.set(true);
+        }
+        short(e, parent)
+    })
 }
 
 fn read_files(
+    dir: &mut TenantDir,
     parent: &Path,
     id: &TenantId,
     cx: &LoadContext<'_>,
     mode: &LoadMode,
 ) -> Result<ReadTenant, String> {
-    let mut dir = TenantDir::open(parent, id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
+    let (file_path, bytes, text) = read_tenant_file(dir, MAX_TENANT_FILE_BYTES)?;
     if let Some(want) = &mode.tenant_file_sha256 {
         if ContentSha256::of(&bytes) != *want {
             mode.files_changed.set(true);
@@ -845,7 +853,7 @@ fn read_files(
     // Never from the tenant's own files, which may only lower them below.
     let platform_caps = cx.overrides.get(id.as_str()).unwrap_or(&cx.caps);
     let caps = tenant_caps(platform_caps, &file.limits)?;
-    let marked = check_paths(&mut dir, &mut file)?;
+    let marked = check_paths(dir, &mut file)?;
     marked.refuse_secret_policies(&file.policy)?;
     #[cfg(test)]
     let refuse_all = REFUSE_URLS_ONCE.with(|r| r.replace(false));
@@ -878,7 +886,7 @@ fn read_files(
     // Every file read once, and its bytes digested; the sections are checked from those very
     // bytes, so the digest covers exactly what was validated (`crate::tenancy::files`).
     let mut checked = crate::tenancy::files::CheckedFiles::default();
-    let files = digest_files_keeping(&dir, &file_path, &bytes, &marked, Some(&mut checked))?;
+    let files = digest_files_keeping(dir, &file_path, &bytes, &marked, Some(&mut checked))?;
     #[cfg(test)]
     AFTER_DIGEST.with(|h| {
         if let Some(h) = h.borrow().as_ref() {
@@ -1982,6 +1990,7 @@ fn digest_files_keeping(
                 };
                 let read = dir.read_file_of(canonical, most).map_err(|e| {
                     if counted && e.starts_with(&larger_than(most)) {
+                        dir.note_change();
                         format!("{TENANT_FILE} changed while the tenant's files were read")
                     } else if most < most_of_one && e.starts_with(&larger_than(most)) {
                         too_much(&name_of(written_as))

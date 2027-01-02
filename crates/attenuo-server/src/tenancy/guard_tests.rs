@@ -2035,6 +2035,127 @@ async fn a_tenant_policy_file_that_grows_during_its_reload_is_too_large() {
     assert_eq!(last.reason, "policy_too_large");
 }
 
+/// A tenant's policy file that changes while the load reads it (after the size check, and with
+/// nothing to see once the load has ended) is refused as changed files, not as invalid: also when
+/// what is there then has the same bytes. The policies in force stay, and the next reload of the
+/// same file passes.
+#[tokio::test]
+async fn a_policy_file_that_changes_while_it_is_loaded_is_told_as_changed() {
+    use crate::tenancy::spec::AFTER_TENANT_FILE;
+    use crate::tenancy::{paths::AFTER_SIZE, spec::AFTER_DIGEST, spec::BEFORE_FILE};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        /// Another file with the same bytes has its name once its size is known.
+        Replaced,
+        /// It gets a line more once its size is known.
+        Grown,
+        /// Its name is a link to another file with the same bytes once it was read.
+        Led,
+        /// The same before it is opened, when the load has found its place.
+        LedBefore,
+        /// It is gone while the load looks for its place, and back once the load has ended.
+        Gone,
+    }
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let path = f.policy_file("alpha");
+    let back = path.clone();
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        let gone = back.with_extension("gone");
+        if gone.exists() {
+            std::fs::rename(gone, &back).unwrap();
+        }
+    }));
+    for (n, change) in [
+        Change::Replaced,
+        Change::Grown,
+        Change::Led,
+        Change::LedBefore,
+        Change::Gone,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let alpha = tenant(&state, "alpha").await;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, format!("{}// change {n}\n", policy("alpha"))).unwrap();
+        let (ran, at) = (Arc::new(AtomicBool::new(false)), path.clone());
+        let done = Arc::clone(&ran);
+        let make = move || {
+            if done.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let new = at.with_extension(format!("{n}.new"));
+            let text = std::fs::read(&at).unwrap();
+            match change {
+                Change::Replaced => {
+                    std::fs::write(&new, text).unwrap();
+                    std::fs::rename(&new, &at).unwrap();
+                }
+                Change::Grown => std::fs::write(&at, [&text[..], b"// more\n"].concat()).unwrap(),
+                Change::Gone => std::fs::rename(&at, at.with_extension("gone")).unwrap(),
+                Change::Led | Change::LedBefore => {
+                    std::fs::write(&new, text).unwrap();
+                    std::fs::remove_file(&at).unwrap();
+                    std::os::unix::fs::symlink(&new, &at).unwrap();
+                }
+            }
+        };
+        // On the thread that loads, when the load comes to the policy file.
+        let hook = move |tenant: &str| {
+            if tenant != "alpha" {
+                return;
+            }
+            let make = make.clone();
+            if matches!(change, Change::Gone) {
+                let make = make.clone();
+                AFTER_TENANT_FILE.with(|h| *h.borrow_mut() = Some(Box::new(make)));
+            }
+            BEFORE_FILE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |name| {
+                    if !name.ends_with(".cedar") {
+                        return;
+                    }
+                    let at = match change {
+                        Change::LedBefore => return make(),
+                        Change::Gone => return,
+                        Change::Led => &AFTER_DIGEST,
+                        Change::Replaced | Change::Grown => &AFTER_SIZE,
+                    };
+                    let make = make.clone();
+                    at.with(|h| *h.borrow_mut() = Some(Box::new(make)));
+                }));
+            });
+        };
+        *state.tenancy().unwrap().before_policy_load.lock().unwrap() = Some(Arc::new(hook));
+        let err = reload_tenant(&state, "alpha").await.unwrap_err();
+        *state.tenancy().unwrap().before_policy_load.lock().unwrap() = None;
+        assert!(ran.load(Ordering::SeqCst), "{change:?}");
+        assert_eq!(
+            err.stable_code(),
+            "tenant_files_changed",
+            "{change:?}: {}",
+            err.detail
+        );
+        assert!(
+            Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await),
+            "{change:?}"
+        );
+        let last = records_of(&alpha, crate::tenancy::policy_reload::TOOL)
+            .pop()
+            .unwrap();
+        assert_eq!(last.reason, "tenant_files_changed", "{change:?}");
+        let again = reload_tenant(&state, "alpha").await;
+        assert!(
+            again.is_ok(),
+            "{change:?}: {:?}",
+            again.err().map(|e| e.detail)
+        );
+    }
+}
+
 /// A start with tenancy on goes through `TenancyAtStart::prepare`, which loads the guard and
 /// checks each tenant with it and builds the default tenant's engine with the tenancy bounds,
 /// and `AppState::install_tenancy`, which puts both in force: the one start path calls both,

@@ -91,6 +91,11 @@ impl NotBeneath {
     fn bound(why: String) -> Self {
         Self::Io(std::io::Error::other(why))
     }
+
+    /// Whether it leads nowhere ([`not_there`]).
+    pub(crate) fn not_there(&self) -> bool {
+        matches!(self, Self::Io(e) if not_there(e))
+    }
 }
 
 /// What is at a place ([`Root::resolve`]) or has a name ([`Dir::kind`]).
@@ -398,6 +403,15 @@ impl Walk<'_> {
 
 /// What `readlinkat` answers for what is no link.
 const NOT_A_LINK: i32 = Errno::INVAL.raw_os_error();
+
+/// Whether a place could not be found or opened since it is not there: a name that leads to it is
+/// gone, or is no directory, or (at an open, which follows none) a link.
+pub(crate) fn not_there(e: &std::io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(e),
+        Some(Errno::NOENT | Errno::LOOP | Errno::NOTDIR)
+    )
+}
 
 /// A directory beneath a [`Root`], held open: what is done in it stays in it, wherever its name
 /// leads meanwhile.
