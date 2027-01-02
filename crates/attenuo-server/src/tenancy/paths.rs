@@ -35,10 +35,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use attenuo_core::TenantId;
 
-use crate::tenancy::beneath::{Dir, FileId, Kind, Look, NotBeneath, Root};
+use crate::tenancy::beneath::{not_there, Dir, FileId, Kind, Look, NotBeneath, Root};
 
 /// Largest file this module reads: 16 MiB.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -85,6 +86,8 @@ pub struct TenantDir {
     checked: Vec<(PathBuf, PathBuf)>,
     /// When no more paths are checked ([`until`](TenantDir::until)).
     until: Option<std::time::Instant>,
+    /// A file was refused because it changed meanwhile ([`changed`](TenantDir::changed)).
+    changed: AtomicBool,
 }
 
 impl TenantDir {
@@ -102,7 +105,21 @@ impl TenantDir {
             root,
             checked: Vec::new(),
             until: None,
+            changed: AtomicBool::new(false),
         })
+    }
+
+    /// Whether a file was refused because it, or where its path leads, was not there or not the
+    /// same any more when it was looked for, opened or read: the refusal says nothing of what is
+    /// in the file. To one who saw every file there just before, that is a change; to another it
+    /// may be a file that never was.
+    pub(crate) fn changed(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+    }
+
+    /// Note that a file changed ([`changed`](Self::changed)).
+    pub(crate) fn note_change(&self) {
+        self.changed.store(true, Ordering::Relaxed);
     }
 
     /// Refuse each path that [`file`](Self::file) or [`written_file`](Self::written_file) is asked
@@ -118,6 +135,22 @@ impl TenantDir {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Note a change when `e` says that a place is not there ([`not_there`]).
+    fn note_gone(&self, e: &std::io::Error) {
+        if not_there(e) {
+            self.note_change();
+        }
+    }
+
+    /// Where `path` leads ([`Root::resolve`]), noted when that is nowhere.
+    fn resolve(&self, path: &Path) -> Result<(PathBuf, Kind), NotBeneath> {
+        let found = self.root.resolve(path);
+        if found.as_ref().is_err_and(NotBeneath::not_there) {
+            self.note_change();
+        }
+        found
     }
 
     /// The tenant.
@@ -145,7 +178,7 @@ impl TenantDir {
     pub fn file(&mut self, field: &str, path: &Path) -> Result<PathBuf, String> {
         self.in_time()?;
         relative(field, path)?;
-        let (place, kind) = self.root.resolve(path).map_err(|e| match e {
+        let (place, kind) = self.resolve(path).map_err(|e| match e {
             NotBeneath::Outside => outside(field, path),
             e => format!("{field} `{}` cannot be resolved: {e}", path.display()),
         })?;
@@ -191,14 +224,17 @@ impl TenantDir {
             )
         };
         let parent = path.parent().unwrap_or(Path::new(""));
-        let (place, kind) = self.root.resolve(parent).map_err(|e| match e {
+        let (place, kind) = self.resolve(parent).map_err(|e| match e {
             NotBeneath::Outside => outside(field, path),
             e => no_dir(&e),
         })?;
         if kind != Kind::Dir {
             return Err(no_dir(&"it is not a directory"));
         }
-        let dir = self.root.open_dir(&place).map_err(|e| no_dir(&e))?;
+        let dir = self.root.open_dir(&place).map_err(|e| {
+            self.note_gone(&e);
+            no_dir(&e)
+        })?;
         match dir.kind(name).map_err(|e| no_dir(&e))? {
             None | Some(Kind::File) => Ok(self.root().join(place).join(name)),
             Some(Kind::Link) => Err(format!(
@@ -229,7 +265,10 @@ impl TenantDir {
     pub(crate) fn open_file(&self, canonical: &Path) -> Result<std::fs::File, String> {
         let unreadable = |e: std::io::Error| format!("cannot be read: {e}");
         let place = self.place(canonical)?;
-        let file = self.root.open_file(place).map_err(unreadable)?;
+        let file = self.root.open_file(place).map_err(|e| {
+            self.note_gone(&e);
+            unreadable(e)
+        })?;
         if !file.metadata().map_err(unreadable)?.is_file() {
             return Err("is not a regular file".into());
         }
@@ -250,7 +289,11 @@ impl TenantDir {
         let name = place.file_name().ok_or("does not name a file")?;
         let file = self.open_file(canonical)?;
         let dir = self.root.open_dir(place.parent().unwrap_or(Path::new("")));
-        Ok((file, dir.map_err(|e| format!("cannot be read: {e}"))?, name))
+        let dir = dir.map_err(|e| {
+            self.note_gone(&e);
+            format!("cannot be read: {e}")
+        })?;
+        Ok((file, dir, name))
     }
 
     /// The device and inode of the file at `canonical`: none when there is no file yet, or it
@@ -318,7 +361,14 @@ impl TenantDir {
     pub(crate) fn read_file_of(&self, canonical: &Path, max: u64) -> Result<ReadFile, String> {
         use std::io::Read as _;
         let (mut file, dir, name) = self.open_named(canonical)?;
-        let own = |file: &std::fs::File| its_own(&dir, name, file).map_err(|e| e.to_string());
+        let own = |file: &std::fs::File| {
+            its_own(&dir, name, file).map_err(|e| {
+                if matches!(e, NotOwn::Replaced) {
+                    self.note_change();
+                }
+                e.to_string()
+            })
+        };
         own(&file)?;
         let meta = file
             .metadata()
@@ -342,6 +392,7 @@ impl TenantDir {
             .read_to_end(&mut out)
             .map_err(|e| format!("cannot be read: {e}"))?;
         if out.len() as u64 > meta.len() {
+            self.note_change();
             return Err("grew while it was read".into());
         }
         own(&file)?;
@@ -378,6 +429,7 @@ impl TenantDir {
         for (written, canonical) in &self.checked {
             let now = self.root.resolve(written).ok();
             if now.map(|(place, _)| self.root().join(place)).as_ref() != Some(canonical) {
+                self.note_change();
                 return Err(format!(
                     "`{}` changed while the tenant was loaded",
                     written.display()

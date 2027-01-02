@@ -38,8 +38,9 @@
 //! is read whole: found by the path rule, opened once without following a link at any
 //! component and without blocking, checked to be the file at the resolved path (else `409
 //! tenant_files_changed`), its size checked first, and a read that stops one byte past the bound (`422
-//! policy_too_large`). A file that grows past it while the tenant loads is
-//! refused for its size too, not as invalid. Every file of a tenant is also capped at 16 MiB by
+//! policy_too_large`). A file that grows past it before the load reads it is
+//! refused for its size too, not as invalid; one that grows, is replaced or goes while the load
+//! reads it is told as changed (`409 tenant_files_changed`), whatever its size is then. Every file of a tenant is also capped at 16 MiB by
 //! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
 //!
 //! **Order and locks.** It holds the tenants reload's lock from its first read to its swap,
@@ -95,6 +96,10 @@ pub(crate) const TOOL: &str = "admin.policies.reload";
 
 /// What the answer says is unchanged after a refusal.
 const UNCHANGED: &str = "the tenant's policies in force are unchanged";
+
+/// Why a reload whose files changed while it ran is refused.
+const CHANGED: &str = "the tenant's files changed during the reload (send the reload again when \
+                       only the policy file did)";
 
 /// What [`size_of`] found of a tenant's policy file.
 pub(crate) enum Sized {
@@ -159,8 +164,9 @@ pub(crate) fn size_of(directory: &Path, id: &TenantId, rel: &str, max: u64) -> S
 /// `409 reload_unavailable` with tenancy off or when the tenant has no `[policy]
 /// policies_path`; `404 tenant_unknown` for a name that is not an enabled tenant here (the
 /// default included); `409 tenant_files_changed` when a file of the tenant other than its
-/// policy file changed since its last load; `422 policy_too_large` when the policy file is
-/// larger than its `max_policy_bytes`; `422 policy_invalid` when the tenant does not load with
+/// policy file changed since its last load, or a file, the policy file as well, changed while
+/// it was read; `422 policy_too_large` when the policy file is larger than its
+/// `max_policy_bytes`; `422 policy_invalid` when the tenant does not load with
 /// it (it does not parse or validate, holds a `platform:` id, the guard in force does not
 /// validate against its schema, or another check of its files refuses it); the refusals of
 /// every reload (`503 not_leader`, `admin_action_not_audited`); `503 tenant_files_not_read` with
@@ -381,13 +387,10 @@ async fn reload_policies(
     .await;
     let (spec, engine, config) = match loaded {
         Ok(ok) => ok,
-        // `tenant.toml` is not the one compared above: say only that.
+        // `tenant.toml` is not the one compared above, or a file changed while it was read: say
+        // only that.
         Err(None) => {
-            let refusal = files_changed(
-                &tenancy,
-                tenant,
-                "the tenant's files changed during the reload",
-            );
+            let refusal = files_changed(&tenancy, tenant, CHANGED);
             return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
         }
         Err(Some(why)) => {
@@ -406,11 +409,7 @@ async fn reload_policies(
                 }
             };
             if now_on_disk.map_or(true, |files| !files.same_but(&old.files, &rel)) {
-                let refusal = files_changed(
-                    &tenancy,
-                    tenant,
-                    "the tenant's files changed during the reload",
-                );
+                let refusal = files_changed(&tenancy, tenant, CHANGED);
                 return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
             }
             // A file that grew past the bound since the check above is refused for its size,
@@ -440,11 +439,7 @@ async fn reload_policies(
     // The files must still be the ones checked above: a file changed while the tenant loaded
     // is a change of another file, or a policy file other than the one this reload names.
     if !spec.files.same_but(&old.files, &rel) || spec.files.get(&rel) != policy_file.as_ref() {
-        let refusal = files_changed(
-            &tenancy,
-            tenant,
-            "the tenant's files changed during the reload",
-        );
+        let refusal = files_changed(&tenancy, tenant, CHANGED);
         return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
     }
     let changed = spec.files != old.files;

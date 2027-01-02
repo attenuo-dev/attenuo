@@ -28,6 +28,15 @@ impl std::fmt::Display for NotBeneath {
     }
 }
 
+impl NotBeneath {
+    pub(crate) fn not_there(&self) -> bool {
+        match self {
+            Self::Outside => false,
+            Self::Io(never) => match *never {},
+        }
+    }
+}
+
 /// What is at a place or has a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -60,6 +69,11 @@ pub(crate) enum Placed {
     Flushed,
     /// It is there, but its directory could not be flushed.
     NotFlushed(std::io::Error),
+}
+
+/// Nothing is ever opened here.
+pub(crate) fn not_there(_: &std::io::Error) -> bool {
+    false
 }
 
 /// The directory of one tenant: none can be opened.
