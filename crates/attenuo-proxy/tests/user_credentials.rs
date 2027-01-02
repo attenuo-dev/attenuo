@@ -1195,17 +1195,22 @@ async fn a_source_with_a_shared_credential_or_for_no_upstream_is_an_error() {
     assert!(upstream.seen().is_empty() && source.asked().is_empty());
 }
 
-/// An entry of `kind = "user_exchange"` is mounted with a source for its name and URL and with
-/// nothing else: not with a shared credential beside the source, not without one, and not at
-/// another URL.
+/// An entry of `kind = "user_exchange"` or `"user_connection"` is mounted with a source for its
+/// name and URL and with nothing else: not with a shared credential beside the source, not
+/// without one, and not at another URL.
 #[tokio::test]
-async fn an_entry_of_kind_user_exchange_is_mounted_with_its_source_only() {
+async fn an_entry_of_a_kind_per_user_is_mounted_with_its_source_only() {
+    for kind in [CredentialKind::UserExchange, CredentialKind::UserConnection] {
+        is_mounted_with_its_source_only(kind).await;
+    }
+}
+
+async fn is_mounted_with_its_source_only(kind: CredentialKind) {
     let upstream = Upstream::default();
     let task = upstream.spawn().await;
     let url = task.url("/mcp");
     let source = MemorySource::new(ISSUER);
-    let entry = UpstreamConfig::new(JIRA, &url)
-        .with_credential(CredentialConfig::new(CredentialKind::UserExchange));
+    let entry = UpstreamConfig::new(JIRA, &url).with_credential(CredentialConfig::new(kind));
     assert!(entry.takes_user_credentials());
     assert!(!UpstreamConfig::new(JIRA, &url).takes_user_credentials());
     let alone = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), vec![entry]);

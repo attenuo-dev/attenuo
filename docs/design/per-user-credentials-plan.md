@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 5 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well. Of step 2 only the table for connections is there (PR 5), and nothing uses it.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 5 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well. Of step 2 two parts are there, and nothing uses them: the table for connections (PR 5), and the settings, which are read, checked and refused at start (PR 6b).
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -810,6 +810,77 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
 - **Mutations.** Two sign-in entries with one name are accepted. `extra_authorize_params` may set `redirect_uri`, or `user_scope`. The page may have an agent's `client_id`. No `[encryption]` is accepted. The issuer of a workload is accepted. Two hosts for one provider are accepted. `oid` without `profile` is accepted.
 - **Must not break.** `[[token_brokers]]` and its checks. The digests of a cluster that has none of the new sections.
 - **After.** Nothing.
+- **As built (2026-12-25).** `config/connect.rs` and `config/upstream_providers.rs`, with the rules that brokers have too in `config/token_brokers.rs`. `Config::refuse_user_connections_at_start` (`state.rs`) checks everything and then refuses, whatever the settings hold, before the refusal of `[encryption]` and before a store is opened. A tenant's file goes through the same checks and is then refused. Nothing reads the settings at run time.
+
+  What differs from the plan, or was left open by it or the ADR:
+  - **The registration of the page.** The user of the page can be the user of a run begun with an ID-JAG only when the page's client is the one the provider knows attenuo by: the registration of attenuo itself at the company's provider, to which the provider issues ID-JAGs. Their `aud` is attenuo's issuer, `[issuer] issuer` or `<public_url>/t/<tenant>`. No agent uses it. Its client id is what the provider gave it. It can be attenuo's issuer by name, and for a tenant that is the audience of its tokens too. So the page's `client_id` may be attenuo's own issuer, byte for byte, although no other `client_id` is a token audience. The checks against `[[agents]]` and `client_ids` have no exception. `the_providers_own_registration_of_attenuo_is_accepted` shows that none of the checks turns that client away. The [configuration reference](../reference/config.md#which-client-the-pages-use) says which registration to use.
+  - No `client_id` is an MCP endpoint or a tenant's URL either, as for brokers.
+  - `[connect]` has `enabled`, `false` by default. `public_url`, a sign-in entry and the encryption keys are needed only when it is `true`, and an upstream with the kind needs it to be `true`. At most 32 sign-in entries.
+  - `public_url` must be `https://` or on loopback also with `[server] allow_insecure_http = true`.
+  - No setting gives a tenant encryption keys of its own yet, so a tenant's file with `enabled = true` is refused with that reason. The platform's keys do not count. With tenancy on, a server whose own file has the settings does not start, and a tenant whose file has them is not served while the others are.
+  - `kind` is `oauth` when it is not set. `authorize_url` and `token_url` are for `oauth` and needed there. `github` and `slack` know their addresses, and only `github` takes `base_url`, for a host with data residency or a GitHub Enterprise Server. `client_auth` and `revoke_url` are for `oauth` only.
+  - `base_url` is a bare origin: nothing stands behind scheme, host and port but one `/`, looked for in the text, because a URL parser reads `\` as `/` and resolves `..`. `UpstreamProvider::github_origin` gives the origin as the parser reads it, and every address at GitHub is built from that.
+  - `UpstreamProvider::github_api` gives where the API begins: `https://api.github.com` for `github.com`, `https://api.<name>.ghe.com` for `https://<name>.ghe.com` ([GitHub](https://docs.github.com/en/enterprise-cloud@latest/rest/meta/meta), read on 2026-12-25), and `/api/v3` on the same host for an Enterprise Server ([GitHub](https://docs.github.com/en/enterprise-server@3.22/rest/apps/oauth-applications), read on 2026-12-25). A `base_url` of `https://github.com` means the same as none.
+  - `pkce` keeps apart whether the file has a value. `UpstreamProvider::sends_pkce` gives what is done: without a value `oauth` and `github` send a challenge and `slack` does not. Slack's page ([read on 2026-12-25](https://docs.slack.dev/authentication/using-pkce)) says that an app that turns PKCE on becomes a public client, that this cannot be taken back without Slack's support, that all refresh tokens then end after 30 days, and that the client leaves out `client_secret` when it sends the code. It does not say what happens to a challenge from an app without PKCE, but the [method's errors](https://docs.slack.dev/reference/methods/oauth.v2.access/) have `pkce_not_allowed`.
+  - `UpstreamProvider::known_issuer` gives what an `iss` has to be equal to: `issuer`, or without it `https://github.com/login/oauth` for `github` at `github.com`. [GitHub's page](https://docs.github.com/en/apps/github-authentication-discovery-endpoints) (read on 2026-12-25) names that issuer, calls the documents a preview, and says that those of other hosts may hold wrong values. So none is made for data residency and Enterprise Server. The page says nothing of an `iss` in an answer, so it is not required. `iss_required` can be set where an issuer is known.
+  - `authorize_url` has no query, `issuer` has none, `iss_required` needs `issuer`, and a scope at Slack has no comma. `extra_authorize_params` has at most 16 names of letters, digits, `-` and `_`, compared without regard to letter case, and no `prompt` at GitHub, which attenuo sets. Two names that differ in letter case only are refused.
+  - A fourth warning, for `pkce = false` in the file, as the ADR asks. A Slack entry without a value has none.
+  - The page's `client_id` is compared with every place where the file names an agent: `[[agents]]`, `[[idps]] client_ids` (the agent and its client), `agent` and `may_act` of `[[root_grants]]`, and the targets of `[[actor_trust]] subject_to_agent`. A `subject_prefix` of `[[wag_issuers]]` is not compared: no agent under it signs in with an ID token, since neither an `[[agents]]` entry nor an actor token can name one.
+  - The page's `client_id` is not the `audience` of an `[[actor_trust]]` entry with the same issuer, also when it is attenuo's own issuer. The two values are compared byte for byte, as the check of an actor token does.
+  - No two sign-in entries have the same `idp` and `client_id`.
+  - At most 128 upstreams of a file have `kind = "user_connection"`, as for `user_exchange`. Each kind is counted alone.
+  - A tenant's egress rule is asked about each address the server itself calls: `token_url`, `revoke_url`, `base_url`, the known hosts of `github` and `slack`, and the issuer of a sign-in entry, whose discovery document is read there also when the `[[idps]]` entry has a `jwks_url`. It is not asked about `authorize_url`, which only the browser opens. The `token_endpoint` in the discovery document of a sign-in is not known at the load, so its host is asked about at the connection only (PR 6d).
+  - No key of `[connect]` can be set from an environment override.
+  - The digest `config` of a cluster's nodes (`config/start_digest.rs`) has each key of the sections, as it has those of `[[token_brokers]]`. A `max_connection_days` that has the default and one that is not in the file are two digests. Of `extra_authorize_params` it has the names and not the values, which no message shows either, and of the files only that `ca_pem_path` is set.
+
+  For the later parts:
+  - The client secrets are read, checked and dropped. PR 6c, 6d and 7c need a function that returns them, as `BrokerSecrets` does, for a tenant from the bytes that were checked.
+  - PR 6c: with `pkce = true` at Slack the client does not send `client_secret` with the code, as Slack's page says.
+  - PR 7c: `POST /admin/agents/reload` can bring an agent whose id is the page's `client_id`. That check reads no `[connect]`, so it has to be made there too.
+  - PR 7c: a policy reload of a tenant logs the warnings about providers (`log_provider_warnings`). No tenant with the settings can be in force, so no test runs that line yet.
+  - `path_fields` in `tenancy/spec.rs` has the three new paths. `client_secret_path` of a sign-in entry and of a provider are marked as secret there, so their SHA-256 is not shown. `ca_pem_path` is not a secret.
+
+  Each mutation was run against the tests of the settings, and each made the tests named here fail. A line with several has each of them alone. No mutation survived.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | two sign-in entries with one name are accepted; the same for two providers | `names_and_numbers_of_entries_are_checked` |
+  | an entry may have a name with other characters (both sections); 33 entries are accepted (both); any `max_connection_days` is accepted; `[connect]` needs no sign-in entry | `names_and_numbers_of_entries_are_checked` |
+  | `extra_authorize_params` may set `redirect_uri`; `user_scope`; a name in other letter case; more than 16 | `extra_parameters_are_none_of_attenuos_own` |
+  | the page may have an agent's id as its `client_id` | `a_client_id_is_no_name_of_attenuo_and_the_pages_have_no_agents` |
+  | the page may have a client of `[[idps]] client_ids` | the same, `the_providers_own_registration_of_attenuo_is_accepted` |
+  | the page may have the id of an agent in `client_ids`; of the `agent` of a root grant; of one in `may_act`; of a target in `subject_to_agent` | `the_pages_have_the_id_of_no_agent_that_the_file_names` |
+  | the page may have the `audience` of an `[[actor_trust]]` entry; the issuer of that entry is not looked at | `the_pages_client_is_no_audience_of_actor_tokens` |
+  | two sign-in entries have one `idp` and `client_id`; only `client_id` is compared; the rules of the entries are left out with `enabled = false`; 129 upstreams are accepted | `names_and_numbers_of_entries_are_checked` |
+  | two parameters that differ in letter case only are accepted | `extra_parameters_are_none_of_attenuos_own` |
+  | `prompt` at GitHub is compared with letter case; `base_url` may have `\`, or `..`; `iss_required` does not know GitHub's issuer | `github_and_slack_have_the_addresses_of_their_kind` |
+  | `github.com` in `base_url` has its API on the same host; a host under `ghe.com` has; any name that ends in `ghe.com` counts as one; `base_url` is used as it is written; every GitHub has the issuer of `github.com`, or none has | `each_github_has_its_own_api_and_github_com_its_issuer` |
+  | the egress rule is not asked about the API of a `base_url` | the same, `a_tenants_settings_stay_within_its_bounds` |
+  | Slack gets a challenge without a value; a file without `pkce` counts as one with `true` | `pkce_without_a_value_is_up_to_the_kind` |
+  | an entry at `github.com` without `issuer` has a warning; a Slack entry without `pkce` has one | `each_warning_is_there_for_its_cause_alone` |
+  | `Debug` shows `provider`, or `broker`, as it is | `a_secret_in_the_wrong_place_is_not_shown` |
+  | a start with tenancy on does not refuse the settings in the server's file; a tenant's load does not | `beside_tenancy_the_settings_are_refused_for_the_server_and_for_each_tenant` |
+  | the page's `client_id`, or a provider's, may be `[issuer] audience` | the same two |
+  | the page's `client_id` may not be attenuo's issuer; it may be another spelling of it; the platform's issuer stands for a tenant's | `the_providers_own_registration_of_attenuo_is_accepted` |
+  | no `[encryption]` is accepted; the platform's counts for a tenant | `the_pages_need_encryption` |
+  | the issuer of a workload is accepted; only the same spelling of it is refused | `the_provider_of_a_sign_in_is_one_of_people` |
+  | `oid` without `profile` is accepted; no `openid`; `user_key_claim = "oid"` without `oid` in `attribute_claims` | `the_provider_of_a_sign_in_is_one_of_people` |
+  | two hosts for one provider are accepted; the port and the scheme are not compared | `upstreams_that_share_a_provider_have_one_origin` |
+  | `http://` to any host is accepted; user info; a fragment | `every_address_is_checked`, `the_pages_need_a_public_url_of_their_own_kind` |
+  | a query is accepted in `public_url` | `the_pages_need_a_public_url_of_their_own_kind` |
+  | a query is accepted in `authorize_url`; in `issuer`; `iss_required` without `issuer`; user info in `resource` | `every_address_is_checked` |
+  | a key of one kind of provider is accepted with another (`authorize_url` and `token_url`, `client_auth`, `base_url`); an `oauth` entry without its addresses; a `base_url` with a path; `prompt` at GitHub; a scope with a comma at Slack | `github_and_slack_have_the_addresses_of_their_kind` |
+  | `[dev] allow_root_mint` is accepted; no `[connect]`; `enabled = false`; `secret_path` and the other keys of a shared secret; `provider` with another kind; any URL of the upstream | `an_upstream_with_a_connection_is_checked` |
+  | the secret file of a sign-in entry is not read; that of a provider | `the_files_are_checked` |
+  | a start does not refuse the settings; a tenant's load does not | `a_file_that_passes_every_check_is_refused_as_not_available_yet` |
+  | one of the four warnings is left out; the first is logged always; the last without regard to the client, to one origin, or to an entry with no upstream | `each_warning_is_there_for_its_cause_alone` |
+  | a quiet check logs warnings | `a_quiet_check_logs_no_warning` |
+  | the egress rule is not asked about `revoke_url`, `base_url` or a sign-in's discovery document; one of the three paths is not a path of the tenant; a tenant without the sections has the platform's | `a_tenants_settings_stay_within_its_bounds` |
+  | one of the two `client_secret_path` is marked as no secret | `the_fields_that_name_a_secret_are_these` |
+  | a file without `max_connection_days` counts as one with 180 | `whether_the_file_has_a_number_of_days_is_kept` |
+  | an absent `[connect]` is part of the serialized config | `the_digests_know_the_new_sections_only_when_they_are_there` |
+  | `[connect]` can be set from the environment | `connect_keys_are_refused_even_when_the_file_has_the_section` |
+  | `Debug` shows the values of `extra_authorize_params`; a URL as it is | `a_secret_in_the_wrong_place_is_not_shown` |
 
 ### PR 6c. The client of a tool. Security-marked.
 

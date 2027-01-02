@@ -738,6 +738,16 @@ client_id = "c"
 client_auth = "client_secret_basic"
 client_secret_path = "f"
 ca_pem_path = "f"
+[[connect.sign_in]]
+name = "c"
+idp = "i"
+client_id = "c"
+client_secret_path = "f"
+[[upstream_providers]]
+name = "o"
+client_id = "c"
+client_secret_path = "f"
+ca_pem_path = "f"
 [[actor_trust]]
 issuer = "t"
 audience = "https://t.test"
@@ -781,7 +791,9 @@ client_key_pem_path = "f"
         of("secret"),
         [
             "[[audit.export]] `s` token_path",
+            "[[connect.sign_in]] `c` client_secret_path",
             "[[token_brokers]] `b` client_secret_path",
+            "[[upstream_providers]] `o` client_secret_path",
             "[[upstreams]] `u` credential secret_path",
             "[approvals.notify] secret_path",
             "[leases.notify] secret_path",

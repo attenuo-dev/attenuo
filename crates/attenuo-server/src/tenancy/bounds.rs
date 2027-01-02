@@ -39,6 +39,8 @@ fn bound_of(keys: &[&str]) -> usize {
         ["operators"] => crate::operators::MAX_TENANT_OPERATORS,
         ["console_roles"] => super::spec::MAX_CONSOLE_ROLES,
         ["token_brokers"] => crate::config::MAX_TOKEN_BROKERS,
+        ["connect", "sign_in"] => crate::config::MAX_CONNECT_SIGN_INS,
+        ["upstream_providers"] => crate::config::MAX_UPSTREAM_PROVIDERS,
         ["audit", "export"] => crate::audit_export::config::MAX_SINKS,
         _ => MAX_TENANT_LIST,
     }
