@@ -371,6 +371,15 @@ async fn a_body_past_a_limit_or_without_room_is_refused_and_holds_nothing() {
     let e = futures_util::FutureExt::now_or_never(e).expect("refused at once");
     assert!(matches!(e, Err(BodyRefused::TooManyBytes)));
 
+    // One that says more than any machine has is an answer too, whatever the limit.
+    let headers = json_headers(Some(1 << 62));
+    let limits = BodyLimits {
+        bytes: usize::MAX,
+        ..LIMITS
+    };
+    let e = read(&headers, Body::empty(), limits, None, "run").await;
+    assert!(matches!(e, Err(BodyRefused::NoRoom)));
+
     // A body that never ends is given up at the first piece past the limit.
     let endless = futures_util::stream::iter(0..).map(|i| {
         assert!(i < 3, "read past the limit");
