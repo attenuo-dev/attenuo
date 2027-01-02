@@ -2758,7 +2758,7 @@ async fn listen_streams_leave_calls_their_places_at_each_bound() {
         }
         let (path, token) = &runs[&refused];
         let r = mcp(&app, "GET", path, Some(token), None, &[], None).await;
-        assert_eq!((r.status, r.code()), (status, code), "{refused:?}");
+        assert_eq!((r.status, &*r.code()), (status, code), "{refused:?}");
         let held = streams.held();
         assert_eq!(held.1, open.len());
         for run in [
