@@ -103,7 +103,8 @@ struct Entry {
 }
 
 /// A count of session bindings that more than one [`SessionRegistry`] may share, with a most
-/// that can change while places are held, inside an optional parent pool.
+/// that can change while places are held, inside an optional parent pool. Open streams are
+/// counted in pools of their own ([`crate::answer_room`]).
 ///
 /// A place is taken in this pool and in each parent, or in none ([`SessionPool::try_take`]).
 /// Lowering the most never ends a binding: places already held stay held, and no new one is
@@ -217,7 +218,7 @@ impl SessionPool {
     /// taken from this pool up to the root, so a refusal at this pool or at one between never
     /// counts in the pools above it, not even for a moment: a tenant at its share never makes
     /// the whole look full to the default tenant.
-    fn take_or_refuse(self: &Arc<Self>) -> Result<SessionPlace, &Arc<Self>> {
+    pub(crate) fn take_or_refuse(self: &Arc<Self>) -> Result<SessionPlace, &Arc<Self>> {
         let mut taken: Vec<&Arc<Self>> = Vec::new();
         let mut at = Some(self);
         while let Some(pool) = at {

@@ -237,6 +237,12 @@ fn handshake_failed(
     }
 }
 
+/// The most a connection buffers of what it reads and, apart, of what it writes. The buffer grows
+/// to this while a long body arrives and is kept for as long as the connection is open, an open
+/// stream's too. The head of a request (its first line and headers) has to fit: one that is not
+/// whole when this much of it was read is answered `431`, and the last read can add as much again.
+const CONNECTION_BUFFER: usize = 64 * 1024;
+
 /// Serve one connection with hyper's HTTP/1 server until it ends; once `stop` changes (or its
 /// sender is dropped), finish the request in progress and close.
 async fn serve_connection<S>(
@@ -250,6 +256,7 @@ async fn serve_connection<S>(
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
+        .max_buf_size(CONNECTION_BUFFER)
         .header_read_timeout(header_read_timeout);
     let conn = builder
         .serve_connection(TokioIo::new(stream), service)
@@ -434,6 +441,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "127.0.0.1");
+        stop.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    /// The head of a request has to fit the buffer of its connection, which is small, since a
+    /// connection keeps it for as long as it is open.
+    #[tokio::test]
+    async fn a_head_over_the_buffer_is_431() {
+        let (addr, stop, task) = start(Duration::from_secs(5)).await;
+        for (kib, status) in [(56, "200"), (136, "431")] {
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let long = "a".repeat(kib << 10);
+            let head =
+                format!("GET /peer HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX: {long}\r\n\r\n");
+            // The answer can come before all of it is sent.
+            let _ = conn.write_all(head.as_bytes()).await;
+            let mut first = [0; 12];
+            conn.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first[9..], status.as_bytes(), "{kib} KiB");
+        }
         stop.send(()).unwrap();
         task.await.unwrap();
     }

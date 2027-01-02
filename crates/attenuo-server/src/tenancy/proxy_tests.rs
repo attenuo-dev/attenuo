@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use attenuo_proxy::answer_room::TENANT;
 use attenuo_proxy::testing::{FakeMcpServer, Spawned};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -2675,6 +2676,94 @@ async fn a_tenant_at_its_session_share_leaves_others_their_sessions() {
     );
 }
 
+/// A tenant at its share of `[proxy] max_streams` is refused one more stream alone: another
+/// tenant and the default tenant open theirs beside it, and its own call goes through once a
+/// stream has ended. Each tenant's long messages have places of their own too.
+#[tokio::test]
+async fn a_tenant_at_its_stream_share_leaves_others_their_streams() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_streams = 16;
+    let t = f.config.tenancy.as_mut().unwrap();
+    t.overrides.insert(
+        "alpha".into(),
+        crate::config::TenantOverride {
+            max_streams: Some(2),
+            ..Default::default()
+        },
+    );
+    let (app, state) = f.server();
+    let rooms = &state.answer_rooms;
+    assert_eq!(rooms.streams.tenants_total(), 14);
+    assert_eq!(rooms.streams.share_size("alpha"), Some((2, 0)));
+    let mut tokens = Vec::new();
+    for name in ["alpha", "beta", "default"] {
+        let tenant = tenant(&state, name).await;
+        tokens.push(mint_root(&state, &tenant).0);
+    }
+    let listen = |path: &str, token: &str| {
+        let request = Request::get(path)
+            .header("accept", "text/event-stream")
+            .header("authorization", bearer(token))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let pa = "/t/alpha/mcp/github";
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let stream = listen(pa, &tokens[0]).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        open.push(stream);
+    }
+    for (method, body) in [("GET", None), ("POST", Some(tools_list()))] {
+        let r = mcp(&app, method, pa, Some(&tokens[0]), None, &[], body).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert_eq!(r.code(), "overloaded", "{method}");
+    }
+    for line in ["proxy_streams_open 2", "requests_shed_total 2"] {
+        let text = state.metrics.render();
+        assert!(text.contains(&format!("attenuo_{line}\n")), "{line}");
+    }
+    for (path, token) in [
+        ("/t/beta/mcp/github", &tokens[1]),
+        ("/mcp/github", &tokens[2]),
+    ] {
+        let stream = listen(path, token).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK, "{path}");
+        open.push(stream);
+    }
+    assert_eq!(rooms.streams.held(), (3, 4));
+    let metrics = state.metrics.render();
+    for line in [
+        "attenuo_tenant_stream_share_held{tenant=\"alpha\"} 2",
+        "attenuo_tenant_stream_share_most{tenant=\"alpha\"} 2",
+        "attenuo_proxy_streams_open 4",
+    ] {
+        assert!(metrics.contains(line), "{line}");
+    }
+    open.remove(0);
+    let r = mcp(
+        &app,
+        "POST",
+        pa,
+        Some(&tokens[0]),
+        None,
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    drop(open);
+    assert_eq!(rooms.streams.held(), (0, 0));
+
+    let (a, b) = (rooms.room_of("alpha", 2), rooms.room_of("beta", 2));
+    assert!(!Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &rooms.of_default()));
+    assert!(Arc::ptr_eq(&a, &rooms.room_of("alpha", 2)));
+    assert_eq!((a.now().0, a.now().1), (TENANT.medium, TENANT.large));
+}
+
 /// A change of the tenants that lowers a tenant's default share ends none of its live
 /// sessions, and admits no new one until it holds fewer than the new share. The tenant is not
 /// rebuilt; its share is set in place.
@@ -2875,6 +2964,8 @@ async fn a_tenants_own_limits_at_the_cap_take_nothing_from_the_others() {
         assert_eq!(size as u64, before[name].max_in_flight, "{name} in flight");
         let (most, _) = state.session_shares.share_size(name).unwrap();
         assert_eq!(most as u64, before[name].max_sessions, "{name} sessions");
+        let (most, _) = state.answer_rooms.streams.share_size(name).unwrap();
+        assert_eq!(most as u64, before[name].max_streams, "{name} streams");
     }
     let totals = state.caps_in_force(&state.tenants().others()).totals;
     let a = after["alpha"];
@@ -2883,6 +2974,7 @@ async fn a_tenants_own_limits_at_the_cap_take_nothing_from_the_others() {
         ("replay_capacity", a.replay_capacity, totals.replay_capacity),
         ("audit_queue_max", a.audit_queue_max, totals.audit_queue_max),
         ("max_sessions", a.max_sessions, totals.max_sessions),
+        ("max_streams", a.max_streams, totals.max_streams),
     ] {
         assert!(
             own <= (total / 3).max(1),
@@ -3280,16 +3372,18 @@ async fn tenants_at_their_total_leave_the_default_tenant_its_reserve() {
     }
 }
 
-/// The share a tenant whose proxy is built before its share is set gets is the default share
-/// for one more tenant than those served (14 / 4 of a tenants' total of 14, three served),
+/// A tenant whose proxy is built before its share is set gets the default share, of sessions and
+/// of streams, for one more tenant than those served (14 / 4 of a tenants' total of 14, three served),
 /// set again at each change of the tenants served.
 #[tokio::test]
 async fn the_late_session_share_is_the_default_for_one_more_tenant() {
     let mut f = Fixture::new();
     f.config.proxy.max_sessions = 16;
+    f.config.proxy.max_streams = 16;
     let (_app, state) = f.server();
     assert_eq!(state.session_shares.share_size("alpha"), Some((4, 0)));
     assert_eq!(state.session_shares.default_share(), 3);
+    assert_eq!(state.answer_rooms.streams.default_share(), 3);
     let mut fewer = (*state.tenants().others()).clone();
     fewer.entries.remove("alpha");
     state
@@ -3300,6 +3394,7 @@ async fn the_late_session_share_is_the_default_for_one_more_tenant() {
         .unwrap();
     crate::tenancy::forget_unserved(&state);
     assert_eq!(state.session_shares.default_share(), 14 / 3);
+    assert_eq!(state.answer_rooms.streams.default_share(), 14 / 3);
 }
 
 /// An expired session of a quiet tenant gives its place back at the next run of the lease

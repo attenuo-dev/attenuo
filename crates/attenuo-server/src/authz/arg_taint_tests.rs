@@ -823,12 +823,13 @@ fn an_upstream_message_is_trusted_only_by_a_method_entry() {
 
 /// The texts of a call's arguments are made ready to be compared on a turn, so no more calls than
 /// there are turns hold theirs at once. A short call needs none, and neither does one of a server
-/// with tenancy, which has the line of its tenants for it.
+/// with tenancy, which has the line of its tenants for it. A result waits in the same way for its
+/// fingerprints.
 #[test]
-fn the_arguments_of_a_long_call_wait_for_a_turn() {
+fn long_arguments_and_results_wait_for_a_turn() {
     let turns = crate::cpu_turn::turns();
     let held: Vec<_> = (0..turns.most()).map(|_| turns.take()).collect();
-    let run = |bytes: usize, tenancy: bool| {
+    let run = |bytes: usize, tenancy: bool, result: bool| {
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let leases = Arc::new(MemoryLeaseStore::new());
@@ -838,6 +839,10 @@ fn the_arguments_of_a_long_call_wait_for_a_turn() {
             let c = chain(leases.as_ref(), OffsetDateTime::now_utc());
             let text = "a word ".repeat(bytes / 7 + 1);
             let args = json!({"in": [{"name": text[..bytes - 4]}]});
+            if result {
+                p.in_turn_to_the_end(&args["in"], || ());
+                return ended.send(()).unwrap();
+            }
             let call = ToolCall::new("mail", "send", args);
             let mut session = attenuo_policy::SessionLabels {
                 tainted: true,
@@ -850,11 +855,17 @@ fn the_arguments_of_a_long_call_wait_for_a_turn() {
     };
     let wait = std::time::Duration::from_secs(30);
     let short = super::pipeline::SHORT_TEXTS;
-    assert_eq!(run(short, false).recv_timeout(wait), Ok(()));
-    assert_eq!(run(short + 1, true).recv_timeout(wait), Ok(()));
-    let long = run(short + 1, false);
+    for result in [false, true] {
+        assert_eq!(run(short, false, result).recv_timeout(wait), Ok(()));
+        assert_eq!(run(short + 1, true, result).recv_timeout(wait), Ok(()));
+    }
+    let long = [false, true].map(|result| run(short + 1, false, result));
     let soon = std::time::Duration::from_millis(200);
-    assert!(long.recv_timeout(soon).is_err(), "ran without a turn");
+    for end in &long {
+        assert!(end.recv_timeout(soon).is_err(), "ran without a turn");
+    }
     drop(held);
-    assert_eq!(long.recv_timeout(wait), Ok(()));
+    for end in &long {
+        assert_eq!(end.recv_timeout(wait), Ok(()));
+    }
 }

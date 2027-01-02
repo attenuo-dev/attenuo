@@ -462,6 +462,7 @@ pub struct Authenticated {
 
 tokio::task_local! {
     static ROOM: Room;
+    static MESSAGE: Room;
 }
 
 /// Room to record a message ([`Authorizer::room_to_record`]). It is free again when the last
@@ -484,6 +485,19 @@ impl Room {
     /// another task takes it along, so that the room is not free before the record is written.
     pub fn current() -> Option<Self> {
         ROOM.try_with(Clone::clone).ok()
+    }
+
+    /// Run `work`, which records a message, with this room as the one that the message takes in
+    /// memory: [`Room::of_message`] is this one in it.
+    pub async fn hold_message<F: Future>(self, work: F) -> F::Output {
+        MESSAGE.scope(self, work).await
+    }
+
+    /// The room in memory of the message being recorded, when it is a long one. An
+    /// implementation that reads the message on another task takes this along too, so that the
+    /// room is not free while the message is still in memory.
+    pub fn of_message() -> Option<Self> {
+        MESSAGE.try_with(Clone::clone).ok()
     }
 }
 

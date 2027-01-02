@@ -62,11 +62,12 @@ const APPROVER_KINDS: [&str; 2] = ["user", "operator"];
 
 /// The pools the tenants share, as the `pool` label of `tenant_shares_oversubscribed` names
 /// them.
-pub(crate) const SHARE_POOLS: [&str; 4] = [
+pub(crate) const SHARE_POOLS: [&str; 5] = [
     "max_in_flight",
     "replay_capacity",
     "audit_queue_max",
     "max_sessions",
+    "max_streams",
 ];
 
 fn approver_index(by: &str) -> Option<usize> {
@@ -547,6 +548,8 @@ pub struct Metrics {
     /// The waits and refusals of background work for its store connections (Postgres), from
     /// the audit store ([`Metrics::watch_job_connections`]).
     job_connections: std::sync::OnceLock<Arc<attenuo_audit::JobConnections>>,
+    /// The streams open at the proxy ([`Metrics::watch_streams`]).
+    streams: std::sync::OnceLock<Arc<attenuo_proxy::SessionPool>>,
     /// `tools/list` entries the list screen hid (ADR-0011), by [`LIST_HIDE_REASONS`] index.
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
@@ -762,6 +765,7 @@ impl Default for Metrics {
             shares_oversubscribed: Default::default(),
             name_reuse_refused: AtomicU64::new(0),
             job_connections: std::sync::OnceLock::new(),
+            streams: std::sync::OnceLock::new(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
             upstream_messages_withheld: AtomicU64::default(),
@@ -1041,8 +1045,14 @@ impl Metrics {
         }
     }
 
-    /// Count one request refused by `[limits] max_in_flight`, or for want of room for its long
-    /// body (`crate::body_rooms`).
+    /// Show what the whole of `[proxy] max_streams` holds (`proxy_streams_open`).
+    pub(crate) fn watch_streams(&self, streams: Arc<attenuo_proxy::SessionPool>) {
+        let _ = self.streams.set(streams);
+    }
+
+    /// Count one request refused by `[limits] max_in_flight`, for want of room for its long
+    /// body (`crate::body_rooms`), or because its answer could be one stream too many
+    /// (`crate::answer_rooms`).
     pub fn request_shed(&self) {
         self.requests_shed.fetch_add(1, Ordering::Relaxed);
     }
@@ -1093,11 +1103,16 @@ impl Metrics {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             t.sessions.as_ref().map(Arc::downgrade);
+                        *c.streams
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            t.streams.as_ref().map(Arc::downgrade);
                         Arc::clone(c)
                     }
                     None => Arc::new(TenantCounters {
                         audit: Mutex::new(t.audit.clone()),
                         sessions: Mutex::new(t.sessions.as_ref().map(Arc::downgrade)),
+                        streams: Mutex::new(t.streams.as_ref().map(Arc::downgrade)),
                         ..TenantCounters::default()
                     }),
                 };
@@ -1328,6 +1343,33 @@ impl Metrics {
         for (t, c) in &tenants {
             let v = sessions(c).map_or(0, |s| s.most() as u64);
             line(out, "tenant_session_share_most", tenant_label(t), v);
+        }
+        let streams = |c: &TenantCounters| {
+            c.streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+        };
+        header_lines(
+            out,
+            "tenant_stream_share_held",
+            "Response streams a tenant's proxy has open, its calls in progress included, in its share of [proxy] max_streams.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = streams(c).map_or(0, |s| s.held() as u64);
+            line(out, "tenant_stream_share_held", tenant_label(t), v);
+        }
+        header_lines(
+            out,
+            "tenant_stream_share_most",
+            "The most response streams a tenant's proxy may have open: its share of [proxy] max_streams in force.",
+            "gauge",
+        );
+        for (t, c) in &tenants {
+            let v = streams(c).map_or(0, |s| s.most() as u64);
+            line(out, "tenant_stream_share_most", tenant_label(t), v);
         }
         header_lines(
             out,
@@ -2454,8 +2496,21 @@ impl Metrics {
             &mut out,
             "requests_shed_total",
             "Requests answered 503 overloaded at once because [limits] max_in_flight requests \
-             were already being handled. /healthz and /readyz are never shed.",
+             were already being handled, or there was no room for a long request body or for one \
+             more response stream. /healthz and /readyz are never shed.",
             &self.requests_shed,
+        );
+        header_lines(
+            &mut out,
+            "proxy_streams_open",
+            "Response streams open at the proxy of every tenant, calls in progress included: \
+             what counts in [proxy] max_streams.",
+            "gauge",
+        );
+        let _ = writeln!(
+            out,
+            "{PREFIX}_proxy_streams_open {}",
+            self.streams.get().map_or(0, |s| s.held())
         );
         header_lines(
             &mut out,
@@ -3430,6 +3485,8 @@ struct TenantCounters {
     /// The tenant's share of `[proxy] max_sessions`, read at a render. Held weakly: a share
     /// lives while a proxy holds it or its tenant is served, never for a gauge.
     sessions: Mutex<Option<std::sync::Weak<attenuo_proxy::SessionPool>>>,
+    /// The tenant's share of `[proxy] max_streams`, as `sessions`.
+    streams: Mutex<Option<std::sync::Weak<attenuo_proxy::SessionPool>>>,
 }
 
 /// One served tenant's shares whose sizes its gauges read ([`Metrics::serve_tenants`]).
@@ -3440,6 +3497,8 @@ pub(crate) struct TenantShares {
     pub(crate) audit: Option<Arc<attenuo_audit::ChainShare>>,
     /// Its share of `[proxy] max_sessions`.
     pub(crate) sessions: Option<Arc<attenuo_proxy::SessionPool>>,
+    /// Its share of `[proxy] max_streams`.
+    pub(crate) streams: Option<Arc<attenuo_proxy::SessionPool>>,
 }
 
 pub(crate) fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {

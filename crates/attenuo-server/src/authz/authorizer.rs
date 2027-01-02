@@ -694,7 +694,7 @@ impl Authorizer for ServerAuthorizer {
         // they are worked out on the thread that writes the record, in a turn of the tenant's.
         let (call, result) = (call.clone(), Arc::clone(result));
         record_on_blocking_pool(&self.pipeline, move |p| {
-            let (digest, spans) = p.in_turn_to_the_end(|| {
+            let (digest, spans) = p.in_turn_to_the_end(&result, || {
                 let label = p.output_label_of(&call.server, &call.tool);
                 (result_digest(&result), spans_of(label, &result))
             });
@@ -750,7 +750,7 @@ impl Authorizer for ServerAuthorizer {
         record_on_blocking_pool(&self.pipeline, move |p| {
             // As for a result.
             let (digest, spans) =
-                p.in_turn_to_the_end(|| (result_digest(&value), fingerprints(&value)));
+                p.in_turn_to_the_end(&value, || (result_digest(&value), fingerprints(&value)));
             let digest = digest.map_err(|e| {
                 tracing::error!(error = %e, "upstream message has no canonical form; withholding it");
                 REASON_LABEL_ERROR.to_string()

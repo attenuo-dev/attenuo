@@ -569,24 +569,12 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
             1,
             "the reader",
         ),
-        (
-            "proxy/proxy.rs",
-            "into_data_stream(",
-            1,
-            "an upstream's answer to `initialize`",
-        ),
         ("proxy/testing.rs", ":Bytes)->", 2, "the upstream of tests"),
         (
             "proxy/guard.rs",
             ":Bytes)->",
             1,
             "the last event of a stream",
-        ),
-        (
-            "tenancy/taken_out.rs",
-            "into_data_stream(",
-            1,
-            "an answer to a client",
         ),
         (
             "tenancy/access.rs",

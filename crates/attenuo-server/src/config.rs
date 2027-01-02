@@ -63,7 +63,8 @@ pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, PinnedImport,
     ReuseName, TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals,
     TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_MAX_POLICY_CHECKS,
-    DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
+    DEFAULT_TENANT_AUDIT_QUEUE, DEFAULT_TENANT_STREAMS, MAX_KEY_PREFIX, MAX_POLICY_BYTES,
+    MAX_POLICY_CHECKS,
 };
 pub(crate) use token_brokers::MAX_BROKERS as MAX_TOKEN_BROKERS;
 pub(crate) use token_brokers::{check_exchange_keys, exchanges};
@@ -3434,6 +3435,16 @@ pub struct ProxySection {
     /// and the upstream session is deleted (SR-49). Default 64.
     #[serde(default = "default_max_sessions_per_principal")]
     pub max_sessions_per_principal: usize,
+    /// Most streams open at once (a `GET` listen stream, or a `POST` answered over SSE), the
+    /// calls in progress counted too, since the answer of each may be one. One more gets `503`
+    /// `overloaded`, before anything is decided or sent. With tenancy on, the whole for every
+    /// tenant together. Default 8192.
+    #[serde(default = "default_max_streams")]
+    pub max_streams: usize,
+    /// Most of them of one principal (root lease). One more gets `429` `too_many_streams`.
+    /// Default 128.
+    #[serde(default = "default_max_streams_per_principal")]
+    pub max_streams_per_principal: usize,
     /// How long, in seconds, after an audit record of a repeated condition further
     /// occurrences of the same delegation chain, tool name and reason are counted (metric
     /// `audit_records_suppressed_total`, proxy log) instead of recorded. One knob for both
@@ -3513,6 +3524,8 @@ impl Default for ProxySection {
             session_ttl_seconds: default_session_ttl_seconds(),
             max_sessions: default_max_sessions(),
             max_sessions_per_principal: default_max_sessions_per_principal(),
+            max_streams: default_max_streams(),
+            max_streams_per_principal: default_max_streams_per_principal(),
             record_window_seconds: default_record_window_seconds(),
             record_window_max_keys: default_record_window_max_keys(),
             list_filter: attenuo_proxy::ListFilterMode::Capabilities,
@@ -3542,6 +3555,14 @@ fn default_max_sessions_per_principal() -> usize {
     attenuo_proxy::session::DEFAULT_MAX_SESSIONS_PER_PRINCIPAL
 }
 
+fn default_max_streams() -> usize {
+    attenuo_proxy::answer_room::DEFAULT_MAX_STREAMS
+}
+
+fn default_max_streams_per_principal() -> usize {
+    attenuo_proxy::answer_room::DEFAULT_MAX_STREAMS_PER_PRINCIPAL
+}
+
 fn default_stream_recheck_seconds() -> u64 {
     attenuo_proxy::config::DEFAULT_STREAM_RECHECK.as_secs()
 }
@@ -3564,7 +3585,8 @@ impl ProxySection {
     /// # Errors
     ///
     /// When `max_upstream_body_bytes`, `max_request_body_bytes`, `session_ttl_seconds`,
-    /// `max_sessions` or `max_sessions_per_principal` is 0; the message names the first.
+    /// `max_sessions`, `max_sessions_per_principal`, `max_streams` or
+    /// `max_streams_per_principal` is 0; the message names the first.
     pub fn check_limits(&self) -> anyhow::Result<()> {
         for (name, value) in [
             (
@@ -3577,6 +3599,11 @@ impl ProxySection {
             (
                 "max_sessions_per_principal",
                 self.max_sessions_per_principal as u64,
+            ),
+            ("max_streams", self.max_streams as u64),
+            (
+                "max_streams_per_principal",
+                self.max_streams_per_principal as u64,
             ),
         ] {
             if value == 0 {
@@ -3673,6 +3700,7 @@ impl ProxySection {
                 self.max_sessions,
             )
             .with_max_sessions_per_principal(self.max_sessions_per_principal)
+            .with_max_streams(self.max_streams, self.max_streams_per_principal)
             .with_record_window(window, max_keys)
             .with_list_filter(self.list_filter)
             .with_upstream_timeouts(connect, response)
@@ -5767,6 +5795,8 @@ mod tests {
         assert_eq!(cfg.proxy.session_ttl_seconds, 3600);
         assert_eq!(cfg.proxy.max_sessions, 100_000);
         assert_eq!(cfg.proxy.max_sessions_per_principal, 64);
+        assert_eq!(cfg.proxy.max_streams, 4_096);
+        assert_eq!(cfg.proxy.max_streams_per_principal, 128);
         cfg.proxy.check_limits().unwrap();
         let applied = cfg.proxy.apply(attenuo_proxy::ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -5774,16 +5804,22 @@ mod tests {
         ));
         assert_eq!(applied.max_sessions, 100_000);
         assert_eq!(applied.max_sessions_per_principal, 64);
+        let streams = "[proxy]\nmax_streams = 20\nmax_streams_per_principal = 7\n";
+        let applied = Config::from_toml(streams).unwrap().proxy.apply(applied);
+        assert_eq!(applied.max_streams, 20);
+        assert_eq!(applied.max_streams_per_principal, 7);
         for key in [
             "max_upstream_body_bytes",
             "max_request_body_bytes",
             "session_ttl_seconds",
             "max_sessions",
             "max_sessions_per_principal",
+            "max_streams",
+            "max_streams_per_principal",
         ] {
             let cfg = Config::from_toml(&format!("[proxy]\n{key} = 0\n")).unwrap();
             let err = cfg.proxy.check_limits().unwrap_err().to_string();
-            assert!(err.contains(key), "{err}");
+            assert!(err.contains(&format!("{key} ")), "{err}");
         }
     }
 

@@ -46,6 +46,8 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("tenant_audit_share_held", "gauge"),
     ("tenant_session_share_held", "gauge"),
     ("tenant_session_share_most", "gauge"),
+    ("tenant_stream_share_held", "gauge"),
+    ("tenant_stream_share_most", "gauge"),
     ("tenant_shares_oversubscribed", "gauge"),
     ("tenant_job_connection_waits_total", "counter"),
     ("tenant_job_connection_refusals_total", "counter"),

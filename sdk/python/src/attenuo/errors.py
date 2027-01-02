@@ -338,6 +338,9 @@ class RateLimited(ApiError):
       server did the work (no token issued, no decision, no audit record, nothing sent
       upstream), so it is safe to retry after ``retry_after``. The client's ``max_retries``
       retries it.
+    - ``too_many_streams`` (proxy): the principal has ``[proxy] max_streams_per_principal``
+      response streams open, requests in progress counted too. Refused before the server did
+      the work, so it is safe to send again once one has ended; not retried for you.
     - ``too_many_sessions`` (proxy): the principal holds ``[proxy] max_sessions_per_principal``
       live sessions at that upstream; the upstream answered ``initialize`` and the proxy then
       closed that session. Close a session first; not retried for you.

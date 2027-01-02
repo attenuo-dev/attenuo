@@ -48,7 +48,7 @@
 //! stream, a `POST` answered over SSE) end at their next re-check: the authorizer refuses
 //! every request and lease check once its state is not the one in force
 //! (`ServerAuthorizer::for_tenant`), with `503` `tenant_changed`. A stream that its client does not
-//! read has no re-check, and is closed a little later ([`crate::tenancy::taken_out`]). A call is checked before its
+//! read is checked by the proxy itself and closed ([`attenuo_proxy::relay`]). A call is checked before its
 //! decision, right after it (where the pipeline checks the leases again) and before its
 //! forward when other messages were screened after it; an allow found out of force is
 //! stopped with a follow-up deny. So nothing of a session carries on against a state built
@@ -164,6 +164,12 @@ fn mount_checked(
         state
             .session_shares
             .share_of(tenant.id().as_str(), spec.caps.max_sessions),
+    );
+    // The room of its answers, and its share of the streams, by name too.
+    let config = config.with_answer_room(
+        state
+            .answer_rooms
+            .room_of(tenant.id().as_str(), spec.caps.max_streams),
     );
     // Its part of the room of long request bodies, by name too.
     let config = config

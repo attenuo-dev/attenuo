@@ -18,7 +18,7 @@
 //! | Holder | What it holds | Until |
 //! |---|---|---|
 //! | a request in progress | the state | it ends. Its body, its handler and its requests to an upstream, a broker or the store each have a time limit; the last one to end drops the state. The download of an audit export has a limit for idle time only |
-//! | an open stream of the tenant's proxy | the proxy: its upstream credentials, the tenant's keys and its policies; not the state | its next re-check (`[proxy] stream_recheck_seconds`), which ends it with `tenant_changed`. One that nobody reads has no re-check: it is closed [`UNREAD_MARGIN`] after that ([`bound`]) |
+//! | an open stream of the tenant's proxy | the proxy: its upstream credentials, the tenant's keys and its policies; not the state | its next re-check (`[proxy] stream_recheck_seconds`), which ends it with `tenant_changed`. One that nobody reads is checked by the proxy itself, once its client is half a re-check late, and is closed then. Should that check not end, it is closed [`UNREAD_MARGIN`] after its re-check was due ([`bound`]) |
 //! | the proxy's answer to a request of an upstream | the upstream's credential | the time limit of its request |
 //! | a fetch of the keys of an IdP, of a SPIFFE bundle, or of a user's token at a broker | what it asks with | the time limit of its requests |
 //! | the notifiers and export sinks | their own secrets | they are stopped at the same change ([`crate::tenancy::workers`]). A request in flight ends by its time limit |
@@ -33,15 +33,11 @@
 //! | the tokens of its users for its upstreams ([`crate::tenancy::user_tokens`]) | they expire, or the tenant has no routes any more: it is disabled, removed, retired, or held with no keys. A state that is built again has them as before |
 //! | the sessions of the connect pages ([`crate::connect`]) | they expire, their sign-in entry changes, or the tenant has no routes any more. A state that is built again has them as before |
 
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use attenuo_core::TenantId;
-use axum::body::{Body, BodyDataStream, Bytes, HttpBody as _};
+use axum::body::HttpBody as _;
 use axum::response::Response;
-use futures_util::Stream;
 use tokio::sync::watch;
 
 use crate::tenant::{BuiltTenant, TenantRegistry};
@@ -98,9 +94,10 @@ fn drop_apart(f: impl FnOnce() + Send + 'static) {
 }
 
 /// `answer`, one of the proxy of a tenant's state, closed `after` the state was taken out
-/// (`out`, [`crate::tenant::TenantState::when_taken_out`]) if it is still open then. A stream is
-/// re-checked only while its client reads it, and holds what the proxy holds until it ends: this
-/// is what ends one whose client keeps the connection and reads nothing. The client that reads on
+/// (`out`, [`crate::tenant::TenantState::when_taken_out`]) if it is still open then. A stream of
+/// the proxy ends at its own re-check, also when its client does not read it
+/// ([`attenuo_proxy::relay`]). This is the limit for every answer that is still open after that,
+/// since each holds what the proxy holds until it ends. The client that reads on
 /// gets an error, so that it does not take what it got for the whole. An answer that is whole in
 /// memory holds nothing of the state, and is left as it is. `tenant` is for the log line.
 pub(crate) fn bound(
@@ -114,92 +111,19 @@ pub(crate) fn bound(
     }
     let tenant = tenant.clone();
     answer.map(|body| {
-        let open = Arc::new(Mutex::new(Open {
-            body: Some(body.into_data_stream()),
-            cut: false,
-            reader: None,
-        }));
-        let watched = Arc::downgrade(&open);
-        let mut out = out;
-        let watcher = tokio::spawn(async move {
+        attenuo_proxy::relay::watched(body, |closer| async move {
+            let mut out = out;
             // An error says that the state itself is gone, which it is only once it was taken
             // out.
             let _ = out.wait_for(|taken_out| *taken_out).await;
             tokio::time::sleep(after).await;
-            let Some(open) = watched.upgrade() else {
-                return;
-            };
-            let (body, reader) = {
-                let mut open = lock(&open);
-                open.cut = open.body.is_some();
-                (open.body.take(), open.reader.take())
-            };
-            if body.is_some() {
+            if closer.close("attenuo: stream ended: tenant_changed").await {
                 tracing::info!(
                     tenant = %tenant,
                     "a stream of a tenant's state that is no longer in force was not read to its \
                      end: closed"
                 );
             }
-            drop_apart(move || attenuo_proxy::guard::closing_unread(|| drop(body)));
-            if let Some(reader) = reader {
-                reader.wake();
-            }
-        });
-        Body::from_stream(Bounded {
-            open,
-            _watcher: AbortOnDrop(watcher.abort_handle()),
         })
     })
-}
-
-/// The body of an answer that [`bound`] may close.
-struct Open {
-    /// `None` once it ended or was closed.
-    body: Option<BodyDataStream>,
-    /// Closed, and the client was not told yet.
-    cut: bool,
-    /// Who waits for its next part.
-    reader: Option<Waker>,
-}
-
-fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
-    open.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// See [`bound`].
-struct Bounded {
-    open: Arc<Mutex<Open>>,
-    _watcher: AbortOnDrop,
-}
-
-struct AbortOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl Stream for Bounded {
-    type Item = Result<Bytes, axum::Error>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut open = lock(&self.open);
-        if std::mem::take(&mut open.cut) {
-            return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other(
-                "attenuo: stream ended: tenant_changed",
-            )))));
-        }
-        let Some(body) = open.body.as_mut() else {
-            return Poll::Ready(None);
-        };
-        let next = Pin::new(body).poll_next(cx);
-        match &next {
-            Poll::Pending => open.reader = Some(cx.waker().clone()),
-            Poll::Ready(None) => open.body = None,
-            Poll::Ready(Some(_)) => {}
-        }
-        next
-    }
 }
