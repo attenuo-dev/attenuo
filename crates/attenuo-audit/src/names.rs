@@ -132,6 +132,8 @@ pub struct NameCounts {
     /// ([`NameCounts::keys_in_force`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegated_keys_until: Option<i64>,
+    /// The connections of users at tools, sealed as they are: they are counted without a key.
+    pub user_connections: u64,
 }
 
 /// How far a tenant's chain is signed
@@ -271,7 +273,7 @@ mod tests {
         ] {
             assert_ne!(d, base.digest(&a, other));
         }
-        let bumps: [fn(&mut NameCounts); 10] = [
+        let bumps: [fn(&mut NameCounts); 11] = [
             |c| c.head_seq += 1,
             |c| c.entries += 1,
             |c| c.live_leases += 1,
@@ -282,6 +284,7 @@ mod tests {
             |c| c.open_notices += 1,
             |c| c.active_export_cursors += 1,
             |c| c.delegated_keys_until = Some(1),
+            |c| c.user_connections += 1,
         ];
         for bump in bumps {
             let mut c = base.clone();
@@ -290,14 +293,14 @@ mod tests {
         }
     }
 
-    /// A name without delegated keys keeps the digest it had before they were counted.
+    /// A name without delegated keys has no member for them in what its digest is made of.
     #[test]
     fn no_delegated_keys_are_no_member() {
         let mut c = NameCounts::default();
         let json = serde_json::to_string(&c).unwrap();
         assert!(
-            json.ends_with("\"active_export_cursors\":0}"),
-            "nothing after the last count: {json}"
+            json.ends_with("\"active_export_cursors\":0,\"user_connections\":0}"),
+            "nothing between the last two counts: {json}"
         );
         let acme = TenantId::parse("acme").unwrap();
         assert!(c.keys_in_force(&acme).is_none());

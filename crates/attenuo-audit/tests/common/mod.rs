@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod archives;
+pub mod connections;
 pub mod delegated;
 pub mod enabling;
 pub mod hang_watchdog;

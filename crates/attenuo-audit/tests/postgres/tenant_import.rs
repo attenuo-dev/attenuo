@@ -1561,8 +1561,9 @@ fn a_source_that_served_tenants_is_refused() {
     }
 }
 
-/// A source with a row of customer-held encryption keys is refused, before a value of it is
-/// copied: its values can be sealed under keys the target does not have.
+/// A source with a row of customer-held encryption keys, or with a connection of a user, is
+/// refused, before a value of it is copied: its values can be sealed under keys the target does
+/// not have.
 #[test]
 fn a_source_with_encryption_keys_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -1583,9 +1584,18 @@ fn a_source_with_encryption_keys_is_refused() {
         "INSERT INTO encryption_state (tenant, values_sealed_at) \
          VALUES ('default', '2026-01-01T00:00:00Z')",
     );
+    let connected = crate::import_chains::changed(
+        &source,
+        "connected.db",
+        &crate::common::connections::insert_sql(&[("tenant", "'default'")]),
+    );
     for side in sides("a_source_with_encryption_keys_is_refused", dir.path(), &k) {
         let before = side.state();
-        for (file, table) in [(&key, "encryption_keys"), (&sealed, "encryption_state")] {
+        for (file, table) in [
+            (&key, "encryption_keys"),
+            (&sealed, "encryption_state"),
+            (&connected, "user_connections"),
+        ] {
             let why = refused_clean(
                 &side,
                 &before,

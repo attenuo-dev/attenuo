@@ -507,8 +507,8 @@ pub fn router_with_clock(
             if per_user && sources.get_for(&u.name, &u.url).is_none() {
                 tracing::error!(
                     server = ?u.name,
-                    "upstream takes a user's own credential from a broker, and no source of them \
-                     was set for its name and URL; not mounted"
+                    "upstream takes a user's own credential, and no source of them was set for \
+                     its name and URL; not mounted"
                 );
                 return None;
             }

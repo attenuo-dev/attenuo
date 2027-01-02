@@ -480,6 +480,24 @@ async fn a_real_servers_store_is_imported() {
     fill_delegated_keys(&db);
     fill_key_history(&db);
     fill_accounts(&db);
+    // A connection of a user is sealed under keys that the import does not carry: the source is
+    // refused until it holds none.
+    let change = |sql: &str| {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    change(&audit_common::connections::insert_sql(&[(
+        "tenant",
+        "'default'",
+    )]));
+    for dry_run in [&["--dry-run"][..], &[]] {
+        let out = store(&pg, true, "import", &[&args[..], dry_run].concat()).await;
+        assert_exit(&out, 2);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["refused"]["code"], "encryption", "{v}");
+        assert!(v.to_string().contains("user_connections"), "{v}");
+    }
+    change("DELETE FROM user_connections");
     let was = bytes(&db);
 
     // A backup is for a rehearsal: a dry run takes it and says so, a real import refuses it.
@@ -508,12 +526,11 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 29);
+    assert_eq!(tables.len(), 30);
     for t in tables {
-        assert!(
-            t["rows"].as_u64().unwrap() > 0,
-            "empty in the server's store: {t}"
-        );
+        // No server signs a user in at a tool yet, and the row would be sealed.
+        let empty = t["table"] == "user_connections";
+        assert_eq!(t["rows"].as_u64().unwrap() == 0, empty, "rows of {t}");
     }
     assert_eq!(report["leases"]["revoked"].as_u64(), Some(2), "{report}");
     // Not a byte changed. A read-only SQLite connection makes an empty `-wal` (and `-shm`)

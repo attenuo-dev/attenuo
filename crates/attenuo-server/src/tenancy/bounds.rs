@@ -95,8 +95,8 @@ fn parts_of(table: &toml::Table) -> usize {
 
 /// The most HTTP clients with CA certificates or a SPIFFE bundle of their own that a tenant's
 /// file may ask for: one for each CA file that a list names (the key fetches of `[[agents]]`,
-/// `[[peps]]`, `[[idps]]` and `[[actor_trust]]`, the bundle fetches), one for each token broker
-/// and each export sink with a CA file, and one for each SPIFFE bundle state file. A client takes about 50 KiB with a
+/// `[[peps]]`, `[[idps]]` and `[[actor_trust]]`, the bundle fetches), one for each token broker,
+/// upstream provider and export sink with a CA file, and one for each SPIFFE bundle state file. A client takes about 50 KiB with a
 /// small file and under 1 MiB with the largest, and lives as long as the tenant's state. The
 /// other files a tenant names take about their own size.
 pub(crate) const MAX_TENANT_CLIENTS: usize = 1_024;
@@ -109,8 +109,8 @@ pub(crate) fn clients(clients: usize) -> Result<(), String> {
         return Err(format!(
             "{} needs {clients} HTTP clients, one for each file that ca_pem_path, \
              tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
-             in a list, and one for each token broker and export sink with a ca_pem_path; at \
-             most {MAX_TENANT_CLIENTS} are allowed",
+             in a list, and one for each token broker, upstream provider and export sink with a \
+             ca_pem_path; at most {MAX_TENANT_CLIENTS} are allowed",
             super::spec::TENANT_FILE
         ));
     }
@@ -169,6 +169,8 @@ fn bound_of(keys: &[&str]) -> usize {
         ["operators"] => crate::operators::MAX_TENANT_OPERATORS,
         ["console_roles"] => super::spec::MAX_CONSOLE_ROLES,
         ["token_brokers"] => crate::config::MAX_TOKEN_BROKERS,
+        ["connect", "sign_in"] => crate::config::MAX_CONNECT_SIGN_INS,
+        ["upstream_providers"] => crate::config::MAX_UPSTREAM_PROVIDERS,
         ["audit", "export"] => crate::audit_export::config::MAX_SINKS,
         _ => MAX_TENANT_LIST,
     }

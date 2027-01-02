@@ -18,7 +18,7 @@ fn each_list_takes_as_many_entries_as_its_bound_and_no_more() {
     type Make = fn(usize) -> String;
     let array =
         |name: &'static str| move |n: usize| many(n, |i| format!("[[{name}]]\nname = \"e{i}\"\n"));
-    let arrays: [(&str, usize); 11] = [
+    let arrays: [(&str, usize); 13] = [
         ("agents", 10_000),
         ("peps", 10_000),
         ("root_grants", 10_000),
@@ -27,6 +27,8 @@ fn each_list_takes_as_many_entries_as_its_bound_and_no_more() {
         ("upstreams", 1_024),
         ("ext_authz", 1_024),
         ("token_brokers", 32),
+        ("connect.sign_in", 32),
+        ("upstream_providers", 32),
         ("operators", 32),
         ("console_roles", 32),
         ("audit.export", 16),
@@ -35,6 +37,7 @@ fn each_list_takes_as_many_entries_as_its_bound_and_no_more() {
         checked(&array(name)(most)).unwrap_or_else(|e| panic!("{name}: {e}"));
         let shown = match name {
             "audit.export" => "[audit] export".to_owned(),
+            "connect.sign_in" => "[connect] sign_in".to_owned(),
             name => format!("[[{name}]]"),
         };
         assert_eq!(

@@ -541,7 +541,7 @@ async fn with_tenancy_off_the_console_has_no_tenant_views() {
 
 /// The session id of a session cookie's value, as the store keys it.
 fn session_key(cookie: &str) -> [u8; 32] {
-    super::super::sha256(&super::super::cookie_bytes(cookie).expect("a session cookie"))
+    super::super::sha256(&session_id(cookie))
 }
 
 /// Unprefixed `whoami` takes its top-level role and its scope from one place: the platform's
@@ -675,10 +675,7 @@ async fn a_tenant_the_session_does_not_reach_answers_as_unknown_before_any_write
     });
     let session = h.sign_in().await;
     let csrf = h.csrf(&session).await;
-    let made_up = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(super::super::random32())
-    };
+    let made_up = h.made_cookie(super::super::random32());
     let now = || h.state.now().unix_timestamp();
     let before = h
         .oidc
@@ -1418,9 +1415,8 @@ async fn the_providers_token_is_no_tenant_operators_token() {
     }
 }
 
-/// The browser cookie and the login cookie of a step-up say that an account has all its roles
-/// from tenants, which bounds their kept places; one with a role on the platform is not among
-/// them.
+/// The browser cookie, the session cookie and the login cookie of a step-up say that an account
+/// has all its roles from tenants; one with a role on the platform is not among them.
 #[tokio::test]
 async fn the_cookies_say_whose_roles_are_all_from_tenants() {
     let h = start(&"c".repeat(64)).await;
@@ -1448,6 +1444,8 @@ async fn the_cookies_say_whose_roles_are_all_from_tenants() {
             let (start, _) = h.oidc.sign_ins.open(&up.login_cookie).unwrap();
             let of_step_up = start.step_up.unwrap().account;
             assert_eq!(of_step_up.tag, account.tag);
+            let of_session = h.oidc.sign_ins.open_session(&session).unwrap();
+            assert_eq!(of_session.waits_with_tenants, account.tenants_only);
             (account.tenants_only, of_step_up.tenants_only)
         }
     };

@@ -91,10 +91,14 @@ fn differs(what: &str) -> AuditError {
 }
 
 /// `at` in UTC, when the stores can hold it: a time of the years 1 to 9999.
-pub(crate) fn stored_time(at: OffsetDateTime, what: &str) -> Result<OffsetDateTime, AuditError> {
+pub(crate) fn in_stored_years(at: OffsetDateTime) -> Option<OffsetDateTime> {
     at.checked_to_offset(time::UtcOffset::UTC)
         .filter(|t| (1..=9999).contains(&t.year()))
-        .ok_or_else(|| invalid(what))
+}
+
+/// [`in_stored_years`], or the error that names the column `what`.
+pub(crate) fn stored_time(at: OffsetDateTime, what: &str) -> Result<OffsetDateTime, AuditError> {
+    in_stored_years(at).ok_or_else(|| invalid(what))
 }
 
 fn valid_node(node: &str) -> bool {

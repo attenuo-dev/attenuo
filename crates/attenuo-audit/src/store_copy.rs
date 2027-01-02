@@ -508,7 +508,31 @@ pub(crate) const TABLES: &[TableSpec] = &[
         pg_order: "name COLLATE \"C\"",
         overriding: false,
     },
+    USER_CONNECTIONS,
 ];
+
+/// The connections of users, sealed only ([`crate::user_connections`]). A tenant's rows go one
+/// after another, in the order of its sign-ins. A build that does not read sealed records refuses
+/// a source that holds one (`encryption`).
+pub(crate) const USER_CONNECTIONS: TableSpec = TableSpec {
+    name: "user_connections",
+    columns: &[
+        ("id", Text),
+        ("tenant", Text),
+        ("provider", Text),
+        ("user_tag", Text),
+        ("user_info", Text),
+        ("credential", OptText),
+        ("state", Text),
+        ("version", Int),
+        ("created_at", Text),
+        ("updated_at", Text),
+        ("position", Int),
+    ],
+    sqlite_order: "tenant, position",
+    pg_order: "tenant COLLATE \"C\", position",
+    overriding: true,
+};
 
 /// The Postgres tables the import knows that have no SQLite counterpart: those the
 /// migration made and leaves as they are. A schema with any other table is refused.

@@ -16,11 +16,12 @@ use attenuo_audit::sealed_log::{DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::value_seal::{TenantSealer, ValueSealing};
 use attenuo_audit::{
     enable_encryption_record, Approval, ApprovalState, ApprovalStore, AuditEntry, AuditLog,
-    AuditRetention, AuditSink, CheckpointKeys, Durability, EncryptionState, Fence, HopLimit,
-    KeyCheck, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn, LeaseRegistry, LeaseTree, NewNotice,
-    NoticeOutbox, PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneExpect,
-    PruneLimits, RunLimits, SetValuesSealed, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
-    PRUNE_TOOL, SEALED_READER_VERSION,
+    AuditRetention, AuditSink, CheckpointKeys, ConnectionChange, ConnectionCredential,
+    ConnectionUser, CredentialKind, Durability, EncryptionState, Fence, HopLimit, KeyCheck, KeyRow,
+    KeyRowPurpose, KeyRowState, KeyRowsIn, LeaseRegistry, LeaseTree, NewNotice, NoticeOutbox,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneExpect, PruneLimits,
+    RunLimits, SetValuesSealed, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
+    UserConnectionsIn, PRUNE_TOOL, SEALED_READER_VERSION,
 };
 use attenuo_core::{
     AgentId, Capability, CapabilitySet, Decision, DecisionRecord, DelegationChain, LeaseId, Limits,
@@ -201,6 +202,53 @@ fn lease(n: u32) -> LeaseId {
     LeaseId::new(format!("lease-{n}"))
 }
 
+/// The user `n`, who signs in at tools.
+fn alice(n: u32) -> ConnectionUser {
+    ConnectionUser::new("https://idp.example", format!("alice-{n}")).unwrap()
+}
+
+fn refresh_token(text: String) -> ConnectionCredential {
+    let kind = CredentialKind::RefreshToken;
+    ConnectionCredential::new(kind, text.into(), serde_json::Map::new()).unwrap()
+}
+
+/// The connections of the user `n` at two providers, one that got a newer credential and one that
+/// needs a sign-in, and a number after them that no row has.
+fn write_connections(store: &SqliteLeaseStore, n: u32) {
+    let (t, now) = (default_tenant(), OffsetDateTime::now_utc());
+    let sign_in = |provider: &str| {
+        let token = refresh_token(format!("{provider}-first-{n}"));
+        let put = store.put_user_connection(&t, provider, &alice(n), &token, now);
+        put.unwrap().at
+    };
+    let (github, slack) = (sign_in("github"), sign_in("slack"));
+    let newer = refresh_token(format!("github-newer-{n}"));
+    let got = store.replace_connection_credential(&t, "github", &github, &newer, now);
+    assert!(matches!(got, Ok(ConnectionChange::Done(_))), "{got:?}");
+    let got = store.mark_connection_sign_in_needed(&t, &slack, now);
+    assert!(matches!(got, Ok(ConnectionChange::Done(_))), "{got:?}");
+    let gone = sign_in("gone");
+    assert!(store.delete_connection(&t, &gone.id).unwrap().is_some());
+}
+
+/// What a store reads of the connections [`write_connections`] made: every member but the token
+/// is in its `Debug` text.
+fn read_connections<S: UserConnectionsIn>(store: &S, n: u32) -> String {
+    let (t, who) = (default_tenant(), alice(n));
+    let read = |provider: &str| {
+        let found = store.user_connection(&t, provider, &who).unwrap().unwrap();
+        let token = found.credential.as_ref().map(|c| c.token().to_owned());
+        assert_eq!(found.user, who);
+        format!("{found:?} {token:?}")
+    };
+    let own = store.connections_of_user(&t, &who).unwrap();
+    assert_eq!(own.len(), 2, "{own:?}");
+    let text = format!("{} {} {own:?}", read("github"), read("slack"));
+    assert!(text.contains(&format!("github-newer-{n}")), "{text}");
+    assert!(text.contains("SignInNeeded"), "{text}");
+    text
+}
+
 /// Values in every sealed column a tenant's tables have, for the leases and the approval `n`.
 fn write_values(store: &SqliteLeaseStore, n: u32) {
     let now = OffsetDateTime::now_utc();
@@ -262,6 +310,14 @@ fn write_values(store: &SqliteLeaseStore, n: u32) {
     };
     store.outbox_insert(notice, now).unwrap();
     store.revoke(&id, &format!("reason-{n}"), now).unwrap();
+}
+
+/// What a store with keys reads: [`read_values`] and [`read_connections`].
+fn read_sealed<S>(store: &S, n: u32) -> String
+where
+    S: LeaseRegistry + LeaseTree + ApprovalStore + RunLimits + NoticeOutbox + UserConnectionsIn,
+{
+    format!("{} {}", read_values(store, n), read_connections(store, n))
 }
 
 /// What the server reads of the values [`write_values`] wrote.
@@ -345,12 +401,14 @@ fn encrypted_store(dir: &Path) -> Encrypted {
     let through = through.unwrap().seq;
     first.append();
     write_values(&first.store, 1);
+    write_connections(&first.store, 1);
     let old = first.rings.ring.active_dek().unwrap();
     drop(first);
 
     let second = Process::start("node-a", &path, &moved, &issuer);
     second.append();
     write_values(&second.store, 2);
+    write_connections(&second.store, 2);
     // A process that stopped before it sealed anything: its spare has no record.
     let idle = Process::start("node-b", &path, &moved, &issuer);
     assert!(idle.rings.ring.maintain().unwrap().spare_made);
@@ -373,7 +431,7 @@ fn encrypted_store(dir: &Path) -> Encrypted {
     let source = Encrypted {
         opened: second.rings.opened(&entries),
         entries,
-        values: [1, 2].map(|n| read_values(&second.store, n)),
+        values: [1, 2].map(|n| read_sealed(&second.store, n)),
         rows: second.rows.key_rows(&default_tenant()).unwrap(),
         path,
         key,
@@ -550,6 +608,7 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
     assert_eq!(rows("encryption_keys"), source.rows.len() as u64);
     assert_eq!(rows("encryption_state"), 1);
     assert_eq!(rows("encryption_forget"), 0);
+    assert_eq!(rows("user_connections"), 4);
     let said = |r: &ImportReport| r.not_copied.iter().any(|n| n.starts_with("encryption:"));
     assert!(!said(&report), "nothing was left clear: {report:?}");
 
@@ -578,8 +637,25 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
         "as stored: nothing is sealed again"
     );
     assert_eq!(rings.opened(&entries), source.opened);
-    assert_eq!([1, 2].map(|n| read_values(&store, n)), source.values);
+    assert_eq!([1, 2].map(|n| read_sealed(&store, n)), source.values);
     assert_eq!(rows.key_rows(&default_tenant()).unwrap(), source.rows);
+
+    // A user who signs in again has the new connection only, though the old one was stored by the
+    // other store.
+    let old = store.connections_of_user(&default_tenant(), &alice(1));
+    let old = old.unwrap().remove(0);
+    let again = refresh_token("github-again".into());
+    let now = OffsetDateTime::now_utc();
+    let put = store
+        .put_user_connection(&default_tenant(), "github", &alice(1), &again, now)
+        .unwrap();
+    assert_eq!(put.replaced.len(), 1);
+    assert_eq!(put.replaced[0].id, old.at.id);
+    let place = |id: &str| {
+        let sql = format!("SELECT position::text FROM user_connections WHERE id = '{id}'");
+        target.text(&sql).parse::<i64>().unwrap()
+    };
+    assert!(place(&put.at.id) > 6, "after every number SQLite gave");
 
     let mut next = record(ACME);
     next.tenant = None;

@@ -443,9 +443,7 @@ async fn a_step_up_cannot_attach_to_another_session() {
     // Alice starts a step-up of her first session; the cookie names that one, and with the part
     // that names it from a step-up of her second it does not open.
     let s = h.start_step_up(&alice).await;
-    let digest = |session: &str| -> [u8; 32] {
-        Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap()).into()
-    };
+    let digest = |session: &str| -> [u8; 32] { Sha256::digest(session_id(session)).into() };
     let named = |cookie: &str| {
         h.oidc
             .sign_ins

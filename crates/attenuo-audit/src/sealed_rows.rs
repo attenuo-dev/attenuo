@@ -163,6 +163,79 @@ impl TenantValues {
 }
 
 // ------------------------------------------------------------------------------------------
+// The forms of one value under every index key.
+// ------------------------------------------------------------------------------------------
+
+/// The forms of one value in the rows, as far as the index keys were read: what the console's
+/// sessions of an account and the connections of a user are looked up by.
+pub(crate) struct Forms<'a> {
+    field: TagField,
+    value: &'a str,
+    known: BTreeSet<String>,
+}
+
+impl<'a> Forms<'a> {
+    pub(crate) fn new(field: TagField, value: &'a str) -> Self {
+        Self {
+            field,
+            value,
+            known: BTreeSet::new(),
+        }
+    }
+
+    /// Read the index keys again, from the audit chain: the forms that were not known yet.
+    pub(crate) fn newer(&mut self, values: &TenantValues) -> Result<Vec<String>, AuditError> {
+        let mut found = values.lookup(self.field, self.value, true)?;
+        found.retain(|form| self.known.insert(form.clone()));
+        Ok(found)
+    }
+
+    pub(crate) fn all(&self) -> Vec<String> {
+        self.known.iter().cloned().collect()
+    }
+}
+
+/// [`Forms`], read key by key: also when some of the keys cannot be used.
+pub(crate) struct FormsByKey<'a> {
+    pub(crate) forms: Forms<'a>,
+    /// The index keys whose form is known: what a key was good for once stays known.
+    had: BTreeSet<String>,
+    /// The others, and why each cannot be used.
+    pub(crate) missing: BTreeMap<String, AuditError>,
+}
+
+impl<'a> FormsByKey<'a> {
+    pub(crate) fn new(field: TagField, value: &'a str) -> Self {
+        Self {
+            forms: Forms::new(field, value),
+            had: BTreeSet::new(),
+            missing: BTreeMap::new(),
+        }
+    }
+
+    /// Read the index keys again, from the audit chain: the forms that were not known yet.
+    pub(crate) fn newer(&mut self, values: &TenantValues) -> Result<Vec<String>, AuditError> {
+        let (clear, keys) = values.lookup_each(self.forms.field, self.forms.value)?;
+        let mut found = Vec::from_iter(clear);
+        for key in keys {
+            match key.tag {
+                Ok(tag) => {
+                    self.missing.remove(&key.ix);
+                    self.had.insert(key.ix);
+                    found.push(tag);
+                }
+                Err(e) if !self.had.contains(&key.ix) => {
+                    self.missing.insert(key.ix, e);
+                }
+                Err(_) => {}
+            }
+        }
+        found.retain(|form| self.forms.known.insert(form.clone()));
+        Ok(found)
+    }
+}
+
+// ------------------------------------------------------------------------------------------
 // Revocations by user.
 // ------------------------------------------------------------------------------------------
 

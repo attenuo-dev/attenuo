@@ -1,6 +1,7 @@
 //! Every method a backend implements is exercised by a case, or owed with a reason. The
 //! method names are read from the trait sources (`src/store.rs`, `src/replay.rs`,
-//! `src/console.rs`, `src/console_accounts.rs`, `src/pending.rs`, `src/log.rs`, `src/audit_store.rs`, `src/chains.rs`, `src/enable.rs`, `src/key_rows.rs`, `src/delegated_keys.rs`, `src/key_history.rs`), and a method counts as called when a case file
+//! `src/console.rs`, `src/console_accounts.rs`, `src/pending.rs`, `src/log.rs`, `src/audit_store.rs`, `src/chains.rs`, `src/enable.rs`, `src/key_rows.rs`, `src/delegated_keys.rs`,
+//! `src/key_history.rs`, `src/user_connections.rs`), and a method counts as called when a case file
 //! (`cases/*.rs`) calls it (`.name(`). A new trait method with no case and no [`OWED`] entry
 //! fails here, and so does an [`OWED`] entry a case now calls.
 //!
@@ -48,6 +49,7 @@ const TRAITS: &[(&str, &[&str])] = &[
     ("hmac_keys.rs", &["RunLimitKeysIn"]),
     ("delegated_keys.rs", &["DelegatedKeysIn"]),
     ("key_history.rs", &["KeyHistoryIn"]),
+    ("user_connections.rs", &["UserConnectionsIn"]),
 ];
 
 /// Methods no case calls yet, with the reason. Each one is owed to the conformance suite

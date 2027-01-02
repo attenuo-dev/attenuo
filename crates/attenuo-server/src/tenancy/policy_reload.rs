@@ -571,6 +571,7 @@ fn log_put_in_force(
     crate::idp::log_warnings(tenant, &config.idps);
     config.log_upstream_warnings(tenant);
     config.log_unused_brokers(Some(tenant));
+    config.log_provider_warnings(Some(tenant));
 }
 
 /// Run `read`, the next of `reads`, a read of the files of the tenant `id`, on the blocking pool

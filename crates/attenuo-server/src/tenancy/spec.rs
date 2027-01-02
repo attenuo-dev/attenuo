@@ -15,6 +15,9 @@
 //! - `[[token_brokers]]` (ADR-0046, experimental), with the platform's own keys and checks: the
 //!   token endpoints that give its users' own tokens for its upstreams with `kind =
 //!   "user_exchange"`;
+//! - `[connect]` and `[[upstream_providers]]` (ADR-0046 section 8), with the platform's own keys
+//!   and checks: a tenant that has one of them, or an upstream with `kind = "user_connection"`,
+//!   is refused until a later release turns them on;
 //! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's;
 //! - `[[operators]]`, the tenant's own admin operators (ADR-0039 section 4): `name`,
 //!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
@@ -80,6 +83,8 @@ pub const ALLOWED: &[&str] = &[
     "policy",
     "idps",
     "token_brokers",
+    "connect",
+    "upstream_providers",
     "agents",
     "peps",
     "actor_trust",
@@ -231,6 +236,12 @@ pub struct TenantFile {
     /// `[[token_brokers]]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_brokers: Vec<crate::config::TokenBroker>,
+    /// `[connect]` and `[[connect.sign_in]]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<crate::config::ConnectSection>,
+    /// `[[upstream_providers]]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_providers: Vec<crate::config::UpstreamProvider>,
     /// `[[agents]]`.
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
@@ -1170,7 +1181,8 @@ enum Use {
     /// share its client ([`crate::idp::jwks::CaClients`]), those of two lists do not. They
     /// are bounded in number ([`crate::tenancy::bounds::clients`]).
     Ca(&'static str),
-    /// As [`Ca`](Self::Ca), of a token broker or an export sink: each has a client of its own,
+    /// As [`Ca`](Self::Ca), of a token broker, an upstream provider or an export sink: each has a
+    /// client of its own,
     /// whatever file another one names.
     OwnCa,
     /// A [`NotSecret`](Self::NotSecret) that says what the policies are checked against: the tool
@@ -1224,6 +1236,20 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         let (secret, ca) = (at("client_secret_path"), at("ca_pem_path"));
         out.push((secret, &mut b.client_secret_path, Use::Secret));
         if let Some(v) = b.ca_pem_path.as_mut() {
+            out.push((ca, v, Use::OwnCa));
+        }
+    }
+    for s in file.connect.iter_mut().flat_map(|c| &mut c.sign_in) {
+        let secret = format!("{} client_secret_path", s.at());
+        out.push((secret, &mut s.client_secret_path, Use::Secret));
+    }
+    for p in &mut file.upstream_providers {
+        let (secret, ca) = (
+            format!("{} client_secret_path", p.at()),
+            format!("{} ca_pem_path", p.at()),
+        );
+        out.push((secret, &mut p.client_secret_path, Use::Secret));
+        if let Some(v) = p.ca_pem_path.as_mut() {
             out.push((ca, v, Use::OwnCa));
         }
     }
@@ -1512,6 +1538,18 @@ pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
             b.token_url.clone(),
         ));
     }
+    // A sign-in on the pages reads the provider's discovery document, also when its `[[idps]]`
+    // entry has a `jwks_url`.
+    for s in file.connect.iter().flat_map(|c| &c.sign_in) {
+        out.push((
+            format!("{} idp (its discovery document)", s.at()),
+            s.idp.clone(),
+        ));
+    }
+    for p in &file.upstream_providers {
+        let urls = p.called_urls().into_iter();
+        out.extend(urls.map(|(key, url)| (format!("{} {key}", p.at()), url)));
+    }
     for (section, list) in [("[[agents]]", &file.agents), ("[[peps]]", &file.peps)] {
         for a in list {
             if let Some(u) = &a.jwks_url {
@@ -1562,6 +1600,8 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
     // the platform's alone, never a tenant's.
     c.wag_issuers = Vec::new();
     c.token_brokers = file.token_brokers.clone();
+    c.connect = file.connect.clone();
+    c.upstream_providers = file.upstream_providers.clone();
     c.agents = file.agents.clone();
     c.peps = file.peps.clone();
     c.actor_trust = file.actor_trust.clone();
@@ -1610,6 +1650,8 @@ fn check_sections(
         check_credential_headers(&c)?;
         // `c` has the platform's own `[issuer]`, so the tenant's names are given beside it.
         c.check_token_brokers_of(Some(id), quiet_warnings)?;
+        c.check_user_connections_of(Some(id), quiet_warnings)?;
+        c.refuse_user_connections()?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;

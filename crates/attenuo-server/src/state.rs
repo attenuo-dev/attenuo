@@ -585,6 +585,10 @@ impl AppState {
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();
+        // `[connect]` and what goes with it are refused until a later release turns them on
+        // (ADR-0046 section 8, plan PR 7c). Before `[encryption]`, which they need, so that the
+        // message is about them.
+        config.refuse_user_connections_at_start()?;
         // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
         // PR 7): it is built and tested, but no config reaches it.
         let place = storage.place(&config.audit.sqlite_path);
@@ -716,8 +720,9 @@ impl AppState {
         let sign_in_key = crate::console_oidc::SignInKey::of(&issuer, &key_secret);
         let mut startup_key_uses = Vec::new();
         if config.admin_ui.oidc.is_some() {
-            startup_key_uses
-                .push("console sign-ins in progress and known browsers ([admin_ui.oidc])");
+            startup_key_uses.push(
+                "console sessions, sign-ins in progress and known browsers ([admin_ui.oidc])",
+            );
         }
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
             startup_key_uses.push("[token] dpop_nonce");
@@ -1029,7 +1034,7 @@ impl AppState {
                 config
                     .upstreams
                     .iter()
-                    .filter(|u| u.takes_user_credentials())
+                    .filter(|u| crate::config::exchanges(u))
                     .map(|u| u.name.as_str()),
             ),
         )?;
@@ -5301,20 +5306,26 @@ mod tests {
              INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
              INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
                csrf_sha256, created_at, last_seen, expires_at) \
-               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2); \
+             INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, \
+               credential, state, version, created_at, updated_at) \
+               VALUES ('default', printf('%032x', 1), 'github', 't1:' || printf('%032x', 1), \
+               '{\"ct\":\"AA\"}', '{\"ct\":\"AB\"}', 'connected', 1, '2026-12-10T00:00:00Z', \
+               '2026-12-10T00:00:00Z');");
         let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
         // The new mark is the last write of the ending.
         sql(
             "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
              BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
         );
-        // The live leases, the spans and the sessions.
-        let left = || -> [i64; 3] {
+        // The live leases, the spans, the sessions and the sign-ins of users at tools.
+        let left = || -> [i64; 4] {
             let c = rusqlite::Connection::open(&db).unwrap();
             [
                 "leases WHERE revoked_at IS NULL",
                 "run_spans",
                 "console_sessions",
+                "user_connections",
             ]
             .map(|t| {
                 let count = format!("SELECT count(*) FROM {t}");
@@ -5326,13 +5337,13 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("ending the access"), "{text}");
         assert!(text.contains("no new mark"), "{text}");
-        assert_eq!(left(), [1, 1, 1]);
+        assert_eq!(left(), [1, 1, 1, 1]);
         let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
         assert!(mark.is_some() && mark == marked, "{mark:?}");
 
         sql("DROP TRIGGER kept");
         drop(crate::build(&cfg).unwrap());
-        assert_eq!(left(), [0, 0, 0]);
+        assert_eq!(left(), [0, 0, 0, 0]);
         assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 

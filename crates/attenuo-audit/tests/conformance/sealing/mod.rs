@@ -9,6 +9,8 @@
 //! - `outage.rs`: what a store does when the key service does not answer, and that it holds
 //!   no lock while it asks;
 //! - `console.rs`: the console's sessions, which are the platform's rows, in all of these;
+//! - `connections.rs`: the connections of users, which are stored sealed or not at all, in all
+//!   of these;
 //! - `hmac.rs`: the run-limit keys of `budget_meta`, which are the store's own;
 //! - `views.rs`: a revoked lease shown while the key of its reason cannot be used;
 //! - `takes.rs`: approvals that change after a store opened them, and the keys of a change
@@ -53,6 +55,7 @@ macro_rules! on_both {
 }
 
 mod cells;
+mod connections;
 mod console;
 mod hmac;
 mod keys;

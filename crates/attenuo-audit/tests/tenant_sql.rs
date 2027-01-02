@@ -59,6 +59,7 @@ const TABLES: &[&str] = &[
     "delegated_keys",
     "sink_notes",
     "key_history",
+    "user_connections",
 ];
 
 /// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.
@@ -120,6 +121,11 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
         "attenuo-audit/src/sqlite/restored.rs",
         "DELETE FROM budget_charges WHERE kind IN (?1, ?2, ?3)",
         "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM user_connections",
+        "the same start: it ends the sign-ins of every tenant's users at tools",
     ),
     (
         "attenuo-audit/src/sqlite/approvals.rs",
@@ -355,6 +361,12 @@ const PG_NO_TENANT: &[(&str, &str, &str)] = &[
         "SELECT max(position) FROM approvals",
         "`attenuo store import`: the identity of `approvals.position` set past the largest \
          position copied; positions are numbered across every tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "SELECT max(position) FROM user_connections",
+        "`attenuo store import`: the identity of `user_connections.position` set past the \
+         largest position copied; one identity numbers the sign-ins of every tenant",
     ),
     (
         "attenuo-audit/src/postgres/tls.rs",

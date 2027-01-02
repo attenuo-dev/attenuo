@@ -350,7 +350,7 @@ fn records(h: &H, tool: &str) -> Vec<attenuo_core::DecisionRecord> {
 
 /// The session of a cookie as the store holds it.
 async fn stored(h: &H, cookie: &str) -> Option<attenuo_audit::ConsoleSession> {
-    let id = super::super::cookie_bytes(cookie).unwrap();
+    let id = session_id(cookie);
     h.oidc
         .sessions()
         .peek(super::super::sha256(&id), now(h))

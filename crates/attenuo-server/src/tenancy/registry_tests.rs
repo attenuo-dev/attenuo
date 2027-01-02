@@ -10,6 +10,9 @@ use serde_json::Value;
 use super::*;
 use crate::config::{Config, TenancySection};
 
+#[path = "connect_settings_tests.rs"]
+mod connect_settings_tests;
+
 /// A tenants directory, a platform config with tenancy on over it, and helpers.
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -2271,6 +2274,24 @@ pub(super) fn files_beside_the_policies() -> Vec<(String, String)> {
             ),
         ));
     }
+    all.push((
+        "[[connect.sign_in]] `company` client_secret_path".to_owned(),
+        "[[connect.sign_in]]\nname = \"company\"\nidp = \"https://idp.example.com\"\n\
+         client_id = \"attenuo\"\nclient_secret_path = \"{}\""
+            .to_owned(),
+    ));
+    for (key, other) in [
+        ("client_secret_path", ""),
+        ("ca_pem_path", "client_secret_path = \"other\"\n"),
+    ] {
+        all.push((
+            format!("[[upstream_providers]] `tracker` {key}"),
+            format!(
+                "[[upstream_providers]]\nname = \"tracker\"\nclient_id = \"attenuo\"\n\
+                 {other}{key} = \"{{}}\""
+            ),
+        ));
+    }
     for section in ["agents", "peps"] {
         for key in [
             "ca_pem_path",
@@ -3068,8 +3089,8 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
         why.ends_with(
             "tenant.toml needs 1025 HTTP clients, one for each file that ca_pem_path, \
              tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
-             in a list, and one for each token broker and export sink with a ca_pem_path; at \
-             most 1024 are allowed"
+             in a list, and one for each token broker, upstream provider and export sink with a \
+             ca_pem_path; at most 1024 are allowed"
         ),
         "{why}"
     );
@@ -3085,7 +3106,8 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
     let twice = |i: usize| format!("{}ca{}.pem", ["", "./"][i / 600], i % 600);
     assert_eq!(made(&list("agents", 1_200, &twice)), Ok(600));
 
-    // A token broker and an export sink have a client each, whatever file they name.
+    // A token broker, an upstream provider and an export sink have a client each, whatever file
+    // they name.
     let sinks = |n| {
         entries("audit.export", "name", n, |i| {
             format!("format = \"webhook\"\nurl = \"https://idp.example.com/{i}\"\nca_pem_path = \"ca0.pem\"")
@@ -3099,8 +3121,12 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
     let why =
         made(&(keys.clone() + &sinks(3) + broker + &broker.replace("\"b\"", "\"c\""))).unwrap_err();
     assert!(why.contains("needs 1025 HTTP clients"), "{why}");
-    let why = made(&(keys + &sinks(3) + broker)).unwrap_err();
+    let why = made(&(keys.clone() + &sinks(3) + broker)).unwrap_err();
     assert!(!why.contains("HTTP clients"), "{why}");
+    let provider = "[[upstream_providers]]\nname = \"p\"\nclient_id = \"x\"\n\
+                    client_secret_path = \"ca1.pem\"\nca_pem_path = \"ca0.pem\"\n";
+    let why = made(&(keys + &sinks(3) + broker + provider)).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
 
     // A state file that the server writes means a client of its own too.
     let states = |n| {

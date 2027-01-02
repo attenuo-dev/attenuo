@@ -87,6 +87,7 @@ mod tenant_retention_tests;
 mod tenant_signer_tests;
 #[cfg(test)]
 mod tests;
+mod user_connections;
 mod wal;
 
 pub use crate::prune::{
@@ -131,7 +132,7 @@ pub use migrations::{
     undo_customer_keys_sql, undo_delegated_keys_sql, undo_imported_chains_sql,
     undo_key_history_sql, undo_left_out_sql, undo_sign_ins_sql, undo_tenancy_gate_sql,
     undo_tenant_chains_sql, undo_tenant_column, undo_tenant_column_sql, undo_tenant_notify_sql,
-    undo_tenant_prune_sql, undo_tenant_quotas_sql,
+    undo_tenant_prune_sql, undo_tenant_quotas_sql, undo_user_connections_sql,
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 /// The SQLite list, for the Postgres store's check that both lists have the same versions.

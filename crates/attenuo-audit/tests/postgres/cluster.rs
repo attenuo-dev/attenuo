@@ -13,12 +13,12 @@ use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditEntry, AuditError,
     AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
-    ConsoleAccountStore, ConsoleLimits, ConsoleSession, ConsoleSessionStore, DelegatedKeysIn,
-    EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease,
-    KeyHistoryIn, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree,
-    NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound, PostgresConfig,
-    PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState,
-    StoreRetention, GENESIS_HASH,
+    ConnectionRef, ConsoleAccountStore, ConsoleLimits, ConsoleSession, ConsoleSessionStore,
+    DelegatedKeysIn, EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder,
+    HopLimit, IssuedLease, KeyHistoryIn, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry,
+    LeaseSelector, LeaseTree, NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords,
+    PlanBound, PostgresConfig, PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore,
+    RunLabel, RunLimits, RunState, StoreRetention, UserConnectionsIn, GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -28,6 +28,7 @@ use attenuo_core::{
 use serde_json::json;
 
 use crate::audit::{forged_row, issuer, keys, limits, now, prune_record, roles_ready, signed};
+use crate::common::connections::{credential, user};
 use crate::common::{chain, record};
 use crate::{base, eventually, fresh, hold, sqlstate, wait_blocked, Schema};
 
@@ -830,6 +831,17 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("KeyHistoryIn", "key_history", Plain(KEY_HISTORY)),
         ("KeyHistoryIn", "add_key_history", Write),
         ("KeyHistoryIn", "log_names_signer", Plain(KEY_HISTORY)),
+        ("UserConnectionsIn", "put_user_connection", Write),
+        ("UserConnectionsIn", "ready_to_store_connection", Write),
+        ("UserConnectionsIn", "user_connection", Read),
+        ("UserConnectionsIn", "connection_by_id", Read),
+        ("UserConnectionsIn", "connections_of_user", Read),
+        ("UserConnectionsIn", "replace_connection_credential", Write),
+        ("UserConnectionsIn", "mark_connection_sign_in_needed", Write),
+        ("UserConnectionsIn", "delete_connection", Write),
+        ("UserConnectionsIn", "delete_user_connections", Write),
+        ("UserConnectionsIn", "delete_provider_connections", Write),
+        ("UserConnectionsIn", "list_connections", Read),
         ("PendingRecords", "revoke_recorded", Write),
         ("PendingRecords", "revoke_selected_recorded", Write),
         ("PendingRecords", "refund_recorded", Write),
@@ -1009,6 +1021,7 @@ const TRAITS: &[(&str, &[&str])] = &[
     ("console_accounts.rs", &["ConsoleAccountStore"]),
     ("delegated_keys.rs", &["DelegatedKeysIn"]),
     ("key_history.rs", &["KeyHistoryIn"]),
+    ("user_connections.rs", &["UserConnectionsIn"]),
     (
         "pending.rs",
         &["PendingRecords", "RecordedChanges", "ChangeUnit"],
@@ -1170,6 +1183,27 @@ fn in_unit<T>(
     let u = log.begin_change();
     f(&*u)?;
     u.commit().map_err(|e| e.error)
+}
+
+/// `admin`, or `sealed` for the methods that a store without keys refuses before it asks the
+/// database.
+fn store_for<'a>(
+    trait_: &str,
+    admin: &'a PostgresLeaseStore,
+    sealed: &'a PostgresLeaseStore,
+) -> &'a PostgresLeaseStore {
+    match trait_ {
+        "UserConnectionsIn" => sealed,
+        _ => admin,
+    }
+}
+
+/// `schema`'s store with keys for every tenant.
+fn sealed(schema: &Schema) -> PostgresLeaseStore {
+    let keys = attenuo_audit::value_seal::testing::TestSealing::default();
+    schema
+        .open(|_| {})
+        .with_value_sealing(std::sync::Arc::new(keys))
 }
 
 /// Call `method` of `trait_` on the deposed node's stores, with arguments that would pass;
@@ -1475,6 +1509,35 @@ fn call(
             log.add_key_history(&tenant, &[crate::common::history::row(1, 1)])
         }
         ("KeyHistoryIn", "log_names_signer") => unit(log.log_names_signer(&tenant, "k")),
+        ("UserConnectionsIn", m) => {
+            let (user, credential) = (user("u"), credential("a-token"));
+            let of = ConnectionRef {
+                id: "0".repeat(32),
+                version: 1,
+            };
+            match m {
+                "put_user_connection" => {
+                    unit(s.put_user_connection(&tenant, "github", &user, &credential, t))
+                }
+                "ready_to_store_connection" => unit(s.ready_to_store_connection(&tenant)),
+                "user_connection" => unit(s.user_connection(&tenant, "github", &user)),
+                "connection_by_id" => unit(s.connection_by_id(&tenant, &of.id)),
+                "connections_of_user" => unit(s.connections_of_user(&tenant, &user)),
+                "replace_connection_credential" => {
+                    unit(s.replace_connection_credential(&tenant, "github", &of, &credential, t))
+                }
+                "mark_connection_sign_in_needed" => {
+                    unit(s.mark_connection_sign_in_needed(&tenant, &of, t))
+                }
+                "delete_connection" => unit(s.delete_connection(&tenant, &of.id)),
+                "delete_user_connections" => unit(s.delete_user_connections(&tenant, &user)),
+                "delete_provider_connections" => {
+                    unit(s.delete_provider_connections(&tenant, "github", 10))
+                }
+                "list_connections" => unit(s.list_connections(&tenant, None, 10)),
+                _ => return None,
+            }
+        }
         ("PendingRecords", "revoke_recorded") => {
             unit(log.revoke_recorded(l, "r", t, &|_| record(1)))
         }
@@ -1634,6 +1697,7 @@ fn every_write_and_enforcement_read_is_fenced() {
     let issuer = issuer();
     let keys = keys(&issuer);
     let log = signed(&schema, &issuer, 2);
+    let sealed = sealed(&schema);
     for i in 0..3 {
         log.append(record(100 + i)).unwrap();
     }
@@ -1662,7 +1726,7 @@ fn every_write_and_enforcement_read_is_fenced() {
     for (t, m, class) in CLASSES {
         // The clock stood still: the fence names epoch 1 again for each call.
         schema.fence.pin_for_tests(1);
-        let r = call(t, m, &schema.admin, &log, &keys)
+        let r = call(t, m, store_for(t, &schema.admin, &sealed), &log, &keys)
             .unwrap_or_else(|| panic!("no call for {t}::{m}: add one"));
         let got = fenced(&r);
         // A refusal by the database deposes the fence: one made before the database (by the
@@ -1775,6 +1839,7 @@ fn every_fenced_method_acts_only_in_an_admitted_scope() {
     let issuer = issuer();
     let keys = keys(&issuer);
     let log = signed(&schema, &issuer, 2);
+    let sealed = sealed(&schema);
     for i in 0..3 {
         log.append(record(100 + i)).unwrap();
     }
@@ -1817,7 +1882,7 @@ fn every_fenced_method_acts_only_in_an_admitted_scope() {
         }
         for scope in refused_scopes {
             let run = || {
-                call(t, m, &schema.admin, &log, &keys)
+                call(t, m, store_for(t, &schema.admin, &sealed), &log, &keys)
                     .unwrap_or_else(|| panic!("no call for {t}::{m}: add one"))
             };
             let r = match scope {
@@ -1830,7 +1895,8 @@ fn every_fenced_method_acts_only_in_an_admitted_scope() {
             }
             checked += 1;
         }
-        let r = admitted.run(|| call(t, m, &schema.admin, &log, &keys).unwrap());
+        let r =
+            admitted.run(|| call(t, m, store_for(t, &schema.admin, &sealed), &log, &keys).unwrap());
         if fenced(&r).is_some() {
             wrong.push(format!("{t}::{m} under the admitted scope: {r:?}"));
         }
