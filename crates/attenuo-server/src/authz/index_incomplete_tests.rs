@@ -450,8 +450,8 @@ fn a_result_recorded_during_a_decision_is_not_missed() {
     // An action search reads it the same way: it does not offer the call as allowed.
     let c = full("search");
     let allowed = |call: &ToolCall| p.would_allow(&p.policy_snapshot(), &c, call, &["fetch"], now);
-    assert_eq!(allowed(&fetch("https://host-2.example/")), [true]);
+    assert_eq!(allowed(&fetch("https://host-2.example/")), Some(vec![true]));
     one_more("search");
-    assert_eq!(allowed(&call), [false]);
+    assert_eq!(allowed(&call), Some(vec![false]));
     assert!(leases.before_find_spans.lock().unwrap().is_none());
 }

@@ -819,7 +819,10 @@ fn search_actions(
     let window = &candidates[start..end];
     let allowed = tenant
         .pipeline
-        .would_allow(&engine, &a.chain, &a.call, window, a.now);
+        .would_allow(&engine, &a.chain, &a.call, window, a.now)
+        // The request went while this waited for its turn: nobody is answered, and no record
+        // says that every tool was looked at.
+        .ok_or_else(crate::error::overloaded)?;
     let results: Vec<Value> = window
         .iter()
         .zip(allowed)

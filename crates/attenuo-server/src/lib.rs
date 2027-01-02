@@ -1540,6 +1540,26 @@ pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// hold the state or its stores, until they end.
 pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many threads the server's runtime may start for blocking work (they start when needed
+/// and end when idle). Tokio's own 512, and with tenancy on one more for each request that
+/// `[limits] max_in_flight` lets in: a call waits for its turn on a thread of
+/// its own (`authz::turns`), and with fewer threads than such calls one tenant's could keep
+/// every thread from the others. The 512 are for what does not count there: the records of
+/// streamed answers, of which a tenant has at most 64 at once, and the console's and the
+/// listeners' own work. At most 10,000, so with a `max_in_flight` over 9,488 there are fewer.
+pub fn blocking_threads(config: &Config) -> usize {
+    const TOKIO: usize = 512;
+    const MOST: usize = 10_000;
+    if !config.tenancy.as_ref().is_some_and(|t| t.enabled) {
+        return TOKIO;
+    }
+    match usize::try_from(config.limits.max_in_flight) {
+        // No cap on the requests.
+        Ok(0) | Err(_) => MOST,
+        Ok(n) => n.saturating_add(TOKIO).min(MOST),
+    }
+}
+
 /// Bind `[server] listen` and serve until SIGINT or SIGTERM, then drain for [`DRAIN_TIMEOUT`]
 /// and stop as [`run`] does. Returns once the state has been dropped, so the database's
 /// single-writer fence is released before this returns (a supervisor or an embedder can start

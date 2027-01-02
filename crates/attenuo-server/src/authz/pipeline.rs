@@ -1,7 +1,9 @@
 //! [`Pipeline`]: the decision pipeline, steps 1 to 7 of the [module docs](super).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Instant;
 
 use attenuo_audit::{
@@ -25,7 +27,7 @@ use attenuo_policy::{
     ApprovalContext, ArgLabels, BudgetContext, BudgetRefusal, CallLabels, PolicyEngine,
     SessionLabels, UsageContext,
 };
-use attenuo_proxy::{otel_int, ApprovalTicket, CallContext, DeclinedApproval, Stage};
+use attenuo_proxy::{otel_int, ApprovalTicket, CallContext, DeclinedApproval, Room, Stage};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -33,6 +35,7 @@ use crate::metrics::{ExhaustedAt, Metrics, RefundSource};
 
 use super::budgets::{distinct_step, read_counters};
 use super::quarantine::{retry_undo, Quarantine, UndoKind};
+use super::turns::{Asker, Held, NoTurn, RunLock, Turns};
 use super::usage::{micros, record_usage, run_usage_charges, UsageInputs};
 use super::windows::{read_windows, user_stripe, USER_LOCK_STRIPES};
 mod recheck;
@@ -57,6 +60,9 @@ pub(crate) const CHAIN_NOT_ISSUED_DETAIL: &str =
     "the chain is not the one this server issued for its leases";
 /// Reason code: the lease registry could not be read (fail closed).
 pub const REASON_LEASE_ERROR: &str = "lease_error";
+/// Reason code: with tenancy on, the call waited `[limits] decision_wait_seconds` for its turn,
+/// or for the calls of its run before it, and was not decided.
+pub const REASON_DECISION_WAIT_EXCEEDED: &str = "decision_wait_exceeded";
 /// Reason code: the decision could not be written to the audit log (fail closed).
 pub const REASON_AUDIT_ERROR: &str = "audit_error";
 /// The keys the tenant's records are sealed with cannot be used, so the call is denied
@@ -175,22 +181,29 @@ pub struct Pipeline {
     /// Serialises, per delegation run, the decisions whose policy input includes run usage or
     /// budget figures, from reading those figures to charging them (SR-55). See
     /// `Pipeline::run_guard`.
-    run_locks: Box<[Mutex<()>]>,
+    run_locks: Box<[RunLock]>,
     /// The tenant whose stores the pipeline holds ([`Pipeline::with_tenant`]): the run and
     /// user lock stripes are hashed with it, so two tenants' runs of one id, or users of one
     /// issuer and subject, do not share a lock by name.
     tenant: TenantId,
     /// The same for every run of one originating user, for calls that keep a per-user window
     /// (run limits phase 3), taken after the run's lock. See `Pipeline::run_guard`.
-    user_locks: Box<[Mutex<()>]>,
+    user_locks: Box<[RunLock]>,
+    /// With turns, the places for the tenant's results and messages being recorded: see
+    /// [`records_at_once`].
+    records: Option<Arc<tokio::sync::Semaphore>>,
+    /// The turns of policy work with tenancy on, one line for every tenant's pipeline
+    /// ([`super::turns`]). `None`: no line.
+    turns: Option<Arc<Turns>>,
     /// `[approvals.notify]`: told about each new pending approval; it only queues.
     approval_notifier: Option<crate::notify::NotifierHandle>,
     /// `[telemetry]`: the key of the subject digest on the exported `attenuo.decide` span
     /// ([`crate::telemetry::SubjectDigest`]); `None` when telemetry is off.
     subject_digest: Option<crate::telemetry::SubjectDigest>,
-    /// Tests: run in a decision between the run-state stage and the policy stage.
+    /// Tests: run between the run-state stage and the policy stage, in a decision and for each
+    /// tool of an action search.
     #[cfg(test)]
-    pub(super) mid_decision_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub(crate) mid_decision_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// `[logging] redact_subjects`: how the decision and rejection log lines name the user.
     subject_log: attenuo_proxy::SubjectLog,
     /// Tests: run once a decision's records are written, before the re-check after the
@@ -369,9 +382,11 @@ impl Pipeline {
             ),
             decline_block: time::Duration::ZERO,
             approval_verifier: None,
-            run_locks: (0..RUN_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+            run_locks: (0..RUN_LOCK_STRIPES).map(|_| RunLock::default()).collect(),
             tenant: TenantId::default_tenant(),
-            user_locks: (0..USER_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+            user_locks: (0..USER_LOCK_STRIPES).map(|_| RunLock::default()).collect(),
+            turns: None,
+            records: None,
             approval_notifier: None,
             subject_digest: None,
             subject_log: attenuo_proxy::SubjectLog::clear(),
@@ -433,40 +448,39 @@ impl Pipeline {
     /// per-user window (run limits phase 3) also holds its user's lock, taken after the run's
     /// from a separate set of stripes, so a rule over `context.usage.user_window` sees what
     /// every earlier call of the user's other runs charged. The wait for both is one
-    /// `run_lock_wait_seconds` observation. In process only: two servers on one store would
-    /// not share them (not a supported deployment).
+    /// `run_lock_wait_seconds` observation, and ends at `until` with [`NoTurn`]. In process
+    /// only: two servers on one store would not share them (not a supported deployment).
     fn run_guard(
         &self,
         engine: &PolicyEngine,
         chain: &DelegationChain,
         call: &ToolCall,
-    ) -> Option<(
-        std::sync::MutexGuard<'_, ()>,
-        Option<std::sync::MutexGuard<'_, ()>>,
-    )> {
+        until: Option<Instant>,
+    ) -> Result<Option<(Held<'_>, Option<Held<'_>>)>, NoTurn> {
         let limited = chain
             .hops
             .iter()
             .any(|h| h.capabilities.iter().any(|c| !c.limits.is_empty()));
         if !limited && usage_inputs(engine, call).is_none() {
-            return None;
+            return Ok(None);
         }
-        let chain_id = chain_id_of(chain)?;
+        let Some(chain_id) = chain_id_of(chain) else {
+            return Ok(None);
+        };
         let stripe = run_stripe(&self.tenant, &chain_id, self.run_locks.len());
         let waiting = Instant::now();
-        // A panic while holding the lock leaves nothing half-written that the lock guards.
-        let guard = self.run_locks[stripe]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Run first, then user, from separate arrays: no deadlock and no self-block.
-        let user = keeps_user_window(engine, call).then(|| {
-            self.user_locks
-                [user_stripe(&self.tenant, &chain.originating_user, self.user_locks.len())]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let run = self.run_locks[stripe].lock(until);
+        let both = run.and_then(|run| {
+            if !keeps_user_window(engine, call) {
+                return Some((run, None));
+            }
+            let user = user_stripe(&self.tenant, &chain.originating_user, self.user_locks.len());
+            let user = self.user_locks[user].lock(until)?;
+            Some((run, Some(user)))
         });
         self.metrics.observe_run_lock_wait(waiting.elapsed());
-        Some((guard, user))
+        both.map(Some).ok_or(NoTurn)
     }
 
     /// Add the originating user's per-user windows (run limits phase 3) to `view`, read from
@@ -575,6 +589,56 @@ impl Pipeline {
         self
     }
 
+    /// Take a turn of `turns` for each piece of policy work.
+    pub(crate) fn with_turns(mut self, turns: Option<Arc<Turns>>) -> Self {
+        self.records = turns
+            .as_deref()
+            .map(|t| Arc::new(tokio::sync::Semaphore::new(records_at_once(t))));
+        self.turns = turns;
+        self
+    }
+
+    /// A place to record a message of a stream in, for which the message waits as bytes.
+    /// `None` without turns.
+    pub(crate) async fn room_to_record(&self) -> Option<Room> {
+        let places = Arc::clone(self.records.as_ref()?);
+        // Never closed.
+        Some(Room::new(places.acquire_owned().await))
+    }
+
+    /// The line the pipeline takes its turns in.
+    pub(crate) fn turns(&self) -> Option<&Arc<Turns>> {
+        self.turns.as_ref()
+    }
+
+    /// Run `work`, which takes a core for a while and waits for nothing, in a turn of the
+    /// tenant's ([`super::turns`]). Blocks until the turn comes: `None` when it has not by
+    /// `until`, or when the request that asked has gone. Without tenancy it runs at once.
+    pub(crate) fn in_turn<R>(&self, until: Option<Instant>, work: impl FnOnce() -> R) -> Option<R> {
+        let Some(turns) = &self.turns else {
+            return Some(work());
+        };
+        let waiting = Instant::now();
+        let turn = turns.take(&self.tenant, until, &Asker::current());
+        self.metrics.observe_turn_wait(waiting.elapsed());
+        let _turn = turn?;
+        Some(work())
+    }
+
+    /// [`in_turn`](Self::in_turn) for work that is done whether or not its request still waits
+    /// for it: the record of a result, whose call has run.
+    pub(crate) fn in_turn_to_the_end<R>(&self, work: impl FnOnce() -> R) -> R {
+        let turn = self.turns.as_ref().map(|turns| {
+            let waiting = Instant::now();
+            let turn = turns.take_to_the_end(&self.tenant);
+            self.metrics.observe_turn_wait(waiting.elapsed());
+            turn
+        });
+        let out = work();
+        drop(turn);
+        out
+    }
+
     /// With `on`, a rejection record ([`Pipeline::record_rejection`]) names the caller's
     /// server and tool without the character U+0000, which a Postgres store cannot record
     /// (the request is refused all the same; on SQLite the names are kept as sent).
@@ -661,7 +725,9 @@ impl Pipeline {
     /// [`decide`](Self::decide) runs this after the lease check and the label read, on the
     /// snapshot it took first, and the admin dry run (`POST /admin/policies/evaluate`) runs it
     /// on its own snapshot ([`policy_snapshot`](Self::policy_snapshot)), so the two cannot
-    /// disagree about what the policy says.
+    /// disagree about what the policy says. With tenancy on it waits for the tenant's turn
+    /// with no limit of its own, for as long as its request is there. `None` when the request
+    /// has gone: nothing was evaluated.
     pub fn evaluate_policy(
         &self,
         engine: &PolicyEngine,
@@ -669,8 +735,8 @@ impl Pipeline {
         call: &ToolCall,
         labels: &CallLabels,
         now: OffsetDateTime,
-    ) -> attenuo_policy::Outcome {
-        engine.authorize_labelled(chain, call, labels, now)
+    ) -> Option<attenuo_policy::Outcome> {
+        self.in_turn(None, || engine.authorize_labelled(chain, call, labels, now))
     }
 
     /// The list screen (ADR-0011, `[proxy] list_filter = "policy"`): for each of `tools` on
@@ -684,9 +750,11 @@ impl Pipeline {
         server: &str,
         tools: &[String],
     ) -> Vec<bool> {
-        self.policy
-            .snapshot()
-            .screen_tools(chain, server, tools)
+        let engine = self.policy.snapshot();
+        // One turn: a list may cost what one decision may. None comes only when the request has
+        // gone, and then nobody gets the answer.
+        self.in_turn(None, || engine.screen_tools(chain, server, tools))
+            .unwrap_or_default()
             .into_iter()
             .map(|verdict| match verdict {
                 attenuo_policy::ListScreen::Keep => true,
@@ -711,6 +779,8 @@ impl Pipeline {
     /// the exact call is waiting; a decision would take it. Every `true` is what `decide` would
     /// answer for the same call against the same state (it may still deny if the state changes
     /// in between, as when another call spends the last of a run limit).
+    ///
+    /// `None` when the request that asked has gone before every tool was looked at.
     pub fn would_allow(
         &self,
         engine: &PolicyEngine,
@@ -718,10 +788,10 @@ impl Pipeline {
         template: &ToolCall,
         tools: &[&str],
         now: OffsetDateTime,
-    ) -> Vec<bool> {
+    ) -> Option<Vec<bool>> {
         if let Err((reason, _)) = self.check_leases(chain, now) {
             tracing::debug!(reason, "action search: the chain's leases are not live");
-            return vec![false; tools.len()];
+            return Some(vec![false; tools.len()]);
         }
         let run = self.run_labels(chain);
         tools
@@ -733,6 +803,11 @@ impl Pipeline {
                 self.add_user_windows(engine, &mut budget, chain, &call, now);
                 let mut session = run.session.clone();
                 let args = self.arg_taint(engine, chain, &call, &mut session);
+                #[cfg(test)]
+                self.mid_decision();
+                if args.no_turn {
+                    return None;
+                }
                 let labels = CallLabels {
                     session,
                     args: args.context,
@@ -740,9 +815,8 @@ impl Pipeline {
                     budget: budget.context,
                     usage: budget.usage.unwrap_or_default(),
                 };
-                self.evaluate_policy(engine, chain, &call, &labels, now)
-                    .decision
-                    .is_allow()
+                let o = self.evaluate_policy(engine, chain, &call, &labels, now)?;
+                Some(o.decision.is_allow())
             })
             .collect()
     }
@@ -775,16 +849,21 @@ impl Pipeline {
         let decision_id = Uuid::new_v4();
         // The approval the call takes, its charge and its record commit together (one
         // transaction on Postgres; on SQLite each write applies at once, as before units).
-        let unit = self.recorded.begin_change();
+        let mut unit = self.recorded.begin_change();
         let mut taken: Option<Approval> = None;
         // A granted approval of another holder this call was refused (ADR-0027).
         let mut refused_approval: Option<String> = None;
         let mut budget = BudgetView::default();
         // Held from the budget read to the charge (SR-55).
-        let run_guard = leases
-            .is_ok()
-            .then(|| self.run_guard(engine, chain, call))
-            .flatten();
+        // With tenancy on, this wait and the one for a turn end together at `until`.
+        let until = self.turns.as_ref().map(|t| t0 + t.wait());
+        let (leases, run_guard) = match leases {
+            Ok(()) => match self.run_guard(engine, chain, call, until) {
+                Ok(guard) => (Ok(()), guard),
+                Err(NoTurn) => (Err((REASON_DECISION_WAIT_EXCEEDED, Vec::new())), None),
+            },
+            refused => (refused, None),
+        };
         // Who decided, when the platform guard did: set only from the policy's outcome.
         let mut policy_source: Option<String> = None;
         let (mut decision, mut reason, mut policy_ids, mut diagnostics) = match leases {
@@ -795,7 +874,7 @@ impl Pipeline {
                         let mut run = self.run_labels(chain);
                         budget = self.budget_view(engine, chain, call);
                         self.add_user_windows(engine, &mut budget, chain, call, now);
-                        let args = self.arg_taint(engine, chain, call, &mut run.session);
+                        let args = self.arg_taint_by(until, engine, chain, call, &mut run.session);
                         run.record.index_incomplete = run.session.index_incomplete;
                         (run, args)
                     });
@@ -810,21 +889,88 @@ impl Pipeline {
                 // Only by a request that proved the holder binding the approval was asked for
                 // with (ADR-0027).
                 let holder = holder_of(ctx);
-                let took = match ctx.approval_token.as_deref() {
-                    Some(token) => self
-                        .take_presented(&*unit, chain, call, token, holder, decision_id, now)
-                        .map(Some),
-                    None => self.take_approval(
-                        &*unit,
+                let call_hash = call.call_hash();
+                let named = ctx
+                    .approval_token
+                    .as_deref()
+                    .map(|token| self.presented(chain, &call_hash, token, holder, now))
+                    .transpose();
+                let mut labels = CallLabels {
+                    session: run.session,
+                    args: args.context,
+                    approval: ApprovalContext::default(),
+                    budget: budget.context.clone(),
+                    usage: budget.usage.unwrap_or_default(),
+                };
+                let mut evaluate = |approval: Option<&Approval>| {
+                    labels.approval = approved_by(approval);
+                    #[cfg(test)]
+                    self.mid_decision();
+                    crate::telemetry::stage_span!("attenuo.policy")
+                        .in_scope(|| {
+                            if args.no_turn {
+                                return None;
+                            }
+                            self.in_turn(until, || {
+                                engine.authorize_labelled(chain, call, &labels, now)
+                            })
+                        })
+                        .unwrap_or_else(no_turn)
+                };
+                let decided = named.and_then(|named| {
+                    let wanted = Wanted {
                         chain,
-                        call,
+                        call_hash: &call_hash,
+                        named: named.as_deref(),
                         holder,
                         decision_id,
                         now,
-                        &mut diagnostics,
-                    ),
-                };
-                match took {
+                    };
+                    if self.turns.is_none() {
+                        taken = self.take(&*unit, &wanted, &mut diagnostics)?;
+                        return Ok(evaluate(taken.as_ref()));
+                    }
+                    // With turns the approval is only looked at before the wait, and taken
+                    // once the policy has said yes: a take holds the unit's transaction open,
+                    // and no wait for a turn may come inside that.
+                    let mut found = self.look(&wanted, &mut diagnostics)?;
+                    let mut looked_again = false;
+                    loop {
+                        let o = evaluate(found.as_ref());
+                        let Some(seen) = found.take() else {
+                            // One more look before a new approval is asked for: it may have
+                            // been granted while the call waited.
+                            let asks = o.reason == attenuo_policy::REASON_APPROVAL_REQUIRED;
+                            if asks && !looked_again {
+                                looked_again = true;
+                                found = self.look(&wanted, &mut diagnostics)?;
+                                if found.is_some() {
+                                    continue;
+                                }
+                            }
+                            return Ok(o);
+                        };
+                        if !o.decision.is_allow() {
+                            return Ok(o);
+                        }
+                        if let Some(a) = self.take(&*unit, &wanted, &mut diagnostics)? {
+                            if approved_by(Some(&a)) == approved_by(Some(&seen)) {
+                                taken = Some(a);
+                                return Ok(o);
+                            }
+                            Self::give_back_in(&*unit, &a, decision_id);
+                        }
+                        // Another call took it meanwhile. Decide again with what there is
+                        // now, and the second time with none: never with one not taken. The
+                        // unit starts anew, so that it has no transaction open either.
+                        unit = self.recorded.begin_change();
+                        if !looked_again {
+                            looked_again = true;
+                            found = self.look(&wanted, &mut diagnostics)?;
+                        }
+                    }
+                });
+                match decided {
                     Err(refusal) => {
                         tracing::info!(detail = ?refusal.detail, "approval refused");
                         diagnostics.push(refusal.detail);
@@ -839,23 +985,7 @@ impl Pipeline {
                             diagnostics,
                         )
                     }
-                    Ok(t) => {
-                        taken = t;
-                        let labels = CallLabels {
-                            session: run.session,
-                            args: args.context,
-                            approval: taken
-                                .as_ref()
-                                .and_then(|a| a.approver.as_ref())
-                                .map(|a| ApprovalContext::by(a.method.by()))
-                                .unwrap_or_default(),
-                            budget: budget.context.clone(),
-                            usage: budget.usage.unwrap_or_default(),
-                        };
-                        #[cfg(test)]
-                        self.mid_decision();
-                        let o = crate::telemetry::stage_span!("attenuo.policy")
-                            .in_scope(|| self.evaluate_policy(engine, chain, call, &labels, now));
+                    Ok(o) => {
                         policy_time = Some(t1.elapsed());
                         diagnostics.extend(o.diagnostics);
                         diagnostics.extend(run.error);
@@ -1271,43 +1401,102 @@ impl Pipeline {
         }
     }
 
-    /// Take a granted approval for `call` by the last hop of `chain` (ADR-0009) that `holder`
-    /// satisfies (ADR-0027), marking it consumed by `decision_id`. A store error means no
-    /// approval (fail closed) and a diagnostic. `Err` (the decision is then
+    /// Take the approval `wanted` may use, marking it consumed by its decision: the one its
+    /// token names, or else the granted one for the exact call (ADR-0009) that its holder
+    /// satisfies (ADR-0027). A store error means no approval (fail closed) and a diagnostic,
+    /// or a refusal when a token was presented. `Err` (the decision is then
     /// `approval_invalid`) when the call has a granted approval that was asked for with a
     /// holder binding this request did not prove: it is left granted for its holder, and the
     /// call is not gated again, so no second approval is asked for.
-    #[allow(clippy::too_many_arguments)]
-    fn take_approval(
+    fn take(
         &self,
         unit: &dyn ChangeUnit,
-        chain: &DelegationChain,
-        call: &ToolCall,
-        holder: Holder<'_>,
-        decision_id: Uuid,
-        now: OffsetDateTime,
+        wanted: &Wanted<'_>,
         diagnostics: &mut Vec<String>,
     ) -> Result<Option<Approval>, ApprovalRefusal> {
-        let (Some(chain_id), Some(hop)) = (chain_id_of(chain), chain.hops.last()) else {
+        let Some((chain_id, lease)) = wanted.hop() else {
             return Ok(None);
         };
-        match unit.take_approval(
-            &LeaseId::new(chain_id),
-            &hop.lease,
-            &call.call_hash(),
-            holder,
-            &decision_id.to_string(),
-            now,
-        ) {
+        let (call_hash, holder, now) = (wanted.call_hash, wanted.holder, wanted.now);
+        let by = wanted.decision_id.to_string();
+        let took = match wanted.named {
+            Some(id) => unit.take_approval_by_id(id, &chain_id, lease, call_hash, holder, &by, now),
+            None => unit.take_approval(&chain_id, lease, call_hash, holder, &by, now),
+        };
+        match took {
             Ok(ApprovalTake::Consumed(a)) => self.settle_taken(*a, now).map(Some),
-            Ok(ApprovalTake::Nothing) => Ok(None),
+            Ok(ApprovalTake::Nothing) => self.nothing_usable(wanted),
             Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
-            Err(e) => {
-                tracing::error!(error = %e, "approval store unreadable; deciding without approval");
-                diagnostics.push(format!("approval store unreadable: {}", told(&e)));
-                Ok(None)
-            }
+            Err(e) => Self::unreadable(wanted, &e, diagnostics),
         }
+    }
+
+    /// The approval [`take`](Self::take) would take now, read and not taken. The answer is the
+    /// same but for what only a take can tell: that the hop's lease is live, and that the
+    /// grant's record is written.
+    fn look(
+        &self,
+        wanted: &Wanted<'_>,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Option<Approval>, ApprovalRefusal> {
+        let Some((chain_id, lease)) = wanted.hop() else {
+            return Ok(None);
+        };
+        let read = match wanted.named {
+            Some(id) => self
+                .leases
+                .approval(id)
+                .map(|a| a.into_iter().collect::<Vec<_>>()),
+            None => {
+                self.leases
+                    .approvals_for_call(&chain_id, wanted.call_hash, ApprovalState::Granted)
+            }
+        };
+        let rows = match read {
+            Ok(rows) => rows,
+            Err(e) => return Self::unreadable(wanted, &e, diagnostics),
+        };
+        match Approval::to_take(&rows, &chain_id, lease, wanted.holder, wanted.now) {
+            Ok(Some(a)) => Ok(Some(a.clone())),
+            Ok(None) => self.nothing_usable(wanted),
+            Err(id) => Err(ApprovalRefusal::other_holder(id)),
+        }
+    }
+
+    /// No approval `wanted` may use: none is used, or the presented token is refused.
+    fn nothing_usable(&self, wanted: &Wanted<'_>) -> Result<Option<Approval>, ApprovalRefusal> {
+        let Some(id) = wanted.named else {
+            return Ok(None);
+        };
+        let state = match self.leases.approval(id) {
+            Ok(Some(a)) if a.is_expired(wanted.now) => {
+                self.metrics.approval_expired();
+                "expired".to_string()
+            }
+            Ok(Some(a)) => a.state.as_str().to_string(),
+            Ok(None) => "unknown".to_string(),
+            Err(_) => "unreadable".to_string(),
+        };
+        Err(
+            format!("approval `{id}` cannot be used (state: {state}; or its lease is not live)")
+                .into(),
+        )
+    }
+
+    /// The approvals could not be read or taken: fails closed.
+    fn unreadable(
+        wanted: &Wanted<'_>,
+        e: &attenuo_audit::AuditError,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Option<Approval>, ApprovalRefusal> {
+        let detail = format!("approval store unreadable: {}", told(e));
+        if wanted.named.is_some() {
+            tracing::error!(error = %e, "approval store unreadable; refusing the approval token");
+            return Err(detail.into());
+        }
+        tracing::error!(error = %e, "approval store unreadable; deciding without approval");
+        diagnostics.push(detail);
+        Ok(None)
     }
 
     /// An approval just taken may be used only once its grant is in the audit log: wait for a
@@ -1345,20 +1534,17 @@ impl Pipeline {
         Ok(a)
     }
 
-    /// Take the approval a presented approval token names, after checking the token (see the
-    /// module docs, step 3). `Err` is the reason it was refused, for the diagnostics; the
-    /// decision is then `approval_invalid`. A store error refuses too (fail closed).
-    #[allow(clippy::too_many_arguments)]
-    fn take_presented(
+    /// The id of the approval a presented approval token names, after checking the token (see
+    /// the module docs, step 3). `Err` is the reason it was refused, for the diagnostics; the
+    /// decision is then `approval_invalid`.
+    fn presented(
         &self,
-        unit: &dyn ChangeUnit,
         chain: &DelegationChain,
-        call: &ToolCall,
+        call_hash: &str,
         token: &str,
         holder: Holder<'_>,
-        decision_id: Uuid,
         now: OffsetDateTime,
-    ) -> Result<Approval, ApprovalRefusal> {
+    ) -> Result<String, ApprovalRefusal> {
         let verifier = self
             .approval_verifier
             .as_ref()
@@ -1370,12 +1556,11 @@ impl Pipeline {
         let (Some(chain_id), Some(hop)) = (chain_id_of(chain), chain.hops.last()) else {
             return Err("chain has no hops".into());
         };
-        let call_hash = call.call_hash();
         claims
             .check_binding(
                 &chain_id,
                 &hop.lease.0,
-                &call_hash,
+                call_hash,
                 proved_cnf(holder).as_ref(),
             )
             .map_err(|e| ApprovalRefusal {
@@ -1384,39 +1569,7 @@ impl Pipeline {
                 approval: matches!(e, attenuo_token::ApprovalMismatch::Key)
                     .then(|| claims.jti.clone()),
             })?;
-        let chain_id = LeaseId::new(chain_id);
-        match unit.take_approval_by_id(
-            &claims.jti,
-            &chain_id,
-            &hop.lease,
-            &call_hash,
-            holder,
-            &decision_id.to_string(),
-            now,
-        ) {
-            Ok(ApprovalTake::Consumed(a)) => self.settle_taken(*a, now),
-            Ok(ApprovalTake::OtherHolder(id)) => Err(ApprovalRefusal::other_holder(id)),
-            Ok(ApprovalTake::Nothing) => {
-                let state = match self.leases.approval(&claims.jti) {
-                    Ok(Some(a)) if a.is_expired(now) => {
-                        self.metrics.approval_expired();
-                        "expired".to_string()
-                    }
-                    Ok(Some(a)) => a.state.as_str().to_string(),
-                    Ok(None) => "unknown".to_string(),
-                    Err(_) => "unreadable".to_string(),
-                };
-                Err(format!(
-                    "approval `{}` cannot be used (state: {state}; or its lease is not live)",
-                    claims.jti
-                )
-                .into())
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "approval store unreadable; refusing the approval token");
-                Err(format!("approval store unreadable: {}", told(&e)).into())
-            }
-        }
+        Ok(claims.jti)
     }
 
     /// The run limits that match `call` and what their counters hold (ADR-0010), and for a
@@ -1990,6 +2143,20 @@ impl Pipeline {
         call: &ToolCall,
         session: &mut SessionLabels,
     ) -> ArgTaint {
+        self.arg_taint_by(None, engine, chain, call, session)
+    }
+
+    /// [`arg_taint`](Self::arg_taint) that waits for the turn to fingerprint the arguments until
+    /// `until` at most. When it does not come they are not looked up, and all that are not
+    /// pinned count as untrusted.
+    fn arg_taint_by(
+        &self,
+        until: Option<Instant>,
+        engine: &PolicyEngine,
+        chain: &DelegationChain,
+        call: &ToolCall,
+        session: &mut SessionLabels,
+    ) -> ArgTaint {
         if !session.tainted || !matches_arguments(engine, call) {
             return ArgTaint::default();
         }
@@ -2002,13 +2169,6 @@ impl Pipeline {
             return ArgTaint::default();
         };
         let pinned = pinned_arguments(chain, call);
-        let ArgProbes {
-            probes,
-            owners,
-            fingerprinted,
-            too_large,
-            pairs: _,
-        } = arg_probes(call, &pinned);
         let unreadable = |args: &[&str]| -> BTreeSet<UntrustedArg> {
             args.iter()
                 .map(|arg| UntrustedArg {
@@ -2017,6 +2177,25 @@ impl Pipeline {
                     kind: UntrustedKind::Unreadable,
                 })
                 .collect()
+        };
+        let Some(ArgProbes {
+            probes,
+            owners,
+            fingerprinted,
+            too_large,
+            pairs: _,
+        }) = self.in_turn(until, || arg_probes(call, &pinned))
+        else {
+            let names = call.arguments.keys().map(String::as_str);
+            let all: Vec<&str> = names.filter(|n| !pinned.contains(*n)).collect();
+            let (record, left_out) = shown_args(unreadable(&all));
+            return ArgTaint {
+                context: ArgLabels::from_args(all.iter().map(ToString::to_string)),
+                record,
+                left_out,
+                error: Some("no turn came to match the arguments with untrusted results".into()),
+                no_turn: true,
+            };
         };
         let mut found = unreadable(&too_large);
         let mut error = None;
@@ -2064,6 +2243,7 @@ impl Pipeline {
             record,
             left_out,
             error,
+            no_turn: false,
         }
     }
 
@@ -2572,6 +2752,34 @@ fn proved_cnf(holder: Holder<'_>) -> Option<attenuo_token::Confirmation> {
     }
 }
 
+/// The call an approval is looked for, and what its request proved.
+struct Wanted<'a> {
+    chain: &'a DelegationChain,
+    /// [`ToolCall::call_hash`] of the call.
+    call_hash: &'a str,
+    /// The approval a presented token names.
+    named: Option<&'a str>,
+    holder: Holder<'a>,
+    decision_id: Uuid,
+    now: OffsetDateTime,
+}
+
+impl Wanted<'_> {
+    /// The run and the lease of the calling hop.
+    fn hop(&self) -> Option<(LeaseId, &LeaseId)> {
+        let chain_id = chain_id_of(self.chain)?;
+        Some((LeaseId::new(chain_id), &self.chain.hops.last()?.lease))
+    }
+}
+
+/// What the policy reads of an approval: who decided it.
+fn approved_by(approval: Option<&Approval>) -> ApprovalContext {
+    approval
+        .and_then(|a| a.approver.as_ref())
+        .map(|a| ApprovalContext::by(a.method.by()))
+        .unwrap_or_default()
+}
+
 /// Why an approval (by token or by identical retry) was refused: the diagnostic, and the
 /// approval the refusal is about when the call found one granted for another holder, which
 /// the decision record then names (ADR-0027).
@@ -2651,6 +2859,17 @@ fn matches_arguments(engine: &PolicyEngine, call: &ToolCall) -> bool {
             .is_none_or(|a| a.is_destructive())
 }
 
+/// The outcome of a call whose turn did not come.
+fn no_turn() -> attenuo_policy::Outcome {
+    attenuo_policy::Outcome {
+        decision: Decision::Deny,
+        reason: REASON_DECISION_WAIT_EXCEEDED.to_owned(),
+        policy_ids: Vec::new(),
+        diagnostics: Vec::new(),
+        policy_source: None,
+    }
+}
+
 pub(super) async fn on_blocking_pool<R: Send + 'static>(
     pipeline: &Arc<Pipeline>,
     f: impl FnOnce(&Pipeline) -> R + Send + 'static,
@@ -2659,9 +2878,51 @@ pub(super) async fn on_blocking_pool<R: Send + 'static>(
     // Carry the caller's span and trace context, so the decision's spans and log lines are
     // inside the request that asked for it (otel-export design, section 3.2).
     let carry = crate::telemetry::Carry::capture();
-    let run = move || crate::state::on_blocking_thread(|| carry.run(|| f(&pipeline)));
+    // The guard is this future's: when the request goes, its work leaves the line of turns.
+    let (asker, _present) = Asker::new();
+    let run =
+        move || crate::state::on_blocking_thread(|| carry.run(|| asker.scope(|| f(&pipeline))));
     match tokio::task::spawn_blocking(run).await {
         Ok(r) => r,
         Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+/// How many results and messages of one tenant are recorded at once with tenancy on: as many as
+/// there are turns, so that a tenant alone can use them all, and at least 8 and at most 64. Each
+/// has a thread of its own while it waits for its turn and is written, and is in memory as the
+/// value it was parsed to. Those of a streamed answer come after its request stopped counting
+/// in `[limits] max_in_flight`: the others wait for a place without a thread, and a stream's
+/// as bytes ([`Pipeline::room_to_record`]), so that one tenant's leave threads and
+/// memory for the rest ([`crate::blocking_threads`]).
+pub(super) fn records_at_once(turns: &Turns) -> usize {
+    turns.places().clamp(8, 64)
+}
+
+/// [`on_blocking_pool`] for the record of a result or of a message, in a place of its tenant's
+/// ([`records_at_once`]): the one that its stream took for it, else one it waits for here. It
+/// is written whether or not its request still waits for it.
+pub(super) async fn record_on_blocking_pool<R: Send + 'static>(
+    pipeline: &Arc<Pipeline>,
+    f: impl FnOnce(&Pipeline) -> R + Send + 'static,
+) -> R {
+    let Some(places) = pipeline.records.clone() else {
+        return on_blocking_pool(pipeline, f).await;
+    };
+    let pipeline = Arc::clone(pipeline);
+    let carry = crate::telemetry::Carry::capture();
+    let room = Room::current();
+    // A task of its own, so that a request that goes does not take the wait with it.
+    let written = tokio::spawn(async move {
+        let _room = match room {
+            Some(room) => room,
+            None => Room::new(places.acquire_owned().await),
+        };
+        let run = move || crate::state::on_blocking_thread(|| carry.run(|| f(&pipeline)));
+        tokio::task::spawn_blocking(run).await
+    });
+    match written.await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) | Err(e) => std::panic::resume_unwind(e.into_panic()),
     }
 }
