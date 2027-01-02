@@ -29,7 +29,7 @@ pub(crate) use memory::{CountOutcomes, Outcome, Tokens};
 pub(crate) use settings::Settings;
 pub(crate) use source::{give_to_upstreams, UserExchange};
 
-use attenuo_core::DelegationChain;
+use attenuo_core::{DelegationChain, OriginatingUser};
 use attenuo_proxy::CredentialKey;
 use attenuo_token::{UserKeyClaim, UserStatement};
 
@@ -49,6 +49,23 @@ pub struct UserKeys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the user is of another identity provider than the broker's `idp`")]
 pub struct AnotherProvider;
+
+/// The user key of `user` among the users of the identity provider `idp`, read from `claim`, or
+/// `None` when there is none ([`UserKeys::user_key`] has the rules). The one place that says how
+/// users are told apart: for a run, and for who signs in on the connect pages
+/// ([`crate::connect`]).
+pub(crate) fn user_key_of<'u>(
+    user: &'u OriginatingUser,
+    idp: &str,
+    claim: UserKeyClaim,
+) -> Option<&'u str> {
+    if user.issuer != idp {
+        return None;
+    }
+    claim
+        .of_user(user)
+        .filter(|key| attenuo_token::subject::check_subject(key).is_ok())
+}
 
 impl UserKeys {
     /// Of `broker`, whose `idp` is the issuer of one of `idps`. `None` when it is not, which
@@ -70,12 +87,7 @@ impl UserKeys {
     /// The issuer of a workload's run is that of its `[[wag_issuers]]` entry, which the start
     /// checks keep apart from every broker's `idp`.
     pub fn user_key<'c>(&self, chain: &'c DelegationChain) -> Option<&'c str> {
-        if chain.originating_user.issuer != self.idp {
-            return None;
-        }
-        self.claim
-            .read(chain)
-            .filter(|key| attenuo_token::subject::check_subject(key).is_ok())
+        user_key_of(&chain.originating_user, &self.idp, self.claim)
     }
 
     /// What attenuo signs for the broker to get the token of `key`

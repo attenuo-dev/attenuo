@@ -25,8 +25,10 @@
 # constructor, so that no `attenuo store enable-tenancy` is needed) and sign-in, with three
 # tenants that use the same agent id, user, identity provider and upstream name, filled through
 # examples/mock_idp.rs and each tenant's routes; tests/console/tenants.test.cjs signs in with
-# roles in two of them and checks the tenant picker and every page for each tenant. All
-# servers are stopped on exit, pass or fail.
+# roles in two of them and checks the tenant picker and every page for each tenant. The last
+# server has the connect pages on (examples/connect_pages.rs, which accepts `[connect]` through a
+# test-only function and is its users' identity provider too), where tests/console/connect.test.cjs
+# signs a user in and out. All servers are stopped on exit, pass or fail.
 #
 # Needs Node 20 or later and Playwright with its Chromium: `npm ci` in tests/console, then
 # `npx playwright install --with-deps chromium` (CI does both). A machine with Playwright
@@ -35,7 +37,8 @@
 # Environment:
 #   ATTENUO_BIN_DIR=DIR      use prebuilt attenuo-server, attenuo, examples/fake_mcp,
 #                            examples/console_sso, examples/mock_idp and
-#                            examples/console_tenants (built with --features testing) from DIR
+#                            examples/console_tenants and examples/connect_pages (these two built
+#                            with --features testing) from DIR
 #   CONSOLE_SMOKE_SHOTS=DIR  write the screenshots (one per page per theme) to DIR; by default
 #                            they go to a temp dir that is removed unless KEEP=1
 #   KEEP=1                   keep the temp dir (config, logs, screenshots) after the run
@@ -74,7 +77,7 @@ else
   cargo build --locked -q -p attenuo-server -p attenuo-cli
   cargo build --locked -q -p attenuo-proxy --features testing --example fake_mcp
   cargo build --locked -q -p attenuo-server --example console_sso --example mock_idp
-  cargo build --locked -q -p attenuo-server --features testing --example console_tenants
+  cargo build --locked -q -p attenuo-server --features testing --example console_tenants --example connect_pages
   BIN="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 fi
 SERVER_BIN="$BIN/attenuo-server"
@@ -87,13 +90,15 @@ USER_IDP_BIN="$BIN/examples/mock_idp"
 [ -x "$USER_IDP_BIN" ] || USER_IDP_BIN="$BIN/mock_idp"
 TENANTS_BIN="$BIN/examples/console_tenants"
 [ -x "$TENANTS_BIN" ] || TENANTS_BIN="$BIN/console_tenants"
+CONNECT_BIN="$BIN/examples/connect_pages"
+[ -x "$CONNECT_BIN" ] || CONNECT_BIN="$BIN/connect_pages"
 
-# Seventeen distinct free ports: main, upstream, console, the read-only server's main and
+# Nineteen distinct free ports: main, upstream, console, the read-only server's main and
 # console, the auto server's main and console, the two sign-in servers' console, identity
-# provider and main, and the tenancy server's main, console, sign-in provider and users'
-# identity provider.
+# provider and main, the tenancy server's main, console, sign-in provider and users'
+# identity provider, and the connect pages' server and provider.
 PORTS=()
-while [ "${#PORTS[@]}" -lt 17 ]; do
+while [ "${#PORTS[@]}" -lt 19 ]; do
   p="$(free_port)"
   case " ${PORTS[*]:-} " in *" $p "*) ;; *) PORTS+=("$p") ;; esac
 done
@@ -114,6 +119,8 @@ TEN_MAIN_PORT="${PORTS[13]}"
 TEN_UI_PORT="${PORTS[14]}"
 TEN_IDP_PORT="${PORTS[15]}"
 TEN_USER_IDP_PORT="${PORTS[16]}"
+CONNECT_PORT="${PORTS[17]}"
+CONNECT_IDP_PORT="${PORTS[18]}"
 
 # The demo policy plus a destructive tool the policy allows outright and asks about once the
 # run is tainted unless the call carries an approval, which the policy page's dry runs with
@@ -445,6 +452,58 @@ done
 RUST_LOG=warn "$TENANTS_BIN" --config "$TEN/config.toml" > "$WORK/server-tenancy.log" 2>&1 &
 PIDS+=($!)
 
+# The connect pages. The name holds markup, which the page must show as text.
+CONNECT="$WORK/connect"
+CONNECT_NAME='Ada <script>alert(1)</script>'
+mkdir -p "$CONNECT"
+for secret in client-secret tracker-secret; do
+  python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$CONNECT/$secret"
+  chmod 600 "$CONNECT/$secret"
+done
+cat > "$CONNECT/config.toml" <<EOF
+[server]
+listen = "127.0.0.1:$CONNECT_PORT"
+public_url = "http://localhost:$CONNECT_PORT"
+
+[issuer]
+issuer = "http://localhost:$CONNECT_PORT"
+
+[audit]
+sqlite_path = "$CONNECT/audit.sqlite"
+
+[[idps]]
+issuer = "http://127.0.0.1:$CONNECT_IDP_PORT"
+jwks_url = "http://127.0.0.1:$CONNECT_IDP_PORT/jwks"
+
+[connect]
+enabled = true
+
+[[connect.sign_in]]
+name = "company"
+idp = "http://127.0.0.1:$CONNECT_IDP_PORT"
+client_id = "attenuo-connect"
+client_secret_path = "$CONNECT/client-secret"
+
+[[upstream_providers]]
+name = "tracker"
+client_id = "attenuo-at-tracker"
+client_secret_path = "$CONNECT/tracker-secret"
+authorize_url = "https://auth.tracker.test/authorize"
+token_url = "https://auth.tracker.test/token"
+issuer = "https://auth.tracker.test"
+
+[[upstreams]]
+name = "github"
+url = "https://mcp.example.com/github"
+
+[upstreams.credential]
+kind = "user_connection"
+provider = "tracker"
+EOF
+"$CONNECT_BIN" --config "$CONNECT/config.toml" --name "$CONNECT_NAME" \
+    > "$WORK/connect.out" 2> "$WORK/server-connect.log" &
+PIDS+=($!)
+
 for _ in $(seq 1 100); do
   curl -sf -o /dev/null "http://127.0.0.1:$MAIN_PORT/healthz" \
     && curl -sf -o /dev/null "http://127.0.0.1:$UI_PORT/admin/ui/" \
@@ -453,6 +512,7 @@ for _ in $(seq 1 100); do
     && curl -sf -o /dev/null "http://127.0.0.1:$SSO_UI_PORT/admin/ui/" \
     && curl -sf -o /dev/null "http://127.0.0.1:$SSO_OFF_UI_PORT/admin/ui/" \
     && curl -sf -o /dev/null "http://127.0.0.1:$TEN_UI_PORT/admin/ui/" \
+    && grep -q listening "$WORK/connect.out" 2>/dev/null \
     && grep -q listening "$WORK/fake-mcp.out" 2>/dev/null && break
   sleep 0.1
 done
@@ -486,6 +546,8 @@ CONSOLE_SMOKE_EXPIRED_TOKEN="$EXPIRED_TOKEN" \
 CONSOLE_SMOKE_SSO_UI="http://localhost:$SSO_UI_PORT" \
 CONSOLE_SMOKE_SSO_SERVER="http://127.0.0.1:$SSO_MAIN_PORT" \
 CONSOLE_SMOKE_SSO_OFF_UI="http://localhost:$SSO_OFF_UI_PORT" \
+CONSOLE_SMOKE_CONNECT="http://localhost:$CONNECT_PORT" \
+CONSOLE_SMOKE_CONNECT_NAME="$CONNECT_NAME" \
 CONSOLE_SMOKE_SSO_NAME="$SSO_NAME" \
 CONSOLE_SMOKE_SSO_IDP="http://127.0.0.1:$SSO_IDP_PORT" \
 CONSOLE_SMOKE_TEN_UI="http://localhost:$TEN_UI_PORT" \
@@ -496,5 +558,6 @@ CONSOLE_SMOKE_TEN_AGENT_SECRET="$TEN_AGENT_SECRET" \
 CONSOLE_SMOKE_TEN_OPERATOR_TOKENS="$TEN_OPERATOR_TOKENS" \
 CONSOLE_SMOKE_TEN_DIR="$TEN/tenants" \
   node --test --test-concurrency=1 "$ROOT/tests/console/console.test.cjs" "$ROOT/tests/console/roles.test.cjs" \
-    "$ROOT/tests/console/signin.test.cjs" "$ROOT/tests/console/tenants.test.cjs"
+    "$ROOT/tests/console/signin.test.cjs" "$ROOT/tests/console/tenants.test.cjs" \
+    "$ROOT/tests/console/connect.test.cjs"
 echo "console browser smoke test passed in $(( $(date +%s) - start ))s; screenshots in $SHOTS" >&2

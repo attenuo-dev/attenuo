@@ -117,6 +117,10 @@ pub struct AppState {
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
+    /// What the connect pages of all tenants share: the sessions and the key of the sign-ins
+    /// under way ([`crate::connect`]). `None` in every released server, and then no page is
+    /// mounted.
+    pub(crate) connect: Option<Arc<crate::connect::Connect>>,
     /// The digest of the settings in force that only a start reads
     /// ([`crate::config::start_digest`]): the `config` digest of the cluster report.
     pub(crate) config_digest: String,
@@ -569,6 +573,18 @@ impl AppState {
             ..TenancyStart::Shipped.into()
         };
         Self::start(config, clock, storage, seams)
+    }
+
+    /// For `examples/connect_pages.rs`: the next SQLite lease store that this thread opens for a
+    /// server seals its values under keys that are in memory only. What it holds cannot be read
+    /// after the process has ended.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_the_next_store_for_tests() {
+        SHARE_FOR_TESTS.set(Some(Box::new(|leases, _| {
+            let keys = attenuo_audit::value_seal::testing::TestSealing::default();
+            Arc::new(leases.with_value_sealing(Arc::new(keys)))
+        })));
     }
 
     /// The start. `seams` are the defaults on every path a config reaches: only the tests'
@@ -1040,6 +1056,18 @@ impl AppState {
             ),
         )?;
 
+        let connect = config
+            .user_connections
+            .accepted()
+            .then(|| Arc::new(crate::connect::Connect::new()));
+        let pages = match &connect {
+            Some(shared) => {
+                let tenant = attenuo_core::TenantId::default_tenant();
+                crate::connect::Pages::from_config(config, &tenant, "", shared)?
+            }
+            None => None,
+        };
+
         let default_tenant = TenantState::new(TenantParts {
             stores,
             keys,
@@ -1066,6 +1094,7 @@ impl AppState {
             lease_notifier: lease_notifier.map(Arc::new),
             upstream_credentials,
             user_exchange,
+            connect: pages,
         });
 
         let delegated_keys = crate::delegated_keys::Keeper::start(
@@ -1113,6 +1142,7 @@ impl AppState {
             reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
+            connect,
             config_digest,
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
@@ -4114,7 +4144,7 @@ fn sealed_by_the_test() -> bool {
 
 /// The SQLite lease store as the server shares it.
 fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     if let Some(share) = SHARE_FOR_TESTS.take() {
         return share(leases, attenuo_core::TenantId::platform());
     }
@@ -4123,7 +4153,7 @@ fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
 
 /// Tests: how a store is shared, given the store as it was opened and the platform's tenant,
 /// whose keys seal the console's sessions.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) type ShareStore =
     Box<dyn FnOnce(SqliteLeaseStore, attenuo_core::TenantId) -> Arc<dyn ServerStore>>;
 
@@ -4131,13 +4161,16 @@ pub(crate) type ShareStore =
 #[cfg(test)]
 pub(crate) type SeeAudit = Box<dyn FnOnce(&Arc<SqliteAudit>)>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     /// Tests: how the next lease store opened on this thread is shared, so that a test can
     /// seal its values: `[encryption]` is refused at start (`crate::encryption::store_tests`).
     pub(crate) static SHARE_FOR_TESTS: std::cell::Cell<Option<ShareStore>> =
         const { std::cell::Cell::new(None) };
+}
 
+#[cfg(test)]
+thread_local! {
     /// Tests: given the next SQLite audit log this thread opens for a server, so that a test
     /// can seal its records.
     pub(crate) static AUDIT_FOR_TESTS: std::cell::Cell<Option<SeeAudit>> =

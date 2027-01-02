@@ -159,6 +159,8 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
         telemetry: _,
         logging: _,
         source_path: _,
+        // Not a key of the file.
+        user_connections: _,
         // In the `tls` digest.
         outgoing_tls: _,
         // In the `agents` digest.

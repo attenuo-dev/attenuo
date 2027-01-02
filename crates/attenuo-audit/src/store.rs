@@ -62,6 +62,7 @@ use crate::lease::{
 use crate::replay::ReplayStore;
 use crate::spans::SpanHit;
 use crate::sqlite::{NewNotice, OutboxNotice, SpanCountMismatch};
+use crate::user_connections::UserConnectionsIn;
 use crate::window::WindowPrune;
 #[cfg(doc)]
 use crate::{
@@ -2033,8 +2034,8 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
 /// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`],
-/// [`ConsoleAccountStore`], [`KeyRowsIn`], [`DelegatedKeysIn`] and [`RunLimitKeysIn`] together (and
-/// `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
+/// [`ConsoleAccountStore`], [`KeyRowsIn`], [`DelegatedKeysIn`], [`RunLimitKeysIn`] and
+/// [`UserConnectionsIn`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
@@ -2051,6 +2052,7 @@ pub trait ServerStore:
     + KeyRowsIn
     + DelegatedKeysIn
     + RunLimitKeysIn
+    + UserConnectionsIn
     + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
@@ -2073,6 +2075,7 @@ where
         + KeyRowsIn
         + DelegatedKeysIn
         + RunLimitKeysIn
+        + UserConnectionsIn
         + Debug
         + 'static,
 {

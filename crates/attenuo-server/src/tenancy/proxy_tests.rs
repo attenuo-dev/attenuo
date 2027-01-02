@@ -3293,6 +3293,8 @@ async fn a_quiet_tenants_expired_sessions_are_swept_within_one_run() {
     assert_eq!(shares.held(), (0, 16));
 }
 
+#[path = "connect_tests.rs"]
+mod connect_tests;
 #[path = "user_exchange_tests.rs"]
 mod user_exchange_tests;
 

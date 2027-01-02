@@ -31,6 +31,7 @@
 //! |---|---|
 //! | its held leases and approvals (`crate::authz::quarantine`) | the process ends |
 //! | the tokens of its users for its upstreams ([`crate::tenancy::user_tokens`]) | they expire, or the tenant has no routes any more: it is disabled, removed, retired, or held with no keys. A state that is built again has them as before |
+//! | the sessions of the connect pages ([`crate::connect`]) | they expire, their sign-in entry changes, or the tenant has no routes any more. A state that is built again has them as before |
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

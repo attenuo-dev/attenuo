@@ -30,7 +30,7 @@
 //! may not look at `typ`, so the `aud` must also be one that no other token of this issuer
 //! has. That is the caller's check, because this module does not know the server's URLs.
 
-use attenuo_core::{AgentId, ChainError, DelegationChain};
+use attenuo_core::{AgentId, ChainError, DelegationChain, OriginatingUser};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -73,7 +73,11 @@ impl UserKeyClaim {
     /// The user key of `chain`, as it is there. `None` when the chain does not have it: no
     /// attribute `oid`, or one that is not a string. The value is not checked here.
     pub fn read(self, chain: &DelegationChain) -> Option<&str> {
-        let user = &chain.originating_user;
+        self.of_user(&chain.originating_user)
+    }
+
+    /// The user key of `user`, as [`read`](Self::read) gives it for the user of a chain.
+    pub fn of_user(self, user: &OriginatingUser) -> Option<&str> {
         match self {
             UserKeyClaim::Sub => Some(&user.subject),
             UserKeyClaim::Oid => user.attributes.get("oid")?.as_str(),

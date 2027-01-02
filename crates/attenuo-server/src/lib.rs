@@ -123,6 +123,7 @@ pub mod cloud;
 pub mod cluster;
 pub mod cluster_status;
 pub mod config;
+mod connect;
 pub mod console_oidc;
 pub mod console_scim;
 mod delegated_keys;
@@ -783,6 +784,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if state.tenancy().is_some() {
         api = api.merge(tenancy::routes::routes(&state));
     }
+    // The pages of the users' sign-ins (ADR-0046 section 8): in no released server, since
+    // `[connect]` is refused at start.
+    if state.connect.is_some() {
+        api = api.merge(connect::routes());
+    }
     let api = api
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
@@ -881,8 +887,14 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     };
     // `[server.forwarded_client_cert]`: outermost, so on the forwarding listener a route that
     // is not listed answers as an unknown path before anything else runs.
-    if state.forwarded.is_some() {
+    let app = if state.forwarded.is_some() {
         app.layer(axum::middleware::from_fn(forwarded::only_served_routes))
+    } else {
+        app
+    };
+    // Around everything, so that the answers of the layers have the headers too.
+    if state.connect.is_some() {
+        app.layer(axum::middleware::from_fn(connect::with_headers))
     } else {
         app
     }

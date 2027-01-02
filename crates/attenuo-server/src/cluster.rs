@@ -3494,7 +3494,7 @@ mod tests {
             (
                 "oidc_client/mod.rs",
                 1,
-                "the console's IdP discovery document, fetched from it",
+                "a sign-in provider's discovery document, fetched from it, or that the fetch failed",
             ),
             (
                 "console_oidc/sessions.rs",
@@ -3504,13 +3504,14 @@ mod tests {
                  changes of them; and, tests only (cfg(test)), the store fault a test asks for",
             ),
             (
-                "console_oidc/places.rs",
+                "oidc_client/places.rs",
                 2,
                 "the places and turns of the callbacks that ask the identity provider, those of \
                  the look-ups of sessions and of the console's requests at a tenant's admin \
                  share, which only make one wait or refuse it; the \
                  sign-ins that a callback is completing, and which accounts have no kept place \
-                 after refused codes: which callback goes first, never who may sign in",
+                 after refused codes, for the console, and the first of these for each sign-in \
+                 entry of the connect pages: which callback goes first, never who may sign in",
             ),
             ("scim/accounts.rs", 2, "one call's place in the store, and the records it writes after it left the store: gone with the call, enforced nowhere"),
             ("scim/arrivals.rs", 1, "which calls of the identity provider are there, in which order they came, and which accounts lost access meanwhile: a call finds here that it was overtaken and gives no access, and what it reads after a takeover is empty with the calls gone; it only refuses, never grants"),
@@ -3549,6 +3550,7 @@ mod tests {
             ("tenant.rs", 26, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself; what is out of force is taken out after each change, and each state says that it was, which only ends streams); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); whether keys are being put in force (under the keyring lock), which only keeps the users' tokens of a tenant from being dropped meanwhile; the build hook and build count of the tests, their hook of what is kept and taken out, their hook at each step that commits, and the step they have refused (cfg(test))"),
             ("user_exchange/memory.rs", 3, "users' tokens got from a token broker (ADR-0046), each kept under the upstream, the URL, the user and the agents it was made for, with the settings each tenant's are got and sent with now (set from the tenants in force after each change of them): no decision reads them, the lease is checked after one is taken and before anything is sent, and a node that takes the lead again finds only tokens within their time; and whether the tenant went, where it is kept and where it is made, after which there are none for good"),
             ("tenancy/taken_out.rs", 1, "one answer's own stream, which is closed when the state it came from is out of force: gone with the answer, enforced nowhere"),
+            ("connect/sessions.rs", 5, "who is signed in on the connect pages (ADR-0046), each session with the term it was made in: another term reads none of them; and for each tenant whether it went, where it is kept and where it is made, after which its place takes no session, the marks its sign-ins under way are bound to, which go with the settings they are of, and the lane of each sign-in entry, whose places are those of oidc_client/places.rs"),
             ("tenancy/user_tokens.rs", 1, "where each tenant's users' tokens are kept, by the tenant's name, and the tenants that were followed last: it follows the tenants in force after each change of them, and holds no more than user_exchange/memory.rs says"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("external_signer/core.rs", 1, "an external signer's fail-fast state, one per class of signature"),

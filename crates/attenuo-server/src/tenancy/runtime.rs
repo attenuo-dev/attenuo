@@ -209,7 +209,7 @@ fn build_checked(
 
     // Every client of the tenant is made under the egress rule.
     let egress = tenancy.egress().clone();
-    let (idps, wags, actor_trust, client_rules, clients, user_exchange) =
+    let (idps, wags, actor_trust, client_rules, clients, user_exchange, connect) =
         crate::idp::jwks::with_egress(&egress, name, || -> anyhow::Result<_> {
             let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
             // Empty: a tenant file cannot hold `[[wag_issuers]]` yet (`spec::as_config`). Built
@@ -223,6 +223,13 @@ fn build_checked(
                 .with_clock(state.clock.clone());
             let (clients, _warnings) = client_rules.check(&c.agents, &c.peps, now)?;
             let user_exchange = user_exchange(state, spec, &c, &shared)?;
+            let connect = match &state.connect {
+                Some(shared) => {
+                    let prefix = format!("/t/{name}");
+                    crate::connect::Pages::from_config(&c, &spec.id, &prefix, shared)?
+                }
+                None => None,
+            };
             Ok((
                 idps,
                 wags,
@@ -230,9 +237,10 @@ fn build_checked(
                 client_rules,
                 clients,
                 user_exchange,
+                connect,
             ))
         })?;
-    // Every key source and token broker of the tenant is asked under its egress rule, bound to it: one made
+    // Every key source, token broker and sign-in of the tenant is asked under its egress rule, bound to it: one made
     // outside `with_egress` (on another thread, or lazily later) would be the platform's,
     // with no egress rule, so the build fails rather than serve it.
     all_bound_to(
@@ -242,7 +250,8 @@ fn build_checked(
             .chain(wags.bound_to())
             .chain(actor_trust.bound_to())
             .chain(clients.bound_to())
-            .chain(user_exchange.iter().flat_map(|source| source.bound_to())),
+            .chain(user_exchange.iter().flat_map(|source| source.bound_to()))
+            .chain(connect.iter().flat_map(|pages| pages.bound_to())),
     )?;
     set_aside_stale_states(state, name, &clients);
 
@@ -308,6 +317,7 @@ fn build_checked(
             .and_then(crate::tenancy::workers::TenantWorkers::lease_notifier),
         upstream_credentials,
         user_exchange,
+        connect,
     }))
 }
 
