@@ -285,13 +285,13 @@ impl ActorTrustRegistry {
 
     /// [`from_config`](Self::from_config), which logs nothing when `quiet`.
     pub(crate) fn load(entries: &[ActorTrustConfig], quiet: bool) -> anyhow::Result<Self> {
-        // One client for every entry without `ca_pem_path`; an entry with one gets its own
-        // (`build_entry`), so its extra roots are trusted for its fetches and no other.
-        let client = crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[])?;
+        // One client for every entry without `ca_pem_path` and one for each such file, so its
+        // extra roots are trusted for the fetches of the entries that name it and no other.
+        let mut clients = crate::idp::jwks::EntryClients::new(FETCH_TIMEOUT);
         let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
         let mut listed = std::collections::BTreeSet::new();
         for cfg in entries {
-            let entry = build_entry(cfg, &client)?;
+            let entry = build_entry(cfg, &mut clients)?;
             let shown = crate::idp::jwks::url_for_log(&entry.label);
             if !listed.insert((entry.config.issuer.clone(), entry.trust_domain.clone())) {
                 anyhow::bail!("[[actor_trust]] `{shown}` is listed twice");
@@ -412,7 +412,7 @@ impl ActorTrustRegistry {
 
 fn build_entry(
     cfg: &ActorTrustConfig,
-    client: &crate::idp::jwks::FetchClient,
+    clients: &mut crate::idp::jwks::EntryClients,
 ) -> anyhow::Result<Entry> {
     let nonempty = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
     let label = match (&cfg.issuer, &cfg.spiffe_trust_domain) {
@@ -501,7 +501,8 @@ fn build_entry(
     if cfg.jwks_ttl_seconds == 0 {
         return Err(fail("jwks_ttl_seconds must be positive"));
     }
-    let client = crate::idp::jwks::entry_client(client, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
+    let (client, _) = clients
+        .client(cfg.ca_pem_path.as_deref())
         .map_err(|e| fail(&e))?;
     let jwks = JwksCache::new(
         client,
@@ -763,7 +764,7 @@ mod tests {
     fn entry(cfg: ActorTrustConfig) -> Entry {
         build_entry(
             &cfg,
-            &crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[]).unwrap(),
+            &mut crate::idp::jwks::EntryClients::new(FETCH_TIMEOUT),
         )
         .unwrap()
     }

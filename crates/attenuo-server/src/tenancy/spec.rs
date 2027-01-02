@@ -50,22 +50,23 @@
 //! upstream-credential and export checks), on a copy of the platform config with the tenant's
 //! sections in place. Nothing is started: no client, notifier or sink.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use attenuo_core::TenantId;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    ActorTrustConfig, AgentConfig, ApprovalsSection, Config, IdpConfig, LeaseNotifySection,
-    PepConfig, PolicySection, RootGrant, TenantCaps,
+    ActorTrustConfig, AgentConfig, ApprovalsSection, ClientCrlRule, Config, IdpConfig,
+    LeaseNotifySection, PepConfig, PolicySection, RootGrant, TenantCaps,
 };
 use crate::tenancy::beneath::FileId;
-use crate::tenancy::bounds::short;
+use crate::tenancy::bounds::{self, short};
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
 use crate::tenancy::paths::{
     larger_than, name_of, FileNames, TenantDir, MAX_FILE_BYTES, MAX_TENANT_BYTES,
+    MAX_TENANT_FILE_BYTES,
 };
 
 /// The file of a tenant, in its directory.
@@ -617,14 +618,14 @@ pub struct FilesState {
 pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
     let state = || {
         let mut dir = TenantDir::open(parent, id.clone())?;
-        let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
+        let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
         let refused = |e: toml::de::Error| {
             format!(
                 "{TENANT_FILE}: {}",
                 crate::config::toml_error_text(&text, &e)
             )
         };
-        crate::tenancy::bounds::check(&text.parse().map_err(refused)?)?;
+        bounds::check(&text.parse().map_err(refused)?)?;
         let mut file: TenantFile = toml::from_str(&text).map_err(refused)?;
         let marked = check_paths(&mut dir, &mut file)?;
         Ok(FilesState {
@@ -685,7 +686,8 @@ pub(crate) fn moved_within(
 }
 
 /// The tenant's `tenant.toml`: its path, bytes and text. Refused when it is a link, not a
-/// regular file, unreadable, larger than `max` bytes or not UTF-8.
+/// regular file, unreadable, larger than `max` bytes, not UTF-8 or with more parts than a
+/// parse is made for ([`crate::tenancy::bounds::count`]).
 fn read_tenant_file(dir: &TenantDir, max: u64) -> Result<(PathBuf, Vec<u8>, String), String> {
     let file_path = dir.root().join(TENANT_FILE);
     // First for the text of a refusal; the read itself follows no link either.
@@ -700,6 +702,7 @@ fn read_tenant_file(dir: &TenantDir, max: u64) -> Result<(PathBuf, Vec<u8>, Stri
         .bytes;
     let text =
         String::from_utf8(bytes.to_vec()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
+    bounds::count(&text)?;
     Ok((file_path, bytes.to_vec(), text))
 }
 
@@ -766,7 +769,7 @@ fn read_files(
     mode: &LoadMode,
 ) -> Result<ReadTenant, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
+    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
     if let Some(want) = &mode.tenant_file_sha256 {
         if ContentSha256::of(&bytes) != *want {
             mode.files_changed.set(true);
@@ -788,7 +791,7 @@ fn read_files(
         )
     })?;
     check_keys(&table)?;
-    crate::tenancy::bounds::check(&table)?;
+    bounds::check(&table)?;
     let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -896,7 +899,7 @@ pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> 
 /// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.
 fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
     if roles.len() > MAX_CONSOLE_ROLES {
-        return Err(crate::tenancy::bounds::refusal(
+        return Err(bounds::refusal(
             "[[console_roles]]",
             roles.len(),
             MAX_CONSOLE_ROLES,
@@ -1160,6 +1163,15 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
 enum Use {
     /// A file the server reads that holds no secret: its SHA-256 may be shown.
     NotSecret,
+    /// A [`NotSecret`](Self::NotSecret) with the CA certificates that an HTTP client is made
+    /// with, and the list whose clients those are: the entries of one list that name one file
+    /// share its client ([`crate::idp::jwks::CaClients`]), those of two lists do not. They
+    /// are bounded in number ([`crate::tenancy::bounds::clients`]).
+    Ca(&'static str),
+    /// A [`NotSecret`](Self::NotSecret) that says what the policies are checked against: the tool
+    /// catalog and the schema. What is made of one takes many times its size, so it has the bound
+    /// of `tenant.toml` ([`MAX_TENANT_FILE_BYTES`]).
+    OfPolicy,
     /// A file the server reads that holds a secret: its SHA-256 stays in the process
     /// ([`crate::tenancy::digests`]). A load reads it as a secret file, so it refuses one whose
     /// owner or mode may not be, and so does a build at another place ([`read_checked`]).
@@ -1170,7 +1182,8 @@ enum Use {
     /// owner and mode to the sink too. A new field that holds a secret is a `Secret`, unless it is
     /// certain that a load takes the tenant whatever the owner and mode of the file are.
     SecretOfSink,
-    /// A file the server writes (a SPIFFE bundle state file): not in the digest.
+    /// A file the server writes (a SPIFFE bundle state file): not in the digest. Each has an HTTP
+    /// client of its own, so it counts with [`Ca`](Self::Ca).
     Written,
 }
 
@@ -1179,13 +1192,13 @@ enum Use {
 fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
     let mut out: Vec<(String, &mut PathBuf, Use)> = Vec::new();
     let p = &mut file.policy;
-    for (key, v) in [
-        ("policies_path", &mut p.policies_path),
-        ("catalog_path", &mut p.catalog_path),
-        ("schema_path", &mut p.schema_path),
+    for (key, v, usage) in [
+        ("policies_path", &mut p.policies_path, Use::NotSecret),
+        ("catalog_path", &mut p.catalog_path, Use::OfPolicy),
+        ("schema_path", &mut p.schema_path, Use::OfPolicy),
     ] {
         if let Some(v) = v.as_mut() {
-            out.push((format!("[policy] {key}"), v, Use::NotSecret));
+            out.push((format!("[policy] {key}"), v, usage));
         }
     }
     for idp in &mut file.idps {
@@ -1196,16 +1209,17 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
                     crate::idp::jwks::url_for_log(&idp.issuer)
                 ),
                 v,
-                Use::NotSecret,
+                Use::Ca("[[idps]]"),
             ));
         }
     }
     for b in &mut file.token_brokers {
-        let at = |key: &str| format!("[[token_brokers]] `{}` {key}", b.name);
+        let name = crate::clientauth::shown(&b.name);
+        let at = |key: &str| format!("[[token_brokers]] `{name}` {key}");
         let (secret, ca) = (at("client_secret_path"), at("ca_pem_path"));
         out.push((secret, &mut b.client_secret_path, Use::Secret));
         if let Some(v) = b.ca_pem_path.as_mut() {
-            out.push((ca, v, Use::NotSecret));
+            out.push((ca, v, Use::Ca("[[token_brokers]]")));
         }
     }
     for (section, list) in [
@@ -1213,7 +1227,8 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         ("[[peps]]", &mut file.peps),
     ] {
         for a in list.iter_mut() {
-            let at = |k: &str| format!("{section} `{}` {k}", a.id);
+            let id = crate::clientauth::shown(&a.id);
+            let at = |k: &str| format!("{section} `{id}` {k}");
             let mut fields: Vec<(String, &mut PathBuf, Use)> = Vec::new();
             let at_ca = at("ca_pem_path");
             let at_tls_ca = at("tls_client_ca_pem_path");
@@ -1223,7 +1238,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             let at_state = at("tls_client_spiffe_bundle_state_path");
             let at_crl = at("tls_client_crl_paths");
             if let Some(v) = a.ca_pem_path.as_mut() {
-                fields.push((at_ca, v, Use::NotSecret));
+                fields.push((at_ca, v, Use::Ca(section)));
             }
             if let Some(v) = a.tls_client_ca_pem_path.as_mut() {
                 fields.push((at_tls_ca, v, Use::NotSecret));
@@ -1232,7 +1247,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
                 fields.push((at_crl_issuer, v, Use::NotSecret));
             }
             if let Some(v) = a.tls_client_spiffe_bundle_ca_pem_path.as_mut() {
-                fields.push((at_bundle_ca, v, Use::NotSecret));
+                fields.push((at_bundle_ca, v, Use::Ca("SPIFFE bundles")));
             }
             if let Some(v) = a.tls_client_spiffe_bundle_bootstrap_path.as_mut() {
                 fields.push((at_bootstrap, v, Use::NotSecret));
@@ -1252,7 +1267,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             out.push((
                 format!("[[actor_trust]] `{label}` ca_pem_path"),
                 v,
-                Use::NotSecret,
+                Use::Ca("[[actor_trust]]"),
             ));
         }
     }
@@ -1280,7 +1295,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         }
     }
     for s in &mut file.audit.export {
-        let name = s.name.clone();
+        let name = crate::clientauth::shown(&s.name);
         for (key, v, usage) in [
             ("token_path", &mut s.token_path, Use::Secret),
             (
@@ -1288,7 +1303,11 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
                 &mut s.hmac_secret_path,
                 Use::SecretOfSink,
             ),
-            ("ca_pem_path", &mut s.ca_pem_path, Use::NotSecret),
+            (
+                "ca_pem_path",
+                &mut s.ca_pem_path,
+                Use::Ca("[[audit.export]]"),
+            ),
             (
                 "client_cert_pem_path",
                 &mut s.client_cert_pem_path,
@@ -1326,9 +1345,16 @@ struct Named {
 fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, String> {
     let mut marked = Marked::default();
     let mut named = Vec::new();
+    let mut with_client = BTreeSet::new();
+    let mut resolved_bytes = 0;
     for (field, path, usage) in path_fields(file) {
         let canonical = match usage {
-            Use::NotSecret => dir.file(&field, path)?,
+            Use::NotSecret | Use::Ca(_) => dir.file(&field, path)?,
+            Use::OfPolicy => {
+                let c = dir.file(&field, path)?;
+                marked.of_policy.insert(c.clone());
+                c
+            }
             Use::Secret | Use::SecretOfSink => {
                 let c = dir.file(&field, path)?;
                 marked.secret.insert(c.clone());
@@ -1343,17 +1369,43 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
                 c
             }
         };
+        match usage {
+            Use::Ca(list) => {
+                with_client.insert((list, canonical.clone()));
+            }
+            Use::Written => {
+                with_client.insert(("state files", canonical.clone()));
+            }
+            Use::NotSecret | Use::OfPolicy | Use::Secret | Use::SecretOfSink => {}
+        }
+        let resolved = canonical
+            .strip_prefix(dir.root())
+            .unwrap_or(&canonical)
+            .to_owned();
+        resolved_bytes += resolved.as_os_str().len();
+        bounds::resolved_paths(resolved_bytes, &field)?;
         named.push(Named {
             field,
             as_written: path.clone(),
-            file: canonical
-                .strip_prefix(dir.root())
-                .unwrap_or(&canonical)
-                .to_owned(),
+            file: resolved,
             id: dir.file_id(&canonical),
         });
         *path = canonical;
     }
+    bounds::clients(with_client.len())?;
+    let crl_settings: HashSet<_> = (file.agents.iter().chain(&file.peps))
+        .filter(|a| a.tls_client_crl_paths.is_some())
+        .map(|a| {
+            (
+                &a.tls_client_ca_pem_path,
+                &a.tls_client_crl_paths,
+                &a.tls_client_crl_issuer_pem_path,
+                a.tls_client_crl_stale.unwrap_or(ClientCrlRule::Refuse),
+                a.tls_client_crl_missing.unwrap_or(ClientCrlRule::Refuse),
+            )
+        })
+        .collect();
+    bounds::crl_sets(crl_settings.len())?;
     policy_file_is_its_own(&named, dir.file_id(&dir.root().join(TENANT_FILE)))?;
     Ok(marked)
 }
@@ -1368,6 +1420,8 @@ struct Marked {
     /// Those of `secret` whose owner and mode a load judges: all but the ones that only a
     /// [`Use::SecretOfSink`] names.
     judged: BTreeSet<PathBuf>,
+    /// The tool catalog and the schema of the policies: at most [`MAX_TENANT_FILE_BYTES`] each.
+    of_policy: BTreeSet<PathBuf>,
 }
 
 impl Marked {
@@ -1725,9 +1779,9 @@ fn read_as_checked(
     spec: &TenantSpec,
 ) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_FILE_BYTES)?;
+    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
     let no_longer = |_| format!("{TENANT_FILE} no longer parses");
-    crate::tenancy::bounds::check(&text.parse().map_err(no_longer)?)?;
+    bounds::check(&text.parse().map_err(no_longer)?)?;
     let mut fresh: TenantFile = toml::from_str(&text).map_err(no_longer)?;
     let marked = check_paths(&mut dir, &mut fresh)?;
     let others = || {
@@ -1846,15 +1900,20 @@ fn digest_files_keeping(
                 // `tenant.toml` is counted already, also where one of its keys names it, and has
                 // the size it was counted with.
                 let counted = canonical == file_path;
+                let most_of_one = if marked.of_policy.contains(canonical) {
+                    MAX_TENANT_FILE_BYTES
+                } else {
+                    MAX_FILE_BYTES
+                };
                 let most = if counted {
                     toml_bytes.len() as u64
                 } else {
-                    left.min(MAX_FILE_BYTES)
+                    left.min(most_of_one)
                 };
                 let read = dir.read_file_of(canonical, most).map_err(|e| {
-                    if counted && e == larger_than(most) {
+                    if counted && e.starts_with(&larger_than(most)) {
                         format!("{TENANT_FILE} changed while the tenant's files were read")
-                    } else if most < MAX_FILE_BYTES && e == larger_than(most) {
+                    } else if most < most_of_one && e.starts_with(&larger_than(most)) {
                         too_much(&name_of(written_as))
                     } else {
                         format!("`{}` {e}", written_as.display())
@@ -1903,7 +1962,7 @@ pub(crate) fn path_marks_for_tests(file: &TenantFile) -> BTreeMap<String, &'stat
         .into_iter()
         .map(|(field, _, usage)| {
             let mark = match usage {
-                Use::NotSecret => "not secret",
+                Use::NotSecret | Use::OfPolicy | Use::Ca(_) => "not secret",
                 Use::Secret => "secret",
                 Use::SecretOfSink => "secret of a sink",
                 Use::Written => "written",

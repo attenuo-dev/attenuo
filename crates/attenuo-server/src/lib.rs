@@ -171,6 +171,9 @@ pub(crate) mod resources;
 mod restored;
 // Every test of this crate that captures log lines needs it, whatever other tests run beside it.
 #[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) mod test_memory;
+#[cfg(test)]
 #[allow(dead_code, unreachable_pub, unsafe_code)]
 #[path = "../../attenuo-audit/tests/common/two_dispatchers.rs"]
 mod two_dispatchers;

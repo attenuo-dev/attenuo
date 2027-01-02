@@ -6,6 +6,7 @@
 //! table inside an entry, and the bounds are checked on the parsed file before a path it names
 //! is opened. The platform's own config has none of these bounds.
 
+use super::paths::MAX_TENANT_FILE_BYTES;
 use toml::Value;
 
 /// The most entries of each list that grows with a tenant's agents or tools: `[[agents]]`,
@@ -26,6 +27,134 @@ pub(crate) const MAX_TENANT_ACTOR_TRUST: usize = 128;
 /// The most entries of every other list or table, at the top of the file or inside an entry.
 /// As many as a token may hold capabilities ([`attenuo_core::capability::MAX_CAPABILITIES`]).
 pub(crate) const MAX_TENANT_LIST: usize = 1_024;
+
+/// The most parts of a `tenant.toml` ([`count`]). The bounds of its lists alone do not stop
+/// their product, such as 10,000 root grants with 1,024 capabilities each. 10,000 agents, as
+/// many PEPs and as many root grants, with two or three keys each, have about 150,000.
+pub(crate) const MAX_TENANT_PARTS: usize = 200_000;
+
+/// Counts the parts of a `tenant.toml` in its `text`, before it is parsed: each `=`, `,`, `.`,
+/// `[` and `{` outside a string and a comment. Each value of the parsed file, each entry of a
+/// list and each table, also one that a dotted key makes, has one of its own, so the file has
+/// no more of them than that. What a parse and the state of a tenant take in memory follows
+/// from their number, and not from the size of the file: a table that two bytes make (`.a`)
+/// takes about 1 KiB.
+///
+/// The tokens are those the parser of the file reads, so the two cannot disagree on where a
+/// string ends. They are counted one by one and none is kept.
+///
+/// # Errors
+///
+/// With more than [`MAX_TENANT_PARTS`]: the number and the bound.
+pub(crate) fn count(text: &str) -> Result<(), String> {
+    within_parts(parts_in(text))
+}
+
+/// The number [`count`] compares.
+fn parts_in(text: &str) -> usize {
+    use toml_parser::lexer::TokenKind;
+    let part = |kind| {
+        matches!(
+            kind,
+            TokenKind::Equals
+                | TokenKind::Comma
+                | TokenKind::Dot
+                | TokenKind::LeftSquareBracket
+                | TokenKind::LeftCurlyBracket
+        )
+    };
+    let tokens = toml_parser::Source::new(text).lex();
+    tokens.filter(|t| part(t.kind())).count()
+}
+
+/// # Errors
+///
+/// With more `parts` than [`MAX_TENANT_PARTS`].
+fn within_parts(parts: usize) -> Result<(), String> {
+    if parts > MAX_TENANT_PARTS {
+        return Err(format!(
+            "{} has {parts} parts (each key, entry of a list and table is one); at most \
+             {MAX_TENANT_PARTS} are allowed",
+            super::spec::TENANT_FILE
+        ));
+    }
+    Ok(())
+}
+
+/// The parts of a parsed table: each key and each entry of a list, at any depth.
+fn parts_of(table: &toml::Table) -> usize {
+    fn of(value: &Value) -> usize {
+        match value {
+            Value::Array(entries) => entries.len() + entries.iter().map(of).sum::<usize>(),
+            Value::Table(table) => parts_of(table),
+            _ => 0,
+        }
+    }
+    table.len() + table.values().map(of).sum::<usize>()
+}
+
+/// The most HTTP clients with CA certificates or a SPIFFE bundle of their own that a tenant's
+/// file may ask for: one for each CA file that a list names (the key fetches of `[[agents]]`,
+/// `[[peps]]`, `[[idps]]` and `[[actor_trust]]`, the bundle fetches, the token brokers, the
+/// export sinks), and one for each SPIFFE bundle state file. A client takes about 50 KiB with a
+/// small file and under 1 MiB with the largest, and lives as long as the tenant's state. The
+/// other files a tenant names take about their own size.
+pub(crate) const MAX_TENANT_CLIENTS: usize = 1_024;
+
+/// # Errors
+///
+/// With more `clients` than [`MAX_TENANT_CLIENTS`].
+pub(crate) fn clients(clients: usize) -> Result<(), String> {
+    if clients > MAX_TENANT_CLIENTS {
+        return Err(format!(
+            "{} needs {clients} HTTP clients, one for each file that ca_pem_path, \
+             tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
+             in a list; at most {MAX_TENANT_CLIENTS} are allowed",
+            super::spec::TENANT_FILE
+        ));
+    }
+    Ok(())
+}
+
+/// The most different CRL settings that the `[[agents]]` and `[[peps]]` of a tenant's file may
+/// have. The entries with the same ones share what is made of their CA file, their CRL files and
+/// their issuer file ([`crate::client_crl::shared`]); it holds no more than their certificates'
+/// names and keys once, and a few hundred small references. The files themselves are at most 32
+/// ([`crate::client_crl`]), for all the entries together.
+pub(crate) const MAX_TENANT_CRL_SETS: usize = 128;
+
+/// # Errors
+///
+/// With more `sets` than [`MAX_TENANT_CRL_SETS`].
+pub(crate) fn crl_sets(sets: usize) -> Result<(), String> {
+    if sets > MAX_TENANT_CRL_SETS {
+        return Err(format!(
+            "{} has {sets} different sets of CRL settings (tls_client_ca_pem_path with the \
+             tls_client_crl_ keys of an entry); at most {MAX_TENANT_CRL_SETS} are allowed",
+            super::spec::TENANT_FILE
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a `tenant.toml` whose paths take more than [`MAX_TENANT_FILE_BYTES`] together once
+/// links are resolved, relative to the tenant's directory: `bytes` is their sum up to `field`.
+/// Without links they are no longer than the file that names them. The state of the tenant holds
+/// each of them for each entry that names it.
+///
+/// # Errors
+///
+/// With more `bytes` than that.
+pub(crate) fn resolved_paths(bytes: usize, field: &str) -> Result<(), String> {
+    if bytes as u64 > MAX_TENANT_FILE_BYTES {
+        return Err(format!(
+            "{} names files whose paths, with links resolved, take {bytes} bytes up to {field}; \
+             at most {MAX_TENANT_FILE_BYTES} are allowed for all of them",
+            super::spec::TENANT_FILE
+        ));
+    }
+    Ok(())
+}
 
 /// The bound of the list or table at `keys`, the keys that lead to it from the top of the file.
 fn bound_of(keys: &[&str]) -> usize {
@@ -50,12 +179,15 @@ pub(crate) fn refusal(list: &str, entries: usize, most: usize) -> String {
     format!("{list} has {entries} entries; at most {most} are allowed")
 }
 
-/// Checks each list and table of the parsed `tenant.toml` against its bound.
+/// Checks each list and table of the parsed `tenant.toml` against its bound, and all its parts
+/// together once more: no state is made from more of them, whatever [`count`] found in the text.
 ///
 /// # Errors
 ///
-/// For the first one with more entries than its bound: its name, the number and the bound.
+/// With more than [`MAX_TENANT_PARTS`], or for the first list with more entries than its bound:
+/// its name, the number and the bound.
 pub(crate) fn check(file: &toml::Table) -> Result<(), String> {
+    within_parts(parts_of(file))?;
     for (key, value) in file {
         walk(value, &mut vec![key.as_str()], &heading(key, value))?;
     }

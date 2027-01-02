@@ -2596,7 +2596,7 @@ fn a_tenant_file_with_too_long_a_list_is_refused_and_the_others_load() {
 #[test]
 fn a_reason_with_a_path_of_many_megabytes_is_short() {
     let f = Fixture::new();
-    let long = "A".repeat(15 * 1024 * 1024);
+    let long = "A".repeat(3 * 1024 * 1024);
     f.write(
         "acme",
         &format!("[policy]\npolicies_path = \"../{long}\"\n"),
@@ -2614,7 +2614,7 @@ fn a_reason_with_a_path_of_many_megabytes_is_short() {
     fits(&spec::files_state(&f.dir, &id).unwrap_err());
 
     // A refusal by the checks of the sections, which name an entry by its id.
-    let twice = format!("[[agents]]\nid = \"{}\"\n", "b".repeat(5 * 1024 * 1024)).repeat(2);
+    let twice = format!("[[agents]]\nid = \"{}\"\n", "b".repeat(1024 * 1024)).repeat(2);
     f.write("acme", &twice);
     let why = f.refused("acme");
     assert!(why.len() < 1_200, "{} bytes", why.len());
@@ -2800,8 +2800,8 @@ fn the_longest_lists_of_a_tenant_file_load_in_bounded_time() {
             "[[idps]]\nissuer = \"https://idp.example.com/{i}\"\n\
              jwks_url = \"https://idp.example.com/{i}/jwks\"\n[idps.client_ids]\n"
         );
-        // Half of the agents, the last ones, so that each look-up of the others misses.
-        for a in 5_000..10_000 {
+        // The last agents, as many as the parts of the file allow.
+        for a in 8_600..10_000 {
             toml += &format!("e{a:05} = \"c\"\n");
         }
     }
@@ -2818,4 +2818,297 @@ fn the_longest_lists_of_a_tenant_file_load_in_bounded_time() {
     assert_eq!(spec.file.agents.len(), 10_000);
     assert!(took < std::time::Duration::from_secs(60), "{took:?}");
     eprintln!("loaded in {took:?}");
+}
+
+/// A `tenant.toml` of 4 MiB loads, one with a byte more is not read, and the refusal says how
+/// large it is: at a load, for the cluster report and when the tenant's state is built.
+#[test]
+fn a_tenant_toml_has_at_most_4_mib() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let toml = f.root("acme").join(spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&toml).unwrap() + "\n# ";
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let of = |bytes: usize| {
+        std::fs::write(&toml, text.clone() + &"x".repeat(bytes - text.len())).unwrap();
+    };
+    of(4 * 1024 * 1024);
+    let loaded = f.load("acme").unwrap();
+    spec::files_state(&f.dir, &id).unwrap();
+    spec::read_checked(&f.dir, &loaded).map(drop).unwrap();
+
+    of(4 * 1024 * 1024 + 1);
+    let why = "tenant.toml is larger than 4194304 bytes (it has 4194305)";
+    assert!(f.refused("acme").ends_with(why), "{}", f.refused("acme"));
+    assert!(spec::files_state(&f.dir, &id)
+        .map(drop)
+        .unwrap_err()
+        .ends_with(why));
+    let now = spec::read_checked(&f.dir, &loaded).map(drop).unwrap_err();
+    assert!(now.to_string().contains(why), "{now}");
+}
+
+/// The tool catalog and the schema of a tenant's policies have the bound of `tenant.toml` too, and
+/// another file has the one of every file.
+#[test]
+fn the_catalog_and_the_schema_of_a_tenant_have_at_most_4_mib() {
+    let f = Fixture::new();
+    f.file("acme", "policy.cedar", POLICY);
+    for (key, name, text) in [
+        ("catalog_path", "tools.json", "{}".to_owned()),
+        (
+            "schema_path",
+            "s.cedarschema",
+            attenuo_policy::DEFAULT_SCHEMA.to_owned(),
+        ),
+    ] {
+        let of = |bytes: usize| {
+            let text = text.clone() + &" ".repeat(bytes - text.len());
+            f.file("acme", name, &text);
+        };
+        f.write(
+            "acme",
+            &format!("[policy]\npolicies_path = \"policy.cedar\"\n{key} = \"{name}\"\n"),
+        );
+        of(4 * 1024 * 1024);
+        f.load("acme").unwrap();
+        of(4 * 1024 * 1024 + 1);
+        let why = format!("`{name}` is larger than 4194304 bytes (it has 4194305)");
+        assert!(f.refused("acme").ends_with(&why), "{}", f.refused("acme"));
+    }
+}
+
+/// A path counts as long as the file it leads to has it, for each entry that names it.
+#[cfg(unix)]
+#[test]
+fn the_resolved_paths_of_a_tenant_have_a_bound_together() {
+    let f = Fixture::new();
+    let ca = rcgen::generate_simple_self_signed(["ca.test".to_owned()]).unwrap();
+    let deep = format!("{}/", "d".repeat(127)).repeat(8) + "ca.pem";
+    std::fs::create_dir_all(f.root("acme").join(&deep).parent().unwrap()).unwrap();
+    f.file("acme", &deep, &ca.cert.pem());
+    std::os::unix::fs::symlink(&deep, f.root("acme").join("ca")).unwrap();
+    let agents = |n: usize| {
+        entries("agents", "id", n, |i| {
+            format!("jwks_url = \"https://idp.example.com/{i}\"\nca_pem_path = \"ca\"")
+        })
+    };
+    assert_eq!(deep.len(), 1_030);
+    let most = 4 * 1024 * 1024 / deep.len();
+    f.write("acme", &agents(most));
+    f.load("acme").unwrap();
+    f.write("acme", &agents(most + 1));
+    let why = f.refused("acme");
+    let bytes = (most + 1) * deep.len();
+    assert!(
+        why.contains(&format!(
+            "tenant.toml names files whose paths, with links resolved, take {bytes} bytes up to \
+             [[agents]] `"
+        )) && why.ends_with("ca_pem_path; at most 4194304 are allowed for all of them"),
+        "{why}"
+    );
+}
+
+/// The entries that check CRLs the same way count once, however their paths are written.
+#[test]
+fn a_tenant_has_a_bounded_number_of_crl_settings() {
+    let mut f = Fixture::new();
+    f.config.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+        listen: "[::1]:18110".parse().unwrap(),
+        trusted_peers: vec!["127.0.0.1".into()],
+    });
+    for name in (0..32).map(|i| format!("{i}.crl")).chain(["ca.pem".into()]) {
+        f.file("acme", &name, "not read yet");
+    }
+    let list = |section: &str, n: usize, keys: &dyn Fn(usize) -> String| {
+        entries(section, "id", n, |i| {
+            format!("tls_client_ca_pem_path = \"ca.pem\"\n{}", keys(i))
+        })
+    };
+    // The file, then the two rules: 32 times 4.
+    let of = |i: usize| {
+        let rule = |bit: usize| ["refuse", "allow"][i / bit % 2];
+        format!(
+            "tls_client_crl_paths = [\"{}{}.crl\"]\ntls_client_crl_stale = \"{}\"\n\
+             tls_client_crl_missing = \"{}\"",
+            ["", "./"][i / 128 % 2],
+            i % 32,
+            rule(32),
+            rule(64)
+        )
+    };
+    let refused = |toml: String| {
+        f.write("acme", &toml);
+        f.refused("acme")
+    };
+    let over = "different sets of CRL settings";
+    let why = refused(list("agents", 1_000, &of));
+    assert!(!why.contains(over), "{why}");
+    let two = |_: usize| "tls_client_crl_paths = [\"0.crl\", \"1.crl\"]".to_owned();
+    let pep = list("peps", 1, &two).replace("id = \"e", "id = \"p");
+    let why = refused(list("agents", 128, &of) + &pep);
+    assert!(
+        why.ends_with(
+            "tenant.toml has 129 different sets of CRL settings (tls_client_ca_pem_path with the \
+             tls_client_crl_ keys of an entry); at most 128 are allowed"
+        ),
+        "{why}"
+    );
+    let why = refused(list("agents", 127, &of) + &pep);
+    assert!(!why.contains(over), "{why}");
+    // The rules that an entry leaves out are the ones it has: 32 files under both defaults, then
+    // as often under neither, and 64 pairs of files.
+    let plain = |i: usize| of(i).lines().next().unwrap().to_owned();
+    let without = |i: usize| match i {
+        0..32 => of(i),
+        32..64 => of(i + 64),
+        _ => format!(
+            "tls_client_crl_paths = [\"{}.crl\", \"{}.crl\"]",
+            i % 32,
+            (i + i / 32) % 32
+        ),
+    };
+    let same = list("peps", 32, &plain).replace("id = \"e", "id = \"p");
+    let why = refused(list("agents", 128, &without) + &same);
+    assert!(!why.contains(over), "{why}");
+    let why = refused(list("agents", 128, &without) + &pep.replace("1.crl", "9.crl"));
+    assert!(why.contains(over), "{why}");
+}
+
+/// What names a path in a refusal is made for each path, so it has no more of an id than an
+/// operator reads.
+#[test]
+fn the_name_of_a_path_field_is_short() {
+    let long = "i".repeat(1_000_000);
+    let file: spec::TenantFile = toml::from_str(&format!(
+        "[[agents]]\nid = \"{long}\"\ntls_client_crl_paths = [\"a\", \"b\"]\n\
+         ca_pem_path = \"c\"\n[[token_brokers]]\nname = \"{long}\"\n\
+         token_url = \"https://idp.example.com/t\"\ngrant = \"jwt_bearer\"\n\
+         assertion_audience = \"a\"\nidp = \"i\"\nclient_id = \"x\"\n\
+         client_auth = \"client_secret_basic\"\nclient_secret_path = \"s\"\n\
+         ca_pem_path = \"c\"\n[[audit.export]]\nname = \"{long}\"\nformat = \"webhook\"\n\
+         url = \"https://idp.example.com/e\"\nca_pem_path = \"c\"\n"
+    ))
+    .unwrap();
+    let marks = spec::path_marks_for_tests(&file);
+    assert_eq!(marks.len(), 5, "{}", marks.len());
+    assert!(marks.keys().all(|field| field.len() < 500));
+}
+
+/// The bound on the parts of a file holds wherever it is parsed, before it is: this one has more
+/// parts than are allowed and would not parse. The other tenants load, and the platform's own
+/// config is not counted.
+#[test]
+fn a_tenant_toml_is_counted_before_it_is_parsed() {
+    let mut f = Fixture::new();
+    full_tenant(&f, "acme");
+    full_tenant(&f, "globex");
+    let id = attenuo_core::TenantId::parse("globex").unwrap();
+    let loaded = f.load("globex").unwrap();
+    f.write("globex", &format!("a = [{}", "[],".repeat(100_000)));
+    let why = "tenant.toml has 200002 parts (each key, entry of a list and table is one); at most \
+               200000 are allowed";
+    assert!(
+        f.refused("globex").ends_with(why),
+        "{}",
+        f.refused("globex")
+    );
+    assert!(spec::files_state(&f.dir, &id)
+        .map(drop)
+        .unwrap_err()
+        .ends_with(why));
+    let now = spec::read_checked(&f.dir, &loaded).map(drop).unwrap_err();
+    assert!(now.to_string().contains(why), "{now}");
+    f.load("acme").unwrap();
+
+    let grant = |_| {
+        let tools = "\"github:read\",".repeat(250);
+        format!("issuer = \"https://idp.example.com\"\ncapabilities = [{tools}]")
+    };
+    let text = entries("root_grants", "agent", 1_000, grant);
+    let own: toml::Table = text.parse().unwrap();
+    assert!(crate::tenancy::bounds::check(&own).is_err());
+    f.config.root_grants = Config::from_toml(&text).unwrap().root_grants;
+    f.load("acme").unwrap();
+}
+
+/// 1,024 HTTP clients with a CA file of their own for one tenant and no more: the entries of a
+/// list that name one file, under any name, share its client, and another list has its own.
+#[test]
+fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
+    let mut f = Fixture::new();
+    // For the entries with a TLS client certificate.
+    f.config.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+        listen: "[::1]:18110".parse().unwrap(),
+        trusted_peers: vec!["127.0.0.1".into()],
+    });
+    let ca = rcgen::generate_simple_self_signed(["ca.test".to_owned()]).unwrap();
+    for i in 0..600 {
+        f.file("acme", &format!("ca{i}.pem"), &ca.cert.pem());
+    }
+    let list = |section: &str, n: usize, file: &dyn Fn(usize) -> String| {
+        entries(section, "id", n, |i| {
+            format!(
+                "jwks_url = \"https://idp.example.com/{section}/{i}\"\nca_pem_path = \"{}\"",
+                file(i)
+            )
+        })
+    };
+    let made = |toml: &str| {
+        f.write("acme", toml);
+        let count = || crate::idp::jwks::CA_CLIENTS_MADE.with(std::cell::Cell::get);
+        let before = count();
+        f.load_here("acme").map(|_| count() - before)
+    };
+    let own = |i: usize| format!("ca{i}.pem");
+    let peps = |n| list("peps", n, &own).replace("id = \"e", "id = \"p");
+    assert_eq!(made(&(list("agents", 600, &own) + &peps(424))), Ok(1_024));
+    let why = made(&(list("agents", 600, &own) + &peps(425))).unwrap_err();
+    assert!(
+        why.ends_with(
+            "tenant.toml needs 1025 HTTP clients, one for each file that ca_pem_path, \
+             tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
+             in a list; at most 1024 are allowed"
+        ),
+        "{why}"
+    );
+
+    // One file under three names.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("ca0.pem", f.root("acme").join("link.pem")).unwrap();
+    #[cfg(not(unix))]
+    f.file("acme", "link.pem", &ca.cert.pem());
+    let names = ["ca0.pem", "./ca0.pem", "link.pem"];
+    let one = |i: usize| names[i % 3].to_owned();
+    assert_eq!(made(&list("agents", 2_000, &one)), Ok(1));
+    let twice = |i: usize| format!("{}ca{}.pem", ["", "./"][i / 600], i % 600);
+    assert_eq!(made(&list("agents", 1_200, &twice)), Ok(600));
+
+    // A state file that the server writes means a client of its own too.
+    let states = |n| {
+        entries("agents", "id", n, |i| {
+            format!("tls_client_spiffe_bundle_state_path = \"state{i}.json\"")
+        })
+    };
+    let why = made(&states(1_025)).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+    let why = made(&states(1_024)).unwrap_err();
+    assert!(!why.contains("HTTP clients"), "{why}");
+    // And the CA file of a SPIFFE bundle endpoint: one for the entries that name it, also where
+    // the other list does, apart from the one that a key fetch has with the same file.
+    let bundles = |n, file: &dyn Fn(usize) -> String| {
+        entries("agents", "id", n, |i| {
+            format!(
+                "tls_client_auth_san_uri = \"spiffe://e{i}.example/a\"\n\
+                 tls_client_spiffe_bundle_url = \"https://idp.example.com/b{i}\"\n\
+                 tls_client_spiffe_bundle_ca_pem_path = \"{}\"",
+                file(i)
+            )
+        })
+    };
+    assert_eq!(made(&bundles(50, &one)), Ok(1));
+    assert_eq!(made(&bundles(50, &own)), Ok(50));
+    assert_eq!(made(&(bundles(50, &one) + &peps(1))), Ok(2));
+    let why = made(&(bundles(600, &own) + &peps(425))).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
 }
