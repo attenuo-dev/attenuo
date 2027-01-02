@@ -36,6 +36,7 @@ pub use attenuo_encryption::section::{
     DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEFAULT_MAX_UNWRAPS_PER_REQUEST, DEK_MAX_AGE_RANGE,
     INDEX_KEY_MAX_AGE_RANGE, MAX_UNWRAPS_PER_REQUEST_RANGE, MIN_CACHED_KEYS,
 };
+pub use connect::UserConnections;
 pub(crate) use connect::MAX_SIGN_INS as MAX_CONNECT_SIGN_INS;
 pub use connect::{
     ConnectSection, ConnectSignIn, DEFAULT_MAX_CONNECTION_DAYS, MAX_CONNECTION_DAYS_RANGE,
@@ -349,6 +350,11 @@ pub struct Config {
     /// from it, and refuses with 409 `reload_unavailable` when there is none.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+    /// Whether the settings of a sign-in at a tool are accepted. Not a key of the file, and
+    /// nothing but a test can say yes.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub user_connections: UserConnections,
 }
 
 /// `[authzen]`

@@ -88,6 +88,7 @@ use crate::store::{
 };
 #[cfg(doc)]
 use crate::store::{StoreRetention, TenantLeaseStore, TenantServerStore};
+use crate::user_connections::{ConnectionOfUser, ConnectionUser, UserConnectionsIn};
 
 /// A store bound to one tenant: what a request handler holds in place of the store itself
 /// (see the module docs). Cheap to share behind an [`Arc`]; the store is shared, not copied.
@@ -205,6 +206,21 @@ impl<S: KeyRowsIn + ?Sized> TenantScoped<S> {
     /// As [`KeyRowsIn::key_rows`].
     pub fn key_rows(&self) -> Result<Vec<KeyRow>, AuditError> {
         self.inner.key_rows(&self.tenant)
+    }
+}
+
+impl<S: UserConnectionsIn + ?Sized> TenantScoped<S> {
+    /// The connections of `user` of the handle's tenant
+    /// ([`UserConnectionsIn::connections_of_user`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::connections_of_user`].
+    pub fn connections_of_user(
+        &self,
+        user: &ConnectionUser,
+    ) -> Result<Vec<ConnectionOfUser>, AuditError> {
+        self.inner.connections_of_user(&self.tenant, user)
     }
 }
 

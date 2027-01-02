@@ -245,6 +245,12 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
             "the same: at most 64 KiB, and 64 calls at once",
         ),
         ("scim/mod.rs", "body::to_bytes(", 1, "an answer to a client"),
+        (
+            "connect/mod.rs",
+            "body::to_bytes(",
+            1,
+            "a form of the sign-in pages: at most 4 KiB, less than a free body may have",
+        ),
     ];
     const WAYS: &[&str] = &[
         "into_data_stream(",

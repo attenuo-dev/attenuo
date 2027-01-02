@@ -133,6 +133,26 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
         "decides and records for a gateway",
     ),
     (
+        "/connect",
+        "the user's connections at tools, read from the store, and the session, which only the leader holds",
+    ),
+    (
+        "/connect/sign-in",
+        "begins a sign-in on the connect pages, whose cookie only the leader reads",
+    ),
+    (
+        "/connect/signed-in/{name}",
+        "ends a sign-in on the connect pages and makes the session, which only the leader holds",
+    ),
+    (
+        "/connect/sign-out",
+        "ends a session of the connect pages",
+    ),
+    (
+        "/connect/style.css",
+        "the style sheet of the connect pages, which only the leader serves",
+    ),
+    (
         "/approvals/{id}",
         "reads or decides an approval, signs an approval token",
     ),
@@ -294,6 +314,26 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/access/v1/search/action",
         "as /access/v1/search/action",
+    ),
+    (
+        "/t/{tenant}/connect",
+        "as /connect",
+    ),
+    (
+        "/t/{tenant}/connect/sign-in",
+        "as /connect/sign-in",
+    ),
+    (
+        "/t/{tenant}/connect/signed-in/{name}",
+        "as /connect/signed-in/{name}",
+    ),
+    (
+        "/t/{tenant}/connect/sign-out",
+        "as /connect/sign-out",
+    ),
+    (
+        "/t/{tenant}/connect/style.css",
+        "as /connect/style.css",
     ),
     ("/t/{tenant}/approvals/{id}", "as /approvals/{id}"),
     ("/t/{tenant}/mcp/{server}", "as /mcp/{server}"),

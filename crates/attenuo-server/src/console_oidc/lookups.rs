@@ -19,8 +19,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::places::{Group, Lane, LaneLimits, Place};
 use crate::config::{Config, StoreBackend};
+use crate::oidc_client::places::{Group, Lane, LaneLimits, Place};
 
 /// Most look-ups that run at a time.
 pub(crate) const AT_ONCE: usize = 16;
@@ -143,7 +143,7 @@ impl AccountTurns {
 
     /// Tests: every turn that is free now, and with `room` every place in the line too.
     #[cfg(test)]
-    pub(crate) fn take_all(&self, room: bool) -> super::places::HeldPlaces {
+    pub(crate) fn take_all(&self, room: bool) -> crate::oidc_client::places::HeldPlaces {
         self.lane.hold(room)
     }
 

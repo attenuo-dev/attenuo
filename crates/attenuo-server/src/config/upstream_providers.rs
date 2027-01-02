@@ -193,7 +193,10 @@ impl std::fmt::Debug for UpstreamProvider {
 impl UpstreamProvider {
     /// How messages name the entry.
     pub(crate) fn at(&self) -> String {
-        format!("[[upstream_providers]] `{}`", self.name)
+        format!(
+            "[[upstream_providers]] `{}`",
+            crate::clientauth::shown(&self.name)
+        )
     }
 
     /// Is a PKCE challenge sent? As [`pkce`](Self::pkce) says, and without a value yes, but for

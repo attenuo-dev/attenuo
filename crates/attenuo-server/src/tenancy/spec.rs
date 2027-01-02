@@ -1421,6 +1421,15 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
         });
         *path = canonical;
     }
+    // The sign-in pages have a client of their own for each CA file of their providers, which
+    // the entries share, and each entry has one more, which fetches the keys.
+    for sign_in in file.connect.iter().flat_map(|c| &c.sign_in) {
+        let idp = file.idps.iter().find(|idp| idp.issuer == sign_in.idp);
+        if let Some(ca) = idp.and_then(|idp| idp.ca_pem_path.as_ref()) {
+            with_client.insert(("[[connect.sign_in]]", ca.clone()));
+            own_clients += 1;
+        }
+    }
     bounds::clients(with_client.len() + own_clients)?;
     let crl_settings: HashSet<_> = (file.agents.iter().chain(&file.peps))
         .filter(|a| a.tls_client_crl_paths.is_some())

@@ -17,6 +17,7 @@ use attenuo_proxy::credential::url_for_debug;
 use attenuo_proxy::CredentialKind;
 use attenuo_token::UserKeyClaim;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::token_brokers::{plain, read_client_files, OwnNames, PLAIN};
 use super::upstream_providers::{check_address, check_scopes};
@@ -90,7 +91,22 @@ impl std::fmt::Debug for ConnectSignIn {
 impl ConnectSignIn {
     /// How messages name the entry.
     pub(crate) fn at(&self) -> String {
-        format!("[[connect.sign_in]] `{}`", self.name)
+        format!(
+            "[[connect.sign_in]] `{}`",
+            crate::clientauth::shown(&self.name)
+        )
+    }
+}
+
+/// Whether a config, and the file of each tenant beside it, may have the settings of a sign-in at
+/// a tool. By default no, and only [`Config::accepting_user_connections_for_tests`] makes another.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserConnections(bool);
+
+impl UserConnections {
+    pub(crate) fn accepted(self) -> bool {
+        self.0
     }
 }
 
@@ -138,6 +154,9 @@ impl Config {
     ///
     /// Always, when the file has one of them.
     pub(crate) fn refuse_user_connections(&self) -> anyhow::Result<()> {
+        if self.user_connections.accepted() {
+            return Ok(());
+        }
         let Some(setting) = self.user_connection_setting() else {
             return Ok(());
         };
@@ -178,15 +197,36 @@ impl Config {
         }
         // After the rules of the values, because they read files.
         for s in self.connect.iter().flat_map(|c| &c.sign_in) {
-            read_client_files(&s.at(), &s.client_secret_path, None)?;
+            Self::sign_in_secret(s)?;
         }
         self.check_provider_files()?;
         self.check_sealing_keys(tenant)
     }
 
+    /// Tests: accept the settings of a sign-in at a tool, for this config and the file of each
+    /// tenant beside it, also without keys to seal the logins with.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn accepting_user_connections_for_tests(mut self) -> Self {
+        self.user_connections = UserConnections(true);
+        self
+    }
+
+    /// The client secret of a sign-in entry. For a tenant other than the default it is called
+    /// with the tenant's checked files in place.
+    ///
+    /// # Errors
+    ///
+    /// When the file breaks a rule.
+    pub(crate) fn sign_in_secret(s: &ConnectSignIn) -> anyhow::Result<Zeroizing<String>> {
+        read_client_files(&s.at(), &s.client_secret_path, None)
+    }
+
     /// The users' logins are stored sealed or not at all.
     fn check_sealing_keys(&self, tenant: Option<&TenantId>) -> anyhow::Result<()> {
-        if !self.connect.as_ref().is_some_and(|c| c.enabled) {
+        let on = self.connect.as_ref().is_some_and(|c| c.enabled);
+        if !on || self.user_connections.accepted() {
             return Ok(());
         }
         // No setting gives a tenant keys of its own yet. Those of the platform do not count.
