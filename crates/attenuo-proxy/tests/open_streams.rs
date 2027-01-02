@@ -168,7 +168,7 @@ async fn a_server_at_its_streams_refuses_one_more() -> anyhow::Result<()> {
 /// those answered by a stream. Every place comes back.
 #[tokio::test]
 async fn listen_streams_leave_places_for_calls() -> anyhow::Result<()> {
-    let h = Harness::start(streaming(), 5, 4).await?;
+    let h = Harness::start(streaming(), 6, 4).await?;
     let calls_pass = |open: usize| {
         let h = &h;
         async move {

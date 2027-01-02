@@ -274,7 +274,7 @@ fn listen_streams_leave_places_for_calls() {
 #[test]
 fn the_most_listen_streams_of_a_pool() {
     let at = [0, 1, 2, 3, 4, 5, 8, 35, 128, 512, 4_096].map(listen_most);
-    assert_eq!(at, [0, 0, 1, 2, 3, 4, 6, 27, 96, 384, 3_072]);
+    assert_eq!(at, [0, 0, 1, 2, 3, 3, 6, 26, 96, 384, 3_072]);
 }
 
 /// A tenant's places are fewer than the whole, and one principal never has all of them.

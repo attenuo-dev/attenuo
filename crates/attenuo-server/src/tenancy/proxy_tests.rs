@@ -2689,15 +2689,9 @@ async fn listen_streams_leave_calls_their_places_at_each_bound() {
     let mut f = fixture_at(&up.url("/mcp"));
     f.config.proxy.max_streams = 16;
     f.config.proxy.max_streams_per_principal = 4;
-    for name in ["alpha", "beta"] {
-        f.config.tenancy.as_mut().unwrap().overrides.insert(
-            name.into(),
-            crate::config::TenantOverride {
-                max_streams: Some(7),
-                ..Default::default()
-            },
-        );
-    }
+    // The two shares are more than all tenants may have together, so that bound can be met
+    // while the second tenant is still below its share.
+    f.config.tenancy.as_mut().unwrap().max_streams = Some(8);
     let (app, state) = f.server();
     let streams = &state.answer_rooms.streams;
     assert_eq!(streams.tenants_total(), 14);
@@ -2745,19 +2739,13 @@ async fn listen_streams_leave_calls_their_places_at_each_bound() {
             "overloaded",
         ),
         (
-            vec![
-                ("beta", 0),
-                ("beta", 0),
-                ("beta", 0),
-                ("beta", 1),
-                ("beta", 1),
-            ],
+            vec![("beta", 0), ("beta", 0), ("beta", 0), ("beta", 1)],
             ("beta", 1),
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded",
         ),
         (
-            vec![("default", 0)],
+            vec![("default", 0); 2],
             ("default", 1),
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded",

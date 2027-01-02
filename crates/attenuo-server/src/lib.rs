@@ -186,10 +186,10 @@ pub(crate) mod vault_for_tests;
 #[cfg(feature = "postgres")]
 pub mod rollback;
 // Used by the integration tests.
-pub mod routes;
-// Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
 pub(crate) mod answer_rooms;
 pub(crate) mod body_rooms;
+pub mod routes;
+// Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
 pub(crate) mod session_shares;
 // The listener that the console's identity provider calls (ADR-0045).
 pub(crate) mod scim;

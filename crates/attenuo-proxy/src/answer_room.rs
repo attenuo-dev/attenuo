@@ -100,11 +100,10 @@ pub const DEFAULT_MAX_STREAMS: usize = 4_096;
 /// Default for the most streams of one principal open at once.
 pub const DEFAULT_MAX_STREAMS_PER_PRINCIPAL: usize = 128;
 
-/// The most listen streams among `most` places: all but a quarter of them, which is for
-/// calls alone and never less than one place.
+/// The most listen streams among `most` places: all but a quarter of them, rounded up, which
+/// is for calls alone. So it is never less than one place.
 pub const fn listen_most(most: usize) -> usize {
-    let for_calls = if most < 4 { 1 } else { most / 4 };
-    most.saturating_sub(for_calls)
+    most - most.div_ceil(4)
 }
 
 /// The room of the answers of one proxy, or of several that share it (see the module).

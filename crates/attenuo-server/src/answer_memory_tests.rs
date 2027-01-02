@@ -304,13 +304,13 @@ fn the_config_reference_states_the_open_streams() {
     let share = |served: usize| tenant.min(tenants / served);
     assert_eq!(
         (share(9), share(100), listen_most(share(100))),
-        (398, 35, 27)
+        (398, 35, 26)
     );
     assert!(page.contains("398 with nine, 35 with 100"));
-    assert!(page.contains("27 sessions side by side take all the listen streams of a share of 35"));
+    assert!(page.contains("26 sessions side by side take all the listen streams of a share of 35"));
     let upgrading = include_str!("../../../docs/guides/upgrading.md");
     assert!(upgrading.contains("three quarters: 96 and 3,072"));
-    assert!(upgrading.contains("about 35 with 100 tenants, and 27 of those for listen streams"));
+    assert!(upgrading.contains("about 35 with 100 tenants, and 26 of those for listen streams"));
 }
 
 /// The sums of "Long answers" in the config reference hold while the program speaks HTTP/1 only.
