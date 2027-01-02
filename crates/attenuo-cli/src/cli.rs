@@ -193,6 +193,9 @@ pub(crate) enum Command {
     /// Administer run-limit budgets (ADR-0010).
     #[command(subcommand)]
     Budget(BudgetCmd),
+    /// Delete the connections of a user to tools (ADR-0046).
+    #[command(subcommand)]
+    Connection(ConnectionCmd),
     /// Read and verify the audit log.
     #[command(subcommand)]
     Audit(AuditCmd),
@@ -1558,6 +1561,31 @@ pub(crate) enum BudgetCmd {
         /// audit log; required and not blank.
         #[arg(long, value_parser = parse_reason)]
         reason: String,
+    },
+}
+
+/// The connections that users made to tools on the connect pages, `[connect]` in the server's config
+/// (ADR-0046 section 8). To write a config for one MCP client, see `connect`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConnectionCmd {
+    /// Delete every connection of one user, for example when the person leaves
+    /// (`POST /admin/connections/delete`). It ends the user's sessions on the connect pages first,
+    /// so that nothing they began there stores a connection later, and then asks each tool to end
+    /// its login. Stop the person at your identity provider and revoke their runs
+    /// (`lease revoke --user`) before it: a user who can still sign in can connect again. A user
+    /// without a connection is no error. Exits 1 when it is not known that all connections have
+    /// gone.
+    Delete {
+        /// The `issuer` of the `[[idps]]` entry that signs the user in.
+        #[arg(long, value_name = "URL", value_parser = NonEmptyStringValueParser::new())]
+        issuer: String,
+        /// The user at that issuer: the value of the claim that `user_key_claim` names, `sub` by
+        /// default. The connect page shows it to the user.
+        #[arg(long, value_name = "KEY", value_parser = NonEmptyStringValueParser::new())]
+        user_key: String,
+        /// Recorded with the delete: at most 500 characters, on one line.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -3448,6 +3476,33 @@ mod tests {
         assert_eq!((id.as_str(), max_nodes), ("L1", Some(50)));
         assert!(parse(&["lease", "tree"]).is_err());
         assert!(parse(&["lease", "tree", "L1", "--max-nodes", "0"]).is_err());
+    }
+
+    #[test]
+    fn connection_delete_names_the_user_by_issuer_and_key() {
+        let base = ["connection", "delete", "--issuer", "https://idp.example"];
+        let with = |more: &[&str]| parse(&[&base[..], more].concat());
+        let Command::Connection(ConnectionCmd::Delete {
+            issuer,
+            user_key,
+            reason,
+        }) = with(&["--user-key", "u1", "--reason", "left"])
+            .unwrap()
+            .command
+        else {
+            panic!("not delete")
+        };
+        let all = (&*issuer, &*user_key, reason.as_deref());
+        assert_eq!(all, ("https://idp.example", "u1", Some("left")));
+        assert!(
+            with(&["--user-key", "u1"]).is_ok(),
+            "--reason may be left out"
+        );
+        assert!(with(&[]).is_err(), "--user-key required");
+        assert!(with(&["--user-key", ""]).is_err());
+        assert!(with(&["--user-key", "u1", "--issuer", ""]).is_err());
+        assert!(parse(&["connection", "delete", "--user-key", "u1"]).is_err());
+        assert!(parse(&["connection"]).is_err());
     }
 
     #[test]

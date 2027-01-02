@@ -89,8 +89,8 @@ use crate::store::{
 #[cfg(doc)]
 use crate::store::{StoreRetention, TenantLeaseStore, TenantServerStore};
 use crate::user_connections::{
-    ConnectionCredential, ConnectionOfUser, ConnectionUser, DeletedConnection, NewConnectionId,
-    PutConnection, PutError, UserConnection, UserConnectionsIn,
+    ConnectionCredential, ConnectionOfUser, ConnectionPage, ConnectionUser, DeletedConnection,
+    NewConnectionId, PutConnection, PutError, UserConnection, UserConnectionsIn,
 };
 
 /// A store bound to one tenant: what a request handler holds in place of the store itself
@@ -226,6 +226,19 @@ impl<S: UserConnectionsIn + ?Sized> TenantScoped<S> {
         self.inner.connections_of_user(&self.tenant, user)
     }
 
+    /// Every connection of `user` of the handle's tenant
+    /// ([`UserConnectionsIn::all_connections_of_user`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::all_connections_of_user`].
+    pub fn all_connections_of_user(
+        &self,
+        user: &ConnectionUser,
+    ) -> Result<Vec<ConnectionOfUser>, AuditError> {
+        self.inner.all_connections_of_user(&self.tenant, user)
+    }
+
     /// Keep the credential of a user of the handle's tenant
     /// ([`UserConnectionsIn::put_user_connection`]).
     ///
@@ -271,6 +284,33 @@ impl<S: UserConnectionsIn + ?Sized> TenantScoped<S> {
     /// As [`UserConnectionsIn::delete_connection`].
     pub fn delete_connection(&self, id: &str) -> Result<Option<DeletedConnection>, AuditError> {
         self.inner.delete_connection(&self.tenant, id)
+    }
+
+    /// Delete every connection of `user` of the handle's tenant
+    /// ([`UserConnectionsIn::delete_user_connections`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::delete_user_connections`].
+    pub fn delete_user_connections(
+        &self,
+        user: &ConnectionUser,
+    ) -> Result<Vec<DeletedConnection>, AuditError> {
+        self.inner.delete_user_connections(&self.tenant, user)
+    }
+
+    /// A page of the connections of the handle's tenant
+    /// ([`UserConnectionsIn::list_connections`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::list_connections`].
+    pub fn list_connections(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ConnectionPage, AuditError> {
+        self.inner.list_connections(&self.tenant, after, limit)
     }
 }
 

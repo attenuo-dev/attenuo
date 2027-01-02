@@ -499,6 +499,12 @@ async fn finish_with(
         return Err(Refusal::ProviderSaidNo);
     }
     let code = answer.code.ok_or(Refusal::BadRequest)?;
+    // Until the session is there or cannot be made any more.
+    let _runs = pages.shared.callbacks.sign_in(&pages.tenant);
+    #[cfg(test)]
+    let note = |step| pages.shared.callbacks.note(step, &pages.tenant, None);
+    #[cfg(test)]
+    note("the provider is asked");
     let d = entry.client.discovery().await?;
     if d.names_itself && answer.iss.is_none() {
         return Err(Refusal::OtherProvider);
@@ -540,6 +546,8 @@ async fn finish_with(
     // over, there is no session.
     let seconds = server.now().unix_timestamp();
     let sessions = &pages.shared.sessions;
+    #[cfg(test)]
+    note("the session begins");
     sessions
         .begin(&pages.place, term, seconds, old.as_ref(), sha256(&id), who)
         .map_err(|e| match e {

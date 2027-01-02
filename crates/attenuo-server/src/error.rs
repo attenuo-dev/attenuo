@@ -390,7 +390,7 @@ pub(crate) fn overloaded() -> ApiError {
 /// | `Sealing` of kind `NotConfigured` (a tenant without keys, asked for what is stored only sealed; no route asks yet) | 500 | `server_error`, no detail |
 /// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is a fixed one |
 /// | `SessionsEndedInPart` (the end of an account's console sessions failed after it began) | as the error it holds | as that error; its one route has a detail of its own (`crate::console_oidc`) |
-/// | `ConnectionsDeletedInPart` (a sign-in, or the deletion of a user's stored connections, failed after it deleted some; no route calls either yet) | as the error it holds | as that error |
+/// | `ConnectionsDeletedInPart` (a sign-in, or the deletion of a user's stored connections, failed after it deleted some) | as the error it holds | as that error; the route of the deletion has a detail of its own (`crate::connect::deletion`) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with

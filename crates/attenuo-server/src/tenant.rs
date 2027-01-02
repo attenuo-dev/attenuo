@@ -1360,6 +1360,7 @@ mod tests {
         "authz/authorizer.rs",
         "connect/mod.rs",
         "connect/signed_in.rs",
+        "connect/deletion.rs",
         "connect/disconnect.rs",
         "connect/flow.rs",
         "connect/records.rs",

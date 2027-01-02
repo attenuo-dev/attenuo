@@ -183,6 +183,35 @@ impl Flows {
         newer
     }
 
+    /// The store did not say whether a disconnect took the user's connection, and it had not. The
+    /// disconnect is tried again, and none of its tries deletes the connection until
+    /// [`back_before_the_disconnect`](Self::back_before_the_disconnect) has ended.
+    async fn disconnect_is_not_known(&self, browser: &mut Browser) {
+        self.no_delete();
+        AT_DELETE.set(Some(AtDelete::AnswerIsLostAndRowStays));
+        let page = self.disconnect(browser, "alpha").await;
+        assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The browser comes back from the tool, and the sign-in replaces the connection before the
+    /// disconnect of [`disconnect_is_not_known`](Self::disconnect_is_not_known) deletes it, however
+    /// long each of them takes. `sql` runs before it, and no connection is kept from going any more.
+    async fn back_before_the_disconnect(&self, browser: &Browser, back: &Back, sql: &str) -> Page {
+        // None of its tries is at the store when the trigger goes.
+        let turn = self.turn(ALICE).await;
+        AT_DELETE.set(Some(AtDelete::AnswerIsLostAndRowStays));
+        self.sql(&format!("DROP TRIGGER stays; {sql}"));
+        drop(turn);
+        let callback = self.coming_back(browser, back);
+        while !callback.is_finished() {
+            // For a try that took the one before. They are half a second apart or more.
+            AT_DELETE.set(Some(AtDelete::AnswerIsLostAndRowStays));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        AT_DELETE.set(None);
+        callback.await.unwrap()
+    }
+
     fn next_second(&self) {
         self.bed.clock.advance(Duration::from_secs(1));
     }
@@ -651,6 +680,35 @@ async fn an_entry_that_opens_after_its_row_has_gone_is_closed() {
     })
     .await;
     assert!(it.opened("alpha", ALICE).await.is_none());
+}
+
+/// A sign-in opens its entry while a disconnect waits for its turn. The disconnect closes the entry
+/// before it deletes the row: while that delete is under way no call has the token.
+#[tokio::test]
+async fn an_entry_that_opens_before_the_delete_is_closed_when_it_begins() {
+    let it = Flows::of("github", "").await;
+    let mut alice = it.signed_in("alpha", ALICE).await;
+    let back = it.at_tool(&mut alice, "alpha").await;
+    let hold = Arc::new(Semaphore::new(0));
+    HOLD_AFTER_THE_STORE.set(Some(hold.clone()));
+    let callback = it.coming_back(&alice, &back);
+    until("the row is there", async || it.rows_there() == 1).await;
+    let disconnecting = it.disconnecting(&mut alice, "alpha").await;
+    until("the disconnect waits", async || {
+        it.at_work("alpha", ALICE).await == (1, 2)
+    })
+    .await;
+    AT_DELETE.set(Some(AtDelete::AnswerIsSlow));
+    hold.add_permits(1);
+    callback.await.unwrap().to();
+    until("the row goes", async || it.rows_there() == 0).await;
+    assert!(!disconnecting.is_finished(), "its delete is under way");
+    assert!(it.opened("alpha", ALICE).await.is_none());
+    assert!(it.is_closed("alpha", ALICE).await);
+    let page = disconnecting.await.unwrap();
+    assert!(page.text.contains(ENDED), "{}", page.text);
+    it.ended(1).await;
+    it.tool.assert_ended_once();
 }
 
 /// Four disconnects of one user and tool wait for the place. A fifth has its answer at once and
@@ -1267,6 +1325,107 @@ async fn a_row_that_goes_while_a_later_disconnect_deletes_is_recorded() {
     it.assert_recorded(&id, None, None).await;
 }
 
+/// The same with a sign-in that replaced the row, and of which the store does not say whether it was
+/// stored. The disconnect sees first that the row has gone and has its record. Once the sign-in is
+/// taken back it looks for the row too, and writes no second record.
+#[tokio::test]
+async fn a_row_that_a_sign_in_may_have_replaced_has_one_record() {
+    let it = Flows::new().await;
+    let mut alice = it.signed_in("alpha", ALICE).await;
+    it.connect(&mut alice, "alpha").await;
+    let (older, _) = it.row("alpha", ALICE).await;
+    it.disconnect_is_not_known(&mut alice).await;
+    let back = it.at_tool(&mut alice, "alpha").await;
+    LOSE_THE_ANSWER.set(Some(unnamed));
+    let new_stays = format!(
+        "CREATE TRIGGER stays BEFORE DELETE ON user_connections WHEN OLD.id <> '{older}' \
+         BEGIN SELECT RAISE(ABORT, 'full'); END"
+    );
+    let page = it
+        .back_before_the_disconnect(&alice, &back, &new_stays)
+        .await;
+    assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    // The disconnect writes the record at its next look, before or after that of the sign-in.
+    until("the record", async || it.events("alpha").await.len() == 4).await;
+    let is_recorded = async || {
+        let records = it.records("alpha").await;
+        let digest = it.arguments(&older, Some(false), None);
+        let all = records.iter().filter(|r| r.arguments_digest == digest);
+        all.count() == 1
+    };
+    assert!(is_recorded().await);
+
+    it.sql("DROP TRIGGER stays");
+    until("the sign-in is taken back", async || {
+        it.rows_there() == 0 && !it.is_closed("alpha", ALICE).await
+    })
+    .await;
+    let mut all = it.events("alpha").await;
+    all.sort();
+    let mut want = events(&[CONNECTED, CONNECTED, NOT_KNOWN, DISCONNECTED]);
+    want.sort();
+    assert_eq!(all, want);
+    assert!(is_recorded().await);
+}
+
+/// The store says that the sign-in replaced the row, and not whether the new one was stored. So the
+/// sign-in has the record of the older one, and the disconnect that finds it gone writes none.
+#[tokio::test]
+async fn a_row_that_a_failed_sign_in_replaced_has_one_record() {
+    let it = Flows::new().await;
+    let mut alice = it.signed_in("alpha", ALICE).await;
+    it.connect(&mut alice, "alpha").await;
+    it.disconnect_is_not_known(&mut alice).await;
+    let back = it.at_tool(&mut alice, "alpha").await;
+    LOSE_THE_ANSWER.set(Some(named));
+    let page = it.back_before_the_disconnect(&alice, &back, "").await;
+    assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    until("both have ended", async || {
+        it.rows_there() == 0 && !it.is_closed("alpha", ALICE).await
+    })
+    .await;
+    let want = events(&[CONNECTED, CONNECTED, NOT_KNOWN, REPLACED]);
+    assert_eq!(it.events("alpha").await, want);
+}
+
+/// The next look still sees the row, and then the node leads no more, or the tenant is not served:
+/// the row has not gone, so no record says so.
+#[tokio::test]
+async fn a_row_that_can_be_seen_has_no_record_when_the_tries_end() {
+    for lead in [true, false] {
+        let mut it = Flows::new().await;
+        it.restart_as_leader();
+        let mut alice = it.signed_in("alpha", ALICE).await;
+        it.connect(&mut alice, "alpha").await;
+        let (id, _) = it.row("alpha", ALICE).await;
+        let logged = Logged::default();
+        let _log = tracing::subscriber::set_default(logged.subscriber());
+        AT_DELETE.set(Some(AtDelete::AnswerIsLostAndRowStays));
+        let page = it.disconnect(&mut alice, "alpha").await;
+        assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+        AT_DELETE.set(Some(AtDelete::AnswerIsLostAndRowStays));
+        until("the next try", async || {
+            let left = AT_DELETE.take();
+            AT_DELETE.set(left);
+            left.is_none()
+        })
+        .await;
+        match lead {
+            true => lead_goes(&it.bed.state),
+            false => {
+                let pages = it.tenant("alpha").await.connect.clone().unwrap();
+                pages.place().connections().shut_down();
+            }
+        }
+        let ends = || logged.lines("the connection may still be stored");
+        until("the tries end", async || !ends().is_empty()).await;
+        drop(it.has_place("alpha", ALICE).await);
+        assert_eq!(it.row("alpha", ALICE).await.0, id);
+        assert_eq!(it.events("alpha").await, events(&[CONNECTED]), "{lead}");
+        assert!(logged.lines("connect.disconnected").is_empty(), "{lead}");
+    }
+}
+
 /// The answer to a delete is lost, and the next look at the list fails. The row is not forgotten.
 #[tokio::test]
 async fn a_look_that_fails_does_not_forget_a_row() {
@@ -1627,3 +1786,6 @@ async fn the_list_asks_for_a_sign_in_where_a_call_would() {
     let page = it.bed.home(&mut alice, "alpha").await;
     assert_eq!(cells(&page), ("a new sign-in is needed", unnamed));
 }
+
+#[path = "connect_deletion_tests.rs"]
+pub(super) mod connect_deletion_tests;

@@ -553,6 +553,8 @@ pub fn a_users_own_list_has_each_provider_once(f: &dyn Factory) {
     ];
     assert_eq!(listed, want, "{name}");
     assert_eq!(handle.connections_of_user(&who).unwrap(), want, "{name}");
+    let all = handle.all_connections_of_user(&who).unwrap();
+    assert_eq!(all, want, "{name}: one at each provider");
     let text = format!("{listed:?}");
     assert!(!text.contains("token") && !text.contains("someone"));
 }
@@ -640,6 +642,7 @@ pub fn the_platform_and_unknown_forms_are_refused(f: &dyn Factory) {
     refused("read", s.user_connection(p, "github", &who).err());
     refused("read by id", s.connection_by_id(p, &at.id).err());
     refused("list a user's", s.connections_of_user(p, &who).err());
+    refused("list all", s.all_connections_of_user(p, &who).err());
     refused(
         "replace",
         s.replace_connection_credential(p, "github", &at, &cred, t0())

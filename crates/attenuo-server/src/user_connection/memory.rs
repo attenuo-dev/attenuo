@@ -15,7 +15,9 @@
 //! **A disconnect holds the entry closed** from the moment it is accepted until it has ended
 //! ([`Connections::disconnect`]), whoever closes and drops it meanwhile. Only a sign-in whose row is
 //! stored opens it before that. When the disconnect finds that row to be the user's newest one, it
-//! closes the entry again ([`Connections::close_for`]).
+//! closes the entry again ([`Connections::close_for`]). An operator's delete of all connections of
+//! a user does the same at every provider ([`Connections::delete_all_of`]), and neither ends the
+//! other's hold.
 //!
 //! # The place
 //!
@@ -54,7 +56,7 @@
 //! Nothing is awaited and nothing is logged under it. What has ended is dropped a few entries at
 //! a time by the calls that come later.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -166,8 +168,9 @@ struct State {
     shut: HashMap<Who, u64>,
     /// The disconnects at work, by the number each got.
     disconnects: HashMap<Who, BTreeMap<u64, Disconnect>>,
-    /// The connections that one of them found gone, by their ids, for as long as one is at work.
-    went: HashMap<Who, HashSet<String>>,
+    /// The deletes of an operator at work, by the number each got here. `false` once a sign-in was
+    /// stored and opened the entry.
+    deletes: HashMap<Who, BTreeMap<u64, bool>>,
     /// Those whose next refresh has to wait, and what a call gets until then.
     rests: ByEnd<Who, No>,
     running: HashMap<Who, ToldReceiver>,
@@ -541,15 +544,6 @@ impl Connections {
         })
     }
 
-    /// A disconnect of `who` knows that the connection `id` has gone, by its own delete. `false` when
-    /// another one that is at work knew it first, and has its record.
-    pub(crate) fn went(&self, who: &Who, id: &str) -> bool {
-        self.with(|state, _| {
-            let went = state.went.entry(who.clone()).or_default();
-            went.insert(id.to_owned())
-        })
-    }
-
     /// The disconnect `number` has ended: the entry goes, as with
     /// [`drop_closed`](Self::drop_closed).
     pub(crate) fn disconnected(&self, who: &Who, number: u64) {
@@ -560,8 +554,78 @@ impl Connections {
                     state.disconnects.remove(who);
                 }
             }
-            if !state.disconnects.contains_key(who) {
-                state.went.remove(who);
+            state.drop_closed(who, number);
+        });
+    }
+
+    /// An operator's delete of all connections of the user `user_key` of `issuer` begins: close the
+    /// entry of the user at every provider in force, and hold each closed until
+    /// [`deleted`](Self::deleted), as a [disconnect](Self::disconnect) does. It counts as none, and
+    /// no disconnect stops for it.
+    pub(crate) fn delete_all_of(&self, issuer: &str, user_key: &str) -> Vec<(Who, Closing)> {
+        self.with(|state, now| {
+            let who = |provider: &String| Who {
+                provider: provider.clone(),
+                issuer: issuer.to_owned(),
+                user_key: user_key.to_owned(),
+            };
+            let all: Vec<Who> = state.tools.keys().map(who).collect();
+            let close = |who: Who| {
+                let closing = state.close(&who, now.boot);
+                let all = state.deletes.entry(who.clone()).or_default();
+                all.insert(closing.number, true);
+                (who, closing)
+            };
+            all.into_iter().map(close).collect()
+        })
+    }
+
+    /// The number of an operator's delete that holds no entry of `who` yet, and leaves the one that
+    /// is open now.
+    pub(crate) fn hold_deleted(&self, who: &Who) -> u64 {
+        self.with(|state, _| {
+            let number = state.number();
+            let is_open = state.open.get(who).is_some();
+            let all = state.deletes.entry(who.clone()).or_default();
+            all.insert(number, !is_open);
+            number
+        })
+    }
+
+    /// As [`close_for`](Self::close_for), for an operator's delete. `number` is `None` when it holds
+    /// no entry of `who` yet. The number that it has from now on, unless the entry names another
+    /// connection.
+    pub(crate) fn close_deleted(
+        &self,
+        who: &Who,
+        number: Option<u64>,
+        id: &str,
+    ) -> Option<Closing> {
+        self.with(|state, now| {
+            if state.open.get(who).is_some_and(|(_, open)| open.id != id) {
+                return None;
+            }
+            let is_shut = state.shut.contains_key(who);
+            let number = number.unwrap_or_else(|| state.number());
+            let all = state.deletes.entry(who.clone()).or_default();
+            all.insert(number, true);
+            let mut token = None;
+            if !is_shut {
+                token = state.close(who, now.boot).token;
+                state.shut.insert(who.clone(), number);
+            }
+            Some(Closing { number, token })
+        })
+    }
+
+    /// The delete that has `number` for `who` has ended, as [`disconnected`](Self::disconnected).
+    pub(crate) fn deleted(&self, who: &Who, number: u64) {
+        self.with(|state, _| {
+            if let Some(all) = state.deletes.get_mut(who) {
+                all.remove(&number);
+                if all.is_empty() {
+                    state.deletes.remove(who);
+                }
             }
             state.drop_closed(who, number);
         });
@@ -578,6 +642,9 @@ impl Connections {
             state.rests.remove(who);
             for at in state.disconnects.get_mut(who).into_iter().flatten() {
                 *at.1 = Disconnect::LetGo;
+            }
+            for at in state.deletes.get_mut(who).into_iter().flatten() {
+                *at.1 = false;
             }
             if state.digest_in_force(who, &opening.settings) {
                 state.put(who, opening, now);
@@ -976,7 +1043,7 @@ impl State {
         self.drop_open();
         self.shut.clear();
         self.disconnects.clear();
-        self.went.clear();
+        self.deletes.clear();
         self.rests = ByEnd::new();
         // The refreshes themselves go on until they see that their term is over.
         self.running.clear();
@@ -996,11 +1063,14 @@ impl State {
         if self.shut.get(who) != Some(&number) {
             return;
         }
-        // A disconnect that holds the entry is the one to drop it now.
+        // A disconnect or a delete that holds the entry is the one to drop it now.
         let all = self.disconnects.get(who).into_iter().flatten();
-        let mut holds = all.filter(|(_, at)| **at != Disconnect::LetGo);
-        match holds.next_back() {
-            Some((holds, _)) => self.shut.insert(who.clone(), *holds),
+        let disconnects = all.filter(|(_, at)| **at != Disconnect::LetGo);
+        let all = self.deletes.get(who).into_iter().flatten();
+        let deletes = all.filter(|(_, holds)| **holds);
+        let holds = disconnects.map(|(n, _)| *n).chain(deletes.map(|(n, _)| *n));
+        match holds.max() {
+            Some(holds) => self.shut.insert(who.clone(), holds),
             None => self.shut.remove(who),
         };
     }

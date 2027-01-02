@@ -340,6 +340,10 @@ impl Kek {
         self.refuse_keys.lock().unwrap().insert(id.to_owned(), kind);
     }
 
+    pub(super) fn refuse_key_no_more(&self, id: &str) {
+        self.refuse_keys.lock().unwrap().remove(id);
+    }
+
     pub(super) fn refuse_unwrap(&self, kind: Option<WrapErrorKind>) {
         *self.refuse_unwrap.lock().unwrap() = kind;
     }

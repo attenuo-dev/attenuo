@@ -39,7 +39,7 @@
 //! **When the store did not say whether a delete took a row**, a later look can see the row and it
 //! can go after that: the delete was still being committed. So the row is not forgotten before it is
 //! known that it has gone, also when a later disconnect goes on with it. Whoever first knows that it
-//! has gone claims it ([`Connections::went`]) and has the record.
+//! has gone claims it ([`OfUser::went`]) and has the record.
 //!
 //! **The tool is not asked** with other settings than those of the login, and a login that does not
 //! open cannot be sent. The page has been answered by the time the tool answers, so it always says
@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use attenuo_audit::{
-    AuditError, ConnectionUser, CredentialKind, DeletedConnection, UserConnection,
+    AuditError, ConnectionState, ConnectionUser, CredentialKind, DeletedConnection, UserConnection,
 };
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
@@ -58,6 +58,7 @@ use futures_util::future::BoxFuture;
 use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
+use super::deletes::OfUser;
 use super::flow::DELETE_AGAIN;
 use super::pages::{self, Disconnected, Refusal};
 use super::records::{About, Event};
@@ -70,7 +71,7 @@ use crate::upstream_provider::{Credential, EndError, Ended, Secret};
 use crate::user_connection::{ClosedToken, Connections, Kept, Place, Who};
 
 /// How long a disconnect waits for the place of its connection before it answers without it.
-const PLACE_WAIT: Duration = Duration::from_secs(12);
+pub(super) const PLACE_WAIT: Duration = Duration::from_secs(12);
 /// How many rows one try deletes. There are two at most, unless a process stopped in the middle of
 /// a sign-in several times.
 const ROWS: usize = 16;
@@ -122,11 +123,13 @@ pub(super) async fn disconnect(
         tenant: tenant.clone(),
         pages: Arc::clone(pages),
         tool,
+        of_user: pages.shared.deletes.of(&pages.tenant, &user),
         user,
         held: Held {
             connections,
             whose,
             number: closing.number,
+            by_operator: false,
         },
         tokens: closing.token.into_iter().collect(),
         first: None,
@@ -149,31 +152,36 @@ pub(super) async fn disconnect(
     answered.await.unwrap_or_else(broken)
 }
 
-/// The entry that this disconnect closed and holds closed. That ends with this.
-struct Held {
-    connections: Arc<Connections>,
-    whose: Who,
-    number: u64,
+/// The entry that a disconnect, or an operator's delete, closed and holds closed. That ends with
+/// this.
+pub(super) struct Held {
+    pub(super) connections: Arc<Connections>,
+    pub(super) whose: Who,
+    pub(super) number: u64,
+    pub(super) by_operator: bool,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.connections.disconnected(&self.whose, self.number);
+        match self.by_operator {
+            true => self.connections.deleted(&self.whose, self.number),
+            false => self.connections.disconnected(&self.whose, self.number),
+        }
     }
 }
 
 /// A connection of the user, as it was read before it is deleted.
-struct Row {
-    id: String,
+pub(super) struct Row {
+    pub(super) id: String,
     /// Its place in the order in which the store took the rows.
     position: i64,
-    login: Login,
+    pub(super) login: Login,
     /// The name of the account at the tool, when it can be read.
     account: Option<String>,
 }
 
 /// What a row holds.
-enum Login {
+pub(super) enum Login {
     /// Nothing: the tool refused the login before.
     None,
     /// A login that does not open, or beside which nothing can be read.
@@ -186,7 +194,7 @@ enum Login {
 }
 
 impl Row {
-    fn of(id: String, position: i64, read: Option<UserConnection>) -> Self {
+    pub(super) fn of(id: String, position: i64, read: Option<UserConnection>) -> Self {
         let mut account = None;
         let login = match read.map(|row| row.credential) {
             None => Login::Unreadable,
@@ -214,6 +222,32 @@ impl Row {
             account,
         }
     }
+
+    /// One that was deleted before it could be read.
+    pub(super) fn not_read(id: String, state: ConnectionState) -> Self {
+        Self {
+            id,
+            position: 0,
+            login: match state {
+                ConnectionState::Connected => Login::Unreadable,
+                ConnectionState::SignInNeeded => Login::None,
+            },
+            account: None,
+        }
+    }
+}
+
+/// A connection at a tool, for whoever deletes it: a disconnect, or an operator who deletes all of
+/// the user's ([`super::deletion`]).
+pub(super) struct AtTool<'a> {
+    pub(super) state: &'a Arc<AppState>,
+    pub(super) tenant: &'a TenantCtx,
+    pub(super) pages: &'a Pages,
+    pub(super) tool: &'a Tool,
+    pub(super) user: &'a ConnectionUser,
+    pub(super) held: &'a Held,
+    /// For the log: `user` or `operator`.
+    pub(super) by: &'static str,
 }
 
 /// A disconnect.
@@ -223,6 +257,8 @@ struct Disconnecting {
     pages: Arc<Pages>,
     tool: Arc<Tool>,
     user: ConnectionUser,
+    /// What others know who delete connections of the user.
+    of_user: Arc<OfUser>,
     held: Held,
     /// The access tokens of the entries that this closed.
     tokens: Vec<ClosedToken>,
@@ -265,7 +301,7 @@ impl Disconnecting {
         // Nobody waits for it when the browser has gone.
         let _ = answer.send(self.page(&deleted, &done, had_place));
         if let Ok(Left::Newer) = deleted {
-            self.log_not_asked(&done, NEWER);
+            self.at().log_not_asked(&done, NEWER);
             return None;
         }
 
@@ -273,7 +309,8 @@ impl Disconnecting {
             self.log_fault(&error);
             if self.first.is_some() {
                 if had_place {
-                    self.end_at_tool(std::mem::take(&mut done)).await;
+                    let done = std::mem::take(&mut done);
+                    self.at().end_at_tool(done, &self.tokens).await;
                 }
                 return Some((self, done));
             }
@@ -297,7 +334,7 @@ impl Disconnecting {
         let is_newer = self.again().await == Some(Left::Newer);
         done.extend(self.record(is_newer.then_some(false)).await);
         if is_newer {
-            return self.log_not_asked(&done, NEWER);
+            return self.at().log_not_asked(&done, NEWER);
         }
         let _place = self.turn().await;
         self.end(done, false).await;
@@ -309,8 +346,20 @@ impl Disconnecting {
         for row in &done {
             self.close_for(&row.id);
         }
-        if had_place || self.has_no_newer_row(&done).await {
-            self.end_at_tool(done).await;
+        if had_place || self.at().has_no_newer_row(&done).await {
+            self.at().end_at_tool(done, &self.tokens).await;
+        }
+    }
+
+    fn at(&self) -> AtTool<'_> {
+        AtTool {
+            state: &self.state,
+            tenant: &self.tenant,
+            pages: &self.pages,
+            tool: &self.tool,
+            user: &self.user,
+            held: &self.held,
+            by: "user",
         }
     }
 
@@ -327,10 +376,10 @@ impl Disconnecting {
         self.tokens.extend(token);
     }
 
-    /// `row` has gone. It gets its record here, unless another disconnect has it.
+    /// `row` has gone. It gets its record here, unless somebody else has it. The turn at the store is
+    /// held.
     fn went(&mut self, row: Row) {
-        let held = &self.held;
-        if held.connections.went(&held.whose, &row.id) {
+        if self.of_user.went(&row.id) {
             self.gone.push(row);
         }
     }
@@ -344,8 +393,10 @@ impl Disconnecting {
     /// The fault of the store. With `self.first` a row was found, and it or an older one may be
     /// there still.
     async fn delete(&mut self) -> Result<Left, AuditError> {
+        let of_user = Arc::clone(&self.of_user);
+        let _turn = of_user.turn().await;
         for _ in 0..ROWS {
-            let found = self.find().await?;
+            let found = self.at().find().await?;
             let is_there = |row: &Row| found.as_ref().is_some_and(|found| found.id == row.id);
             if let Some(row) = self.unsure.take_if(|row| !is_there(row)) {
                 self.went(row);
@@ -434,22 +485,6 @@ impl Disconnecting {
         self.first.is_some_and(|first| row.position > first)
     }
 
-    /// The user's newest row at the tool.
-    async fn find(&self) -> Result<Option<Row>, AuditError> {
-        let (user, provider) = (self.user.clone(), self.tool.provider.clone());
-        let find = self.tenant.blocking(&self.state, move |_, t| {
-            let store = &t.stores.leases;
-            let own = store.connections_of_user(&user)?;
-            let row = own.into_iter().find(|c| c.provider == provider);
-            Ok(row.map(|row| {
-                // One that does not open is deleted all the same.
-                let read = store.connection_by_id(&row.at.id).ok().flatten();
-                Row::of(row.at.id, row.position, read)
-            }))
-        });
-        find.await
-    }
-
     /// Try the delete again until the store has answered, this node leads no more, the tenant is not
     /// served any more, a sign-in was stored, or a later disconnect goes on with it. In the last two
     /// cases it goes on only to learn of a row that this may have deleted. It holds no place. What
@@ -495,6 +530,8 @@ impl Disconnecting {
         let Some(row) = &self.unsure else {
             return Ok(());
         };
+        let of_user = Arc::clone(&self.of_user);
+        let _turn = of_user.turn().await;
         let id = row.id.clone();
         let read = self.tenant.blocking(&self.state, move |_, t| {
             t.stores.leases.connection_by_id(&id)
@@ -521,7 +558,7 @@ impl Disconnecting {
     async fn record(&mut self, is_asked: Option<bool>) -> Vec<Row> {
         let gone = std::mem::take(&mut self.gone);
         for row in &gone {
-            let tool_is_asked = match (&row.login, self.why_not(row)) {
+            let tool_is_asked = match (&row.login, self.at().why_not(row)) {
                 (Login::Is { .. }, None) => is_asked,
                 _ => Some(false),
             };
@@ -543,7 +580,7 @@ impl Disconnecting {
 
     fn page(&self, deleted: &Result<Left, AuditError>, done: &[Row], has_place: bool) -> Response {
         let is_asked = |row: &Row| {
-            has_place && matches!(row.login, Login::Is { .. }) && self.why_not(row).is_none()
+            has_place && matches!(row.login, Login::Is { .. }) && self.at().why_not(row).is_none()
         };
         let what = match deleted {
             // The list shows what is there now.
@@ -568,9 +605,27 @@ impl Disconnecting {
         };
         pages::disconnected(&self.pages, &self.tool, what)
     }
+}
+
+impl AtTool<'_> {
+    /// The user's newest row at the tool.
+    async fn find(&self) -> Result<Option<Row>, AuditError> {
+        let (user, provider) = (self.user.clone(), self.tool.provider.clone());
+        let find = self.tenant.blocking(self.state, move |_, t| {
+            let store = &t.stores.leases;
+            let own = store.connections_of_user(&user)?;
+            let row = own.into_iter().find(|c| c.provider == provider);
+            Ok(row.map(|row| {
+                // One that does not open is deleted all the same.
+                let read = store.connection_by_id(&row.at.id).ok().flatten();
+                Row::of(row.at.id, row.position, read)
+            }))
+        });
+        find.await
+    }
 
     /// Why the tool is not asked to end the login of `row`.
-    fn why_not(&self, row: &Row) -> Option<&'static str> {
+    pub(super) fn why_not(&self, row: &Row) -> Option<&'static str> {
         let whose = &self.held.whose;
         let settings = &self.tool.settings;
         match &row.login {
@@ -593,7 +648,7 @@ impl Disconnecting {
     /// Whether the user has no newer login at the tool, for a disconnect that did not have the
     /// place all the time. The place is held now. What is there now came after the delete, or could
     /// not be deleted.
-    async fn has_no_newer_row(&self, done: &[Row]) -> bool {
+    pub(super) async fn has_no_newer_row(&self, done: &[Row]) -> bool {
         if done.is_empty() {
             return false;
         }
@@ -615,15 +670,16 @@ impl Disconnecting {
             }
             tracing::warn!(
                 tenant = %self.pages.tenant, provider = %self.tool.provider,
-                connection = %row.id, why,
-                "a user disconnected a tool, and the tool is not asked to end the login"
+                connection = %row.id, by = self.by, why,
+                "a user's connection was deleted, and the tool is not asked to end the login"
             );
         }
     }
 
     /// Ask the tool once to end the login of each of `rows`. The place is held, and the user has no
     /// newer login there.
-    async fn end_at_tool(&self, rows: Vec<Row>) {
+    /// `tokens` are the access tokens of the entries that were closed.
+    pub(super) async fn end_at_tool(&self, rows: Vec<Row>, tokens: &[ClosedToken]) {
         for row in rows {
             let connections = &self.held.connections;
             let place = match self.why_not(&row) {
@@ -641,15 +697,15 @@ impl Disconnecting {
                 }
             };
             let now = connections.now();
-            let mut tokens = self.tokens.iter();
+            let mut tokens = tokens.iter();
             let access = tokens.find(|t| t.id == row.id && !t.has_ended(now));
             let access = access.map(|t| &t.token);
             // The client logs what it is refused.
             let outcome = outcome(self.tool.client.end_login(credential, access).await);
             tracing::info!(
                 tenant = %self.pages.tenant, provider = %self.tool.provider,
-                connection = %row.id, outcome,
-                "a tool was asked to end the login of a user who disconnected it"
+                connection = %row.id, by = self.by, outcome,
+                "a tool was asked to end the login of a connection that was deleted"
             );
         }
     }

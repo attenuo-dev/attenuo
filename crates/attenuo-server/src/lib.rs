@@ -30,6 +30,7 @@
 //! | `POST /admin/leases/revoke?preview` | admin | revoke every lease of one user, one chain, or the chains that opened one MCP session (`session`), with the cascade, audited ([`routes::admin::revoke_by_selector`]) |
 //! | `GET /admin/leases/{id}/tree?max_nodes` | admin | lease subtree, ancestors and how many leases a revoke would change (read-only, [`routes::admin::lease_tree`]) |
 //! | `POST /admin/budgets/refund` | admin | return what one decision charged to the run limits, once, audited ([`routes::admin::refund_budget`]) |
+//! | `POST /admin/connections/delete` | admin | delete every connection of one user to the tools behind attenuo, and end the user's sessions on the connect pages, audited; 404 without `[connect]`, which no released path accepts yet (`connect::deletion`) |
 //! | `GET /admin/audit`, `/admin/audit/verify`, `/admin/audit/checkpoint` | admin | audit |
 //! | `GET /admin/audit/entries/{seq}`, `/admin/audit/records/{id}`, `/admin/audit/checkpoints` | admin | one entry with its context; stored checkpoints (read-only) |
 //! | `GET /admin/audit/export?from&to` | admin | stream a verifiable slice of the log as JSON Lines |
@@ -963,6 +964,10 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/leases/{lease_id}/revoke", post(admin::revoke_lease))
         .route("/admin/leases/{lease_id}/tree", get(admin::lease_tree))
         .route("/admin/budgets/refund", post(admin::refund_budget))
+        .route(
+            "/admin/connections/delete",
+            post(connect::deletion::delete_connections),
+        )
         .route("/admin/audit", get(admin::audit_range))
         .route("/admin/audit/verify", get(admin::audit_verify))
         .route("/admin/audit/entries/{seq}", get(admin::audit_entry))

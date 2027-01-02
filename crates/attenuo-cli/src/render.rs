@@ -902,6 +902,65 @@ pub(crate) fn render_refund(v: &Value) -> String {
     )
 }
 
+/// A line for each connection that went, with what becomes of its login at the tool.
+fn connections_gone(all: &Value) -> String {
+    let line = |c: &Value| {
+        let tool = match c["tool_is_asked"].as_bool() {
+            Some(true) => "the tool is asked to end the login",
+            Some(false) => "the tool is not asked to end the login",
+            None => "the tool may be asked later to end the login",
+        };
+        format!("  {}  {}: {tool}\n", s(c, "id"), s(c, "provider"))
+    };
+    all.as_array().into_iter().flatten().map(line).collect()
+}
+
+/// `connection delete`, when the server cannot say that all have gone: the member `connections` of
+/// its error.
+pub(crate) fn render_connections_left(v: &Value) -> String {
+    let left = match v["left"].as_u64() {
+        Some(n) => format!("{n} connection(s) of which it is not known whose they are"),
+        None => "not known".to_owned(),
+    };
+    let audit = match v["audit_id"].as_str() {
+        Some(id) => escape_controls(id),
+        None => "- (its audit record was not written; see the server log)".to_owned(),
+    };
+    format!(
+        "deleted   {} connection(s)\n{}left      {left}\naudit     {audit}",
+        num(&v["deleted"]),
+        connections_gone(&v["gone"]),
+    )
+}
+
+/// `connection delete`: what ended, each connection with what becomes of its login at the tool, and
+/// the audit record.
+pub(crate) fn render_connections_deleted(v: &Value) -> String {
+    let audit = match v["audit_id"].as_str() {
+        Some(id) => escape_controls(id),
+        None => "- (the delete stands, but its audit record was not written; see the server log)"
+            .to_string(),
+    };
+    let unknown = match v["issuer_in_force"].as_bool() {
+        Some(false) => " (no [[connect.sign_in]] entry of the server has this issuer)",
+        _ => "",
+    };
+    let mut out = format!(
+        "user      {}\nissuer    {}{unknown}\nsessions  {} page session(s) ended\n\
+         deleted   {} connection(s)\n",
+        s(v, "user_key"),
+        s(v, "issuer"),
+        num(&v["page_sessions_ended"]),
+        num(&v["deleted"]),
+    );
+    out.push_str(&connections_gone(&v["connections"]));
+    out.push_str(&format!(
+        "reason    {}\naudit     {audit}\n",
+        s(v, "reason")
+    ));
+    out
+}
+
 /// `lease revoke --user/--chain-id/--session [--preview]`: the selector (for a session, its
 /// audit tag and the chains it resolved to), the counts, then one line per revoked lease (the
 /// matches first, then the cascade), and the audit record.
@@ -2223,6 +2282,45 @@ would revoke 1 lease(s) if revoked now
         let text = render_refund(&unaudited);
         assert!(text.contains("refunded  0 limit counter(s)"), "{text}");
         assert!(text.contains("audit     - (the refund stands"), "{text}");
+    }
+
+    #[test]
+    fn deleted_connections_say_what_becomes_of_each_login() {
+        let one = |id: &str, provider: &str, asked: Value| json!({"id": id, "provider": provider, "tool_is_asked": asked});
+        let v = json!({"issuer": "https://idp.example", "user_key": "u\u{1b}1",
+                       "page_sessions_ended": 2, "deleted": 3, "reason": "left", "audit_id": "A9",
+                       "connections": [one("c1", "github", json!(true)),
+                                       one("c2", "slack", json!(false)),
+                                       one("c3", "wiki", Value::Null)]});
+        assert_eq!(
+            render_connections_deleted(&v),
+            "user      u\\u{1b}1\nissuer    https://idp.example\n\
+             sessions  2 page session(s) ended\ndeleted   3 connection(s)\n\
+             \x20 c1  github: the tool is asked to end the login\n\
+             \x20 c2  slack: the tool is not asked to end the login\n\
+             \x20 c3  wiki: the tool may be asked later to end the login\n\
+             reason    left\naudit     A9\n"
+        );
+        let part = json!({"deleted": 1, "left": 2, "audit_id": "A10",
+                          "gone": [one("c1", "github", json!(true))]});
+        assert_eq!(
+            render_connections_left(&part),
+            "deleted   1 connection(s)\n\
+             \x20 c1  github: the tool is asked to end the login\n\
+             left      2 connection(s) of which it is not known whose they are\naudit     A10"
+        );
+        let unknown = json!({"deleted": 0, "left": null, "audit_id": null, "gone": []});
+        let text = render_connections_left(&unknown);
+        assert!(
+            text.contains("left      not known\naudit     - ("),
+            "{text}"
+        );
+
+        let none = json!({"issuer": "i", "user_key": "u", "page_sessions_ended": 0, "deleted": 0,
+                          "connections": [], "reason": "r", "audit_id": null});
+        let text = render_connections_deleted(&none);
+        assert!(text.contains("deleted   0 connection(s)\nreason"), "{text}");
+        assert!(text.contains("audit     - (the delete stands"), "{text}");
     }
 
     #[test]

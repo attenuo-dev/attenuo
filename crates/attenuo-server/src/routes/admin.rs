@@ -451,9 +451,13 @@ fn roles_shown(
     }))
 }
 
-/// The reason of a revocation or a refund: the caller's, by the rules of an access's reason
-/// ([`check_reason`]), or `<what> by <the caller's name>` when none was given.
-fn reason_or(given: Option<String>, what: &str, who: &AdminIdentity) -> Result<String, ApiError> {
+/// The reason of a revocation, a refund or a delete of connections: the caller's, by the rules of an
+/// access's reason ([`check_reason`]), or `<what> by <the caller's name>` when none was given.
+pub(crate) fn reason_or(
+    given: Option<String>,
+    what: &str,
+    who: &AdminIdentity,
+) -> Result<String, ApiError> {
     let Some(reason) = given else {
         return Ok(format!("{what} by {}", who.name));
     };

@@ -372,6 +372,18 @@ impl Client {
         .await
     }
 
+    /// As [`admin_post`](Self::admin_post), for a call that the server may work on for longer than
+    /// other calls, `timeout` at most.
+    pub(crate) async fn admin_post_within(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value> {
+        let req = self.admin(self.plain_http.post(self.url(path)).json(body))?;
+        self.send_json(path, req.timeout(timeout)).await
+    }
+
     /// `POST /admin/root-token`, bound to `key` when given (a DPoP proof in the header).
     pub(crate) async fn root(&self, body: &Value, key: Option<&DpopKey>) -> Result<Value> {
         let path = "/admin/root-token";
@@ -615,6 +627,8 @@ pub(crate) struct ApiError {
     pub code: Option<String>,
     /// The JSON body's `detail`, when it has a string one.
     pub detail: Option<String>,
+    /// The body as sent, `null` when it is not JSON.
+    pub body: Value,
     message: String,
 }
 
@@ -709,11 +723,12 @@ pub(crate) fn refuse_redirect(resp: &reqwest::Response, flag: &str) -> Result<()
 /// and `detail` keep the values as sent.
 pub(crate) fn api_error(status: StatusCode, body: &str) -> anyhow::Error {
     let mut detail = None;
-    let (code, message) = match serde_json::from_str::<Value>(body) {
-        Ok(v) if v["error"].is_string() => {
+    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+    let (code, message) = match &sent {
+        v if v["error"].is_string() => {
             detail = v["detail"].as_str().map(str::to_string);
             let error = v["error"].as_str().unwrap_or_default();
-            let code = stable_code(&v).unwrap_or(error).to_string();
+            let code = stable_code(v).unwrap_or(error).to_string();
             // The stable code, after the error, when it says something the error and the
             // detail do not (`invalid_grant (replayed)`, not `not_found (not_found)`).
             let shown_code = if code == error || Some(code.as_str()) == v["detail"].as_str() {
@@ -748,6 +763,7 @@ pub(crate) fn api_error(status: StatusCode, body: &str) -> anyhow::Error {
         status,
         code,
         detail,
+        body: sent,
         message,
     })
 }

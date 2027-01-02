@@ -17,7 +17,8 @@
 //!
 //! **What is mounted.** The routes that act only through the tenant's own context:
 //! `whoami`, the tenant's readiness (`readyz`, [`crate::tenancy::readiness`], which has no
-//! unprefixed form: `/readyz` is the platform's and the default tenant's), leases, budget refunds, the audit log and its export, the wrapped
+//! unprefixed form: `/readyz` is the platform's and the default tenant's), leases, budget refunds, the delete of a user's
+//! connections to the tools, the audit log and its export, the wrapped
 //! encryption keys, the policies and their dry
 //! run, approvals; and the tenant's own policy reload and keys reload, which take the tenant
 //! from the context and run the tenant's reloads
@@ -119,6 +120,10 @@ pub(crate) fn routes_to(
             placed(get(to(&inner))),
         )
         .route("/t/{tenant}/admin/budgets/refund", placed(post(to(&inner))))
+        .route(
+            "/t/{tenant}/admin/connections/delete",
+            placed(post(to(&inner))),
+        )
         .route("/t/{tenant}/admin/audit", placed(get(to(&inner))))
         .route("/t/{tenant}/admin/audit/verify", placed(get(to(&inner))))
         .route(
@@ -189,6 +194,10 @@ fn handlers(state: &Arc<AppState>) -> Router {
         )
         .route("/admin/leases/{lease_id}/tree", get(admin::lease_tree))
         .route("/admin/budgets/refund", post(admin::refund_budget))
+        .route(
+            "/admin/connections/delete",
+            post(crate::connect::deletion::delete_connections),
+        )
         .route("/admin/audit", get(admin::audit_range))
         .route("/admin/audit/verify", get(admin::audit_verify))
         .route("/admin/audit/entries/{seq}", get(admin::audit_entry))

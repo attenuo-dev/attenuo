@@ -1034,6 +1034,13 @@ fn a_read_of_two_rows_takes_the_later_one(f: &dyn Factory) {
     let last = bed.text("SELECT CAST(max(position) AS TEXT) FROM user_connections");
     assert_eq!(own[0].position.to_string(), last);
     let both = ids(&bed);
+    // The list of all has the older one too, after it.
+    let store = &bed.db.raw;
+    let all = store.all_connections_of_user(&bed.db.tenant, &A.user());
+    let all = all.unwrap();
+    assert_eq!(all[0], own[0]);
+    assert!(all.len() == 2 && all[1].position < all[0].position);
+    assert!(all.iter().all(|c| both.contains(&c.at.id)));
     let put = A.put(&bed.db, HUB, "again").unwrap();
     assert_eq!(ids_of(&put.replaced), both);
     assert_eq!(bed.count("user_connections"), "1");
