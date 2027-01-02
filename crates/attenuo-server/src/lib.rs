@@ -125,6 +125,7 @@ pub mod cluster_status;
 pub mod config;
 pub mod console_oidc;
 pub mod console_scim;
+pub(crate) mod cpu_turn;
 mod delegated_keys;
 #[cfg(test)]
 pub(crate) mod delivery_proxy_tests;

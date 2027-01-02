@@ -77,8 +77,6 @@ use std::time::Duration;
 use attenuo_token::jose::typ_is;
 pub(crate) use attenuo_token::subject::check_subject;
 use axum::http::StatusCode;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use jsonwebtoken::{Algorithm, Validation};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -931,21 +929,7 @@ pub(crate) fn unverified_payload(token: &str) -> Option<JsonObject> {
 }
 
 fn peek(token: &str) -> Result<(JsonObject, JsonObject), IntakeError> {
-    let mut parts = token.split('.');
-    let (Some(h), Some(p), Some(_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(IntakeError::Malformed(
-            "expected three dot-separated parts".into(),
-        ));
-    };
-    let part = |s: &str, what: &str| -> Result<Map<String, Value>, IntakeError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(s)
-            .map_err(|e| IntakeError::Malformed(format!("{what}: {e}")))?;
-        serde_json::from_slice(&bytes).map_err(|e| IntakeError::Malformed(format!("{what}: {e}")))
-    };
-    Ok((part(h, "header")?, part(p, "payload")?))
+    attenuo_token::jose::unverified(token).map_err(|e| IntakeError::Malformed(e.to_string()))
 }
 
 /// A claim that is present but is not a NumericDate this server can compare: a string, `null`,
@@ -1646,6 +1630,7 @@ mod tests {
     #[tokio::test]
     async fn a_workload_authorization_grant_is_never_an_id_token() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
         let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
         let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let cfg = IdpConfig {
@@ -1695,6 +1680,7 @@ mod tests {
     #[tokio::test]
     async fn a_credential_with_crit_is_refused_before_the_issuer() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
         let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
         let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let reg = IdpRegistry::from_config(&[], "https://attenuo.example").unwrap();

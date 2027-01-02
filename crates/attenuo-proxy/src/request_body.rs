@@ -31,8 +31,8 @@ use futures_util::StreamExt;
 /// bytes.
 pub const BYTES_PER_UNIT: usize = 128;
 
-/// The most units of a body that is free: 1,000 numbers or texts, 200 small objects, or 125 KiB
-/// of text.
+/// The most units of a body that is free: some 900 numbers or short texts, 190 small objects, or
+/// 120 KiB of text.
 pub const FREE_UNITS: u64 = 1_000;
 
 /// Units are taken in steps of this many, so that a body that arrives in small pieces does not
@@ -130,7 +130,10 @@ pub async fn read(
     // At most `limits.bytes`, which is a `usize`.
     let declared = declared.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
     held.reach(units(0, 0, declared))?;
-    let mut bytes = Vec::with_capacity(declared);
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(declared).is_err() {
+        return Err(BodyRefused::NoRoom);
+    }
     let mut values = Values::of(headers);
     let mut frames = body.into_data_stream();
     while let Some(frame) = frames.next().await {
@@ -194,8 +197,8 @@ impl Holding<'_> {
 ///   `[ { , :` outside a string, so one more than these marks is enough. A text that is no JSON is
 ///   read by the parser up to its first fault only, and up to there this reads it the same way.
 /// - **A form** (`application/x-www-form-urlencoded`, a token request): a name and a value for
-///   each `&`, and, since a field can hold JSON, the marks above too, percent-encoded or not and
-///   inside a string or not.
+///   each `&`, and, since a field can hold JSON or a list of words, the marks above and white
+///   space too, percent-encoded or not and inside a string or not.
 #[derive(Debug, Clone)]
 pub struct Values {
     count: usize,
@@ -217,7 +220,8 @@ impl Values {
 
     fn new(form: bool) -> Self {
         Self {
-            count: if form { 2 } else { 1 },
+            // A form becomes one object, and two of its fields lists.
+            count: if form { 5 } else { 1 },
             objects: 0,
             form,
             in_string: false,
@@ -262,28 +266,30 @@ impl Values {
     }
 
     fn form_byte(&mut self, b: u8) {
-        self.count += match b {
-            b'&' => 2,
-            b'[' | b'{' | b',' | b':' => 1,
+        self.count += if b == b'&' { 2 } else { 0 };
+        let as_sent = Some(if b == b'+' { b' ' } else { b });
+        let (percent, byte) = match (self.percent, b) {
+            (_, b'%') => (Some(None), None),
+            (Some(None), _) => (Some(Some(b)), as_sent),
+            (Some(Some(first)), _) => (None, hex(first, b).or(as_sent)),
+            (None, _) => (None, as_sent),
+        };
+        self.percent = percent;
+        self.count += match byte {
+            Some(b'[' | b'{' | b',' | b':') => 1,
+            // Some fields are lists of words. A word ends at white space: of ASCII, or a character
+            // that begins with one of these bytes, as all others of it do in UTF-8.
+            Some(b' ' | b'\t'..=b'\r' | 0xc2 | 0xe1..=0xe3) => 1,
             _ => 0,
         };
-        self.objects += usize::from(b == b'{');
-        self.percent = match (self.percent, b) {
-            (_, b'%') => Some(None),
-            (Some(None), _) => Some(Some(b)),
-            (Some(Some(first)), _) => {
-                // `[ { , :` as `%5B %7B %2C %3A`.
-                let mark = matches!(
-                    (first, b.to_ascii_lowercase()),
-                    (b'5' | b'7', b'b') | (b'2', b'c') | (b'3', b'a')
-                );
-                self.count += usize::from(mark);
-                self.objects += usize::from(mark && first == b'7');
-                None
-            }
-            (None, _) => None,
-        };
+        self.objects += usize::from(byte == Some(b'{'));
     }
+}
+
+/// The byte that two hexadecimal digits stand for.
+fn hex(first: u8, second: u8) -> Option<u8> {
+    let digit = |b: u8| char::from(b).to_digit(16);
+    u8::try_from(digit(first)? * 16 + digit(second)?).ok()
 }
 
 /// Whether `headers` say that the body is a form (`application/x-www-form-urlencoded`).

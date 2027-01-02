@@ -11,8 +11,9 @@
 //!
 //! - of **known** callers: a run at the proxy, the gateway route and the AuthZEN routes (its root
 //!   lease), and an operator at the admin routes;
-//! - of callers **not known yet**, whose credentials are in the body or come after it (`POST
-//!   /token`, an AuthZEN request with an unsigned chain), by their peer address.
+//! - of callers **not known yet**, whose credentials are in the body or are checked after it
+//!   (`POST /token`, `POST /approvals/{id}`, an AuthZEN request with an unsigned chain), by their
+//!   peer address.
 //!
 //! Each is measured in the largest body that the limits allow, L: the server has [`KNOWN`] or
 //! [`UNKNOWN`] of them, and one caller, one tenant other than the default and all of these

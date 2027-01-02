@@ -235,15 +235,21 @@ impl FromRequest<Arc<AppState>> for Body {
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, ApiError> {
         let (parts, body) = req.into_parts();
-        let caller = match parts.extensions.get::<AdminIdentity>() {
-            Some(operator) => Caller::Known(operator.name.clone()),
-            None => unknown_caller(&parts.extensions),
-        };
+        let caller = caller_of(&parts.extensions);
         let body = read(state, &parts.headers, &parts.extensions, body, &caller).await?;
         if let Some(RoutedTenant(tenant)) = parts.extensions.get::<RoutedTenant>() {
             crate::tenancy::require_in_force(state, tenant)?;
         }
         Ok(Self(body))
+    }
+}
+
+/// The caller of a request with `extensions`: the operator it authenticated as, by the subject,
+/// which no two accounts share, and else its address.
+fn caller_of(extensions: &Extensions) -> Caller {
+    match extensions.get::<AdminIdentity>() {
+        Some(operator) => Caller::Known(operator.subject()),
+        None => unknown_caller(extensions),
     }
 }
 
@@ -275,6 +281,28 @@ mod tests {
     struct Q {
         #[allow(dead_code)]
         from: Option<u64>,
+    }
+
+    /// Two accounts that show the same name are two callers.
+    #[test]
+    fn an_operators_bodies_are_counted_by_account() {
+        let caller = |sub: &str| {
+            let mut extensions = Extensions::new();
+            extensions.insert(AdminIdentity {
+                sso: Some(Arc::new(crate::operators::SsoOperator {
+                    issuer: "https://idp.test".into(),
+                    sub: sub.into(),
+                    display: "Alice".into(),
+                })),
+                name: "Alice".into(),
+                ..AdminIdentity::unknown_sso()
+            });
+            caller_of(&extensions)
+        };
+        assert!(matches!(caller("a"), Caller::Known(_)));
+        assert_eq!(caller("a"), caller("a"));
+        assert_ne!(caller("a"), caller("b"));
+        assert!(matches!(caller_of(&Extensions::new()), Caller::Unknown(_)));
     }
 
     #[test]

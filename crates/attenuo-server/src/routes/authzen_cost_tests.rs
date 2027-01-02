@@ -147,6 +147,39 @@ async fn a_body_holds_no_more_than_its_units_say() {
     assert!(dear.is_empty(), "{dear:?}");
 }
 
+/// What is held beside a call while its arguments are made ready to be looked up in what the run
+/// has read: the texts of an argument, the JSON in them, and the forms they are compared in. No
+/// more than the config reference says for each core, however long the argument is.
+#[test]
+fn the_texts_of_an_argument_are_compared_in_bounded_memory() {
+    const MOST: u64 = 64 * 1024 * 1024;
+    let json = |of: &str, n: usize| json!(format!("[{}]", vec![of; n].join(",")));
+    let shapes = [
+        ("JSON in a text, lists", json("[0]", 1_000_000)),
+        ("JSON in a text, texts", json("\"a\"", 700_000)),
+        (
+            "JSON in a text, texts that grow",
+            json("\"\u{fdfa}\"", 500_000),
+        ),
+        ("texts", json!(vec!["a b"; 100_000])),
+        ("one text", json!("ab cd ".repeat(600_000))),
+        ("one text that grows", json!("\u{fdfa}".repeat(600_000))),
+        (
+            "one that is read in two ways",
+            json!("\u{fdfa}\u{200b}".repeat(300_000)),
+        ),
+    ];
+    let mut dear = Vec::new();
+    for (name, input) in shapes {
+        let (_, peak, _) = measure(|| attenuo_core::fingerprint::fingerprints_up_to(&input, 2_000));
+        println!("{name}: {} MiB", peak >> 20);
+        if peak > MOST {
+            dear.push((name, peak));
+        }
+    }
+    assert!(dear.is_empty(), "{dear:?}");
+}
+
 /// The entries of a batch share its defaults: what is kept of each allowed one until the answer
 /// does not grow with them.
 #[tokio::test]

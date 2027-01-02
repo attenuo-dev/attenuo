@@ -101,6 +101,9 @@ impl<'a> CompactJws<'a> {
         let bytes = URL_SAFE_NO_PAD
             .decode(head)
             .map_err(|_| "the header is not base64url without padding")?;
+        if values(&bytes) > MAX_HEADER_VALUES {
+            return Err("the header has too many JSON values");
+        }
         let members = object(&bytes).ok_or("the header is not a JSON object")?;
         check_crit(&members)?;
         let header = serde_json::from_slice(&bytes).map_err(|_| {
@@ -116,6 +119,101 @@ impl<'a> CompactJws<'a> {
             signature,
         })
     }
+}
+
+/// The most JSON values, member names included, in the header of a JWT. Headers have a few, and
+/// `x5c` adds one for each certificate.
+pub const MAX_HEADER_VALUES: usize = 200;
+
+/// The most JSON values, member names included, in the claims of a JWT that are read before its
+/// signature is checked, which says who made it: room for a user with 1,000 and some groups.
+pub const MAX_UNVERIFIED_CLAIMS: usize = 2_000;
+
+/// Why [`unverified`] gives nothing of a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// What is wrong, a fixed text.
+    pub what: &'static str,
+    /// What the decoder or the parser said.
+    detail: Option<String>,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.what)?;
+        match &self.detail {
+            Some(detail) => write!(f, ": {detail}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// The header and the claims of the compact JWS `token`, decoded and not checked: for a verifier
+/// that needs them to choose the key. Each is counted before it is parsed, so what is held of a
+/// token that anyone can have made stays small, however long the token is.
+///
+/// # Errors
+///
+/// [`Unreadable`]: not three parts, a part that is not the base64url of a JSON object, or one
+/// with more values than [`MAX_HEADER_VALUES`] or [`MAX_UNVERIFIED_CLAIMS`].
+pub fn unverified(token: &str) -> Result<(Map<String, Value>, Map<String, Value>), Unreadable> {
+    let mut parts = token.split('.');
+    let (Some(header), Some(claims), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Unreadable {
+            what: "expected three dot-separated parts",
+            detail: None,
+        });
+    };
+    let part = |text: &str, most: usize, what: &'static str, many: &'static str| {
+        let bad = |e: String| Unreadable {
+            what,
+            detail: Some(e),
+        };
+        let json = URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(|e| bad(e.to_string()))?;
+        if values(&json) > most {
+            return Err(Unreadable {
+                what: many,
+                detail: None,
+            });
+        }
+        serde_json::from_slice(&json).map_err(|e| bad(e.to_string()))
+    };
+    Ok((
+        part(
+            header,
+            MAX_HEADER_VALUES,
+            "header is not base64url JSON",
+            "header has too many JSON values",
+        )?,
+        part(
+            claims,
+            MAX_UNVERIFIED_CLAIMS,
+            "payload is not base64url JSON",
+            "payload has too many JSON values",
+        )?,
+    ))
+}
+
+/// How many values the JSON text `json` has, member names included, never fewer than a parser
+/// makes of it: each but the first comes after a `[`, `{`, `,` or `:` outside a text.
+fn values(json: &[u8]) -> usize {
+    let (mut count, mut in_text, mut escaped) = (1, false, false);
+    for b in json {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if in_text => escaped = true,
+            b'"' => in_text = !in_text,
+            b'[' | b'{' | b',' | b':' if !in_text => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 fn object(json: &[u8]) -> Option<Map<String, Value>> {
@@ -140,6 +238,44 @@ mod tests {
 
     fn header(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    /// A header or claims with more values than allowed is refused before the parse, and one at
+    /// the limit is read, as is a text with many marks in it.
+    #[test]
+    fn the_parts_of_a_token_are_counted_before_they_are_parsed() {
+        let part = |json: &str| URL_SAFE_NO_PAD.encode(json);
+        let token = |header: &str, claims: &str| format!("{}.{}.eA", part(header), part(claims));
+        // An object, a name, a list and `n` numbers, counted as one more.
+        let of = |n: usize| format!("{{\"a\":[{}]}}", vec!["0"; n].join(","));
+        let what = |t: &str| unverified(t).map(|_| ()).map_err(|e| e.what);
+        assert_eq!(what(&token(&of(197), &of(1_997))), Ok(()));
+        assert_eq!(
+            what(&token(&of(198), "{}")),
+            Err("header has too many JSON values")
+        );
+        assert_eq!(
+            what(&token("{}", &of(1_998))),
+            Err("payload has too many JSON values")
+        );
+        let text = format!("{{\"a\":\"\\\"{}\"}}", ",[{:".repeat(5_000));
+        assert_eq!(what(&token("{}", &text)), Ok(()));
+        for (bad, why) in [
+            ("e30.e30", "expected three dot-separated parts"),
+            ("e30.e30.e30.e30", "expected three dot-separated parts"),
+            ("[.e30.e30", "header is not base64url JSON"),
+            ("e30.W10.e30", "payload is not base64url JSON"),
+        ] {
+            assert_eq!(what(bad), Err(why), "{bad}");
+        }
+
+        // The header of a token that this server signed is held to the same.
+        let header = |n: usize| {
+            let members = of(n).split_off(1);
+            CompactJws::parse(&token(&format!("{{\"alg\":\"EdDSA\",{members}"), "{}")).map(|_| ())
+        };
+        assert_eq!(header(195), Ok(()));
+        assert_eq!(header(196), Err("the header has too many JSON values"));
     }
 
     #[test]

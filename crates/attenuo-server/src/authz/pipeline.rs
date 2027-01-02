@@ -237,12 +237,14 @@ pub(super) struct ArgProbes<'a> {
 ///
 /// The bound limits the lookups and what they return, not the fingerprinting, whose cost is
 /// that of the request body (SR-99); the fingerprints kept meanwhile are those of the arguments
-/// that can still fit.
+/// that can still fit. Its texts take many times their bytes in memory while it runs, so it has a
+/// turn ([`crate::cpu_turn`]).
 pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> ArgProbes<'a> {
     let mut out = ArgProbes::default();
     let mut fit: BTreeMap<(usize, &str), Vec<Fingerprint>> = BTreeMap::new();
     // The first argument, in the order above, that has no room. None after it has.
     let mut full: Option<(usize, &str)> = None;
+    let turn = crate::cpu_turn::turns().take();
     for (name, value) in &call.arguments {
         if pinned.contains(name) {
             continue;
@@ -273,6 +275,7 @@ pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> A
             full = Some(last);
         }
     }
+    drop(turn);
     out.too_large.sort_unstable();
     let mut slot: HashMap<Fingerprint, usize> = HashMap::new();
     for ((_, name), fps) in fit {

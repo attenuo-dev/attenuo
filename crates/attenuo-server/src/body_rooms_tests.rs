@@ -195,7 +195,13 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
             1,
             "an upstream's answer to `initialize`",
         ),
-        ("proxy/testing.rs", ":Bytes,)->", 1, "the upstream of tests"),
+        ("proxy/testing.rs", ":Bytes)->", 2, "the upstream of tests"),
+        (
+            "proxy/guard.rs",
+            ":Bytes)->",
+            1,
+            "the last event of a stream",
+        ),
         (
             "tenancy/taken_out.rs",
             "into_data_stream(",
@@ -204,7 +210,7 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
         ),
         (
             "tenancy/access.rs",
-            ":Bytes,)->",
+            ":Bytes)->",
             1,
             "called with a body that was read",
         ),
@@ -213,6 +219,12 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
             "FromRequest<",
             1,
             "the extractor of the routes, on the reader",
+        ),
+        (
+            "routes/extract.rs",
+            "BytesRejection",
+            2,
+            "the answer to a body that the reader refused",
         ),
         (
             "scim/body.rs",
@@ -241,13 +253,16 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
         "Form<",
         "):Json<",
         "):axum::Json<",
-        ":Bytes,)->",
+        ":Bytes)->",
+        "BytesRejection",
+        "StringRejection",
         ",body:String,",
     ];
     let mut sources = crate::cluster::sources(true);
     sources.extend(crate::cluster::proxy_sources(true));
     assert!(sources.len() > 100, "the sources are read");
     for (name, code) in &sources {
+        let code = code.replace(",)", ")");
         for way in WAYS {
             let found = code.matches(way).count();
             let known = KNOWN_ONES

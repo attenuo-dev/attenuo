@@ -40,8 +40,6 @@ use std::time::Duration;
 
 use attenuo_token::jose::typ_is;
 use axum::http::StatusCode;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use jsonwebtoken::{Algorithm, Validation};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -574,22 +572,7 @@ type JsonObject = Map<String, Value>;
 
 /// Decode header and payload without verifying anything.
 fn peek(token: &str) -> Result<(JsonObject, JsonObject), ActorTokenError> {
-    let mut parts = token.split('.');
-    let (Some(h), Some(p), Some(_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(ActorTokenError::Malformed(
-            "expected three dot-separated parts".into(),
-        ));
-    };
-    let part = |s: &str, what: &str| -> Result<JsonObject, ActorTokenError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(s)
-            .map_err(|e| ActorTokenError::Malformed(format!("{what}: {e}")))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| ActorTokenError::Malformed(format!("{what}: {e}")))
-    };
-    Ok((part(h, "header")?, part(p, "payload")?))
+    attenuo_token::jose::unverified(token).map_err(|e| ActorTokenError::Malformed(e.to_string()))
 }
 
 /// Check `iss`, `aud`, `exp`, `nbf`, `iat` and `sub`; return `sub` and `exp`.
@@ -691,6 +674,8 @@ pub(crate) fn parse_spiffe_id(id: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
     use std::collections::BTreeMap;
 
     /// The `actor token issuer JWKS unavailable` line is bounded per `[[actor_trust]]` entry:

@@ -112,7 +112,7 @@ impl Harness {
         if let Some(bearer) = bearer {
             req = req.bearer_auth(bearer);
         }
-        let resp = req.body(body).send().await.unwrap();
+        let resp = common::answer_of(req.body(body)).await;
         let status = resp.status();
         if status == StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(resp.headers()["retry-after"], "1");

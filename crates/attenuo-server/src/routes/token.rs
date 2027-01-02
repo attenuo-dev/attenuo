@@ -1299,3 +1299,7 @@ mod tests {
         assert!(form_to_json(&Bytes::from("scope=nocolon")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "token_cost_tests.rs"]
+mod cost_tests;

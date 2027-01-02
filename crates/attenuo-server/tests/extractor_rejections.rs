@@ -6,6 +6,8 @@
 
 #![allow(clippy::field_reassign_with_default)]
 
+mod common;
+
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use attenuo_server::Config;
@@ -95,7 +97,7 @@ async fn send_as(
     if let Some(b) = body {
         req = req.body(b);
     }
-    let resp = req.send().await.unwrap();
+    let resp = common::answer_of(req).await;
     let status = resp.status();
     let content_type = resp
         .headers()

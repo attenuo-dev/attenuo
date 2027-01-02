@@ -3884,24 +3884,7 @@ fn unverifiable<'a>(
 
 /// Decode header and payload without verifying anything.
 fn peek(token: &str) -> Result<(JsonObject, JsonObject), AssertionError> {
-    let mut parts = token.split('.');
-    let (Some(h), Some(p), Some(_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(AssertionError::Malformed(
-            "expected three dot-separated parts",
-        ));
-    };
-    let part = |s: &str, what: &'static str| -> Result<JsonObject, AssertionError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(s)
-            .map_err(|_| AssertionError::Malformed(what))?;
-        serde_json::from_slice(&bytes).map_err(|_| AssertionError::Malformed(what))
-    };
-    Ok((
-        part(h, "header is not base64url JSON")?,
-        part(p, "payload is not base64url JSON")?,
-    ))
+    attenuo_token::jose::unverified(token).map_err(|e| AssertionError::Malformed(e.what))
 }
 
 /// For the fuzz targets ([`crate::fuzzing`]): [`parse_client_jwks`], with the SHA-256 of the

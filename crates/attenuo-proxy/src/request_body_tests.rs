@@ -173,13 +173,23 @@ fn the_count_is_never_below_what_a_parser_makes() {
 #[test]
 fn a_form_counts_its_fields_and_the_json_in_them() {
     for piece in [1, 2, 3, 100] {
-        assert_eq!(count("", true, piece), 2);
-        assert_eq!(count("a=1&b=2&c", true, piece), 6);
-        assert_eq!(count("a=%5B%7b%2C%2c%3A%3a%7B", true, piece), 2 + 7);
-        assert_eq!(count("a=[{,:", true, piece), 2 + 4);
+        assert_eq!(count("", true, piece), 5);
+        assert_eq!(count("a=1&b=2&c", true, piece), 9);
+        assert_eq!(count("a=%5B%7b%2C%2c%3A%3a%7B", true, piece), 5 + 7);
+        assert_eq!(count("a=[{,:", true, piece), 5 + 4);
         // A `%` that starts nothing hides no mark after it.
-        assert_eq!(count("a=%%5B%5%5B%[", true, piece), 2 + 3);
-        assert_eq!(count("a=%41%2f%5d", true, piece), 2);
+        assert_eq!(count("a=%%5B%5%5B%[", true, piece), 5 + 3);
+        assert_eq!(count("a=%41%2f%5d%2B", true, piece), 5);
+        // A field can be a list of words.
+        assert_eq!(count("a=b+c%20d e%0Af%09", true, piece), 5 + 5);
+        for white in (char::MIN..=char::MAX).filter(|c| c.is_whitespace()) {
+            let white = white.to_string();
+            let sent: String = white.bytes().map(|b| format!("%{b:02X}")).collect();
+            for white in [white, sent] {
+                let words = format!("a=b{white}c");
+                assert!(count(&words, true, piece) > 5, "{words:?}");
+            }
+        }
     }
     let form = |v: &'static str| {
         let mut h = HeaderMap::new();
@@ -193,7 +203,7 @@ fn a_form_counts_its_fields_and_the_json_in_them() {
 
     // The content type says how a body is counted, and braces are objects in both.
     for (of, name, want) in [
-        ("application/x-www-form-urlencoded", "a={%7B", 2 + 2 + 2 * 2),
+        ("application/x-www-form-urlencoded", "a={%7B", 5 + 2 + 2 * 2),
         ("application/json", "[{},{}]", 5 + 2 * 2),
         ("application/json", r#""a&b&c""#, 1),
     ] {
