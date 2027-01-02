@@ -219,7 +219,7 @@ impl ConsoleLimits {
     }
 
     /// Whether a session last seen at `last_seen` is to be marked as seen at `now`.
-    pub(crate) fn touch_due(&self, last_seen: i64, now: i64) -> bool {
+    pub fn touch_due(&self, last_seen: i64, now: i64) -> bool {
         now.saturating_sub(last_seen) >= self.touch_every_seconds
     }
 

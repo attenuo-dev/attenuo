@@ -49,6 +49,18 @@ pub(crate) async fn holding<F: Future>(held: impl Held + 'static, work: F) -> F:
     PLACE.scope(Arc::new(place), work).await
 }
 
+/// What `work` gives, and whether it had to be waited for: whether it was pending once.
+pub(crate) async fn waited<F: Future>(work: F) -> (F::Output, bool) {
+    let mut work = std::pin::pin!(work);
+    let mut waited = false;
+    let out = std::future::poll_fn(|cx| {
+        let polled = work.as_mut().poll(cx);
+        waited |= polled.is_pending();
+        polled
+    });
+    (out.await, waited)
+}
+
 /// The place of the request being served, for work of it that goes on elsewhere. `None` outside
 /// a request, and for one that holds no place.
 pub(crate) fn current() -> Option<Arc<Place>> {
