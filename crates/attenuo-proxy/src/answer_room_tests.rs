@@ -262,10 +262,11 @@ fn listen_streams_leave_places_for_calls() {
     assert!(listen(&a).is_ok());
     drop((of_a, others));
     assert_eq!(room.now().2, 0);
-    assert!((0..3)
-        .map(|_| listen(&a))
-        .collect::<Result<Vec<_>, _>>()
-        .is_ok());
+    // A refusal by the whole left nothing counted for `c`.
+    for of in [&a, &c] {
+        let all: Result<Vec<_>, _> = (0..3).map(|_| listen(of)).collect();
+        assert!(all.is_ok(), "{:?}", all.err());
+    }
 }
 
 /// The listen streams of a pool: three quarters of it, and at least one place is left for
