@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use attenuo_audit::LeaseCnf;
 use attenuo_policy::{ArgType, ToolAttrs};
@@ -1955,6 +1956,11 @@ async fn request_on(
         )
         .await
         .unwrap();
+    answer_on(stream).await
+}
+
+/// Read one answer on `stream` by its `Content-Length`: (status, body).
+async fn answer_on(stream: &mut tokio::net::TcpStream) -> (u16, Value) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -2035,6 +2041,49 @@ async fn tokens_on_one_connection_each_get_their_own_answer() {
             assert_eq!(a.status, StatusCode::OK, "{}", a.body);
         } else {
             a.refused(MISMATCH, "other token on the same TLS client");
+        }
+    }
+    h.stop().await;
+}
+
+/// A refused request whose body arrives after its head leaves the connection open for the next
+/// one, as a proxy that sends many clients' requests on one connection needs it. A body that is
+/// too long to be read off, or that does not arrive, is not waited for: the connection ends with
+/// the refusal.
+#[tokio::test]
+async fn a_refusal_before_the_body_is_read_keeps_the_connection() {
+    let h = Harness::start(Opts::default()).await;
+    let token = h.bound_to(Via::Fwd(Some(&h.certs.coder)), "coder").await;
+    for path in [
+        "/access/v1/evaluation",
+        "/access/v1/evaluations",
+        "/access/v1/search/action",
+    ] {
+        let mut conn = tcp(h.forwarded, "127.0.0.1".parse().unwrap()).await;
+        let head = |len: usize| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {len}\r\n\r\n"
+            )
+        };
+        let body = evaluation().to_string();
+        for _ in 0..2 {
+            conn.write_all(head(body.len()).as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            conn.write_all(body.as_bytes()).await.unwrap();
+            let (status, v) = answer_on(&mut conn).await;
+            assert_eq!(status, 401, "{path}: {v}");
+            assert_eq!(v["code"], REQUIRED, "{path}: {v}");
+        }
+        // A long body, and a short one that never arrives.
+        for len in [1 << 20, 10] {
+            let mut conn = tcp(h.forwarded, "127.0.0.1".parse().unwrap()).await;
+            conn.write_all(head(len).as_bytes()).await.unwrap();
+            let (status, v) = tokio::time::timeout(Duration::from_secs(5), answer_on(&mut conn))
+                .await
+                .expect("the refusal does not wait for the body");
+            assert_eq!(status, 401, "{path}: {v}");
+            assert_eq!(conn.read(&mut [0u8; 8]).await.unwrap(), 0, "{path}");
         }
     }
     h.stop().await;

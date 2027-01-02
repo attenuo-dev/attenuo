@@ -25,12 +25,15 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::Bytes;
+use attenuo_proxy::request_body;
+use axum::body::{Bytes, HttpBody as _};
 use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
-use axum::http::{Extensions, HeaderMap, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
+use futures_util::StreamExt as _;
 use serde::de::DeserializeOwned;
 
 use crate::body_rooms::Caller;
@@ -273,6 +276,34 @@ pub(crate) async fn read(
     state.body_rooms.read(headers, body, tenant, caller).await
 }
 
+/// The longest body [`read_off`] reads: what a body may be long without taking a room.
+const READ_OFF_BYTES: u64 = request_body::FREE_UNITS * request_body::BYTES_PER_UNIT as u64;
+/// How long [`read_off`] waits for it.
+const READ_OFF_WAIT: Duration = Duration::from_secs(1);
+
+/// Read a short `body` of a request that is refused already and throw it away, so that its
+/// HTTP/1 connection can carry the next request: a proxy sends those of many clients on one.
+/// A body that is longer, that does not arrive soon, or that the client sends only once it is
+/// asked to (`Expect: 100-continue`) is left, and the connection ends with the answer
+/// ([`crate::early_close`]).
+pub(crate) async fn read_off(headers: &HeaderMap, body: axum::body::Body) {
+    if headers.contains_key(header::EXPECT) || body.size_hint().lower() > READ_OFF_BYTES {
+        return;
+    }
+    let mut frames = body.into_data_stream();
+    let all = async {
+        let mut read = 0u64;
+        while let Some(Ok(frame)) = frames.next().await {
+            read += frame.len() as u64;
+            if read > READ_OFF_BYTES {
+                return;
+            }
+        }
+    };
+    // Late or not, the answer is the refusal.
+    let _ = tokio::time::timeout(READ_OFF_WAIT, all).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +312,34 @@ mod tests {
     struct Q {
         #[allow(dead_code)]
         from: Option<u64>,
+    }
+
+    /// A refused request's body is read off to its end when it is short, no further than
+    /// [`READ_OFF_BYTES`] when it is not, and not at all when the client waits to be asked for it.
+    #[tokio::test]
+    async fn a_refused_body_is_read_off_up_to_a_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const FRAME: usize = 10_000;
+        let most = usize::try_from(READ_OFF_BYTES).unwrap() / FRAME;
+        for (expect, frames, asked) in [
+            (false, most, most + 1),
+            (false, most * 10, most + 1),
+            (true, 1, 0),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::clone(&count);
+            let body = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |_| {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                let frame = (n < frames).then(|| Ok::<_, std::io::Error>(vec![b' '; FRAME]));
+                std::task::Poll::Ready(frame)
+            }));
+            let mut headers = HeaderMap::new();
+            if expect {
+                headers.insert(header::EXPECT, "100-continue".parse().unwrap());
+            }
+            read_off(&headers, body).await;
+            assert_eq!(count.load(Ordering::SeqCst), asked, "{expect} {frames}");
+        }
     }
 
     /// Two accounts that show the same name are two callers.

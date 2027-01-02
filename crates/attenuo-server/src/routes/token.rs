@@ -1301,5 +1301,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "token_cost_tests.rs"]
+#[path = "../token_cost_tests.rs"]
 mod cost_tests;

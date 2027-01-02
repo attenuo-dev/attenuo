@@ -222,6 +222,12 @@ fn every_request_body_is_read_by_the_reader_that_counts() {
         ),
         (
             "routes/extract.rs",
+            "into_data_stream(",
+            1,
+            "a body of a refused request, thrown away frame by frame: no parse, nothing kept",
+        ),
+        (
+            "routes/extract.rs",
             "BytesRejection",
             2,
             "the answer to a body that the reader refused",

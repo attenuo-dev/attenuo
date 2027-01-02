@@ -183,8 +183,8 @@ impl Asker {
 /// Run an AuthZEN request on the blocking pool, in steps around what is async.
 ///
 /// The bearer is checked first, before any of the body is read. A request with a bad bearer, or
-/// with none while `[authzen] allow_unsigned_chain` is off, gets its `401` then: nothing of its
-/// body is read, and it makes no fetch. With a bearer, a long body takes its room as the run's
+/// with none while `[authzen] allow_unsigned_chain` is off, gets its `401` then: nobody looks at
+/// its body, which is thrown away ([`super::extract::read_off`]), and it makes no fetch. With a bearer, a long body takes its room as the run's
 /// ([`crate::body_rooms`]). With an unsigned chain the PEP's credentials can be in the body, so
 /// it is read as one of a caller not known yet.
 ///
@@ -214,8 +214,14 @@ where
             caller_may_authenticate(s, bearer.as_ref())?;
             Ok(bearer)
         })
-        .await
-        .map_err(refused)?;
+        .await;
+    let bearer = match bearer {
+        Ok(bearer) => bearer,
+        Err(e) => {
+            super::extract::read_off(&headers, body).await;
+            return Err(refused(e));
+        }
+    };
     let caller = match &bearer {
         Some(b) => Caller::Known(attenuo_core::chain_id_of(&b.chain).unwrap_or_default()),
         None => unknown_caller(&parts.extensions),
@@ -1792,7 +1798,7 @@ pub(crate) fn attach_chain(
 }
 
 #[cfg(test)]
-#[path = "authzen_cost_tests.rs"]
+#[path = "../authzen_cost_tests.rs"]
 mod cost_tests;
 
 #[cfg(test)]
