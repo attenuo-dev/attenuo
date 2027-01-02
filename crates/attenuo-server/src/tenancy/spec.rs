@@ -206,6 +206,9 @@ pub struct TenantLimits {
     /// MCP session bindings of the tenant's proxy.
     #[serde(default)]
     pub max_sessions: Option<u64>,
+    /// Streams of the tenant's proxy open at once.
+    #[serde(default)]
+    pub max_streams: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -1175,6 +1178,7 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
             platform.max_policy_checks,
         )?,
         max_sessions: lower("max_sessions", limits.max_sessions, platform.max_sessions)?,
+        max_streams: lower("max_streams", limits.max_streams, platform.max_streams)?,
         // Only the platform sets a share by hand. A tenant's own value is an upper bound on
         // its share and nothing else: counting it as set would let one tenant write the whole
         // tenants' total into its own file and take it from the others.

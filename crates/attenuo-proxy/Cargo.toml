@@ -30,6 +30,7 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
+http-body = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }

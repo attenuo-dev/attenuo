@@ -44,6 +44,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,7 +91,7 @@ pub enum StreamEndCause {
     /// Any other lease reason from a custom authorizer (recorded).
     LeaseOther,
     /// The re-check could not run: a server-side limit, or the client did not read and the server
-    /// closed the stream ([`closing_unread`]); not recorded.
+    /// closed the stream ([`crate::relay`]); not recorded.
     RecheckUnavailable,
     /// The re-check failed for a reason that is not a lease or token judgement; not recorded.
     RecheckFailed,
@@ -467,6 +468,75 @@ impl StreamGuard {
         }
         written.map_or(EndRecord::None, EndRecord::Written)
     }
+
+    fn log_fields(&self) -> (&str, &str) {
+        self.record.as_ref().map_or(("", ""), |r| {
+            (r.server.as_str(), r.session.as_deref().unwrap_or_default())
+        })
+    }
+
+    /// Record, when it is to be recorded, and log that the stream ends because its re-check
+    /// `failed` at `now`. The id of the record.
+    async fn end_for(&self, failed: &Failed, now: OffsetDateTime) -> Option<Uuid> {
+        let end = if failed.recorded {
+            self.record_end(&failed.reason, failed.cause, now).await
+        } else {
+            EndRecord::None
+        };
+        let decision_id = end.id();
+        let (server, session) = self.log_fields();
+        tracing::warn!(
+            reason = ?failed.reason,
+            server = ?server,
+            session = %session,
+            chain_id = ?chain_id_of(&self.chain),
+            subject = ?self
+                .authorizer
+                .subject_log()
+                .show(&self.chain.originating_user.subject),
+            decision_id = ?decision_id,
+            record_suppressed = matches!(end, EndRecord::Suppressed(_)),
+            "ending response stream: re-check failed"
+        );
+        decision_id
+    }
+
+    /// The re-check of a stream that nobody reads: why it has to end now, if it has to.
+    pub(crate) async fn ends_unread(&self) -> Option<EndsUnread> {
+        let now = self.clock.now_utc();
+        let failed = self.check_detail(now).await.err();
+        (failed.is_some() || self.has_ended(now)).then_some(EndsUnread { failed, now })
+    }
+
+    /// The stream was closed for `ended`, which has no record yet.
+    pub(crate) async fn record_unread(&self, ended: EndsUnread) {
+        if let Some(failed) = &ended.failed {
+            self.end_for(failed, ended.now).await;
+        }
+    }
+}
+
+/// Why a stream that nobody reads has to end ([`StreamGuard::ends_unread`]).
+pub(crate) struct EndsUnread {
+    /// `None`: the credential it was opened with ended.
+    failed: Option<Failed>,
+    now: OffsetDateTime,
+}
+
+impl EndsUnread {
+    /// What a client that reads on is told.
+    pub(crate) fn told(&self) -> String {
+        self.failed.as_ref().map_or_else(
+            || "attenuo: stream ended".to_owned(),
+            |f| format!("attenuo: stream ended: {}", f.reason),
+        )
+    }
+
+    /// As the end is counted.
+    pub(crate) fn cause(&self) -> StreamEndCause {
+        let credential = StreamEndCause::UpstreamCredentialExpired;
+        self.failed.as_ref().map_or(credential, |f| f.cause)
+    }
 }
 
 /// The SSE event sent before a stream is ended for `reason`.
@@ -666,7 +736,7 @@ type BoxStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
 
 struct State {
     inner: BoxStream,
-    guard: StreamGuard,
+    guard: Arc<StreamGuard>,
     ticker: tokio::time::Interval,
     /// Fires at [`StreamGuard::ends_at`]. The clock decides whether the time has come; should
     /// it run behind the timer, the re-checks end the stream.
@@ -680,9 +750,7 @@ struct State {
 
 impl State {
     fn log_fields(&self) -> (&str, &str) {
-        self.guard.record.as_ref().map_or(("", ""), |r| {
-            (r.server.as_str(), r.session.as_deref().unwrap_or_default())
-        })
+        self.guard.log_fields()
     }
 
     /// End the stream because the credential it was opened with ended.
@@ -700,37 +768,36 @@ impl State {
 }
 
 std::thread_local! {
-    static CLOSING_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLOSING: std::cell::Cell<Option<StreamEndCause>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `close`, which drops the bodies of streams that are still open, because the server closes
-/// them and not because their clients went away: a stream is re-checked only while its client reads
-/// it, so one that nobody reads has to be closed from outside. Each stream dropped in it, on this
-/// thread, is logged as closed by the server and counted as
-/// [`StreamEndCause::RecheckUnavailable`].
-pub fn closing_unread<R>(close: impl FnOnce() -> R) -> R {
-    struct Before(bool);
+/// them and not because their clients went away ([`crate::relay`]). Each stream dropped in it, on
+/// this thread, is logged as closed by the server and counted as `cause`.
+pub(crate) fn closing<R>(cause: StreamEndCause, close: impl FnOnce() -> R) -> R {
+    struct Before(Option<StreamEndCause>);
     impl Drop for Before {
         fn drop(&mut self) {
-            CLOSING_UNREAD.with(|c| c.set(self.0));
+            CLOSING.with(|c| c.set(self.0));
         }
     }
-    let _before = Before(CLOSING_UNREAD.with(|c| c.replace(true)));
+    let _before = Before(CLOSING.with(|c| c.replace(Some(cause))));
     close()
 }
 
 impl Drop for State {
     /// The state is dropped exactly once, however the stream ended, so a listen stream is
     /// counted here ([`Authorizer::observe_stream_end`]). Dropped before it ended: the server
-    /// closed it ([`closing_unread`]), or the client went away (or the server shut down). Not a
+    /// closed it ([`closing`]), or the client went away (or the server shut down). Not a
     /// decision, so a log line, not an audit record.
     fn drop(&mut self) {
         if !self.done {
-            let by_server = CLOSING_UNREAD.with(std::cell::Cell::get);
-            if by_server {
-                self.cause = Some(StreamEndCause::RecheckUnavailable);
-            }
-            let by = if by_server { "server" } else { "client" };
+            self.cause = CLOSING.with(std::cell::Cell::get);
+            let by = if self.cause.is_some() {
+                "server"
+            } else {
+                "client"
+            };
             let (server, session) = self.log_fields();
             tracing::info!(
                 server = ?server,
@@ -770,6 +837,20 @@ pub fn guard_stream<S>(
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
 {
+    guard_stream_shared(inner, Arc::new(guard), Arc::default(), sse)
+}
+
+/// [`guard_stream`] with a guard that [`crate::relay`] asks too, when nobody reads the stream.
+/// `ended` is set once the stream's own re-check ends it: its end is recorded then.
+pub(crate) fn guard_stream_shared<S>(
+    inner: S,
+    guard: Arc<StreamGuard>,
+    ended: Arc<AtomicBool>,
+    sse: bool,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + guard.interval, guard.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -786,7 +867,7 @@ where
         done: false,
         cause: None,
     };
-    futures_util::stream::unfold(state, |mut st| async move {
+    futures_util::stream::unfold((state, ended), |(mut st, ended)| async move {
         if st.done {
             return None;
         }
@@ -803,28 +884,9 @@ where
                         }
                         continue;
                     };
+                    ended.store(true, Ordering::SeqCst);
+                    let decision_id = st.guard.end_for(&failed, now).await;
                     let reason = failed.reason;
-                    let end = if failed.recorded {
-                        st.guard.record_end(&reason, failed.cause, now).await
-                    } else {
-                        EndRecord::None
-                    };
-                    let decision_id = end.id();
-                    let (server, session) = st.log_fields();
-                    tracing::warn!(
-                        reason = ?reason,
-                        server = ?server,
-                        session = %session,
-                        chain_id = ?chain_id_of(&st.guard.chain),
-                        subject = ?st
-                            .guard
-                            .authorizer
-                            .subject_log()
-                            .show(&st.guard.chain.originating_user.subject),
-                        decision_id = ?decision_id,
-                        record_suppressed = matches!(end, EndRecord::Suppressed(_)),
-                        "ending response stream: re-check failed"
-                    );
                     st.done = true;
                     st.cause = Some(failed.cause);
                     let last = if st.sse {
@@ -832,7 +894,7 @@ where
                     } else {
                         Err(io::Error::other(format!("attenuo: stream ended: {reason}")))
                     };
-                    return Some((last, st));
+                    return Some((last, (st, ended)));
                 }
                 () = credential_end(&mut st.ends) => {
                     st.ends = None;
@@ -867,7 +929,7 @@ where
                             "response stream broken by the upstream"
                         );
                     }
-                    return Some((chunk, st));
+                    return Some((chunk, (st, ended)));
                 }
             }
         }
@@ -1306,7 +1368,7 @@ mod tests {
             true,
         ));
         assert!(ended.next().await.is_none());
-        closing_unread(|| drop((open, ended)));
+        closing(StreamEndCause::RecheckUnavailable, || drop((open, ended)));
         drop(guard_stream(ticking(), listen_guard(&auth, &chain), true));
         let causes = [
             StreamEndCause::UpstreamEof,
@@ -1359,7 +1421,7 @@ mod tests {
         let mut ended = Box::pin(guard_stream(nothing, listen_guard(&auth, &chain), true));
         assert!(ended.next().await.is_none());
         drop(open());
-        closing_unread(|| drop((open(), ended)));
+        closing(StreamEndCause::RecheckUnavailable, || drop((open(), ended)));
         drop(open());
 
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();

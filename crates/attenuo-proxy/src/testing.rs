@@ -1073,6 +1073,8 @@ pub struct StaticAuthorizer {
     fail_results: Arc<std::sync::atomic::AtomicBool>,
     room: Option<Arc<tokio::sync::Semaphore>>,
     rooms_held: Arc<Mutex<Vec<bool>>>,
+    message_rooms: Arc<Mutex<Option<Vec<crate::auth::Room>>>>,
+    rejections_take: Arc<Mutex<std::time::Duration>>,
     hints: Arc<Mutex<Vec<ObservedHints>>>,
     ask_for: std::collections::HashSet<String>,
     contexts: Arc<Mutex<Vec<crate::auth::CallContext>>>,
@@ -1329,6 +1331,21 @@ impl StaticAuthorizer {
     fn note_room(&self) {
         let has = crate::auth::Room::current().is_some();
         self.rooms_held.lock().expect("rooms mutex").push(has);
+        let mut kept = self.message_rooms.lock().expect("message rooms mutex");
+        if let Some(kept) = kept.as_mut() {
+            kept.extend(crate::auth::Room::of_message());
+        }
+    }
+
+    /// With `on`, keep the room in memory of each message recorded, as a record does that is
+    /// not written yet; without, let all of them go.
+    pub fn keep_message_rooms(&self, on: bool) {
+        *self.message_rooms.lock().expect("message rooms mutex") = on.then(Vec::new);
+    }
+
+    /// Make [`Authorizer::record_rejection_checked`] take so long.
+    pub fn slow_rejections(&self, time: std::time::Duration) {
+        *self.rejections_take.lock().expect("rejections mutex") = time;
     }
 
     /// Make [`Authorizer::record_result`] fail with `label_error` (or succeed again).
@@ -1584,6 +1601,10 @@ impl Authorizer for StaticAuthorizer {
     ) -> Option<uuid::Uuid> {
         self.rejection_attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let time = *self.rejections_take.lock().expect("rejections mutex");
+        if !time.is_zero() {
+            tokio::time::sleep(time).await;
+        }
         if self
             .fail_rejections
             .load(std::sync::atomic::Ordering::SeqCst)

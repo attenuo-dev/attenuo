@@ -471,6 +471,7 @@ max_pending_approvals = 100
 max_policy_bytes = 1048576
 max_policy_checks = 5000000
 max_sessions = 1000
+max_streams = 100
 dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
 
@@ -487,6 +488,7 @@ max_pending_approvals = 50
 max_policy_bytes = 65536
 max_policy_checks = 500000
 max_sessions = 500
+max_streams = 50
 
 [tenancy.imports.gamma]
 marker = "sha256:0000000000000000000000000000000000000000000000000000000000000000"

@@ -2647,6 +2647,7 @@ mod tests {
                 name: name.to_owned(),
                 audit: None,
                 sessions: None,
+                streams: None,
             }));
             let start = Instant::now();
             for _ in 0..10 {
@@ -2955,11 +2956,13 @@ mod tests {
             max_policy_bytes: 1 << 20,
             max_policy_checks: 1 << 20,
             max_sessions: 10,
+            max_streams: 10,
             explicit: crate::config::ExplicitShares {
                 max_in_flight: true,
                 replay_capacity: true,
                 audit_queue_max: true,
                 max_sessions: true,
+                max_streams: true,
             },
         }
     }

@@ -22,13 +22,14 @@ use tower_http::trace::TraceLayer;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::answer_room::{self, AnswerRoom, Meter, NoStream, Principal, StreamPlace, TooDear};
 use crate::auth::{
     AuthDecision, AuthError, Authenticated, Authorizer, CallContext, ClientCertThumbprint,
     DroppedResponsesOn, RequestAuth, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
 };
 use crate::config::{ProxyConfig, SharedBodyRoom};
 use crate::filter::{list_kinds_by_shape, same_id, ListFilter, ListKind};
-use crate::guard::{disown_stream, disown_stream_end, guard_stream, StreamEndCause, StreamGuard};
+use crate::guard::{disown_stream, disown_stream_end, StreamEndCause, StreamGuard};
 use crate::jsonrpc::{
     self, approval_required_response, attenuo_error, denied_response, denied_response_with, id_of,
     is_passthrough_method, is_request, method_of, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
@@ -44,7 +45,8 @@ use crate::label::{
 use crate::listed::ListedTools;
 use crate::log_window::{bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
-use crate::request_body::{self, BodyCaller, BodyLimits, BodyRefused, ReadBody};
+use crate::relay;
+use crate::request_body::{self, BodyCaller, BodyLimits, BodyRefused, ReadBody, Values};
 use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen};
 use crate::session::{
     session_digest, session_tag, BindOutcome, SessionCheck, SessionOwner, SessionRegistry,
@@ -80,6 +82,11 @@ pub const REASON_SESSION_REGISTRY_FULL: &str = "session_registry_full";
 /// the caller's principal (root lease) already holds `max_sessions_per_principal` live
 /// bindings at that upstream (SR-49).
 pub const REASON_TOO_MANY_SESSIONS: &str = "too_many_sessions";
+
+/// Reason code (JSON-RPC `data.reason`, HTTP 429) of a request whose answer could be one more
+/// stream when the caller's principal (root lease) has as many open, or calls in progress, as
+/// it may ([`crate::ProxyConfig::max_streams_per_principal`]). Nothing was decided or sent.
+pub const REASON_TOO_MANY_STREAMS: &str = "too_many_streams";
 
 /// How long the proxy waits for the upstream to acknowledge the `DELETE` of a session it
 /// refused to bind (SR-49).
@@ -248,13 +255,20 @@ async fn buffer_scanned(
     state: &AppState,
     sender: &Sender,
     server: &str,
+    chain: &DelegationChain,
     resp: reqwest::Response,
     deadline: tokio::time::Instant,
     origin: &MessageOrigin,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = match read_upstream_body(resp, state.max_upstream_body, deadline).await {
+    let values = match media_of_headers(&headers) {
+        Media::EventStream => Values::of_events(),
+        Media::Json | Media::Other => Values::default(),
+    };
+    let mut meter = state.meter(chain, values);
+    let read = read_upstream_body(resp, state.max_upstream_body, deadline, &mut meter);
+    let bytes = match read.await {
         Ok(b) => b,
         Err(UpstreamBodyError::TooLarge) => {
             return upstream_body_too_large(state.max_upstream_body)
@@ -270,13 +284,20 @@ async fn buffer_scanned(
             let events = sse_events(
                 futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
                 state.max_upstream_body,
+                None,
                 Some(answer_free(state.authorizer.clone(), state.logs.clone())),
             );
-            let events = label_stream(events, origin_labeller(state, origin));
-            build_response(status, &headers, Body::from_stream(events))
+            let labeller = origin_labeller(state, origin).holding(meter.held());
+            let events = label_stream(events, labeller);
+            let body = Body::from_stream(events);
+            // The whole body took its places, and holds them until the last event is taken.
+            let body = relay::parts(body, meter.held(), state.response_timeout);
+            build_response(status, &headers, body)
         }
         Media::Json if !bytes.is_empty() => {
-            let mut value = match serde_json::from_slice::<Value>(&bytes) {
+            let parsed = serde_json::from_slice::<Value>(&bytes);
+            drop(bytes);
+            let mut value = match parsed {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(
@@ -289,13 +310,16 @@ async fn buffer_scanned(
             };
             answer_free(state.authorizer.clone(), state.logs.clone())(&mut value);
             if !value.is_null() {
-                origin_labeller(state, origin).label_value(&mut value).await;
+                let labeller = origin_labeller(state, origin).holding(meter.held());
+                labeller.label_value(&mut value).await;
             }
             if value.is_null() {
                 return build_response(status, &headers, Body::empty());
             }
             let body = serde_json::to_vec(&value).unwrap_or_default();
-            build_response(status, &headers, Body::from(body))
+            drop(value);
+            let body = relay::whole(body, meter.held(), state.response_timeout);
+            build_response(status, &headers, body)
         }
         // Empty, or of another media type: the proxy can label nothing in it, so nothing of
         // it is relayed but the status.
@@ -376,6 +400,8 @@ struct AppState {
     listed: Arc<ListedTools>,
     /// [`ProxyConfig::max_upstream_body_bytes`].
     max_upstream_body: usize,
+    /// [`ProxyConfig::answer_room`].
+    answers: Arc<AnswerRoom>,
     /// [`ProxyConfig::max_request_body_bytes`] and [`ProxyConfig::max_request_body_values`].
     body_limits: BodyLimits,
     /// [`ProxyConfig::body_room`].
@@ -413,6 +439,17 @@ struct AppState {
 }
 
 impl AppState {
+    /// The part of the principal of `chain` (its root lease) in the room of the answers.
+    fn answers_of(&self, chain: &DelegationChain) -> Arc<Principal> {
+        let root = chain.hops.first().map_or("", |h| h.lease.0.as_str());
+        self.answers.of(root)
+    }
+
+    /// What counts an answer to `chain` whose bytes are counted as `values` says.
+    fn meter(&self, chain: &DelegationChain, values: Values) -> Meter {
+        Meter::new(self.answers_of(chain), values, self.max_upstream_body)
+    }
+
     /// The echo check of an event stream that answers a request of `sender` ([`EchoCheck`]),
     /// when that carried a credential.
     fn echo_check(&self, sender: &Sender, server: &str) -> Option<EchoCheck> {
@@ -475,6 +512,13 @@ pub fn router_with_clock(
         values: config.max_request_body_values.max(1),
     };
     let body_room = config.body_room.clone();
+    let answers = config.answer_room.clone().unwrap_or_else(|| {
+        AnswerRoom::new(
+            answer_room::WHOLE,
+            crate::SessionPool::named("streams", None, config.max_streams),
+            config.max_streams_per_principal,
+        )
+    });
     let record_window = config.record_window;
     let record_window_max_keys = config.record_window_max_keys;
     // The caller's client, for every upstream, when it gives one (a tenant's, bound by its
@@ -624,6 +668,7 @@ pub fn router_with_clock(
         screen_lists,
         listed: Arc::new(ListedTools::new()),
         max_upstream_body,
+        answers,
         body_limits,
         body_room,
         awaited: Arc::new(AwaitedResults::with_keep(awaited_keep)),
@@ -1642,7 +1687,6 @@ async fn adopt_session(
     requested: Option<&str>,
     opens_session: bool,
     opens_urls: bool,
-    deadline: Option<tokio::time::Instant>,
     protocol_version: Option<&HeaderValue>,
     response: &mut Response,
 ) {
@@ -1660,8 +1704,7 @@ async fn adopt_session(
         response.headers_mut().remove(HEADER_MCP_SESSION_ID);
         return;
     }
-    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + state.response_timeout);
-    if initialize_failed(state, deadline, response).await {
+    if initialize_failed(response) {
         tracing::warn!(
             session = %session_tag(&sid),
             "upstream named a session id on a failed answer to initialize; header removed"
@@ -1728,80 +1771,22 @@ async fn adopt_session(
     }
 }
 
-/// Does the successful answer to `initialize` in `response` hold no usable session? Only an
-/// `application/json` body is looked at: it is read whole (bounded by
-/// `max_upstream_body_bytes`, and by the request's response `deadline`, shared with the wait
-/// for the headers) and put back, and it failed when it is not one JSON-RPC response with a
-/// `result` and no `error`. A body that cannot be read replaces the response, as a buffered
-/// body that cannot be read does elsewhere: `502` `upstream_body_too_large` over the bound,
-/// `504` `upstream_timeout` past the deadline, `502` `upstream_unreachable` when the
-/// connection fails; it counts as failed. An SSE answer is relayed as it streams and not looked
-/// at here: it does not fail. Any other answer (no body, no `Content-Type`, another media type)
-/// fails: it holds no answer to `initialize`.
-async fn initialize_failed(
-    state: &AppState,
-    deadline: tokio::time::Instant,
-    response: &mut Response,
-) -> bool {
+/// What [`buffer_and_rewrite`] leaves with a JSON answer that is one JSON-RPC response with a
+/// `result` and no `error`.
+#[derive(Clone, Copy)]
+struct HasResult;
+
+/// Does the successful answer to `initialize` in `response` hold no usable session? A JSON
+/// answer fails when it is not one JSON-RPC response with a `result` and no `error`
+/// ([`HasResult`]). An SSE answer is relayed as it streams and not looked at here: it does not
+/// fail. Any other answer (no body, no `Content-Type`, another media type, which the client gets
+/// as `application/octet-stream`) fails: it holds no answer to `initialize`.
+fn initialize_failed(response: &Response) -> bool {
     match media_of_headers(response.headers()) {
-        Media::Json => {}
-        // Relayed as it streams, and not looked at: binds.
-        Media::EventStream => return false,
-        // No body that can answer `initialize` (none, no `Content-Type`, another type, which
-        // the client gets as `application/octet-stream`): no session the client can use.
-        Media::Other => return true,
+        Media::Json => response.extensions().get::<HasResult>().is_none(),
+        Media::EventStream => false,
+        Media::Other => true,
     }
-    let limit = state.max_upstream_body;
-    let mut stream = std::mem::take(response.body_mut()).into_data_stream();
-    let mut out = Vec::new();
-    /// Why the body could not be read.
-    enum Unread {
-        TooLarge,
-        Timeout,
-        Failed,
-    }
-    let read = loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Err(_) => break Err(Unread::Timeout),
-            Ok(None) => break Ok(()),
-            Ok(Some(Err(_))) => break Err(Unread::Failed),
-            Ok(Some(Ok(chunk))) if out.len() + chunk.len() > limit => break Err(Unread::TooLarge),
-            Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
-        }
-    };
-    let (status, reason, message) = match read {
-        Ok(()) => {
-            let ok = serde_json::from_slice::<Value>(&out)
-                .ok()
-                .is_some_and(|v| v.get("result").is_some() && v.get("error").is_none());
-            *response.body_mut() = Body::from(out);
-            return !ok;
-        }
-        Err(Unread::TooLarge) => {
-            *response = upstream_body_too_large(limit);
-            return true;
-        }
-        Err(Unread::Timeout) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            REASON_UPSTREAM_TIMEOUT,
-            "attenuo: upstream timed out",
-        ),
-        Err(Unread::Failed) => (
-            StatusCode::BAD_GATEWAY,
-            REASON_UPSTREAM_UNREACHABLE,
-            "attenuo: upstream unreachable",
-        ),
-    };
-    tracing::error!(reason, "upstream answer to initialize could not be read");
-    let body = attenuo_error(
-        Value::Null,
-        CODE_UPSTREAM,
-        reason,
-        message,
-        Some(serde_json::json!({ "reason": reason })),
-    );
-    *response = json_response(status, &body);
-    true
 }
 
 /// The upstream answered `404` to a `POST` or `DELETE` that carried session id `sid` (which
@@ -2008,6 +1993,32 @@ async fn read_request_body(
     })
 }
 
+/// The refusal of a request, whose JSON-RPC id is `id` when it is one, for which there is no
+/// place among the streams open ([`AnswerRoom`]). Nothing was sent.
+fn no_stream(full: NoStream, id: Value) -> Response {
+    let (status, code, reason, message) = match full {
+        NoStream::Principal => (
+            StatusCode::TOO_MANY_REQUESTS,
+            CODE_TOO_MANY,
+            REASON_TOO_MANY_STREAMS,
+            "attenuo: too many open streams and calls in progress for this principal; close one or try again later",
+        ),
+        NoStream::Room(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            CODE_UNAVAILABLE,
+            REASON_OVERLOADED,
+            "attenuo: temporarily unavailable: overloaded",
+        ),
+    };
+    tracing::debug!(?full, "request refused: no place for one more stream");
+    let data = serde_json::json!({ "reason": reason });
+    let body = attenuo_error(id, code, reason, message, Some(data));
+    let mut resp = json_response(status, &body);
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// Why reading an upstream body failed.
 enum UpstreamBodyError {
     TooLarge,
@@ -2015,33 +2026,67 @@ enum UpstreamBodyError {
 }
 
 /// Read an upstream body, at most `limit` bytes (checked against `Content-Length` first, then
-/// while reading), all of it by `deadline` (the request's, [`send_upstream`]).
+/// while reading), all of it by `deadline` (the request's, [`send_upstream`]). It is read only as
+/// far as `meter` has places for it, which waits for them until the same deadline.
 async fn read_upstream_body(
     resp: reqwest::Response,
     limit: usize,
     deadline: tokio::time::Instant,
+    meter: &mut Meter,
 ) -> Result<Bytes, UpstreamBodyError> {
-    if resp.content_length().is_some_and(|n| n > limit as u64) {
+    let declared = resp.content_length().unwrap_or(0);
+    let Some(declared) = usize::try_from(declared).ok().filter(|n| *n <= limit) else {
         return Err(UpstreamBodyError::TooLarge);
-    }
-    let mut out = Vec::new();
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next = match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(next) => next,
-            Err(_) => {
-                tracing::error!("upstream body not complete by the response deadline");
-                return Err(UpstreamBodyError::Failed(UpstreamFailure::Timeout));
+    };
+    let read = async {
+        let dear = |_: TooDear| UpstreamBodyError::TooLarge;
+        meter.expect(declared).await.map_err(dear)?;
+        let mut out = Vec::with_capacity(declared);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let failed = |e| UpstreamBodyError::Failed(UpstreamFailure::Transport(e));
+            let chunk = chunk.map_err(failed)?;
+            if out.len() + chunk.len() > limit {
+                return Err(UpstreamBodyError::TooLarge);
             }
-        };
-        let Some(chunk) = next else { break };
-        let chunk = chunk.map_err(|e| UpstreamBodyError::Failed(UpstreamFailure::Transport(e)))?;
-        if out.len() + chunk.len() > limit {
-            return Err(UpstreamBodyError::TooLarge);
+            meter.read(&chunk).await.map_err(dear)?;
+            out.extend_from_slice(&chunk);
         }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(out))
+        Ok(Bytes::from(out))
+    };
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!("upstream body not complete by the response deadline");
+            Err(UpstreamBodyError::Failed(UpstreamFailure::Timeout))
+        })
+}
+
+/// Read an upstream body that is not relayed to its end, as [`read_upstream_body`] does, and keep
+/// nothing of it: whether it is empty.
+async fn upstream_body_is_empty(
+    resp: reqwest::Response,
+    limit: usize,
+    deadline: tokio::time::Instant,
+) -> Result<bool, UpstreamBodyError> {
+    let read = async {
+        let mut read = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let failed = |e| UpstreamBodyError::Failed(UpstreamFailure::Transport(e));
+            read += chunk.map_err(failed)?.len();
+            if read > limit {
+                return Err(UpstreamBodyError::TooLarge);
+            }
+        }
+        Ok(read == 0)
+    };
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!("upstream body not complete by the response deadline");
+            Err(UpstreamBodyError::Failed(UpstreamFailure::Timeout))
+        })
 }
 
 fn upstream_body_too_large(limit: usize) -> Response {
@@ -2327,9 +2372,16 @@ async fn passthrough_request(
             Ok(sender) => sender,
             Err(e) => return user_credential_failed(&state.logs, &server, e, &[]),
         };
-        tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
-        let limit = state.max_upstream_body;
+        // Before anything is sent: the listen stream is open from then on. A `DELETE` only frees
+        // things, so it is not refused; its answer hardly ever is a stream ([`stream_response`]).
+        let place = match (!is_delete).then(|| state.answers_of(&chain).stream(true)) {
+            None => None,
+            Some(Ok(place)) => Some(place),
+            Some(Err(full)) => return no_stream(full, Value::Null),
+        };
+        tracing::debug!(%method, "forwarding transparently");
+        let guard = state.stream_guard(&who, &server, session_id.as_deref());
         // Who gets what the upstream sends on its own in the answer (a `DELETE`'s, a `GET`'s).
         let version = protocol_version_of(&headers);
         let origin = message_origin(
@@ -2385,9 +2437,9 @@ async fn passthrough_request(
                     && (upstream.has_credential()
                         || media_of_headers(resp.headers()) == Media::Json) =>
             {
-                buffer_scanned(&state, &sender, &server, resp, deadline, &origin).await
+                buffer_scanned(&state, &sender, &server, &chain, resp, deadline, &origin).await
             }
-            Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None, &origin),
+            Ok(resp) if is_delete => stream_response(&state, resp, guard, place, None, &origin),
             // The listen stream lives as long as the client keeps it open: re-check it
             // (SR-28), count its end, and bound its `stream.end` records per chain and
             // reason. List answers on it (replayed on a resumed stream) are filtered, and
@@ -2405,8 +2457,7 @@ async fn passthrough_request(
                     // An error, not the listen stream: its status is the answer.
                     labeller = labeller.dropping_errors_without_id();
                 }
-                let guard = state
-                    .stream_guard(&who, &server, session_id.as_deref())
+                let guard = guard
                     .listen(state.stream_end_records.clone())
                     .ending_at(sender.stream_end())
                     .ending_when(sender.stream_ends_when());
@@ -2417,10 +2468,11 @@ async fn passthrough_request(
                     server: server.clone(),
                 });
                 stream_response_sse(
+                    &state,
                     resp,
                     None,
                     guard,
-                    limit,
+                    place.expect("a listen stream has its place"),
                     Some(filter),
                     screen,
                     Some(labeller),
@@ -2433,13 +2485,13 @@ async fn passthrough_request(
             Ok(resp)
                 if upstream.has_credential() || media_of_headers(resp.headers()) == Media::Json =>
             {
-                buffer_scanned(&state, &sender, &server, resp, deadline, &origin).await
+                buffer_scanned(&state, &sender, &server, &chain, resp, deadline, &origin).await
             }
             Ok(resp) => stream_response(
                 &state,
                 resp,
-                Some(state.stream_guard(&who, &server, session_id.as_deref())),
-                limit,
+                guard,
+                place,
                 state.echo_check(&sender, &server),
                 &origin,
             ),
@@ -2467,7 +2519,6 @@ async fn passthrough_request(
             session_id.as_deref(),
             false,
             false,
-            None,
             version.as_ref(),
             &mut response,
         )
@@ -2859,9 +2910,6 @@ struct PostTiming {
     upstream: Option<Duration>,
     /// When the upstream's response headers arrived.
     upstream_done: Option<Instant>,
-    /// The request's response deadline: its headers, and a body the proxy buffers, must be in
-    /// by then (`upstream_response_timeout_seconds`, counted from the send).
-    deadline: Option<tokio::time::Instant>,
     /// What sent the request to the upstream, for the `DELETE` of a session its answer opened.
     sender: Option<Sender>,
 }
@@ -3002,7 +3050,6 @@ async fn post_request(
             session_id.as_deref(),
             timing.initialize,
             timing.opens_urls,
-            timing.deadline,
             version.as_ref(),
             &mut response,
         )
@@ -3234,6 +3281,31 @@ async fn handle_post_inner(
         // The answer may have taken a while: a lease check from before it is not the last one.
         screened.recheck |= screened.lease_check.is_some();
     }
+    // A place among the streams open, before anything is decided: whether the answer is a stream
+    // is known only once the upstream has done what it was asked for.
+    let place = if carried_request && !messages.is_empty() && lease_refused.is_none() {
+        match state.answers_of(chain).stream(false) {
+            Ok(place) => Some(place),
+            Err(full) => {
+                // As above: a token whose lease is not live gets the refusal of its lease.
+                let now = state.clock.now_utc();
+                if let Err(e) = state.authorizer.check_active(chain, now).await {
+                    let tool = refused_tool_name(messages.first().and_then(method_of));
+                    let id =
+                        record_lease_refusal(state, who, server, session_id, tool, &e, now).await;
+                    return unauthorized_with(&state.logs, e, id, state.challenge_extras(server));
+                }
+                let id = if is_batch {
+                    Value::Null
+                } else {
+                    id_of(&messages[0])
+                };
+                return no_stream(full, id);
+            }
+        }
+    } else {
+        None
+    };
     for msg in messages {
         // An allowed call before this message was re-checked before it was screened.
         screened.recheck |= !screened.allowed.is_empty();
@@ -3368,7 +3440,6 @@ async fn handle_post_inner(
     // The headers, and a body the proxy buffers, must be in by then; a streamed body is not
     // cut by it.
     let deadline = tokio::time::Instant::now() + state.response_timeout;
-    timing.deadline = Some(deadline);
     let sender = &*timing.sender.insert(sender);
     let req = sender
         .request(Method::POST, req_headers)
@@ -3434,14 +3505,14 @@ async fn handle_post_inner(
         // it then takes: an answer to an earlier call is labelled here (SR-85), and one to an
         // earlier list request filtered (SR-87). Any other response is dropped. A `POST` whose
         // client sent no request gets no body at all: the client reads none.
-        if !carried_request {
+        let Some(place) = place else {
             let status = resp.status();
             let upstream_headers = resp.headers().clone();
             drop(resp);
             let mut response = build_response(status, &upstream_headers, Body::empty());
             add_decision_header(&mut response, &screened.decision_ids);
             return response;
-        }
+        };
         let answers = Arc::new(
             BodyAnswers::post(own_ids, own_calls, screened.list_requests.clone()).held(hold),
         );
@@ -3525,10 +3596,11 @@ async fn handle_post_inner(
                 server: server.to_owned(),
             });
             stream_response_sse(
+                state,
                 resp,
                 prelude,
                 guard,
-                state.max_upstream_body,
+                place,
                 Some(filter),
                 screen,
                 labeller,
@@ -3543,15 +3615,15 @@ async fn handle_post_inner(
             // answer, to this request or to a call remembered while it was read.
             let status = resp.status();
             let upstream_headers = resp.headers().clone();
-            let read = read_upstream_body(resp, state.max_upstream_body, deadline).await;
+            let empty = upstream_body_is_empty(resp, state.max_upstream_body, deadline).await;
             // What is pending once the body is in, not as the headers arrived.
             let lists_now = lists.may_answer();
             let own_calls = labeller.as_ref().is_some_and(Labeller::has_own_calls);
-            match read {
-                Ok(b) if b.is_empty() && status.is_success() && !screened.replies.is_empty() => {
+            match empty {
+                Ok(true) if status.is_success() && !screened.replies.is_empty() => {
                     own_replies(&screened, is_batch)
                 }
-                Ok(b) if b.is_empty() => build_response(status, &upstream_headers, Body::empty()),
+                Ok(true) => build_response(status, &upstream_headers, Body::empty()),
                 // The upstream lost the session: its body is dropped, but the `404` stays, so
                 // the binding is ended ([`forget_lost_session`]) and the client opens a new
                 // session. The request's own calls stay awaited until they expire, as after any
@@ -4328,7 +4400,9 @@ async fn buffer_and_rewrite(
     // or left with nothing, so the binding ends ([`forget_lost_session`]) and the client opens
     // a new session. A body that holds the upstream's credential is a `502` at any status.
     let session_lost = status == StatusCode::NOT_FOUND && in_session;
-    let bytes = match read_upstream_body(resp, state.max_upstream_body, deadline).await {
+    let mut meter = state.meter(chain, Values::default());
+    let read = read_upstream_body(resp, state.max_upstream_body, deadline, &mut meter);
+    let bytes = match read.await {
         Ok(b) => b,
         Err(UpstreamBodyError::TooLarge) if session_lost => return session_unknown(),
         Err(UpstreamBodyError::TooLarge) => {
@@ -4394,9 +4468,11 @@ async fn buffer_and_rewrite(
                 error = ?e.to_string(),
                 "upstream JSON response did not parse; passing through"
             );
-            return build_response(status, &headers, Body::from(bytes));
+            let body = relay::whole(bytes.into(), meter.held(), state.response_timeout);
+            return build_response(status, &headers, body);
         }
     };
+    drop(bytes);
     if sender.echoes_secret_in_value(&value) {
         return withheld(Some(&value));
     }
@@ -4455,6 +4531,7 @@ async fn buffer_and_rewrite(
     // An upstream error must not read as the proxy's stream end (`id: null`, `-32001`).
     disown_stream_end(&mut value);
     if let Some(labeller) = labeller {
+        let labeller = labeller.clone().holding(meter.held());
         let withheld = labeller.label_value(&mut value).await.withheld;
         if withheld > 0 {
             tracing::warn!(withheld, "results withheld: they could not be labelled");
@@ -4478,8 +4555,15 @@ async fn buffer_and_rewrite(
         value = Value::Array(items);
     }
 
+    let has_result = value.get("result").is_some() && value.get("error").is_none();
     let body = serde_json::to_vec(&value).unwrap_or_default();
-    build_response(status, &headers, Body::from(body))
+    drop(value);
+    let body = relay::whole(body, meter.held(), state.response_timeout);
+    let mut response = build_response(status, &headers, body);
+    if has_result {
+        response.extensions_mut().insert(HasResult);
+    }
+    response
 }
 
 /// Record the tool names of the `tools/list` results in `body` (SR-25) and report the tools'
@@ -4566,42 +4650,44 @@ fn media_of_headers(headers: &HeaderMap) -> Media {
         .map_or(Media::Other, |v| media_of(v.as_bytes()))
 }
 
-/// Stream the body of a `DELETE` or of an error answer to a `GET` back without buffering.
-/// With a `guard`, the stream is re-checked and ended when the check fails (SR-28). An SSE
+/// Stream the body of a `DELETE` or of an error answer to a `GET` back without buffering. The
+/// stream is re-checked and ended when the check fails (SR-28). An SSE
 /// body is relayed event by event ([`sse_events`]), so the proxy's final event never lands
 /// inside a partial upstream event, with the responses in it dropped ([`answer_free`]). Any
 /// other (not JSON, which [`buffer_scanned`] reads) is not relayed: the status stays and the
-/// body is dropped, as the proxy can label nothing in it.
-/// `limit` bounds one buffered SSE event (`max_upstream_body_bytes`).
+/// body is dropped, as the proxy can label nothing in it. So is an SSE body without a `place`
+/// among the streams open when none is free.
 fn stream_response(
     state: &AppState,
     resp: reqwest::Response,
-    guard: Option<StreamGuard>,
-    limit: usize,
+    guard: StreamGuard,
+    place: Option<StreamPlace>,
     echo: Option<EchoCheck>,
     origin: &MessageOrigin,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = if is_event_stream(&headers) {
+        let free = || state.answers_of(&guard.chain).stream_if_free();
+        let Ok(place) = place.map_or_else(free, Ok) else {
+            tracing::debug!("event stream dropped: no place for one more stream");
+            return build_response(status, &headers, Body::empty());
+        };
+        let meter = state.meter(&guard.chain, Values::of_events());
+        let held = meter.held();
         let framed = sse_events(
             resp.bytes_stream(),
-            limit,
+            state.max_upstream_body,
+            Some(meter),
             Some(answer_free(state.authorizer.clone(), state.logs.clone())),
         );
         // What the upstream sends on its own is recorded before it is relayed, after the
         // credential check, as on every SSE path.
-        let labeller = origin_labeller(state, origin);
-        match guard {
-            Some(guard) => Body::from_stream(guard_stream(
-                scan_events(framed, echo, |events| {
-                    Box::pin(label_stream(events, labeller))
-                }),
-                guard,
-                true,
-            )),
-            None => Body::from_stream(label_stream(framed, labeller)),
-        }
+        let labeller = origin_labeller(state, origin).holding(held.clone());
+        let events = scan_events(framed, echo, |events| {
+            Box::pin(label_stream(events, labeller))
+        });
+        relay::stream(events, guard, held, place, state.response_timeout)
     } else {
         // Neither JSON nor SSE: the proxy cannot find the messages in it, so it can neither
         // drop the responses nor record what the upstream says on its own. It is not relayed:
@@ -4612,12 +4698,7 @@ fn stream_response(
                 "upstream body of another media type to a DELETE or a GET error dropped"
             );
         }
-        drop(resp);
-        let none = futures_util::stream::empty::<Result<Bytes, std::io::Error>>();
-        match guard {
-            Some(guard) => Body::from_stream(guard_stream(none, guard, false)),
-            None => Body::empty(),
-        }
+        Body::empty()
     };
     build_response(status, &headers, body)
 }
@@ -4629,10 +4710,11 @@ fn stream_response(
 /// first ([`crate::guard::disown_stream_end`]).
 #[allow(clippy::too_many_arguments)]
 fn stream_response_sse<F>(
+    state: &AppState,
     resp: reqwest::Response,
     prelude: Option<Bytes>,
     guard: StreamGuard,
-    limit: usize,
+    place: StreamPlace,
     filter: Option<F>,
     screen: Option<StreamScreen>,
     labeller: Option<Labeller>,
@@ -4643,7 +4725,10 @@ where
 {
     let status = resp.status();
     let headers = resp.headers().clone();
-    let events = sse_events(resp.bytes_stream(), limit, filter);
+    let meter = state.meter(&guard.chain, Values::of_events());
+    let held = meter.held();
+    let limit = state.max_upstream_body;
+    let events = sse_events(resp.bytes_stream(), limit, Some(meter), filter);
     // Before the screen and the labeller: an event that holds the secret is never relayed.
     let echo = echo.map(|e| EchoCheck {
         strike: labeller.clone(),
@@ -4655,12 +4740,13 @@ where
             None => events,
         };
         match labeller {
-            Some(l) => Box::pin(label_stream(events, l)),
+            Some(l) => Box::pin(label_stream(events, l.holding(held.clone()))),
             None => events,
         }
     });
     let prelude = futures_util::stream::iter(prelude.map(Ok::<_, std::io::Error>));
-    let body = Body::from_stream(guard_stream(prelude.chain(events), guard, true));
+    let events = prelude.chain(events);
+    let body = relay::stream(events, guard, held, place, state.response_timeout);
     build_response(status, &headers, body)
 }
 
@@ -4670,17 +4756,19 @@ where
 /// events, each written again from the fields the proxy read in it ([`crate::sse`]), and no
 /// upstream event left in the shape of the proxy's own stream-end event
 /// ([`crate::guard::disown_stream_end`]; the guard appends that one). With a `filter`, it runs
-/// over every JSON-RPC message, in the same pass that parses each event.
-fn sse_events<S, E, F>(upstream: S, limit: usize, filter: Option<F>) -> Events
+/// over every JSON-RPC message, in the same pass that parses each event. `meter` counts each
+/// event, and waits until there is a place for a long one.
+fn sse_events<S, E, F>(upstream: S, limit: usize, meter: Option<Meter>, filter: Option<F>) -> Events
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::error::Error + Send + Sync + 'static,
     F: FnMut(&mut Value) + Send + 'static,
 {
     match filter {
-        Some(mut f) => Box::pin(crate::sse::rewrite_stream(
+        Some(mut f) => Box::pin(crate::sse::rewrite_metered(
             upstream,
             limit,
+            meter,
             move |msg: &mut Value| {
                 f(msg);
                 disown_stream_end(msg);
@@ -4689,7 +4777,7 @@ where
         // A look-alike stream-end event is written again after framing, so the limit is
         // checked once more on what goes out.
         None => Box::pin(crate::sse::held_to(
-            disown_stream(crate::sse::frame_stream(upstream, limit)),
+            disown_stream(crate::sse::frame_metered(upstream, limit, meter)),
             limit,
         )),
     }
@@ -4864,7 +4952,7 @@ mod tests {
             let upstream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
                 Bytes::from_static(event.as_bytes()),
             )]);
-            sse_events(upstream, limit, None::<fn(&mut Value)>)
+            sse_events(upstream, limit, None, None::<fn(&mut Value)>)
                 .collect::<Vec<_>>()
                 .await
         };
@@ -4889,6 +4977,20 @@ mod tests {
             exact[0].is_ok(),
             "an event at the limit as written is relayed"
         );
+    }
+
+    /// The events of a stream with no filter are counted as all others are.
+    #[tokio::test]
+    async fn an_event_with_no_filter_is_counted() {
+        use futures_util::StreamExt;
+        let pool = crate::SessionPool::named("whole", None, 1);
+        let room = AnswerRoom::new(crate::answer_room::WHOLE, pool, 1);
+        let meter = Meter::new(room.of("a"), Values::of_events(), 64 * 1024);
+        let event = format!("data: \"{}\"\n\n", "x".repeat(40_000));
+        let upstream = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(event))]);
+        let mut events = sse_events(upstream, 64 * 1024, Some(meter), None::<fn(&mut Value)>);
+        assert!(events.next().await.unwrap().is_ok());
+        assert_eq!(room.now().0, crate::answer_room::WHOLE.medium - 1);
     }
 
     /// As SR-107 for key fetches: a resolver that answers `localhost` with an address off this

@@ -31,6 +31,8 @@ use axum::body::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 
+use crate::answer_room::Meter;
+
 /// The largest single event the proxy buffers by default (the proxy passes
 /// `[proxy] max_upstream_body_bytes`).
 pub const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
@@ -427,37 +429,128 @@ impl SseFramer {
     }
 }
 
-/// Run every chunk of `upstream` through `push` and emit what it returns, skipping empty
-/// output. A transport error or an error from `push` ends the stream with that error.
-fn process_stream<S, E>(
+/// The most bytes of a stream that are read at once. What arrives together is counted together
+/// ([`Meter`]), so that many small messages that arrive in one chunk do not cost what a large one
+/// does.
+const AT_ONCE: usize = 8 * 1024;
+
+/// What an upstream's bytes run through.
+trait Reads {
+    /// The events that `bytes` complete, as they go on.
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, io::Error>;
+    /// What was read of the event that is not complete.
+    fn incomplete(&self) -> &[u8];
+}
+
+impl Reads for SseFramer {
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, io::Error> {
+        SseFramer::push(self, bytes)
+    }
+
+    fn incomplete(&self) -> &[u8] {
+        &self.cut.buf
+    }
+}
+
+/// An [`SseRewriter`] with its callback.
+struct Rewriting<F> {
+    rewriter: SseRewriter,
+    f: F,
+}
+
+impl<F: FnMut(&mut Value)> Reads for Rewriting<F> {
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, io::Error> {
+        self.rewriter.push(bytes, &mut self.f)
+    }
+
+    fn incomplete(&self) -> &[u8] {
+        &self.rewriter.cut.buf
+    }
+}
+
+/// The state of [`process_stream`].
+struct Process<S, R> {
     upstream: S,
-    push: impl FnMut(&[u8]) -> Result<Vec<u8>, io::Error> + Send + 'static,
+    /// What arrived and was not read yet.
+    arrived: Bytes,
+    reads: R,
+    meter: Option<Meter>,
+    /// An event was completed, and what came of it is handed on, or dropped.
+    next: bool,
+    failed: bool,
+}
+
+impl<S, R, E> Process<S, R>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    R: Reads,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    async fn events(&mut self) -> Option<Result<Vec<u8>, io::Error>> {
+        loop {
+            if std::mem::take(&mut self.next) {
+                // Asked for more: what was handed on before is out of memory.
+                if let Some(meter) = &mut self.meter {
+                    meter.next(self.reads.incomplete());
+                }
+            }
+            if self.arrived.is_empty() {
+                self.arrived = match self.upstream.next().await? {
+                    Ok(chunk) => chunk,
+                    Err(e) => return Some(Err(io::Error::other(e))),
+                };
+            }
+            let bytes = self.arrived.split_to(self.arrived.len().min(AT_ONCE));
+            if let Some(meter) = &mut self.meter {
+                if meter.read(&bytes).await.is_err() {
+                    return Some(Err(too_large()));
+                }
+            }
+            let before = self.reads.incomplete().len() + bytes.len();
+            let out = match self.reads.push(&bytes) {
+                Ok(out) => out,
+                Err(e) => return Some(Err(e)),
+            };
+            self.next = self.reads.incomplete().len() < before;
+            if !out.is_empty() {
+                if let Some(meter) = &self.meter {
+                    meter.held().goes_on();
+                }
+                return Some(Ok(out));
+            }
+        }
+    }
+}
+
+/// Run `upstream` through `reads` and emit what comes of it, skipping empty output. With a
+/// `meter`, a long event is read only as far as there is a place for it. A transport error, an
+/// error from `reads` or an event that costs too much ends the stream with that error.
+fn process_stream<S, R, E>(
+    upstream: S,
+    reads: R,
+    meter: Option<Meter>,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    R: Reads + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    futures_util::stream::unfold(
-        (upstream, push, false),
-        |(mut upstream, mut push, failed)| async move {
-            if failed {
-                return None;
-            }
-            loop {
-                match upstream.next().await {
-                    None => return None,
-                    Some(Err(e)) => {
-                        return Some((Err(io::Error::other(e)), (upstream, push, true)))
-                    }
-                    Some(Ok(chunk)) => match push(&chunk) {
-                        Err(e) => return Some((Err(e), (upstream, push, true))),
-                        Ok(out) if out.is_empty() => continue,
-                        Ok(out) => return Some((Ok(Bytes::from(out)), (upstream, push, false))),
-                    },
-                }
-            }
-        },
-    )
+    let process = Process {
+        upstream,
+        arrived: Bytes::new(),
+        reads,
+        meter,
+        next: false,
+        failed: false,
+    };
+    futures_util::stream::unfold(process, |mut process| async move {
+        if process.failed {
+            return None;
+        }
+        let events = process.events().await?;
+        process.failed = events.is_err();
+        Some((events.map(Bytes::from), process))
+    })
 }
 
 /// Wrap an upstream byte stream so that every JSON-RPC message in its events passes through
@@ -466,14 +559,28 @@ where
 pub fn rewrite_stream<S, E>(
     upstream: S,
     limit: usize,
-    mut f: impl FnMut(&mut Value) + Send + 'static,
+    f: impl FnMut(&mut Value) + Send + 'static,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let mut rewriter = SseRewriter::with_limit(limit);
-    process_stream(upstream, move |chunk| rewriter.push(chunk, &mut f))
+    rewrite_metered(upstream, limit, None, f)
+}
+
+/// [`rewrite_stream`], each event of it counted by `meter`, when there is one.
+pub(crate) fn rewrite_metered<S, E>(
+    upstream: S,
+    limit: usize,
+    meter: Option<Meter>,
+    f: impl FnMut(&mut Value) + Send + 'static,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let rewriter = SseRewriter::with_limit(limit);
+    process_stream(upstream, Rewriting { rewriter, f }, meter)
 }
 
 /// Wrap an upstream byte stream so that it yields whole events only, unchanged but for a
@@ -488,8 +595,20 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let mut framer = SseFramer::with_limit(limit);
-    process_stream(upstream, move |chunk| framer.push(chunk))
+    frame_metered(upstream, limit, None)
+}
+
+/// [`frame_stream`], each event of it counted by `meter`, when there is one.
+pub(crate) fn frame_metered<S, E>(
+    upstream: S,
+    limit: usize,
+    meter: Option<Meter>,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    process_stream(upstream, SseFramer::with_limit(limit), meter)
 }
 
 /// `inner` (whole events, as [`frame_stream`] yields them, after any later rewrite) with every
@@ -884,5 +1003,74 @@ mod tests {
         assert_eq!(&first[..], b"data: {\"mark\":1,\"marked\":true}\n\n");
         assert!(s.next().await.unwrap().is_err());
         assert!(s.next().await.is_none());
+    }
+
+    fn metered(
+        chunks: impl Stream<Item = Bytes> + Send + Unpin + 'static,
+    ) -> (
+        std::sync::Arc<crate::answer_room::AnswerRoom>,
+        crate::answer_room::Held,
+        impl Stream<Item = Result<Bytes, io::Error>> + Unpin,
+    ) {
+        use crate::answer_room::{AnswerRoom, WHOLE};
+        use crate::request_body::Values;
+        let pool = crate::SessionPool::named("whole", None, 1);
+        let room = AnswerRoom::new(WHOLE, pool, 1);
+        let meter = Meter::new(room.of("a"), Values::of_events(), 64 * 1024);
+        let held = meter.held();
+        let chunks = chunks.map(Ok::<_, io::Error>);
+        let events = rewrite_metered(chunks, 64 * 1024, Some(meter), |_: &mut Value| {});
+        (room, held, Box::pin(events))
+    }
+
+    /// Small events take no place, however many arrive at once, and all of them go on.
+    #[tokio::test]
+    async fn small_events_that_arrive_together_take_no_place() {
+        let event = format!("data: {{\"text\":\"{}\"}}\n\n", "x".repeat(500));
+        let many = event.into_bytes().repeat(2_000);
+        let chunks = futures_util::stream::iter([Bytes::from(many.clone())]);
+        let (room, held, mut events) = metered(chunks);
+        let mut got = Vec::new();
+        while let Some(event) = events.next().await {
+            got.extend_from_slice(&event.unwrap());
+            assert_eq!(held.since(), None);
+            assert_eq!(room.now().0, 64);
+        }
+        assert!(got == many);
+    }
+
+    /// A long event has its place from the part that needs it until the next one is asked for,
+    /// and its time starts again when it goes on. One that costs too much ends the stream.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_event_has_a_place_until_the_next_is_asked_for() {
+        use futures_util::FutureExt;
+        let (send, chunks) = channel();
+        let (room, held, mut events) = metered(chunks);
+        send(&format!("data: [\"{}", "x".repeat(40_000)));
+        assert!(events.next().now_or_never().is_none());
+        assert_eq!(room.now().0, 63);
+        let first = held.since().unwrap();
+        let later = std::time::Duration::from_secs(5);
+        tokio::time::advance(later).await;
+        send("\"]\n\n");
+        let event = events.next().await.unwrap().unwrap();
+        assert!(event.len() > 40_000);
+        assert_eq!(room.now().0, 63);
+        assert_eq!(held.since(), Some(first + later));
+        assert!(events.next().now_or_never().is_none());
+        assert_eq!(room.now().0, 64);
+        send(&format!("data: {}", "[".repeat(50_000)));
+        assert!(events.next().await.unwrap().is_err());
+        assert!(events.next().await.is_none());
+    }
+
+    /// What sends text, and the stream of it.
+    fn channel() -> (impl Fn(&str), impl Stream<Item = Bytes> + Send + Unpin) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|bytes| (bytes, rx))
+        });
+        let send = move |text: &str| tx.send(Bytes::from(text.to_owned())).unwrap();
+        (send, Box::pin(stream))
     }
 }

@@ -1019,8 +1019,10 @@ async fn a_call_whose_policies_cost_too_much_is_refused_by_both_paths() {
         same_decision(&h, "long", &call(&long)).await,
         Err("policy_cost_exceeded".into())
     );
+    // Longer than a digest in hex, in which a few of these letters can stand side by side.
+    let part = &long[..65];
     let (_, answer) = h.proxy(&call(&long)).await;
-    assert!(!answer.to_string().contains("aaaa"), "{answer}");
+    assert!(!answer.to_string().contains(part), "{answer}");
     let audit = h.audit().await;
     let refused: Vec<_> = audit
         .iter()
@@ -1030,7 +1032,7 @@ async fn a_call_whose_policies_cost_too_much_is_refused_by_both_paths() {
     for e in refused {
         assert_eq!(e["record"]["decision"], "deny");
         assert_eq!(e["record"]["tool"], "read_file");
-        assert!(!e.to_string().contains("aaaa"), "{e}");
+        assert!(!e.to_string().contains(part), "{e}");
     }
     let counted = "attenuo_decisions_total{decision=\"deny\",reason=\"policy_cost_exceeded\"} 3\n";
     let metrics = h.state.metrics.render();

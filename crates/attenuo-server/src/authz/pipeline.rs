@@ -301,12 +301,13 @@ pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> A
     out
 }
 
-/// The most bytes of text in the arguments of a short call ([`is_short`]).
+/// The most bytes of text in the arguments of a short call, or in a short result ([`is_short`]).
 pub(crate) const SHORT_TEXTS: usize = 16 * 1024;
 
-/// Whether the texts and names in the arguments of `call` have at most [`SHORT_TEXTS`] bytes. To
-/// compare them takes less memory than the request body may hold anyway, so it waits for nobody.
-fn is_short(call: &ToolCall) -> bool {
+/// Whether the texts and names in `values`, the arguments of a call say, have at most
+/// [`SHORT_TEXTS`] bytes. To compare them, or to take their fingerprints, takes no more memory
+/// than what carried them may hold anyway, so it waits for nobody.
+fn is_short<'a>(values: impl IntoIterator<Item = &'a serde_json::Value>) -> bool {
     use serde_json::Value;
 
     /// What is left of `room` after the texts in `value`, if anything.
@@ -320,8 +321,9 @@ fn is_short(call: &ToolCall) -> bool {
             Value::Null | Value::Bool(_) | Value::Number(_) => Some(room),
         }
     }
-    let all = &mut call.arguments.values();
-    all.try_fold(SHORT_TEXTS, |room, v| after(v, room))
+    let mut values = values.into_iter();
+    values
+        .try_fold(SHORT_TEXTS, |room, v| after(v, room))
         .is_some()
 }
 
@@ -650,25 +652,34 @@ impl Pipeline {
         Some(work())
     }
 
-    /// The turn to compare the texts of `call`, which take many times their bytes in memory
-    /// meanwhile, when there is no line for it: without tenancy a call that is not
-    /// [short](is_short) waits for a turn of a core ([`crate::cpu_turn`]).
-    fn turn_of_a_core(&self, call: &ToolCall) -> Option<crate::cpu_turn::CpuTurn<'static>> {
-        let needed = self.turns.is_none() && !is_short(call);
+    /// The turn to work on the texts of `values`, which take many times their bytes in memory
+    /// meanwhile, when there is no line for it: without tenancy those that are not
+    /// [short](is_short) wait for a turn of a core ([`crate::cpu_turn`]).
+    fn turn_of_a_core<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a serde_json::Value>,
+    ) -> Option<crate::cpu_turn::CpuTurn<'static>> {
+        let needed = self.turns.is_none() && !is_short(values);
         needed.then(|| crate::cpu_turn::turns().take())
     }
 
     /// [`in_turn`](Self::in_turn) for work that is done whether or not its request still waits
-    /// for it: the record of a result, whose call has run.
-    pub(crate) fn in_turn_to_the_end<R>(&self, work: impl FnOnce() -> R) -> R {
+    /// for it: the record of `result`, whose call has run. Without tenancy a long one waits for a
+    /// turn of a core.
+    pub(crate) fn in_turn_to_the_end<R>(
+        &self,
+        result: &serde_json::Value,
+        work: impl FnOnce() -> R,
+    ) -> R {
         let turn = self.turns.as_ref().map(|turns| {
             let waiting = Instant::now();
             let turn = turns.take_to_the_end(&self.tenant);
             self.metrics.observe_turn_wait(waiting.elapsed());
             turn
         });
+        let core = self.turn_of_a_core([result]);
         let out = work();
-        drop(turn);
+        drop((turn, core));
         out
     }
 
@@ -2218,7 +2229,7 @@ impl Pipeline {
             too_large,
             pairs: _,
         }) = self.in_turn(until, || {
-            let _core = self.turn_of_a_core(call);
+            let _core = self.turn_of_a_core(call.arguments.values());
             arg_probes(call, &pinned)
         })
         else {
@@ -2942,6 +2953,12 @@ pub(super) async fn record_on_blocking_pool<R: Send + 'static>(
     pipeline: &Arc<Pipeline>,
     f: impl FnOnce(&Pipeline) -> R + Send + 'static,
 ) -> R {
+    // And what the value takes at the proxy, which is free no sooner than the value.
+    let message = Room::of_message();
+    let f = move |p: &Pipeline| {
+        let _message = message;
+        f(p)
+    };
     let Some(places) = pipeline.records.clone() else {
         return on_blocking_pool(pipeline, f).await;
     };

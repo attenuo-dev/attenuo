@@ -4,6 +4,12 @@ This page says what state an attenuo server keeps, how to back it up while it ru
 
 `scripts/backup-restore-smoke.sh` runs every step on this page against a real server and checks the results. The integration test `crates/attenuo-cli/tests/audit_backup.rs` covers the same path in `cargo test`.
 
+The smoke test also sends SIGKILL to its own server after revoking a lease
+and restarts it on the same SQLite files. It checks that the old audit head
+still has the same hash at its sequence number, a revoked lease stays
+revoked, a live lease works and the chain grows. This covers loss of the
+server process. A power failure can also lose writes held in the OS cache.
+
 `attenuo audit backup` is new in 0.3.0. With 0.2.1 or older, use [stop and copy](#stop-and-copy) or SQLite's own backup.
 
 ## What to back up

@@ -187,8 +187,10 @@ pub(crate) mod vault_for_tests;
 pub mod rollback;
 // Used by the integration tests.
 pub mod routes;
-// Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
+// The places for long answers and for long request bodies (ADR-0014).
+pub(crate) mod answer_rooms;
 pub(crate) mod body_rooms;
+// Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
 pub(crate) mod session_shares;
 // The listener that the console's identity provider calls (ADR-0045).
 pub(crate) mod scim;
@@ -827,7 +829,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .proxy
         .apply(ProxyConfig::new(config.server.listen, upstreams))
         .with_max_request_body_values(state.body_rooms.max_values())
-        .with_body_room(state.body_rooms.known_of(None));
+        .with_body_room(state.body_rooms.known_of(None))
+        .with_answer_room(state.answer_rooms.of_default());
     // With tenancy on, the default tenant's sessions count in the whole of `[proxy]
     // max_sessions` that the tenants' shares are part of ([`session_shares`]). Off, nothing
     // changes: `max_sessions` alone bounds them.

@@ -253,6 +253,8 @@ max_request_body_bytes = 103
 session_ttl_seconds = 104
 max_sessions = 105
 max_sessions_per_principal = 106
+max_streams = 1111
+max_streams_per_principal = 1112
 record_window_seconds = 107
 record_window_max_keys = 108
 list_filter = "policy"
@@ -350,6 +352,7 @@ max_pending_approvals = 186
 max_policy_bytes = 187
 max_policy_checks = 188
 max_sessions = 189
+max_streams = 1189
 dropped_audit_kids = ["left-out-kid"]
 [tenancy.overrides.acme]
 max_in_flight = 191
@@ -361,6 +364,7 @@ max_pending_approvals = 196
 max_policy_bytes = 197
 max_policy_checks = 198
 max_sessions = 199
+max_streams = 1199
 "#;
 
 const FILES: PolicyFiles<'static> = PolicyFiles {
@@ -523,6 +527,8 @@ const FULL_CANONICAL: &str = r#"
     "max_request_body_bytes": 103,
     "max_sessions": 105,
     "max_sessions_per_principal": 106,
+    "max_streams": 1111,
+    "max_streams_per_principal": 1112,
     "max_upstream_body_bytes": 102,
     "record_window_max_keys": 108,
     "record_window_seconds": 107,
@@ -552,6 +558,7 @@ const FULL_CANONICAL: &str = r#"
     "max_policy_bytes": 187,
     "max_policy_checks": 188,
     "max_sessions": 189,
+    "max_streams": 1189,
     "overrides": {
       "acme": {
         "max_in_flight": 191,
@@ -562,7 +569,8 @@ const FULL_CANONICAL: &str = r#"
         "max_pending_approvals": 196,
         "max_policy_bytes": 197,
         "max_policy_checks": 198,
-        "max_sessions": 199
+        "max_sessions": 199,
+        "max_streams": 1199
       }
     },
     "rate_limit_max_keys": 182,
@@ -678,7 +686,7 @@ const FULL_CANONICAL: &str = r#"
 "#;
 
 /// The SHA-256 of [`FULL_CANONICAL`] in its canonical form.
-const FULL_DIGEST: &str = "aef1a7a6cf0128533924ebeab01df4bfbda0a1f21c55c94f77a778e0f3564483";
+const FULL_DIGEST: &str = "e26eb712a4a3ae03c409f8ddd58721e76963f90d78b09b4a3d2764e8abd96c99";
 
 /// The canonical form and the digest of a fixed config. A change of either is a change of the
 /// digest between two versions: the nodes of a cluster that runs both show a difference that is
