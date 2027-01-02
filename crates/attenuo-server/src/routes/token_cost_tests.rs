@@ -33,8 +33,8 @@ fn server() -> (tempfile::TempDir, Arc<AppState>, TenantCtx) {
 }
 
 /// The units of `body`, and the most bytes it holds while it is read and answered, its own
-/// included, and what is wrong with it: the steps of [`exchange`] for it, on one thread. The actor token is kept, as it is
-/// while a key for it is fetched.
+/// included, and what is wrong with it: the steps of [`exchange`] for it, on one thread. The actor
+/// token is kept, as it is while a key for it is fetched.
 fn cost(
     (state, tenant): (&Arc<AppState>, &TenantCtx),
     form: bool,
