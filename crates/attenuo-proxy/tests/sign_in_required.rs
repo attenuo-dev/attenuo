@@ -3,6 +3,7 @@
 
 mod user_source;
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use attenuo_core::{Decision, DecisionRecord, DelegationChain, ToolCall};
@@ -212,8 +213,9 @@ async fn without_a_page_the_answer_has_no_address() {
         format!("attenuo: sign-in required: {TEXT}")
     );
     let data = error["data"].as_object().unwrap();
-    let members: Vec<&str> = data.keys().map(String::as_str).collect();
-    assert_eq!(members, ["code", "decision_id", "reason"]);
+    // In any order: how a JSON object keeps its members depends on the features of the build.
+    let members: BTreeSet<&str> = data.keys().map(String::as_str).collect();
+    assert_eq!(members, BTreeSet::from(["code", "decision_id", "reason"]));
 }
 
 /// The four kinds of message of a batch: an allowed call, a denied one, a notification and a
