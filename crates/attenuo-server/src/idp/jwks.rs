@@ -32,8 +32,9 @@
 //! Trust: a key URL's certificate is checked against the web PKI roots built in (the
 //! `webpki-roots` set), plus, for an entry that sets `ca_pem_path`, the CA certificates in that
 //! file ([`read_ca_pem`]). The extra roots are added to the built-in ones, never replace them,
-//! and belong to that entry's client alone: another entry, and every other outbound client of
-//! the server, does not trust them (the checkpoint sink has its own `[audit.sink]
+//! and only the entries of one list that name that file share the client that has them
+//! ([`CaClients`]): another entry, and every other outbound client of the server, does not trust
+//! them (the checkpoint sink has its own `[audit.sink]
 //! ca_pem_path`). Nothing here can turn verification or the hostname check off.
 
 use std::str::FromStr;

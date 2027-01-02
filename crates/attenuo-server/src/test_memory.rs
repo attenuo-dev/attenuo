@@ -18,7 +18,7 @@ struct Counting;
 fn add(bytes: i64) {
     // Not counted while the thread ends.
     let _ = HELD.try_with(|held| {
-        held.set(held.get() + bytes);
+        held.set(held.get().wrapping_add(bytes));
         let _ = PEAK.try_with(|peak| peak.set(peak.get().max(held.get())));
     });
 }

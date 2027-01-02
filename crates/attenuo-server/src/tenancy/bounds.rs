@@ -37,8 +37,8 @@ pub(crate) const MAX_TENANT_PARTS: usize = 200_000;
 /// `[` and `{` outside a string and a comment. Each value of the parsed file, each entry of a
 /// list and each table, also one that a dotted key makes, has one of its own, so the file has
 /// no more of them than that. What a parse and the state of a tenant take in memory follows
-/// from their number, and not from the size of the file: a table that two bytes make (`.a`)
-/// takes about 1 KiB.
+/// from their number more than from the size of the file: a table that two bytes make (`.a`)
+/// takes about 1 KiB, and a blank line about 50 bytes while the file is parsed.
 ///
 /// The tokens are those the parser of the file reads, so the two cannot disagree on where a
 /// string ends. They are counted one by one and none is kept.
@@ -95,8 +95,8 @@ fn parts_of(table: &toml::Table) -> usize {
 
 /// The most HTTP clients with CA certificates or a SPIFFE bundle of their own that a tenant's
 /// file may ask for: one for each CA file that a list names (the key fetches of `[[agents]]`,
-/// `[[peps]]`, `[[idps]]` and `[[actor_trust]]`, the bundle fetches, the token brokers, the
-/// export sinks), and one for each SPIFFE bundle state file. A client takes about 50 KiB with a
+/// `[[peps]]`, `[[idps]]` and `[[actor_trust]]`, the bundle fetches), one for each token broker
+/// and each export sink with a CA file, and one for each SPIFFE bundle state file. A client takes about 50 KiB with a
 /// small file and under 1 MiB with the largest, and lives as long as the tenant's state. The
 /// other files a tenant names take about their own size.
 pub(crate) const MAX_TENANT_CLIENTS: usize = 1_024;
@@ -109,7 +109,8 @@ pub(crate) fn clients(clients: usize) -> Result<(), String> {
         return Err(format!(
             "{} needs {clients} HTTP clients, one for each file that ca_pem_path, \
              tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
-             in a list; at most {MAX_TENANT_CLIENTS} are allowed",
+             in a list, and one for each token broker and export sink with a ca_pem_path; at \
+             most {MAX_TENANT_CLIENTS} are allowed",
             super::spec::TENANT_FILE
         ));
     }

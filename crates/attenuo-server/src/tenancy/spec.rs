@@ -640,8 +640,8 @@ pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
     state().map_err(|e: String| format!("tenant `{id}`: {}", short(e, parent)))
 }
 
-/// The largest `tenant.toml` that [`moved_now`] reads. The path rule has room for 16 MiB, which
-/// takes seconds to parse; this is room for more than a thousand entries.
+/// The largest `tenant.toml` that [`moved_now`] reads. A load reads up to 4 MiB
+/// ([`MAX_TENANT_FILE_BYTES`]), which takes long to parse; this is room for more than a thousand entries.
 pub(crate) const LOOK_BYTES: u64 = 256 * 1024;
 
 /// How long [`moved_now`] follows the paths of one tenant.
@@ -792,6 +792,8 @@ fn read_files(
     })?;
     check_keys(&table)?;
     bounds::check(&table)?;
+    // Before the second parse: together they would take half as much again.
+    drop(table);
     let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -1168,6 +1170,9 @@ enum Use {
     /// share its client ([`crate::idp::jwks::CaClients`]), those of two lists do not. They
     /// are bounded in number ([`crate::tenancy::bounds::clients`]).
     Ca(&'static str),
+    /// As [`Ca`](Self::Ca), of a token broker or an export sink: each has a client of its own,
+    /// whatever file another one names.
+    OwnCa,
     /// A [`NotSecret`](Self::NotSecret) that says what the policies are checked against: the tool
     /// catalog and the schema. What is made of one takes many times its size, so it has the bound
     /// of `tenant.toml` ([`MAX_TENANT_FILE_BYTES`]).
@@ -1219,7 +1224,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         let (secret, ca) = (at("client_secret_path"), at("ca_pem_path"));
         out.push((secret, &mut b.client_secret_path, Use::Secret));
         if let Some(v) = b.ca_pem_path.as_mut() {
-            out.push((ca, v, Use::Ca("[[token_brokers]]")));
+            out.push((ca, v, Use::OwnCa));
         }
     }
     for (section, list) in [
@@ -1303,11 +1308,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
                 &mut s.hmac_secret_path,
                 Use::SecretOfSink,
             ),
-            (
-                "ca_pem_path",
-                &mut s.ca_pem_path,
-                Use::Ca("[[audit.export]]"),
-            ),
+            ("ca_pem_path", &mut s.ca_pem_path, Use::OwnCa),
             (
                 "client_cert_pem_path",
                 &mut s.client_cert_pem_path,
@@ -1346,10 +1347,11 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
     let mut marked = Marked::default();
     let mut named = Vec::new();
     let mut with_client = BTreeSet::new();
+    let mut own_clients = 0;
     let mut resolved_bytes = 0;
     for (field, path, usage) in path_fields(file) {
         let canonical = match usage {
-            Use::NotSecret | Use::Ca(_) => dir.file(&field, path)?,
+            Use::NotSecret | Use::Ca(_) | Use::OwnCa => dir.file(&field, path)?,
             Use::OfPolicy => {
                 let c = dir.file(&field, path)?;
                 marked.of_policy.insert(c.clone());
@@ -1370,6 +1372,7 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
             }
         };
         match usage {
+            Use::OwnCa => own_clients += 1,
             Use::Ca(list) => {
                 with_client.insert((list, canonical.clone()));
             }
@@ -1392,7 +1395,7 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
         });
         *path = canonical;
     }
-    bounds::clients(with_client.len())?;
+    bounds::clients(with_client.len() + own_clients)?;
     let crl_settings: HashSet<_> = (file.agents.iter().chain(&file.peps))
         .filter(|a| a.tls_client_crl_paths.is_some())
         .map(|a| {
@@ -1962,7 +1965,7 @@ pub(crate) fn path_marks_for_tests(file: &TenantFile) -> BTreeMap<String, &'stat
         .into_iter()
         .map(|(field, _, usage)| {
             let mark = match usage {
-                Use::NotSecret | Use::OfPolicy | Use::Ca(_) => "not secret",
+                Use::NotSecret | Use::OfPolicy | Use::Ca(_) | Use::OwnCa => "not secret",
                 Use::Secret => "secret",
                 Use::SecretOfSink => "secret of a sink",
                 Use::Written => "written",

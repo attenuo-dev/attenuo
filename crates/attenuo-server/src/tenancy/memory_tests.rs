@@ -112,14 +112,14 @@ fn agents_with_crls(dir: &Path, n: usize) -> String {
 /// test fails, a list or a field costs more than it did, and those numbers are wrong too.
 ///
 /// The files are apart, so that each number follows from few things. The third has long names of
-/// CAs, which the agents that check CRLs share.
+/// CAs, which the agents that check CRLs share. The last is mostly what a parse takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_dearest_files_of_a_tenant_take_a_bounded_memory() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let (tenants, keys) = (root.join("tenants"), root.join("keys"));
     std::fs::create_dir(&keys).unwrap();
-    for name in ["lists", "grants", "crls"] {
+    for name in ["lists", "grants", "crls", "lines"] {
         std::fs::create_dir_all(tenants.join(name)).unwrap();
     }
 
@@ -155,6 +155,25 @@ async fn the_dearest_files_of_a_tenant_take_a_bounded_memory() {
     let toml = sections() + &agents_with_crls(&crls, 2_000);
     std::fs::write(crls.join(spec::TENANT_FILE), toml).unwrap();
 
+    // What a parse alone takes: tables in tables, then line ends up to the largest file.
+    let lines = tenants.join("lines");
+    std::fs::write(lines.join("policy.cedar"), permit).unwrap();
+    let mut toml = sections();
+    for i in 0..3 {
+        write!(
+            toml,
+            "[[root_grants]]\nissuer = \"https://idp.example/0\"\nagent = \"a{i}\"\n\
+             capabilities = [\"s:t\"]\n[root_grants.attributes]\n"
+        )
+        .unwrap();
+        for k in 0..820 {
+            writeln!(toml, "k{k}{} = 1", ".a".repeat(79)).unwrap();
+        }
+    }
+    let most = usize::try_from(crate::tenancy::paths::MAX_TENANT_FILE_BYTES).unwrap();
+    toml += &"\n".repeat(most - toml.len());
+    std::fs::write(lines.join(spec::TENANT_FILE), toml).unwrap();
+
     let mut config = Config::from_toml(
         "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
          [server.forwarded_client_cert]\nlisten = \"[::1]:18110\"\n\
@@ -172,9 +191,10 @@ async fn the_dearest_files_of_a_tenant_take_a_bounded_memory() {
     let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
 
     for (name, at_read, at_build, held) in [
-        ("lists", 145 * MIB, 125 * MIB, 105 * MIB),
+        ("lists", 118 * MIB, 125 * MIB, 105 * MIB),
         ("grants", 70 * MIB, 75 * MIB, 70 * MIB),
         ("crls", 25 * MIB, 21 * MIB, 10 * MIB),
+        ("lines", 470 * MIB, 470 * MIB, 165 * MIB),
     ] {
         let id = attenuo_core::TenantId::parse(name).unwrap();
         let (spec, keys) = state.tenants().routable(&id).expect(name);

@@ -3068,7 +3068,8 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
         why.ends_with(
             "tenant.toml needs 1025 HTTP clients, one for each file that ca_pem_path, \
              tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
-             in a list; at most 1024 are allowed"
+             in a list, and one for each token broker and export sink with a ca_pem_path; at \
+             most 1024 are allowed"
         ),
         "{why}"
     );
@@ -3083,6 +3084,23 @@ fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
     assert_eq!(made(&list("agents", 2_000, &one)), Ok(1));
     let twice = |i: usize| format!("{}ca{}.pem", ["", "./"][i / 600], i % 600);
     assert_eq!(made(&list("agents", 1_200, &twice)), Ok(600));
+
+    // A token broker and an export sink have a client each, whatever file they name.
+    let sinks = |n| {
+        entries("audit.export", "name", n, |i| {
+            format!("format = \"webhook\"\nurl = \"https://idp.example.com/{i}\"\nca_pem_path = \"ca0.pem\"")
+        })
+    };
+    let broker = "[[token_brokers]]\nname = \"b\"\ngrant = \"jwt_bearer\"\n\
+                  token_url = \"https://idp.example.com/t\"\nassertion_audience = \"a\"\n\
+                  idp = \"i\"\nclient_id = \"x\"\nclient_auth = \"client_secret_basic\"\n\
+                  client_secret_path = \"ca1.pem\"\nca_pem_path = \"ca0.pem\"\n";
+    let keys = list("agents", 600, &own) + &peps(420);
+    let why =
+        made(&(keys.clone() + &sinks(3) + broker + &broker.replace("\"b\"", "\"c\""))).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+    let why = made(&(keys + &sinks(3) + broker)).unwrap_err();
+    assert!(!why.contains("HTTP clients"), "{why}");
 
     // A state file that the server writes means a client of its own too.
     let states = |n| {
