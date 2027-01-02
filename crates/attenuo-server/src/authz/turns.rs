@@ -5,6 +5,10 @@
 //! (`[limits] max_decisions_at_once`), and the turns go round the tenants that wait: each
 //! tenant has one before any has a second. A tenant that waits alone may have every turn.
 //!
+//! A tenant that has none gets one at once, also when all are taken: it never waits for work
+//! of another tenant that runs already, and the system shares the cores between them. So at
+//! most as many more than the bound run as there are tenants.
+//!
 //! A turn covers the work on a core alone. The store is read before it is asked for and written
 //! after it is back, so a slow store holds no turn. Whoever waits does so on a thread of its
 //! own ([`Turns::take`] blocks), and the server starts as many threads as there can be waiters.
@@ -29,8 +33,12 @@ pub(crate) struct Turns {
 
 #[derive(Debug, Default)]
 struct Line {
-    /// Turns that nobody has. Above zero only while nobody waits.
-    free: usize,
+    /// How many run at once before a tenant that has a turn must wait for its next. At least one.
+    places: usize,
+    /// How many turns are taken. Below `places` only while nobody waits.
+    taken: usize,
+    /// How many of `taken` each tenant has, when it has any. A tenant with anyone waiting does.
+    of: HashMap<TenantId, usize>,
     /// Who waits, oldest first, for each tenant with anyone waiting.
     waiting: HashMap<TenantId, VecDeque<Arc<Waiter>>>,
     /// The tenants of `waiting`, each once. The first has the next turn.
@@ -49,6 +57,7 @@ struct Waiter {
 #[derive(Debug)]
 pub(crate) struct Turn {
     turns: Arc<Turns>,
+    tenant: TenantId,
 }
 
 /// Whether the one who asked for some work is still there. Made by [`Asker::new`] with a guard
@@ -129,15 +138,21 @@ impl RunLock {
 pub(crate) struct Present(Asker);
 
 impl Turns {
-    /// `places` turns at once, at least one. A decision waits `wait` for its turn at most.
+    /// `places` turns at once, at least one; a tenant's first may come on top. A decision waits
+    /// `wait` for its turn at most.
     pub(crate) fn new(places: usize, wait: Duration) -> Arc<Self> {
         Arc::new(Self {
             wait,
             line: Mutex::new(Line {
-                free: places.max(1),
+                places: places.max(1),
                 ..Line::default()
             }),
         })
+    }
+
+    /// How many run at once before a tenant that has a turn must wait for its next.
+    pub(crate) fn places(&self) -> usize {
+        self.line().places
     }
 
     /// How long a decision waits at most.
@@ -145,10 +160,11 @@ impl Turns {
         self.wait
     }
 
-    /// How many turns nobody has now.
+    /// How many more may start before a tenant that has a turn must wait for its next.
     #[cfg(test)]
     pub(crate) fn free(&self) -> usize {
-        self.line().free
+        let line = self.line();
+        line.places.saturating_sub(line.taken)
     }
 
     /// How many wait now.
@@ -170,9 +186,9 @@ impl Turns {
         asker: &Asker,
     ) -> Option<Turn> {
         let mut line = self.line();
-        if line.free > 0 {
-            line.free -= 1;
-            return Some(self.turn());
+        if line.taken < line.places || !line.of.contains_key(tenant) {
+            line.give(tenant);
+            return Some(self.turn(tenant));
         }
         let me = Arc::new(Waiter::default());
         // Under the lock of the line, so that an asker who goes from here on finds the waiter.
@@ -203,7 +219,7 @@ impl Turns {
         }
         drop(line);
         asker.waits_no_more();
-        Some(self.turn())
+        Some(self.turn(tenant))
     }
 
     /// A turn for `tenant`, however long it takes and whoever goes. Blocks.
@@ -217,14 +233,32 @@ impl Turns {
         }
     }
 
-    fn turn(self: &Arc<Self>) -> Turn {
+    fn turn(self: &Arc<Self>, tenant: &TenantId) -> Turn {
         Turn {
             turns: Arc::clone(self),
+            tenant: tenant.clone(),
         }
     }
 }
 
 impl Line {
+    /// `tenant` has one turn more.
+    fn give(&mut self, tenant: &TenantId) {
+        self.taken += 1;
+        *self.of.entry(tenant.clone()).or_default() += 1;
+    }
+
+    /// `tenant` has one turn less.
+    fn take_back(&mut self, tenant: &TenantId) {
+        self.taken -= 1;
+        if let Some(n) = self.of.get_mut(tenant) {
+            *n -= 1;
+            if *n == 0 {
+                self.of.remove(tenant);
+            }
+        }
+    }
+
     fn join(&mut self, tenant: &TenantId, waiter: Arc<Waiter>) {
         let of = self.waiting.entry(tenant.clone()).or_default();
         if of.is_empty() {
@@ -244,16 +278,26 @@ impl Line {
         }
     }
 
-    /// The oldest waiter of the tenant that is next; the tenant goes to the end.
-    fn next(&mut self) -> Option<Arc<Waiter>> {
-        let tenant = self.order.pop_front()?;
-        let of = self.waiting.get_mut(&tenant)?;
-        let waiter = of.pop_front();
-        if of.is_empty() {
-            self.waiting.remove(&tenant);
+    /// Who has a turn now that `tenant` gave one back: its own oldest waiter when it has no
+    /// other turn, else, when one is free, the oldest of the tenant that is next. That tenant
+    /// goes to the end.
+    fn next(&mut self, tenant: &TenantId) -> Option<Arc<Waiter>> {
+        let next = if !self.of.contains_key(tenant) && self.waiting.contains_key(tenant) {
+            self.order.retain(|t| t != tenant);
+            tenant.clone()
+        } else if self.taken < self.places {
+            self.order.pop_front()?
         } else {
-            self.order.push_back(tenant);
+            return None;
+        };
+        let waiting = self.waiting.get_mut(&next)?;
+        let waiter = waiting.pop_front();
+        if waiting.is_empty() {
+            self.waiting.remove(&next);
+        } else {
+            self.order.push_back(next.clone());
         }
+        self.give(&next);
         waiter
     }
 }
@@ -261,12 +305,10 @@ impl Line {
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut line = self.turns.line();
-        match line.next() {
-            Some(waiter) => {
-                waiter.given.store(true, Ordering::Relaxed);
-                waiter.woken.notify_one();
-            }
-            None => line.free += 1,
+        line.take_back(&self.tenant);
+        if let Some(waiter) = line.next(&self.tenant) {
+            waiter.given.store(true, Ordering::Relaxed);
+            waiter.woken.notify_one();
         }
     }
 }
@@ -374,12 +416,30 @@ mod tests {
         }
     }
 
-    /// With one turn: the tenants that wait have it one after the other, each tenant's own
-    /// calls in the order in which they came.
+    /// A turn of `of`, which has to be there at once.
+    fn at_once(turns: &Arc<Turns>, of: &str) -> Turn {
+        let turn = turns.take(&tenant(of), Some(Instant::now()), &Asker::default());
+        turn.expect("a turn at once")
+    }
+
+    /// Nobody has a turn and nobody waits.
+    fn is_empty(turns: &Turns) -> bool {
+        let line = turns.line();
+        line.taken == 0 && line.of.is_empty() && line.waiting.is_empty() && line.order.is_empty()
+    }
+
+    /// The turns go round the tenants that wait, each tenant's own calls in the order in which
+    /// they came.
     #[test]
     fn the_next_turn_is_the_next_tenants() {
-        let turns = Turns::new(1, LONG);
-        let first = turns.take(&tenant("a"), None, &Asker::default()).unwrap();
+        let turns = Turns::new(4, LONG);
+        // Each has one of its own all the while, so that what is free goes round.
+        let held = [
+            at_once(&turns, "a"),
+            at_once(&turns, "b"),
+            at_once(&turns, "c"),
+        ];
+        let first = at_once(&turns, "a");
         let (said, says) = mpsc::channel();
         let all = [
             waiter(&turns, "a", "a1", &said),
@@ -395,11 +455,62 @@ mod tests {
         }
         let order: Vec<_> = says.try_iter().collect();
         assert_eq!(order, ["a1", "b1", "c1", "a2", "b2", "a3"]);
-        assert_eq!(turns.line().free, 1);
-        assert!(turns.line().order.is_empty() && turns.line().waiting.is_empty());
+        drop(held);
+        assert!(is_empty(&turns));
     }
 
-    /// Never more at once than there are turns, and one tenant alone has them all.
+    /// A tenant with no turn has one at once, whoever has the others; its second waits. So the
+    /// most at once is the bound and one for each tenant.
+    #[test]
+    fn a_tenants_first_turn_is_there_at_once() {
+        let turns = Turns::new(2, LONG);
+        let mut of_a = vec![at_once(&turns, "a"), at_once(&turns, "a")];
+        let second = |of| turns.take(&tenant(of), Some(Instant::now()), &Asker::default());
+        assert!(second("a").is_none());
+        let of_b = at_once(&turns, "b");
+        let of_c = at_once(&turns, "c");
+        assert_eq!(turns.line().taken, 4);
+        assert!(second("b").is_none() && second("c").is_none());
+        // One comes back, and there are still as many as the bound: nobody has it.
+        let (said, says) = mpsc::channel();
+        let b = waiter(&turns, "b", "b", &said);
+        drop(of_a.pop());
+        drop(of_c);
+        assert_eq!((turns.waiting(), turns.line().taken), (1, 2));
+        drop(of_a);
+        b.join().unwrap();
+        assert_eq!(says.recv().unwrap(), "b");
+        drop(of_b);
+        assert!(is_empty(&turns));
+    }
+
+    /// When a tenant's only turn comes back, its own next call goes on, also while more run
+    /// than the bound and others wait longer.
+    #[test]
+    fn a_tenant_that_waits_has_a_turn() {
+        let turns = Turns::new(1, LONG);
+        let of_a = at_once(&turns, "a");
+        let of_b = at_once(&turns, "b");
+        let of_c = at_once(&turns, "c");
+        let (said, says) = mpsc::channel();
+        let a = waiter(&turns, "a", "a", &said);
+        let b = [
+            waiter(&turns, "b", "b1", &said),
+            waiter(&turns, "b", "b2", &said),
+        ];
+        drop(of_b);
+        for w in b {
+            w.join().unwrap();
+        }
+        assert_eq!(says.try_iter().collect::<Vec<_>>(), ["b1", "b2"]);
+        assert_eq!((turns.waiting(), turns.line().taken), (1, 2));
+        drop(of_a);
+        a.join().unwrap();
+        drop(of_c);
+        assert!(is_empty(&turns));
+    }
+
+    /// One tenant alone has every turn, and never more.
     #[test]
     fn so_many_at_once() {
         let turns = Turns::new(3, LONG);
@@ -420,14 +531,14 @@ mod tests {
                     drop(turn);
                 });
                 if i == 2 {
-                    until(|| turns.line().free == 3 || now.load(Ordering::SeqCst) == 3);
+                    until(|| turns.free() == 3 || now.load(Ordering::SeqCst) == 3);
                 }
             }
         });
         assert_eq!(most.load(Ordering::SeqCst), 3);
-        assert_eq!(turns.line().free, 3);
+        assert!(is_empty(&turns));
         // None at all is one.
-        assert_eq!(Turns::new(0, LONG).line().free, 1);
+        assert_eq!(Turns::new(0, LONG).free(), 1);
     }
 
     /// Who waited long enough, and whose request has gone, leaves the line and has no turn.
@@ -458,7 +569,7 @@ mod tests {
         assert!(turns.take(&a, None, &asker).is_none());
         drop(first);
         assert!(turns.take(&a, None, &asker).is_some());
-        assert_eq!(turns.line().free, 1);
+        assert!(is_empty(&turns));
         // A result is recorded also when its request has gone.
         drop(asker.scope(|| turns.take_to_the_end(&a)));
         assert!(!Asker::current().gone());
@@ -491,9 +602,7 @@ mod tests {
                 });
             }
         });
-        let line = turns.line();
-        assert_eq!(line.free, 2);
-        assert!(line.waiting.is_empty() && line.order.is_empty());
+        assert!(is_empty(&turns));
     }
 
     /// Work that panics gives its turn back, and its thread has no asker left.
@@ -509,7 +618,7 @@ mod tests {
             })
         });
         assert!(std::panic::catch_unwind(work).is_err());
-        assert_eq!(turns.line().free, 1);
+        assert!(is_empty(&turns));
         assert!(!Asker::current().gone());
     }
 

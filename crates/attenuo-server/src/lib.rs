@@ -1538,8 +1538,8 @@ pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// `[limits] max_in_flight` lets in: a call waits for its turn among the tenants on a thread of
 /// its own (`authz::turns`), and with fewer threads than such calls one tenant's could keep
 /// every thread from the others. The 512 are for what does not count there: the records of
-/// streamed answers, of which a tenant has 64 at once, and the console's and the listeners'
-/// own work. At most 10,000, so with a `max_in_flight` over 9,488 there are fewer.
+/// streamed answers, of which a tenant has at most 64 at once, and the console's and the
+/// listeners' own work. At most 10,000, so with a `max_in_flight` over 9,488 there are fewer.
 pub fn blocking_threads(config: &Config) -> usize {
     const TOKIO: usize = 512;
     const MOST: usize = 10_000;

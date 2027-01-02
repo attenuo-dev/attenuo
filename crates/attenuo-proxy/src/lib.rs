@@ -247,7 +247,7 @@ pub mod fuzzing {
 
 pub use auth::{
     is_challenge_url, ApprovalTicket, AuthDecision, AuthError, Authenticated, Authorizer,
-    CallContext, ClientCertThumbprint, DeclinedApproval, DroppedResponsesOn, RequestAuth,
+    CallContext, ClientCertThumbprint, DeclinedApproval, DroppedResponsesOn, RequestAuth, Room,
     UpstreamRequestKind, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
 };
 pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamClient, UpstreamConfig};

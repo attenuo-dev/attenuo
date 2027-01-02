@@ -710,8 +710,9 @@ authzen_search_requests_per_minute = 0
 # /t/{tenant}/admin/policies/reload) per minute, per tenant, this many of each; only with
 # tenancy on. Over: 429 with Retry-After. 0 turns it off.
 tenant_reloads_per_minute = 10
-# Only with tenancy on: how many policy evaluations and results' fingerprints run at once. The
-# turns go round the tenants that wait. Unset: twice the cores, at least 4.
+# Only with tenancy on: how many policy evaluations and results' fingerprints run at once, and
+# one more for each tenant with none running. The turns go round the tenants that wait. Unset:
+# twice the cores, at least 4.
 # max_decisions_at_once = 8
 # Seconds a call waits for its turn at most; past it, it is denied (decision_wait_exceeded).
 decision_wait_seconds = 10

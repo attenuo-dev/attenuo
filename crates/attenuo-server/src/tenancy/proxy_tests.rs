@@ -218,8 +218,8 @@ async fn the_tenants_share_one_line_of_turns() {
         assert!(Arc::ptr_eq(of.pipeline.turns().unwrap(), &turns), "{name}");
     }
 
-    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
-    let busy = turns.take(&alpha, None, &Asker::default()).unwrap();
+    let first = attenuo_core::TenantId::default_tenant();
+    let busy = turns.take(&first, None, &Asker::default()).unwrap();
     let (done, is_done) = std::sync::mpsc::channel();
     let asked = Arc::clone(&state);
     let request = tokio::spawn(async move {
@@ -260,6 +260,7 @@ async fn the_tenants_share_one_line_of_turns() {
         let kind = attenuo_core::RecordKind::Search;
         log.iter().filter(|e| e.record.kind == kind).count()
     };
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
     let busy = turns.take(&alpha, None, &Asker::default()).unwrap();
     let request = tokio::spawn(search());
     for (waiting, then) in [(1, "abort"), (0, "go on")] {

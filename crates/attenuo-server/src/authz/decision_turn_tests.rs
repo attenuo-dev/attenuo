@@ -135,10 +135,10 @@ fn setup_with(policies: &str, wait: Duration, line: bool) -> Setup {
 }
 
 impl Setup {
-    /// The only turn, held by another tenant.
+    /// The only turn, held by another call of the tenant.
     fn busy(&self) -> Turn {
-        let other = TenantId::parse("other").unwrap();
-        self.turns.take(&other, None, &Asker::default()).unwrap()
+        let of = TenantId::default_tenant();
+        self.turns.take(&of, None, &Asker::default()).unwrap()
     }
 
     fn call(&self, tool: &str) -> PipelineDecision {
@@ -692,14 +692,15 @@ async fn a_result_is_recorded_whoever_goes() {
 /// all are written in the end, whoever goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenants_records_take_so_many_threads() {
-    const MANY: usize = pipeline::RECORDS_AT_ONCE + 20;
     let s = Arc::new(setup(ASKS, SHORT));
+    let places = pipeline::records_at_once(&s.turns);
+    let many = places + 20;
     let call = ToolCall::new("mail", "read", json!({}));
     let allowed = s.p.decide(&s.chain, &call, s.now);
     assert!(allowed.is_allow());
     let authorizer = Arc::new(s.authorizer());
     let busy = s.busy();
-    let requests: Vec<_> = (0..MANY)
+    let requests: Vec<_> = (0..many)
         .map(|i| {
             let (a, of) = (Arc::clone(&authorizer), ResultCall::of(&s.chain, &call));
             let (now, id) = (s.now, allowed.decision_id);
@@ -714,11 +715,11 @@ async fn a_tenants_records_take_so_many_threads() {
         })
         .collect();
     let of = Arc::clone(&s);
-    tokio::task::spawn_blocking(move || of.until_waiting(pipeline::RECORDS_AT_ONCE))
+    tokio::task::spawn_blocking(move || of.until_waiting(places))
         .await
         .unwrap();
     tokio::time::sleep(4 * SHORT).await;
-    assert_eq!(s.turns.waiting(), pipeline::RECORDS_AT_ONCE);
+    assert_eq!(s.turns.waiting(), places);
     // The last ones first: they wait for a place.
     for request in requests.into_iter().rev() {
         request.abort();
@@ -727,9 +728,56 @@ async fn a_tenants_records_take_so_many_threads() {
     tokio::time::sleep(SHORT).await;
     drop(busy);
     let of = Arc::clone(&s);
-    tokio::task::spawn_blocking(move || of.until_recorded(1 + MANY))
+    tokio::task::spawn_blocking(move || of.until_recorded(1 + many))
         .await
         .unwrap();
+}
+
+/// A message of a stream has its place before it comes to be recorded, also when none is free
+/// for another, and keeps it until it is written, whoever goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streams_record_has_the_place_it_took() {
+    let s = Arc::new(setup(ASKS, SHORT));
+    let authorizer = Arc::new(s.authorizer());
+    let mut rooms = Vec::new();
+    for _ in 0..pipeline::records_at_once(&s.turns) {
+        rooms.push(authorizer.room_to_record().await.expect("with turns"));
+    }
+    let another = || tokio::time::timeout(SHORT, authorizer.room_to_record());
+    assert!(another().await.is_err(), "all are taken");
+    let busy = s.busy();
+    let call = ToolCall::new("mail", "read", json!({}));
+    let (of, now) = (ResultCall::of(&s.chain, &call), s.now);
+    let (a, room) = (Arc::clone(&authorizer), rooms.pop().unwrap());
+    let request = tokio::spawn(async move {
+        let value: Arc<Value> = Arc::new(json!({"text": TEXT}));
+        room.hold(a.record_upstream_message(&of, &value, now)).await
+    });
+    let of = Arc::clone(&s);
+    let waits = tokio::task::spawn_blocking(move || of.until_waiting(1));
+    waits.await.unwrap();
+    request.abort();
+    let _ = request.await;
+    assert!(another().await.is_err(), "the record is not written yet");
+    drop(busy);
+    let of = Arc::clone(&s);
+    let written = tokio::task::spawn_blocking(move || of.until_recorded(1));
+    written.await.unwrap();
+    let free = tokio::time::timeout(LONG, authorizer.room_to_record());
+    assert!(free.await.expect("its place is free").is_some());
+    drop(rooms);
+    // Without turns there is no count.
+    let plain = setup_with(ASKS, SHORT, false).authorizer();
+    assert!(plain.room_to_record().await.is_none());
+}
+
+/// A tenant has places for as many records as there are turns, within bounds.
+#[test]
+fn the_places_for_records_follow_the_turns() {
+    for (turns, records) in [(1, 8), (8, 8), (9, 9), (64, 64), (65, 64), (4096, 64)] {
+        let turns = Turns::new(turns, LONG);
+        assert_eq!(pipeline::records_at_once(&turns), records);
+    }
 }
 
 /// The server runs on as many threads as its config asks for.

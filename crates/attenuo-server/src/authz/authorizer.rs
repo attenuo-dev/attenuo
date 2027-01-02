@@ -650,6 +650,10 @@ impl Authorizer for ServerAuthorizer {
         .map_err(|stops| stops.into_iter().map(auth_decision).collect())
     }
 
+    async fn room_to_record(&self) -> Option<attenuo_proxy::Room> {
+        self.pipeline.room_to_record().await
+    }
+
     async fn record_result(
         &self,
         call: &ResultCall,

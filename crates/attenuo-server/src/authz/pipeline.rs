@@ -27,7 +27,7 @@ use attenuo_policy::{
     ApprovalContext, ArgLabels, BudgetContext, BudgetRefusal, CallLabels, PolicyEngine,
     SessionLabels, UsageContext,
 };
-use attenuo_proxy::{otel_int, ApprovalTicket, CallContext, DeclinedApproval, Stage};
+use attenuo_proxy::{otel_int, ApprovalTicket, CallContext, DeclinedApproval, Room, Stage};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -190,7 +190,7 @@ pub struct Pipeline {
     /// (run limits phase 3), taken after the run's lock. See `Pipeline::run_guard`.
     user_locks: Box<[RunLock]>,
     /// With turns, the places for the tenant's results and messages being recorded: see
-    /// [`RECORDS_AT_ONCE`].
+    /// [`records_at_once`].
     records: Option<Arc<tokio::sync::Semaphore>>,
     /// The turns of policy work with tenancy on, one line for every tenant's pipeline
     /// ([`super::turns`]). `None`: no line.
@@ -592,10 +592,18 @@ impl Pipeline {
     /// Take a turn of `turns` for each piece of policy work.
     pub(crate) fn with_turns(mut self, turns: Option<Arc<Turns>>) -> Self {
         self.records = turns
-            .is_some()
-            .then(|| Arc::new(tokio::sync::Semaphore::new(RECORDS_AT_ONCE)));
+            .as_deref()
+            .map(|t| Arc::new(tokio::sync::Semaphore::new(records_at_once(t))));
         self.turns = turns;
         self
+    }
+
+    /// A place to record a message of a stream in, for which the message waits as bytes.
+    /// `None` without turns.
+    pub(crate) async fn room_to_record(&self) -> Option<Room> {
+        let places = Arc::clone(self.records.as_ref()?);
+        // Never closed.
+        Some(Room::new(places.acquire_owned().await))
     }
 
     /// The line the pipeline takes its turns in.
@@ -2880,15 +2888,20 @@ pub(super) async fn on_blocking_pool<R: Send + 'static>(
     }
 }
 
-/// How many results and messages of one tenant are recorded at once with tenancy on. Each has
-/// a thread of its own while it waits for its turn and is written, and those of a streamed
-/// answer come after its request stopped counting in `[limits] max_in_flight`: the others wait
-/// for a place without a thread, so that one tenant's leave threads for the rest
-/// ([`crate::blocking_threads`]).
-pub(super) const RECORDS_AT_ONCE: usize = 64;
+/// How many results and messages of one tenant are recorded at once with tenancy on: as many as
+/// there are turns, so that a tenant alone can use them all, and at least 8 and at most 64. Each
+/// has a thread of its own while it waits for its turn and is written, and is in memory as the
+/// value it was parsed to. Those of a streamed answer come after its request stopped counting
+/// in `[limits] max_in_flight`: the others wait for a place without a thread, and a stream's
+/// as bytes ([`Pipeline::room_to_record`]), so that one tenant's leave threads and
+/// memory for the rest ([`crate::blocking_threads`]).
+pub(super) fn records_at_once(turns: &Turns) -> usize {
+    turns.places().clamp(8, 64)
+}
 
 /// [`on_blocking_pool`] for the record of a result or of a message, in a place of its tenant's
-/// ([`RECORDS_AT_ONCE`]). It is written whether or not its request still waits for it.
+/// ([`records_at_once`]): the one that its stream took for it, else one it waits for here. It
+/// is written whether or not its request still waits for it.
 pub(super) async fn record_on_blocking_pool<R: Send + 'static>(
     pipeline: &Arc<Pipeline>,
     f: impl FnOnce(&Pipeline) -> R + Send + 'static,
@@ -2898,10 +2911,13 @@ pub(super) async fn record_on_blocking_pool<R: Send + 'static>(
     };
     let pipeline = Arc::clone(pipeline);
     let carry = crate::telemetry::Carry::capture();
+    let room = Room::current();
     // A task of its own, so that a request that goes does not take the wait with it.
     let written = tokio::spawn(async move {
-        // Never closed.
-        let _place = places.acquire_owned().await;
+        let _room = match room {
+            Some(room) => room,
+            None => Room::new(places.acquire_owned().await),
+        };
         let run = move || crate::state::on_blocking_thread(|| carry.run(|| f(&pipeline)));
         tokio::task::spawn_blocking(run).await
     });

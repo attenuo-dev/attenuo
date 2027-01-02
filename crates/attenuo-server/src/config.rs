@@ -3710,9 +3710,9 @@ pub struct LimitsSection {
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: u64,
     /// With `[tenancy]` on: how many pieces of policy work run at once (evaluations of the
-    /// policy, and the digests and fingerprints of results). When all turns are taken the next
-    /// one goes round the tenants that wait, one each. Unset (the default):
-    /// twice the cores the process may use, at least 4. Between 1 and 4096. Without tenancy
+    /// policy, and the digests and fingerprints of results), and one more for each tenant that
+    /// has none running. When all turns are taken the next one goes round the tenants that
+    /// wait, one each. Unset (the default): twice the cores the process may use, at least 4. Between 1 and 4096. Without tenancy
     /// it has no effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_decisions_at_once: Option<u64>,

@@ -1538,9 +1538,9 @@ fn waits_idle(s: &AppState, acme: &Arc<crate::tenant::TenantState>) {
                 took.unwrap();
                 grant_anew(&**leases, &new, ApprovalMethod::IdToken, now);
             } else if n == waits_at {
-                let other = attenuo_core::TenantId::parse("other").unwrap();
+                let of = attenuo_core::TenantId::parse("acme").unwrap();
                 let turns = acme.pipeline.turns().expect("tenancy is on");
-                let busy = turns.take(&other, None, &Asker::default()).unwrap();
+                let busy = turns.take(&of, None, &Asker::default()).unwrap();
                 std::thread::spawn(move || {
                     std::thread::sleep(idle);
                     drop(busy);
