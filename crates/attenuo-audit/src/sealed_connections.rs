@@ -47,7 +47,6 @@
 //! was committed, and then what it replaced is known.
 
 use std::cell::{Cell, RefCell};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -540,26 +539,38 @@ pub(crate) fn read_by_id(
     Ok(Some(opened(row, content)))
 }
 
-/// [`UserConnectionsIn::connections_of_user`](crate::UserConnectionsIn::connections_of_user).
+/// Which connections of a user [`list_user`] gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Which {
+    /// The newest at each provider.
+    Newest,
+    /// Each one.
+    All,
+}
+
+/// [`UserConnectionsIn::connections_of_user`](crate::UserConnectionsIn::connections_of_user) and
+/// [`UserConnectionsIn::all_connections_of_user`](crate::UserConnectionsIn::all_connections_of_user).
 pub(crate) fn list_user(
     store: &impl ConnectionRows,
     tenant: &TenantId,
     user: &ConnectionUser,
+    which: Which,
 ) -> Result<Vec<ConnectionOfUser>, AuditError> {
     check_tenant(tenant)?;
     let values = values(store, tenant)?;
     let rows = settled(&values, user, |tags| store.tagged(tenant, tags))?;
     let reader = values.reader()?;
-    let mut newest = BTreeMap::new();
+    let mut own: BTreeMap<String, Vec<ConnectionOfUser>> = BTreeMap::new();
     for row in rows {
         // The rows come newest first, so the first one of a provider is the one that counts.
-        let Entry::Vacant(place) = newest.entry(row.provider.clone()) else {
+        let of_provider = own.entry(row.provider.clone()).or_default();
+        if which == Which::Newest && !of_provider.is_empty() {
             continue;
-        };
+        }
         if reader.connection_user(&row.at.id, &row.provider, &row.user_info)? != *user {
             return Err(another("user"));
         }
-        place.insert(ConnectionOfUser {
+        of_provider.push(ConnectionOfUser {
             at: row.at,
             provider: row.provider,
             state: row.state,
@@ -568,7 +579,7 @@ pub(crate) fn list_user(
             updated_at: row.updated_at,
         });
     }
-    Ok(newest.into_values().collect())
+    Ok(own.into_values().flatten().collect())
 }
 
 /// [`UserConnectionsIn::replace_connection_credential`](crate::UserConnectionsIn::replace_connection_credential).
@@ -938,7 +949,17 @@ macro_rules! user_connections_by_rows {
                 tenant: &attenuo_core::TenantId,
                 user: &crate::ConnectionUser,
             ) -> Result<Vec<crate::ConnectionOfUser>, crate::AuditError> {
-                crate::sealed_connections::list_user(self, tenant, user)
+                let which = crate::sealed_connections::Which::Newest;
+                crate::sealed_connections::list_user(self, tenant, user, which)
+            }
+
+            fn all_connections_of_user(
+                &self,
+                tenant: &attenuo_core::TenantId,
+                user: &crate::ConnectionUser,
+            ) -> Result<Vec<crate::ConnectionOfUser>, crate::AuditError> {
+                let which = crate::sealed_connections::Which::All;
+                crate::sealed_connections::list_user(self, tenant, user, which)
             }
 
             fn replace_connection_credential(
@@ -1239,15 +1260,20 @@ mod tests {
         let t = TenantId::default_tenant();
         let got = read(&store, &t, "github", &user("alice")).unwrap().unwrap();
         assert_eq!(got.credential.unwrap().token(), "a-token");
-        assert_eq!(list_user(&store, &t, &user("alice")).unwrap().len(), 1);
+        assert_eq!(
+            list_user(&store, &t, &user("alice"), Which::Newest)
+                .unwrap()
+                .len(),
+            1
+        );
         // The same key at another issuer is another user.
         let twin = ConnectionUser::new("https://other.example", "alice").unwrap();
         for e in [
             read(&store, &t, "github", &user("bob")).unwrap_err(),
             read(&store, &t, "github", &twin).unwrap_err(),
             read(&store, &t, "gitlab", &user("alice")).unwrap_err(),
-            list_user(&store, &t, &user("bob")).unwrap_err(),
-            list_user(&store, &t, &twin).unwrap_err(),
+            list_user(&store, &t, &user("bob"), Which::Newest).unwrap_err(),
+            list_user(&store, &t, &twin, Which::Newest).unwrap_err(),
         ] {
             let refused = matches!(
                 e,

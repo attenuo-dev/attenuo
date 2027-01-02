@@ -210,6 +210,12 @@ impl Deployment {
         self.clock.advance(Duration::from_secs(7 * 24 * 3600));
     }
 
+    /// The key `id` opens again.
+    pub(crate) fn find_the_key(&self, id: &str) {
+        self.kek.refuse_key_no_more(id);
+        self.clock.advance(super::ring::REFUSED_FOR);
+    }
+
     /// The key service answers again, and is asked again: it is left alone for a while after a
     /// failed call.
     pub(crate) fn find_the_keys(&self) {

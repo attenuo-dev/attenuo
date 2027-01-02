@@ -177,6 +177,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     ("/admin/leases/{lease_id}/revoke", "revokes a lease"),
     ("/admin/leases/{lease_id}/tree", "reads a lease tree"),
     ("/admin/budgets/refund", "refunds a charge, with its record"),
+    (
+        "/admin/connections/delete",
+        "ends page sessions, which only the leader holds, and deletes a user's connections, with its record",
+    ),
     ("/admin/audit", "reads the audit log"),
     ("/admin/audit/verify", "reads the audit log"),
     ("/admin/audit/entries/{seq}", "reads the audit log"),
@@ -441,6 +445,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/admin/budgets/refund",
         "as /admin/budgets/refund, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/connections/delete",
+        "as /admin/connections/delete, for the tenant (and a platform admin's access lives on the leader)",
     ),
     (
         "/t/{tenant}/admin/audit",

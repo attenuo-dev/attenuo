@@ -12,7 +12,7 @@ use attenuo_kms::WrapErrorKind;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 
 use super::*;
-use crate::connect::flow::{LOSE_THE_ANSWER, STORE_IS_READY};
+use crate::connect::flow::{HOLD_AFTER_THE_STORE, LOSE_THE_ANSWER, STORE_IS_READY};
 use crate::connect::records::{LATER, LOSE_THE_RECORD};
 use crate::upstream_provider::slack::STAND_INS;
 use crate::user_connection::{Links as _, Who};
@@ -302,6 +302,7 @@ impl Flows {
             for tenant in ["alpha", "beta"] {
                 put_section(f, tenant, &tool.section("", more));
             }
+            connect_disconnect_tests::connect_deletion_tests::put_operators(f);
             edit(f);
         })
         .await;
@@ -413,15 +414,19 @@ impl Flows {
         assert_eq!(page.to(), format!("{}/connect", start(tenant)));
     }
 
-    /// The connections of the user `key`.
+    /// The connections of the user `key`. Listed again when one of them goes before it is read.
     async fn rows(&self, tenant: &str, key: &str) -> Vec<UserConnection> {
         let who = self.who(key);
         let user = ConnectionUser::new(&who.issuer, &who.user_key).unwrap();
         let store = self.tenant(tenant).await;
         let store = &store.stores.leases;
-        let all = store.connections_of_user(&user).unwrap();
-        let read = |id: &str| store.connection_by_id(id).unwrap().unwrap();
-        all.iter().map(|row| read(&row.at.id)).collect()
+        loop {
+            let all = store.connections_of_user(&user).unwrap();
+            let read = |id: &str| store.connection_by_id(id).unwrap();
+            if let Some(rows) = all.iter().map(|row| read(&row.at.id)).collect() {
+                return rows;
+            }
+        }
     }
 
     /// The id of the one connection of the user, and its refresh token.
@@ -496,6 +501,14 @@ impl Flows {
     }
 
     /// How many connections the store has, of whomever.
+    /// The user's turn at the store: until this goes nobody else deletes or replaces a connection.
+    async fn turn(&self, key: &str) -> crate::connect::HeldTurn {
+        let who = self.who(key);
+        let user = ConnectionUser::new(&who.issuer, &who.user_key).unwrap();
+        let pages = self.tenant("alpha").await.connect.clone().unwrap();
+        pages.turn_of(&user).await
+    }
+
     fn rows_there(&self) -> i64 {
         let db = rusqlite::Connection::open(&self.bed.f.config.audit.sqlite_path).unwrap();
         db.query_row("SELECT count(*) FROM user_connections", [], |r| r.get(0))
@@ -1796,10 +1809,12 @@ async fn a_login_that_may_be_left_at_the_tool_is_in_the_log() {
             for has in ["WARN", "tenant=alpha", "provider=tracker", "connection="] {
                 assert!(line.contains(has), "{has}: {line}");
             }
-            assert!(!line.contains(ALICE) && !line.contains("Alice"), "{line}");
             let id = line.split_once("connection=").unwrap().1;
             let id = id.split(' ').next().unwrap();
             assert_eq!(id.len(), 32, "{line}");
+            // The id is random, and can have the digits of the user's key in it.
+            let rest = line.replace(id, "");
+            assert!(!rest.contains(ALICE) && !rest.contains("Alice"), "{line}");
             // The records name the same id.
             let recorded = logged.lines("connect.not_stored");
             assert_eq!(recorded.len(), usize::from(status.is_none()));
@@ -1940,20 +1955,145 @@ async fn an_older_connection_that_is_there_after_all_has_not_ended() {
     assert_eq!(record.arguments_digest, want);
 }
 
+/// The row that may be there was deleted, and the look for the older one waits for the user's turn
+/// at the store. When it fails it is made again, and the record of the older connection follows.
+/// When the node loses the lead, or the tenant is not served any more, a line in the log names it.
+#[tokio::test]
+async fn a_look_for_the_older_connection_that_fails_is_made_again() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        StoreIsBack,
+        LeadGoes,
+        TenantGoes,
+    }
+    for then in [Then::StoreIsBack, Then::LeadGoes, Then::TenantGoes] {
+        let mut it = Flows::new().await;
+        it.restart_as_leader();
+        let mut alice = it.signed_in("alpha", ALICE).await;
+        it.connect(&mut alice, "alpha").await;
+        let (older, _) = it.row("alpha", ALICE).await;
+        let back = it.at_tool(&mut alice, "alpha").await;
+        let logged = Logged::default();
+        let _log = tracing::subscriber::set_default(logged.subscriber());
+        let wait_for = async |what: &str, is_so: &dyn Fn() -> bool| {
+            let began = std::time::Instant::now();
+            while !is_so() {
+                assert!(began.elapsed().as_secs() < 20, "{then:?}: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        LOSE_THE_ANSWER.set(Some(unnamed));
+        let hold = Arc::new(Semaphore::new(0));
+        HOLD_AFTER_THE_STORE.set(Some(hold.clone()));
+        let callback = it.coming_back(&alice, &back);
+        while it.row("alpha", ALICE).await.0 == older {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let turn = it.turn(ALICE).await;
+        hold.add_permits(1);
+        let page = callback.await.unwrap();
+        assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+        wait_for("the new row goes", &|| it.rows_there() == 0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = [CONNECTED, CONNECTED, NOT_KNOWN];
+        assert_eq!(it.events("alpha").await, events(&before), "{then:?}");
+
+        it.sql("ALTER TABLE user_connections RENAME TO away");
+        drop(turn);
+        // The look was the next one in the line, and has failed when the turn is free again.
+        drop(it.turn(ALICE).await);
+        assert_eq!(it.events("alpha").await, events(&before), "{then:?}");
+        assert!(it.is_closed("alpha", ALICE).await);
+        match then {
+            Then::StoreIsBack => {}
+            Then::LeadGoes => lead_goes(&it.bed.state),
+            Then::TenantGoes => {
+                let pages = it.tenant("alpha").await.connect.clone().unwrap();
+                pages.place().connections().shut_down();
+            }
+        }
+        if then == Then::StoreIsBack {
+            it.sql("ALTER TABLE away RENAME TO user_connections");
+            while it.is_closed("alpha", ALICE).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let after = [CONNECTED, CONNECTED, NOT_KNOWN, REPLACED];
+            assert_eq!(it.events("alpha").await, events(&after));
+            let ended = it.records("alpha").await.pop().unwrap();
+            let arguments = json!({
+                "provider": "tracker", "issuer": it.bed.idps[0].issuer, "user_key": ALICE,
+                "connection": older, "tool_is_asked": false,
+            });
+            assert_eq!(ended.arguments_digest, digest("connect.ended", arguments));
+        } else {
+            let ends = || logged.lines("there is no record that it ended");
+            wait_for("the line", &|| !ends().is_empty()).await;
+            assert!(
+                ends()[0].contains(&format!("older=\"{older}\"")),
+                "{:?}",
+                ends()
+            );
+        }
+    }
+}
+
+/// Whoever has the user's turn at the store and finds a connection replaced knows that the sign-in
+/// has its record.
+#[tokio::test]
+async fn a_sign_in_keeps_its_turn_until_it_noted_what_it_replaced() {
+    let it = Flows::new().await;
+    let mut alice = it.signed_in("alpha", ALICE).await;
+    it.connect(&mut alice, "alpha").await;
+    let (older, _) = it.row("alpha", ALICE).await;
+    let back = it.at_tool(&mut alice, "alpha").await;
+    let who = it.who(ALICE);
+    let user = ConnectionUser::new(&who.issuer, &who.user_key).unwrap();
+    let pages = it.tenant("alpha").await.connect.clone().unwrap();
+    let hold = Arc::new(Semaphore::new(0));
+    HOLD_AFTER_THE_STORE.set(Some(hold.clone()));
+    let callback = it.coming_back(&alice, &back);
+    let is_there = || {
+        let db = rusqlite::Connection::open(&it.bed.f.config.audit.sqlite_path).unwrap();
+        let count = "SELECT count(*) FROM user_connections WHERE id = ?1";
+        db.query_row(count, [&older], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 1
+    };
+    let began = std::time::Instant::now();
+    loop {
+        // While the sign-in is at the store this is the next one in the line.
+        let _turn = pages.turn_of(&user).await;
+        if !is_there() {
+            assert!(pages.has_record(&user, &older));
+            break;
+        }
+        assert!(began.elapsed().as_secs() < 20);
+        drop(_turn);
+        tokio::task::yield_now().await;
+    }
+    hold.add_permits(1);
+    callback.await.unwrap().to();
+    let want = events(&[CONNECTED, CONNECTED, REPLACED]);
+    assert_eq!(it.events("alpha").await, want);
+}
+
 /// The node loses the lead, or the tenant is not served any more, while the delete of a row that may
-/// be there is tried: the tries end with a line in the log, and the row stays.
+/// be there is tried: the tries end with a line in the log, which names the connection that it would
+/// have replaced too, and the row stays.
 #[tokio::test]
 async fn a_row_is_not_taken_back_without_the_lead_or_the_tenant() {
     for lead in [true, false] {
         let mut it = Flows::new().await;
         it.restart_as_leader();
         let mut alice = it.signed_in("alpha", ALICE).await;
+        it.connect(&mut alice, "alpha").await;
+        let (older, _) = it.row("alpha", ALICE).await;
         let back = it.at_tool(&mut alice, "alpha").await;
         LOSE_THE_ANSWER.set(Some(unnamed));
-        it.sql(
-            "CREATE TRIGGER stays BEFORE DELETE ON user_connections \
-             BEGIN SELECT RAISE(ABORT, 'full'); END",
-        );
+        it.sql(&format!(
+            "CREATE TRIGGER stays BEFORE DELETE ON user_connections WHEN OLD.id <> '{older}' \
+             BEGIN SELECT RAISE(ABORT, 'full'); END"
+        ));
         let logged = Logged::default();
         let _log = tracing::subscriber::set_default(logged.subscriber());
         let page = it.back(&mut alice, &back).await;
@@ -1970,6 +2110,8 @@ async fn a_row_is_not_taken_back_without_the_lead_or_the_tenant() {
             assert!(began.elapsed().as_secs() < 20, "{lead}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let line = logged.lines("cannot delete it any more").remove(0);
+        assert!(line.contains(&format!("older=\"{older}\"")), "{line}");
         assert_eq!(it.rows_there(), 1, "{lead}");
     }
 }

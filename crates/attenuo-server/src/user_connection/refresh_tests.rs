@@ -265,6 +265,14 @@ impl UserConnectionsIn for FakeStore {
         unreachable!("no refresh lists")
     }
 
+    fn all_connections_of_user(
+        &self,
+        _: &TenantId,
+        _: &ConnectionUser,
+    ) -> Result<Vec<ConnectionOfUser>, AuditError> {
+        unreachable!("no refresh lists")
+    }
+
     fn replace_connection_credential(
         &self,
         tenant: &TenantId,
@@ -1572,6 +1580,38 @@ async fn a_disconnect_during_a_refresh_wins() {
                 bed.host.ended().is_empty(),
                 "{case}: the tool did not refuse it"
             );
+        }
+    }
+}
+
+/// An operator's delete closes all entries of the user, goes on without the places and deletes the
+/// rows while a refresh runs: at every step the refresh gives no token out and stores nothing, and
+/// the entry of another user stays open.
+#[tokio::test(start_paused = true)]
+async fn an_operators_delete_during_a_refresh_wins() {
+    for rotates in [true, false] {
+        for step in STEPS {
+            let bed = Arc::new(bed());
+            bed.sign_in(&bob(), 1);
+            bed.sign_in(&alice(), 1);
+            let connections = bed.connections.clone();
+            at_step(&bed, step, rotates, move |store| {
+                let who = alice();
+                let closed = connections.delete_all_of(&who.issuer, &who.user_key);
+                assert!(closed.iter().any(|(closed, _)| *closed == who));
+                store.delete(&who);
+                for (who, closing) in closed {
+                    connections.deleted(&who, closing.number);
+                }
+            });
+            let case = format!("{step:?} {rotates}");
+            assert_eq!(bed.get(&alice()).await, Err(No::SignIn), "{case}");
+            settle().await;
+            assert_eq!(bed.store.state(&alice()), None, "{case}");
+            assert_eq!(bed.get(&alice()).await, Err(No::SignIn), "{case}");
+            assert!(bed.connections.to_search_for(&alice()).is_empty(), "{case}");
+            assert!(bed.store.row(&bob()).is_some(), "{case}");
+            assert!(!bed.connections.is_closed(&bob()), "{case}");
         }
     }
 }

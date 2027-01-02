@@ -189,22 +189,67 @@ async fn a_sign_in_ends_the_tries_of_a_disconnect() {
     assert_eq!(bed.usable(&alice()), Usable::AskRow);
 }
 
-/// Of the disconnects that are at work, the first one that knows that a connection has gone has its
-/// record. Another user is not in the way, and nothing is kept once the last one has ended.
+/// An operator's delete holds the entry closed as a disconnect does, whichever of them ends first,
+/// and stops none of their tries. A sign-in opens the entry, until the delete closes it again.
 #[tokio::test(start_paused = true)]
-async fn one_disconnect_has_the_record_of_a_connection() {
+async fn an_entry_stays_closed_while_an_operators_delete_is_at_work() {
     let bed = bed();
     let connections = &bed.connections;
-    let first = connections.disconnect(&alice()).unwrap().number;
-    let second = connections.disconnect(&alice()).unwrap().number;
-    assert!(connections.went(&alice(), "a"));
-    assert!(!connections.went(&alice(), "a"));
-    assert!(connections.went(&alice(), "b"));
-    assert!(connections.went(&who("tracker", "bob"), "a"));
-    connections.disconnected(&alice(), first);
-    assert!(!connections.went(&alice(), "a"));
-    connections.disconnected(&alice(), second);
-    assert!(connections.went(&alice(), "a"));
+    assert!(bed.opens(&alice(), "a", "one").await);
+    let all = connections.delete_all_of(&alice().issuer, &alice().user_key);
+    let own = all.into_iter().find(|(who, _)| *who == alice()).unwrap().1;
+    assert_eq!(own.token.unwrap().id, "a");
+    let own = own.number;
+    // It is none of the disconnects, and neither ends the other's hold or tries.
+    let all: Vec<u64> = (0..MAX_DISCONNECTS)
+        .map(|_| connections.disconnect(&alice()).unwrap().number)
+        .collect();
+    connections.tries_again(&alice(), all[0]);
+    assert!(connections.still_tries(&alice(), all[0]));
+    for number in all {
+        connections.disconnected(&alice(), number);
+        assert_eq!(bed.usable(&alice()), Usable::No);
+    }
+    let works = connections.disconnect(&alice()).unwrap().number;
+    connections.deleted(&alice(), own);
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    connections.disconnected(&alice(), works);
+    assert_eq!(bed.usable(&alice()), Usable::AskRow);
+
+    // A sign-in opens the entry, and the hold is over until the delete closes it again.
+    let own = connections
+        .close_deleted(&alice(), None, "b")
+        .unwrap()
+        .number;
+    assert_eq!(bed.usable(&alice()), Usable::No);
+    let place = connections.place(&alice()).await;
+    connections.signed_in(&place, opening(&bed, &alice(), "b", "two"));
+    assert!(bed.has(&alice(), "two"));
+    assert!(connections
+        .close_deleted(&alice(), Some(own), "a")
+        .is_none());
+    assert!(bed.has(&alice(), "two"));
+    let another = connections.close(&alice()).number;
+    connections.drop_closed(&alice(), another);
+    assert_eq!(bed.usable(&alice()), Usable::AskRow);
+    connections.signed_in(&place, opening(&bed, &alice(), "b", "two"));
+    let closing = connections.close_deleted(&alice(), Some(own), "b").unwrap();
+    assert_eq!(
+        (closing.number, closing.token.unwrap().id),
+        (own, "b".to_owned())
+    );
+    let another = connections.close(&alice()).number;
+    connections.drop_closed(&alice(), another);
+    assert_eq!(bed.usable(&alice()), Usable::No, "it holds the entry again");
+    connections.deleted(&alice(), own);
+    assert_eq!(bed.usable(&alice()), Usable::AskRow);
+
+    // One that leaves a newer entry open.
+    connections.signed_in(&place, opening(&bed, &alice(), "c", "three"));
+    let own = connections.hold_deleted(&alice());
+    assert!(bed.has(&alice(), "three"));
+    connections.deleted(&alice(), own);
+    assert!(bed.has(&alice(), "three"));
 }
 
 /// Four disconnects of one user and tool are at work at once, also when a sign-in ended the tries
@@ -404,6 +449,12 @@ async fn a_new_term_begins_with_no_entry() {
     assert!(bed.opens(&alice(), "a", "one").await);
     assert!(bed.has(&alice(), "one"));
     let closing = bed.connections.disconnect(&bob).unwrap();
+    let carol = who("tracker", "carol");
+    let all = bed
+        .connections
+        .delete_all_of(&carol.issuer, &carol.user_key);
+    assert!(all.iter().any(|(who, _)| *who == carol));
+    assert_eq!(bed.usable(&carol), Usable::No);
     let before = bed.connections.keys();
     bed.host.term.fetch_add(1, Ordering::SeqCst);
     assert_eq!(bed.usable(&alice()), Usable::AskRow);
@@ -421,6 +472,10 @@ async fn a_new_term_begins_with_no_entry() {
     let now = bed.connections.close(&bob).number;
     bed.connections.drop_closed(&bob, now);
     assert_eq!(bed.usable(&bob), Usable::AskRow);
+    // And no operator's delete of the old one.
+    let now = bed.connections.close(&carol).number;
+    bed.connections.drop_closed(&carol, now);
+    assert_eq!(bed.usable(&carol), Usable::AskRow);
     assert!(bed.opens(&alice(), "b", "three").await);
 }
 

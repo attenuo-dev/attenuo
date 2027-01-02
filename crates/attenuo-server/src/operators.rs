@@ -1119,7 +1119,8 @@ pub(crate) fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// - viewer: reads, including `GET /admin/audit/checkpoint` (it signs a checkpoint of the
 ///   head when it has none, which records no new fact) and the `POST /admin/policies/evaluate`
 ///   dry run (writes nothing);
-/// - operator: revoking leases (by id or by selector, the `?preview=true` dry run included)
+/// - operator: revoking leases (by id or by selector, the `?preview=true` dry run included),
+///   deleting a user's connections to the tools (which takes access away, as a revocation does)
 ///   and deciding approvals;
 /// - admin: everything else (policy reload, operators reload, agents reload, keys reload,
 ///   budget refunds, the dev root mint, the audit retention routes: the prune plan, the
@@ -1261,6 +1262,12 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         "POST",
         "/admin/budgets/refund",
         AdminRole::Admin,
+        ScopeKind::Tenant,
+    ),
+    (
+        "POST",
+        "/admin/connections/delete",
+        AdminRole::Operator,
         ScopeKind::Tenant,
     ),
     (

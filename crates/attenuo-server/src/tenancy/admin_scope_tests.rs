@@ -421,6 +421,7 @@ pub(super) const TENANT_ROUTES: &[(&str, &str)] = &[
     ("GET", "/admin/leases/{lease_id}"),
     ("POST", "/admin/leases/{lease_id}/revoke"),
     ("GET", "/admin/leases/{lease_id}/tree"),
+    ("POST", "/admin/connections/delete"),
     ("POST", "/admin/budgets/refund"),
     ("GET", "/admin/audit"),
     ("GET", "/admin/audit/verify"),
@@ -816,7 +817,7 @@ async fn an_admin_body_that_came_across_a_reload_is_refused() {
         assert_replaced(route, &held);
         routes += 1;
     }
-    assert_eq!(routes, 6);
+    assert_eq!(routes, 7);
 
     let alpha = tenant(&state, "alpha").await;
     let (_, lease) = mint_root(&state, &alpha);
@@ -5571,6 +5572,35 @@ async fn a_tenants_admin_calls_have_one_share_on_every_listener() {
             let token = tenant_op("alpha", "viewer");
             let (status, body) = get(listener, "/t/alpha/admin/whoami", &token).await;
             assert_eq!(status, StatusCode::OK, "{at}: {body}");
+        }
+    }
+}
+
+/// Each of a tenant's admin routes takes a place of its admin share, on every listener that serves
+/// it: with the share in use none of them is served. A revoke has places of its own.
+#[tokio::test]
+async fn every_admin_route_of_a_tenant_takes_a_place_of_its_share() {
+    for private in [true, false] {
+        let mut f = Fixture::new();
+        let ([main, admin, console], state) = three_listeners(&mut f, private);
+        let held = state.limits.take_admin_share_of("alpha");
+        assert!(!held.is_empty());
+        let mut serving = vec![("admin", &admin), ("console", &console)];
+        if !private {
+            serving.push(("main", &main));
+        }
+        for (at_listener, listener) in serving {
+            for (method, route) in TENANT_ROUTES {
+                let body = (*method == "POST").then(|| json!({}));
+                let path = at("alpha", route);
+                let (status, body) = send(listener, method, &path, Some(&legacy()), body).await;
+                let refused = body["code"] == "overloaded";
+                assert_eq!(
+                    refused,
+                    !route.ends_with("/revoke"),
+                    "{at_listener} {method} {route}: {status} {body}"
+                );
+            }
         }
     }
 }

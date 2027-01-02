@@ -37,7 +37,7 @@ use crate::AppState;
 use attenuo_encryption::build_wrapper;
 use attenuo_encryption::key_check;
 
-fn leader(name: &str) -> LeaderConfig {
+pub(crate) fn leader(name: &str) -> LeaderConfig {
     let mut leader = LeaderConfig::new(name);
     // As the nodes of `tenancy::cluster_tests`: longer than a busy machine stops a test for.
     leader.ttl = Duration::from_secs(30);
@@ -47,7 +47,7 @@ fn leader(name: &str) -> LeaderConfig {
 }
 
 /// [`enable_at`] epoch 1: no node led before.
-async fn enable(db: &Db, d: &Deployment) {
+pub(crate) async fn enable(db: &Db, d: &Deployment) {
     enable_at(db, d, 1).await;
 }
 

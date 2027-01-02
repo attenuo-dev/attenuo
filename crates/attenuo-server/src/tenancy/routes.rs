@@ -6,7 +6,7 @@
 //! | `POST /t/{tenant}/token`, `POST /t/{tenant}/token/renew` | token endpoint and renewal |
 //! | `POST /t/{tenant}/access/v1/evaluation`, `/evaluations`, `/search/action` | AuthZEN endpoints |
 //! | `GET`, `POST /t/{tenant}/approvals/{id}` | approval page |
-//! | `GET /t/{tenant}/connect`, `/sign-in`, `/signed-in/{name}`, `/style.css`, `POST .../disconnect/{provider}`, `.../sign-out` | the pages of the users' sign-ins ([`crate::connect`]); not mounted while `[connect]` is refused at start |
+//! | `GET /t/{tenant}/connect`, `/sign-in`, `/signed-in/{name}`, `/callback/{provider}`, `/style.css`, `GET`, `POST .../to/{provider}`, `POST .../disconnect/{provider}`, `.../sign-out` | the pages of the users' sign-ins ([`crate::connect`]); not mounted while `[connect]` is refused at start |
 //! | `GET /t/{tenant}/.well-known/jwks.json` | keys |
 //! | `GET /t/{tenant}/.well-known/attenuo-key-certificates.json` | keys |
 //! | `GET /t/{tenant}/.well-known/attenuo-audit-keys.json` | keys |

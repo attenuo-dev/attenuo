@@ -55,7 +55,7 @@ pub mod start;
 
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]
-mod cluster_tests;
+pub(crate) mod cluster_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

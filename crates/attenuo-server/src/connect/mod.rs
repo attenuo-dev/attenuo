@@ -15,6 +15,9 @@
 //! | `POST /connect/sign-out` | ends the session |
 //! | `GET /connect/style.css` | the style sheet |
 //!
+//! `POST /admin/connections/delete` ([`deletion`]) is an operator's: it deletes all connections of a
+//! user, after it ended the user's sessions and flows here.
+//!
 //! The pages of a tenant other than the default are under `/t/{tenant}/connect`.
 //!
 //! **What a tenant has of its own**: its [`Pages`], made with its state, and its [`Place`] among
@@ -32,6 +35,12 @@
 //! **Every answer** has the headers of [`with_headers`], also one of a layer around the routes, a
 //! standby's among them. There is no script on any page.
 
+#[cfg(not(test))]
+mod callbacks;
+#[cfg(test)]
+pub(crate) mod callbacks;
+mod deletes;
+pub(crate) mod deletion;
 #[cfg(not(test))]
 mod disconnect;
 #[cfg(test)]
@@ -118,11 +127,13 @@ const HEADERS: [(HeaderName, &str); 6] = [
 ];
 
 /// What the pages of all tenants share: the keys of the sign-ins under way and of the links, the
-/// sessions, and the bound on the records.
+/// sessions, the callbacks that run now, what is deleted now, and the bound on the records.
 pub(crate) struct Connect {
     key: signed_in::Key,
     links: link::LinkKey,
     records: records::Records,
+    callbacks: Arc<callbacks::Callbacks>,
+    deletes: deletes::Deletes,
     pub(crate) sessions: Sessions,
 }
 
@@ -134,6 +145,8 @@ impl Connect {
             key: signed_in::Key::new(),
             links: link::LinkKey::new(),
             records: records::Records::new(),
+            callbacks: callbacks::Callbacks::new(),
+            deletes: deletes::Deletes::default(),
             sessions: Sessions::new(Arc::new(move || leadership.serving().map(|(term, _)| term))),
         }
     }
@@ -224,6 +237,13 @@ pub(crate) fn settings_of(
         .flat_map(|c| &c.sign_in)
         .filter_map(digest)
         .collect()
+}
+
+/// Tests: the turn at the store for one user, held. See [`Pages::turn_of`].
+#[cfg(test)]
+pub(crate) struct HeldTurn {
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+    _of: Arc<deletes::OfUser>,
 }
 
 impl Pages {
@@ -361,6 +381,24 @@ impl Pages {
         codes.chain(keys).chain(tools).collect()
     }
 
+    /// Tests: the turn at the store of whoever deletes connections of `user`, for as long as what
+    /// this returns is there.
+    #[cfg(test)]
+    pub(crate) async fn turn_of(&self, user: &attenuo_audit::ConnectionUser) -> HeldTurn {
+        let of = self.shared.deletes.of(&self.tenant, user);
+        HeldTurn {
+            _turn: of.turn().await,
+            _of: of,
+        }
+    }
+
+    /// Tests: has the connection `id` of `user` a record of its end, as far as those know who work
+    /// on the user's connections now?
+    #[cfg(test)]
+    pub(crate) fn has_record(&self, user: &attenuo_audit::ConnectionUser, id: &str) -> bool {
+        self.shared.deletes.of(&self.tenant, user).has_record(id)
+    }
+
     /// Tests: how many codes could be sent to the tool `provider` at once now.
     #[cfg(test)]
     pub(crate) fn free_codes(&self, provider: &str) -> usize {
@@ -375,6 +413,11 @@ impl Pages {
 
     fn tool(&self, provider: &str) -> Option<&Arc<Tool>> {
         self.tools.iter().find(|t| t.provider == provider)
+    }
+
+    /// Does an entry of these pages sign the users of `issuer` in?
+    fn signs_in(&self, issuer: &str) -> bool {
+        self.entries.iter().any(|e| e.issuer == issuer)
     }
 
     fn entry(&self, name: &str) -> Option<&SignIn> {
