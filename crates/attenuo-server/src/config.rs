@@ -3438,11 +3438,11 @@ pub struct ProxySection {
     /// Most streams open at once (a `GET` listen stream, or a `POST` answered over SSE), the
     /// calls in progress counted too, since the answer of each may be one. One more gets `503`
     /// `overloaded`, before anything is decided or sent. With tenancy on, the whole for every
-    /// tenant together. Default 8192.
+    /// tenant together. Default 4096. Listen streams get at most three quarters.
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
     /// Most of them of one principal (root lease). One more gets `429` `too_many_streams`.
-    /// Default 128.
+    /// Listen streams get at most three quarters. Default 128.
     #[serde(default = "default_max_streams_per_principal")]
     pub max_streams_per_principal: usize,
     /// How long, in seconds, after an audit record of a repeated condition further

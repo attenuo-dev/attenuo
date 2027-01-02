@@ -2375,7 +2375,7 @@ async fn passthrough_request(
         let is_delete = method == Method::DELETE;
         // Before anything is sent: the listen stream is open from then on. A `DELETE` only frees
         // things, so it is not refused; its answer hardly ever is a stream ([`stream_response`]).
-        let place = match (!is_delete).then(|| state.answers_of(&chain).stream()) {
+        let place = match (!is_delete).then(|| state.answers_of(&chain).stream(true)) {
             None => None,
             Some(Ok(place)) => Some(place),
             Some(Err(full)) => return no_stream(full, Value::Null),
@@ -3284,7 +3284,7 @@ async fn handle_post_inner(
     // A place among the streams open, before anything is decided: whether the answer is a stream
     // is known only once the upstream has done what it was asked for.
     let place = if carried_request && !messages.is_empty() && lease_refused.is_none() {
-        match state.answers_of(chain).stream() {
+        match state.answers_of(chain).stream(false) {
             Ok(place) => Some(place),
             Err(full) => {
                 // As above: a token whose lease is not live gets the refusal of its lease.

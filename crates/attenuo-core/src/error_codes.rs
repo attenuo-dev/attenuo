@@ -395,7 +395,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("too_many_one_of_values", &[r(400, "invalid_scope")], NO_RPC, "A request (an exchange, a hop-0 request, `POST /admin/root-token`) has more than 1,024 `one_of` values over all its capabilities."),
     e("too_many_pending_approvals", &[r(429, "too_many_pending_approvals")], NO_RPC, "The run already has the maximum number of pending approvals."),
     e("too_many_sessions", NONE, &[j(TOO_MANY, 429)], "The principal holds `[proxy] max_sessions_per_principal` live sessions at this upstream."),
-    e("too_many_streams", NONE, &[j(TOO_MANY, 429)], "The principal has `[proxy] max_streams_per_principal` response streams open, its requests in progress counted too. Nothing was decided or sent."),
+    e("too_many_streams", NONE, &[j(TOO_MANY, 429)], "The principal has `[proxy] max_streams_per_principal` response streams open, its requests in progress counted too, or asks for a listen stream more than three quarters of them. Nothing was decided or sent."),
     d("tool_not_in_catalog", NONE, DENY, "The tool is not in the catalog and unknown tools are denied."),
     d("tool_not_listed", NONE, DENY, "The upstream never listed the tool and the catalog does not know it."),
     e("ttl_out_of_range", BAD_GRANT, NO_RPC, "The requested lifetime, cut down to `[issuer] max_ttl_seconds`, still gives no representable expiry (`POST /admin/root-token` under a cap past the year 9999; an exchange clamps it to the parent's instead)."),

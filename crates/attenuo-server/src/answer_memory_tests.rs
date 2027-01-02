@@ -271,6 +271,48 @@ fn the_config_reference_states_the_long_answers() {
     assert_eq!((to_hold(WHOLE), to_hold(TENANT)), (4, 2));
 }
 
+/// The numbers under "Open streams" in the config reference, and those of a tenant's share at
+/// many tenants there and in the upgrade notes, are those of the code.
+#[test]
+fn the_config_reference_states_the_open_streams() {
+    use attenuo_proxy::answer_room::listen_most;
+
+    let page = include_str!("../../../docs/reference/config.md");
+    let text = &page[page.find("### Open streams").unwrap()..];
+    let text = &text[..text.find("\n### ").unwrap()];
+
+    let whole = attenuo_proxy::answer_room::DEFAULT_MAX_STREAMS;
+    let each = attenuo_proxy::answer_room::DEFAULT_MAX_STREAMS_PER_PRINCIPAL;
+    let tenant = usize::try_from(crate::config::DEFAULT_TENANT_STREAMS).unwrap();
+    let tenants = usize::try_from(crate::config::tenants_total(whole as u64)).unwrap();
+    assert_eq!((listen_most(each), listen_most(whole)), (96, 3_072));
+    assert!(text.contains("at most 96 listen streams at the default limits, and a server 3,072"));
+    assert_eq!(listen_most(1), 0);
+    assert!(text.contains("Where there is one place only, no listen stream opens"));
+    assert_eq!((tenant, tenants, whole), (512, 3_584, 4_096));
+    for (row, runs) in [
+        ("A tenant at the largest default share, 512", tenant / each),
+        ("All tenants together, 3,584", tenants / each),
+        (
+            "A server, or the default tenant with every other tenant, 4,096",
+            whole / each,
+        ),
+    ] {
+        assert!(text.contains(&format!("| {row} | {runs} |\n")), "{row}");
+    }
+
+    let share = |served: usize| tenant.min(tenants / served);
+    assert_eq!(
+        (share(9), share(100), listen_most(share(100))),
+        (398, 35, 27)
+    );
+    assert!(page.contains("398 with nine, 35 with 100"));
+    assert!(page.contains("27 sessions side by side take all the listen streams of a share of 35"));
+    let upgrading = include_str!("../../../docs/guides/upgrading.md");
+    assert!(upgrading.contains("three quarters: 96 and 3,072"));
+    assert!(upgrading.contains("about 35 with 100 tenants, and 27 of those for listen streams"));
+}
+
 /// The sums of "Long answers" in the config reference hold while the program speaks HTTP/1 only.
 /// A crate that takes `reqwest` or `hyper` with their `http2` feature turns it on for all of
 /// them. Before that is let in: measure what a stream that nobody reads holds then, with an

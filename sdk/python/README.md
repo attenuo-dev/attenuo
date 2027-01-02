@@ -613,7 +613,7 @@ A server with [`[limits]`](https://github.com/attenuo-dev/attenuo/blob/main/docs
 | --- | --- | --- | --- |
 | `overloaded` | `Unavailable` (503) | No: refused before any decision, audit record or upstream call. Safe to retry after `retry_after`. | Yes |
 | `rate_limited` | `RateLimited` (429) | No: `POST /token` per agent or address, `/mcp/{server}` and AuthZEN action search per run, refused before the work. Safe to retry after `retry_after` (the end of the caller's minute). | Yes |
-| `too_many_streams` | `RateLimited` (429) | No: the user's grant has `[proxy] max_streams_per_principal` response streams open. Safe to send again once one of them has ended. | No |
+| `too_many_streams` | `RateLimited` (429) | No: the run has `[proxy] max_streams_per_principal` response streams open. Safe to send again once one of them has ended. | No |
 | `request_timeout` | `Unavailable` (503) | Maybe: the handler may have issued a token or written a decision. | No |
 | `too_many_sessions`, `session_registry_full` | `RateLimited` (429), `Unavailable` (503) | The upstream answered `initialize`; the proxy then closed that session. | No |
 | `jwks_unavailable`, `dpop_replay_cache_full`, `dpop_liveness_stale` | `Unavailable` (503) | No decision was made. | No |

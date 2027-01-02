@@ -178,7 +178,7 @@ async fn open_with(
     let gone = Arc::new(AtomicBool::new(false));
     let dropped = Dropped(gone.clone());
     let held = held(&room, read).await;
-    let place = room.of("a").stream().ok().unwrap();
+    let place = room.of("a").stream(false).ok().unwrap();
     let events = futures_util::stream::iter(first.map(|first| Ok(Bytes::from(first))))
         .chain(futures_util::stream::pending())
         .map(move |event| {

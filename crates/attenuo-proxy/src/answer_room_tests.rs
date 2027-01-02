@@ -214,26 +214,66 @@ async fn the_streams_open_are_bounded() {
     let pool = SessionPool::named("whole", None, 3);
     let room = AnswerRoom::counting(WHOLE, pool, 2, move |why| tell.lock().unwrap().push(why));
     let (a, b) = (room.of("a"), room.of("b"));
-    let mut of_a = vec![a.stream().ok().unwrap(), a.stream().ok().unwrap()];
-    assert_eq!(a.stream().err(), Some(NoStream::Principal));
-    let _of_b = b.stream().ok().unwrap();
-    assert_eq!(b.stream().err(), Some(NoStream::Room("whole")));
+    let mut of_a = vec![a.stream(false).ok().unwrap(), a.stream(false).ok().unwrap()];
+    assert_eq!(a.stream(false).err(), Some(NoStream::Principal));
+    let _of_b = b.stream(false).ok().unwrap();
+    assert_eq!(b.stream(false).err(), Some(NoStream::Room("whole")));
     assert_eq!(room.now().2, 3);
     // Asked for an answer that is left out without a stream: nothing is refused.
     assert_eq!(a.stream_if_free().err(), Some(NoStream::Principal));
     of_a.pop();
-    assert!(b.stream().is_ok());
+    assert!(b.stream(false).is_ok());
     assert_eq!(
         *told.lock().unwrap(),
         [NoStream::Principal, NoStream::Room("whole")]
     );
     // The principal is one for as long as anything of it is open.
     drop(a);
-    assert_eq!(room.of("a").stream().ok().map(|_| ()), Some(()));
-    let _second = room.of("a").stream().ok().unwrap();
-    assert_eq!(room.of("a").stream().err(), Some(NoStream::Principal));
+    assert_eq!(room.of("a").stream(false).ok().map(|_| ()), Some(()));
+    let _second = room.of("a").stream(false).ok().unwrap();
+    assert_eq!(room.of("a").stream(false).err(), Some(NoStream::Principal));
     drop((of_a, _second));
     assert_eq!(room.now(), (64, 8, 1, 1));
+}
+
+/// Listen streams have at most three quarters of each bound, and calls can have all of it: also
+/// when other calls are open, and again once a listen stream has ended. What a listen stream is
+/// refused counts nowhere.
+#[test]
+fn listen_streams_leave_places_for_calls() {
+    let pool = SessionPool::named("whole", None, 8);
+    let room = AnswerRoom::new(WHOLE, pool, 4);
+    let (a, b, c) = (room.of("a"), room.of("b"), room.of("c"));
+    let listen = |of: &Arc<Principal>| of.stream(true);
+    let mut of_a: Vec<_> = (0..3).map(|_| listen(&a).ok().unwrap()).collect();
+    assert_eq!(listen(&a).err(), Some(NoStream::Principal));
+    let mut others: Vec<_> = (0..3).map(|_| listen(&b).ok().unwrap()).collect();
+    assert_eq!(listen(&c).err(), Some(NoStream::Room("whole")));
+    assert_eq!(room.now().2, 6);
+    others.push(a.stream(false).ok().unwrap());
+    assert_eq!(a.stream(false).err(), Some(NoStream::Principal));
+    others.push(c.stream(false).ok().unwrap());
+    assert_eq!(c.stream(false).err(), Some(NoStream::Room("whole")));
+    // A place that a call gives back is not one for a listen stream, and the other way round.
+    others.pop();
+    assert_eq!(listen(&c).err(), Some(NoStream::Room("whole")));
+    of_a.pop();
+    assert!(listen(&c).is_ok());
+    assert!(listen(&a).is_ok());
+    drop((of_a, others));
+    assert_eq!(room.now().2, 0);
+    assert!((0..3)
+        .map(|_| listen(&a))
+        .collect::<Result<Vec<_>, _>>()
+        .is_ok());
+}
+
+/// The listen streams of a pool: three quarters of it, and at least one place is left for
+/// calls in the smallest.
+#[test]
+fn the_most_listen_streams_of_a_pool() {
+    let at = [0, 1, 2, 3, 4, 5, 8, 35, 128, 512, 4_096].map(listen_most);
+    assert_eq!(at, [0, 0, 1, 2, 3, 4, 6, 27, 96, 384, 3_072]);
 }
 
 /// A tenant's places are fewer than the whole, and one principal never has all of them.

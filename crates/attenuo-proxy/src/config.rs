@@ -252,7 +252,8 @@ pub struct ProxyConfig {
     #[serde(skip)]
     pub body_room: Option<SharedBodyRoom>,
     /// Most streams open at once, and calls in progress, whose answers may be streams. One more
-    /// gets `503` `overloaded`. Not used with [`ProxyConfig::answer_room`]. Default
+    /// gets `503` `overloaded`. Listen streams get at most three quarters of these and of the next.
+    /// Not used with [`ProxyConfig::answer_room`]. Default
     /// [`crate::answer_room::DEFAULT_MAX_STREAMS`].
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,

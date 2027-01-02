@@ -69,6 +69,17 @@ impl Harness {
         Ok(request.send().await?)
     }
 
+    /// The answer to a call of `bearer`, a stream that stays open ([`streaming`]).
+    async fn watch(&self, bearer: &str) -> anyhow::Result<reqwest::Response> {
+        let request = reqwest::Client::new()
+            .post(self.proxy.url(&format!("/mcp/{SERVER}")))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(bearer)
+            .json(&json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                          "params": {"name": "watch", "arguments": {}}}));
+        Ok(request.send().await?)
+    }
+
     /// The streams open, once they are `n`.
     async fn open(&self, n: usize) {
         for _ in 0..500 {
@@ -79,6 +90,13 @@ impl Harness {
         }
         panic!("{} streams are open, not {n}", self.room.now().2);
     }
+}
+
+/// An upstream with listen streams, whose tool `watch` is answered by a stream that stays open.
+fn streaming() -> FakeMcpServer {
+    FakeMcpServer::new(&["read_file", "watch"])
+        .with_listen_stream(true)
+        .with_hanging_tool("watch")
 }
 
 /// `refused` is the refusal of one stream more, with `code`, `reason` and the id `id`.
@@ -96,22 +114,22 @@ async fn assert_refused(refused: reqwest::Response, id: Value, status: u16, code
 /// stream that its client left makes room for the next.
 #[tokio::test]
 async fn a_principal_at_its_streams_leaves_those_of_others() -> anyhow::Result<()> {
-    let upstream = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
-    let h = Harness::start(upstream, 8, 2).await?;
+    let h = Harness::start(streaming(), 8, 2).await?;
     let first = h.listen("alice").await?;
-    let _second = h.listen("alice").await?;
+    let _second = h.watch("alice").await?;
     assert_eq!(first.status(), 200);
     h.open(2).await;
+    let decided = h.authorizer.decisions().len();
     let too_many = REASON_TOO_MANY_STREAMS;
     let third = h.listen("alice").await?;
     assert_refused(third, Value::Null, 429, CODE_TOO_MANY, too_many).await;
     let call = h.call("alice").await?;
     assert_refused(call, json!(7), 429, CODE_TOO_MANY, too_many).await;
-    assert!(h.upstream.recorded_calls().is_empty());
-    assert!(h.authorizer.decisions().is_empty());
+    assert_eq!(h.upstream.recorded_calls().len(), 1);
+    assert_eq!(h.authorizer.decisions().len(), decided);
 
     assert_eq!(h.call("bob").await?.status(), 200);
-    assert_eq!(h.upstream.recorded_calls().len(), 1);
+    assert_eq!(h.upstream.recorded_calls().len(), 2);
     assert_eq!(h.listen("bob").await?.status(), 200);
 
     drop(first);
@@ -124,9 +142,8 @@ async fn a_principal_at_its_streams_leaves_those_of_others() -> anyhow::Result<(
 /// server refuses.
 #[tokio::test]
 async fn a_server_at_its_streams_refuses_one_more() -> anyhow::Result<()> {
-    let upstream = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
-    let h = Harness::start(upstream, 1, 1).await?;
-    let open = h.listen("alice").await?;
+    let h = Harness::start(streaming(), 1, 2).await?;
+    let open = h.watch("alice").await?;
     h.open(1).await;
     let call = h.call("bob").await?;
     assert_refused(call, json!(7), 503, CODE_UNAVAILABLE, REASON_OVERLOADED).await;
@@ -139,10 +156,54 @@ async fn a_server_at_its_streams_refuses_one_more() -> anyhow::Result<()> {
         REASON_OVERLOADED,
     )
     .await;
-    assert!(h.upstream.recorded_calls().is_empty());
+    assert_eq!(h.upstream.recorded_calls().len(), 1);
     drop(open);
     h.open(0).await;
     assert_eq!(h.call("bob").await?.status(), 200);
+    Ok(())
+}
+
+/// Listen streams alone never stand in the way of a call: one more of them is refused, of a
+/// principal and of the server, while calls of the same principal and of another go on, also
+/// those answered by a stream. Every place comes back.
+#[tokio::test]
+async fn listen_streams_leave_places_for_calls() -> anyhow::Result<()> {
+    let h = Harness::start(streaming(), 5, 4).await?;
+    let calls_pass = |open: usize| {
+        let h = &h;
+        async move {
+            for caller in ["alice", "bob"] {
+                let answer = h.call(caller).await?;
+                assert_eq!(answer.status(), 200, "{caller}");
+                answer.bytes().await?;
+                let stream = h.watch(caller).await?;
+                assert_eq!(stream.status(), 200, "{caller}");
+                h.open(open + 1).await;
+                drop(stream);
+                h.open(open).await;
+            }
+            anyhow::Ok(())
+        }
+    };
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        open.push(h.listen("alice").await?);
+    }
+    h.open(3).await;
+    let one_more = h.listen("alice").await?;
+    let too_many = REASON_TOO_MANY_STREAMS;
+    assert_refused(one_more, Value::Null, 429, CODE_TOO_MANY, too_many).await;
+    calls_pass(3).await?;
+    open.push(h.listen("bob").await?);
+    h.open(4).await;
+    assert!(open.iter().all(|stream| stream.status() == 200));
+    let one_more = h.listen("bob").await?;
+    let overloaded = REASON_OVERLOADED;
+    assert_refused(one_more, Value::Null, 503, CODE_UNAVAILABLE, overloaded).await;
+    calls_pass(4).await?;
+    drop(open);
+    h.open(0).await;
+    assert_eq!(h.listen("bob").await?.status(), 200);
     Ok(())
 }
 
@@ -252,8 +313,7 @@ async fn a_record_that_is_not_written_keeps_the_places_of_its_message() -> anyho
 /// A `DELETE` is not refused for want of a stream.
 #[tokio::test]
 async fn a_delete_goes_through_when_no_stream_is_free() -> anyhow::Result<()> {
-    let upstream = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
-    let h = Harness::start(upstream, 1, 1).await?;
+    let h = Harness::start(streaming(), 1, 1).await?;
     let delete = || {
         reqwest::Client::new()
             .delete(h.proxy.url(&format!("/mcp/{SERVER}")))
@@ -261,7 +321,7 @@ async fn a_delete_goes_through_when_no_stream_is_free() -> anyhow::Result<()> {
             .send()
     };
     let free = delete().await?.status();
-    let _open = h.listen("alice").await?;
+    let _open = h.watch("alice").await?;
     h.open(1).await;
     assert_eq!(h.listen("alice").await?.status(), 429);
     assert_eq!(delete().await?.status(), free);
@@ -308,9 +368,8 @@ async fn a_stream_to_a_delete_is_left_out_when_none_is_free() -> anyhow::Result<
 /// does when one is.
 #[tokio::test]
 async fn a_caller_without_a_live_lease_learns_nothing_of_the_streams() -> anyhow::Result<()> {
-    let upstream = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
-    let h = Harness::start(upstream, 1, 1).await?;
-    let _open = h.listen("alice").await?;
+    let h = Harness::start(streaming(), 1, 1).await?;
+    let _open = h.watch("alice").await?;
     h.open(1).await;
     assert_eq!(h.call("bob").await?.status(), 503);
     h.authorizer.revoke("bob");

@@ -27,9 +27,9 @@
 //! without a scan, and when every slot holds a live binding a new one is refused, so the
 //! response that would have created it gets `503` with reason `session_registry_full`. A live
 //! binding of another user is never evicted to make room. Each principal (the chain's root lease:
-//! one user's root grant, shared by every agent it delegates to) may hold at most
+//! one run, a root token and every token made from it) may hold at most
 //! `max_per_principal` live bindings at each upstream (SR-49); one more there gets `429` with
-//! reason `too_many_sessions`, so one user cannot fill the registry and lock everyone else
+//! reason `too_many_sessions`, so one run cannot fill the registry and lock everyone else
 //! out, and one upstream cannot use up the share the principal has at the others. Session
 //! ids are secrets that grant access to a session, so logs only carry [`session_tag`], a short
 //! hash prefix.
@@ -122,6 +122,8 @@ pub struct SessionPool {
 #[derive(Debug, Default)]
 struct Counts {
     held: usize,
+    /// Those of `held` that are listen streams ([`SessionPool::take_for`]).
+    listening: usize,
     most: usize,
     /// Tests: every place ever taken here, also those given back at once by a refusal further
     /// up the chain.
@@ -219,14 +221,22 @@ impl SessionPool {
     /// counts in the pools above it, not even for a moment: a tenant at its share never makes
     /// the whole look full to the default tenant.
     pub(crate) fn take_or_refuse(self: &Arc<Self>) -> Result<SessionPlace, &Arc<Self>> {
+        self.take_for(false)
+    }
+
+    /// [`SessionPool::take_or_refuse`], for a listen stream when `listen` is set: those have at
+    /// most [`crate::answer_room::listen_most`] places of each pool, so that the last ones are there for calls.
+    pub(crate) fn take_for(self: &Arc<Self>, listen: bool) -> Result<SessionPlace, &Arc<Self>> {
         let mut taken: Vec<&Arc<Self>> = Vec::new();
         let mut at = Some(self);
         while let Some(pool) = at {
             let ok = {
                 let mut c = pool.lock();
-                let free = c.held < c.most;
+                let free = c.held < c.most
+                    && !(listen && c.listening >= crate::answer_room::listen_most(c.most));
                 if free {
                     c.held += 1;
+                    c.listening += usize::from(listen);
                     #[cfg(test)]
                     {
                         c.taken += 1;
@@ -236,7 +246,7 @@ impl SessionPool {
             };
             if !ok {
                 for p in taken {
-                    p.give_one_back();
+                    p.give_one_back(listen);
                 }
                 return Err(pool);
             }
@@ -245,14 +255,16 @@ impl SessionPool {
         }
         Ok(SessionPlace {
             pool: Arc::clone(self),
+            listen,
         })
     }
 
-    fn give_one_back(&self) {
+    fn give_one_back(&self, listen: bool) {
         let mut c = self.lock();
         // Each place given back was taken once: a count at zero here is a bug.
         debug_assert!(c.held > 0, "a place given back that was not held");
         c.held = c.held.saturating_sub(1);
+        c.listening = c.listening.saturating_sub(usize::from(listen));
     }
 
     /// Sweep `registry` at each [`SessionPool::sweep`] of this pool: its expired bindings are
@@ -314,13 +326,14 @@ impl FullAt {
 /// One place in a [`SessionPool`] and in each of its parents, given back when dropped.
 pub struct SessionPlace {
     pool: Arc<SessionPool>,
+    listen: bool,
 }
 
 impl Drop for SessionPlace {
     fn drop(&mut self) {
         let mut at = Some(&self.pool);
         while let Some(pool) = at {
-            pool.give_one_back();
+            pool.give_one_back(self.listen);
             at = pool.parent.as_ref();
         }
     }

@@ -22,7 +22,8 @@
 //! The room also counts the **streams** that are open: in the whole server, in a tenant and of one
 //! principal (the chain's root lease), in [`SessionPool`]s. A call takes its place among them
 //! before it is sent, as only its answer says whether it is a stream, and one that is none gives
-//! it back.
+//! it back. Listen streams have at most three quarters of each of the three, so that idle ones
+//! never stand in the way of every call.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -98,6 +99,13 @@ pub const DEFAULT_MAX_STREAMS: usize = 4_096;
 
 /// Default for the most streams of one principal open at once.
 pub const DEFAULT_MAX_STREAMS_PER_PRINCIPAL: usize = 128;
+
+/// The most listen streams among `most` places: all but a quarter of them, which is for
+/// calls alone and never less than one place.
+pub const fn listen_most(most: usize) -> usize {
+    let for_calls = if most < 4 { 1 } else { most / 4 };
+    most.saturating_sub(for_calls)
+}
 
 /// The room of the answers of one proxy, or of several that share it (see the module).
 pub struct AnswerRoom {
@@ -230,15 +238,20 @@ impl Drop for Principal {
 }
 
 impl Principal {
-    /// A place for one more stream. A request that gets none is refused.
-    pub(crate) fn stream(self: &Arc<Self>) -> Result<StreamPlace, NoStream> {
-        self.stream_if_free()
+    /// A place for one more stream, of a listen stream when `listen` is set. A request that gets
+    /// none is refused.
+    pub(crate) fn stream(self: &Arc<Self>, listen: bool) -> Result<StreamPlace, NoStream> {
+        self.place(listen)
             .inspect_err(|full| (self.room.refused)(*full))
     }
 
     /// As [`Principal::stream`], for an answer that only leaves its stream out without one.
     pub(crate) fn stream_if_free(self: &Arc<Self>) -> Result<StreamPlace, NoStream> {
-        match self.streams.take_or_refuse() {
+        self.place(false)
+    }
+
+    fn place(self: &Arc<Self>, listen: bool) -> Result<StreamPlace, NoStream> {
+        match self.streams.take_for(listen) {
             Ok(place) => Ok(StreamPlace {
                 _place: place,
                 _principal: Arc::clone(self),
