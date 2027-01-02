@@ -69,7 +69,7 @@ pub struct AppState {
     /// that two changes never interleave and the last one applies the tenants in force last.
     /// It holds whether each pool's shares were over its tenants' total at the last change
     /// (by `metrics::SHARE_POOLS` index), so a change of that is logged once.
-    pub(crate) shares_lock: std::sync::Mutex<[bool; 4]>,
+    pub(crate) shares_lock: std::sync::Mutex<[bool; 5]>,
     /// The limit on how often the key service (`[issuer.vault]`, `[issuer.gcp_kms]` or
     /// `[issuer.pkcs11]`) is asked for signatures (`max_signatures_per_second`), for every signer
     /// of this server: the default tenant's, the platform chain's and each tenant's hold shares
@@ -171,6 +171,8 @@ pub struct AppState {
     pub(crate) limits: Arc<crate::limits::Limits>,
     /// The room that long request bodies share ([`crate::body_rooms`]).
     pub(crate) body_rooms: Arc<crate::body_rooms::BodyRooms>,
+    /// The rooms of the upstreams' answers ([`crate::answer_rooms`]).
+    pub(crate) answer_rooms: Arc<crate::answer_rooms::AnswerRooms>,
     /// Each tenant's share of `[proxy] max_sessions` ([`crate::session_shares`]). Used only
     /// with tenancy on.
     pub(crate) session_shares: Arc<crate::session_shares::SessionShares>,
@@ -1152,7 +1154,7 @@ impl AppState {
             ),
             append_timeout: config.audit.append_limits()?.1,
             append_queue_max: config.audit.append_limits()?.0,
-            shares_lock: std::sync::Mutex::new([false; 4]),
+            shares_lock: std::sync::Mutex::new([false; 5]),
             signature_limiter,
             leases,
             recorded,
@@ -1187,6 +1189,10 @@ impl AppState {
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             clock,
             trace,
+            answer_rooms: Arc::new(crate::answer_rooms::AnswerRooms::new(
+                &config.proxy,
+                &metrics_for_limits,
+            )),
             body_rooms: Arc::new(crate::body_rooms::BodyRooms::new(
                 usize::try_from(config.limits.max_body_values).unwrap_or(usize::MAX),
                 config.proxy.max_request_body_bytes,
@@ -1629,6 +1635,7 @@ impl AppState {
             replay_capacity: self.replay.tenants_total() as u64,
             audit_queue_max: crate::config::tenants_total(self.append_queue_max as u64),
             max_sessions: self.session_shares.tenants_total() as u64,
+            max_streams: self.answer_rooms.streams.tenants_total() as u64,
         };
         // A share left to its default is an even part of each total, and of what the shares
         // set by hand leave of it, so the tenants served can all hold their shares at once
@@ -1656,7 +1663,7 @@ impl AppState {
     /// Called after each change of the keys in force, by [`crate::tenancy::forget_unserved`]
     /// and the default tenant's keys reload, which hold [`AppState::shares_lock`] (`_held`), so
     /// that the keys read last are the ones applied last.
-    pub(crate) fn signers_changed(&self, _held: &std::sync::MutexGuard<'_, [bool; 4]>) {
+    pub(crate) fn signers_changed(&self, _held: &std::sync::MutexGuard<'_, [bool; 5]>) {
         let external = |keys: &IssuerKeys| keys.issuer.signer_backend().is_some();
         let mut signing = std::collections::BTreeSet::new();
         if external(&self.tenants.default_tenant().keys.snapshot()) {
@@ -1704,7 +1711,7 @@ impl AppState {
     pub(crate) fn serve_tenant_shares(
         &self,
         others: &crate::tenancy::Tenants,
-        oversubscribed: &mut [bool; 4],
+        oversubscribed: &mut [bool; 5],
     ) {
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         let InForce {
@@ -1734,6 +1741,9 @@ impl AppState {
             self.replay.set_default_share(next.replay_capacity);
             writer.set_default_cap(to_usize(next.audit_queue_max));
             self.session_shares.set_default_share(next.max_sessions);
+            self.answer_rooms
+                .streams
+                .set_default_share(next.max_streams);
         }
         // Each tenant's share of the proxy's session bindings, set in place: a lower one ends
         // no live session and admits no new one above it.
@@ -1742,6 +1752,12 @@ impl AppState {
             .map(|(n, caps)| (n.clone(), caps.max_sessions))
             .collect();
         self.session_shares.serve_shares(&sessions);
+        // And of its open streams: a lower one closes none.
+        let streams: Vec<(String, u64)> = named
+            .iter()
+            .map(|(n, caps)| (n.clone(), caps.max_streams))
+            .collect();
+        self.answer_rooms.streams.serve_shares(&streams);
         writer.retain(&|t| served.iter().any(|(id, _)| id == t));
         for (id, caps) in &served {
             writer.set(id, to_usize(caps.audit_queue_max));
@@ -1775,6 +1791,7 @@ impl AppState {
             (sum(|c| c.replay_capacity), totals.replay_capacity),
             (sum(|c| c.audit_queue_max), totals.audit_queue_max),
             (sum(|c| c.max_sessions), totals.max_sessions),
+            (sum(|c| c.max_streams), totals.max_streams),
         ];
         for (i, (shares, together)) in pools.into_iter().enumerate() {
             let pool = crate::metrics::SHARE_POOLS[i];
@@ -1808,6 +1825,7 @@ impl AppState {
                 name: id.as_str().to_owned(),
                 audit: writer.get(id),
                 sessions: self.session_shares.pool_of(id.as_str()),
+                streams: self.answer_rooms.streams.pool_of(id.as_str()),
             })
             .collect();
         self.metrics.serve_tenants(&series);

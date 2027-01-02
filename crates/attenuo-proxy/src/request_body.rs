@@ -246,11 +246,25 @@ pub struct Values {
     /// How many of them are objects.
     objects: usize,
     form: bool,
+    /// An event stream: a string ends with its line at the latest.
+    lines: bool,
     /// JSON: inside a string, and after a `\` in it.
     in_string: bool,
     escaped: bool,
     /// Form: how many characters of a `%XX` were read, and the first of its two digits.
     percent: Option<Option<u8>>,
+}
+
+impl Default for Values {
+    /// The count for a JSON body.
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+/// Can this byte end a string, or the line it is in, or make the next one mean something else?
+fn special(b: u8) -> bool {
+    (b == b'"') | (b == b'\\') | (b == b'\n') | (b == b'\r')
 }
 
 impl Values {
@@ -259,12 +273,24 @@ impl Values {
         Self::new(is_form(headers))
     }
 
+    /// The count for an event stream (SSE), whose events carry JSON. Everything in it is
+    /// counted as JSON, the names of its fields and its comments too, so it can only be too
+    /// high. A comment may open a string and leave it open, and a string of JSON holds no line
+    /// end: so each line starts outside one.
+    pub fn of_events() -> Self {
+        Self {
+            lines: true,
+            ..Self::new(false)
+        }
+    }
+
     fn new(form: bool) -> Self {
         Self {
             // A form becomes one object, and two of its fields lists.
             count: if form { 5 } else { 1 },
             objects: 0,
             form,
+            lines: false,
             in_string: false,
             escaped: false,
             percent: None,
@@ -287,21 +313,33 @@ impl Values {
             bytes.iter().for_each(|b| self.form_byte(*b));
             return;
         }
-        for b in bytes {
-            if self.in_string {
-                match b {
-                    _ if self.escaped => self.escaped = false,
-                    b'\\' => self.escaped = true,
-                    b'"' => self.in_string = false,
-                    _ => {}
+        // Most of a long body is text, in which nothing counts until the string ends.
+        for block in bytes.chunks(64) {
+            let any = |any, b: &u8| any | u8::from(special(*b));
+            if !self.in_string || self.escaped || block.iter().fold(0, any) != 0 {
+                block.iter().for_each(|b| self.json_byte(*b));
+            }
+        }
+    }
+
+    fn json_byte(&mut self, b: u8) {
+        if self.in_string {
+            match b {
+                b'\n' | b'\r' if self.lines => {
+                    self.in_string = false;
+                    self.escaped = false;
                 }
-            } else {
-                self.objects += usize::from(*b == b'{');
-                match b {
-                    b'"' => self.in_string = true,
-                    b'[' | b'{' | b',' | b':' => self.count += 1,
-                    _ => {}
-                }
+                _ if self.escaped => self.escaped = false,
+                b'\\' => self.escaped = true,
+                b'"' => self.in_string = false,
+                _ => {}
+            }
+        } else {
+            self.objects += usize::from(b == b'{');
+            match b {
+                b'"' => self.in_string = true,
+                b'[' | b'{' | b',' | b':' => self.count += 1,
+                _ => {}
             }
         }
     }
@@ -347,4 +385,4 @@ pub fn is_form(headers: &HeaderMap) -> bool {
 
 #[cfg(test)]
 #[path = "request_body_tests.rs"]
-mod tests;
+pub(crate) mod tests;

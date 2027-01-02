@@ -730,9 +730,9 @@ async fn an_open_stream_ends_and_then_the_state_is_gone() {
     alpha.goes("the end of the stream").await;
 }
 
-/// A stream whose client keeps it and reads nothing holds that no longer than a while: it is
-/// closed as long after the change as the settings say, and the client that reads on gets an
-/// error. One of a tenant that did not change stays.
+/// A stream whose client keeps it and reads nothing holds that no longer than a while: the proxy
+/// checks it itself once the client is half a re-check late, and closes it, and the client that
+/// reads on gets an error. One of a tenant that did not change stays.
 #[tokio::test]
 async fn a_stream_that_nobody_reads_is_closed() {
     let fake = FakeMcpServer::new(&["read_file"])
@@ -743,6 +743,7 @@ async fn a_stream_that_nobody_reads_is_closed() {
     f.config.proxy.stream_recheck_seconds = 3;
     let (app, state) = f.server();
     let mut streams = Vec::new();
+    let opened_at = tokio::time::Instant::now();
     for name in ["alpha", "beta"] {
         let seen = Seen::of(&state, name).await;
         let token = mint_root(&state, &*tenant(&state, name).await).0;
@@ -765,8 +766,10 @@ async fn a_stream_that_nobody_reads_is_closed() {
     reload(&state).await;
     let changed = tokio::time::Instant::now();
     alpha.goes("the close of the stream").await;
-    let after = Duration::from_secs(3) + crate::tenancy::taken_out::UNREAD_MARGIN;
-    assert!(changed.elapsed() >= after - Duration::from_millis(500));
+    assert!(opened_at.elapsed() >= Duration::from_millis(4_500));
+    // The close that needs no check comes later still.
+    let without = Duration::from_secs(3) + crate::tenancy::taken_out::UNREAD_MARGIN;
+    assert!(changed.elapsed() < without);
     // The server ended it, not its client.
     let shown = state.metrics.render();
     for (cause, n) in [("recheck_unavailable", 1), ("client_disconnect", 0)] {

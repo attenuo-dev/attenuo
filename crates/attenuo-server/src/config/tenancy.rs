@@ -24,7 +24,8 @@
 //!   `max_live_leases` and `max_pending_approvals` by the store, in the transaction of each
 //!   write that adds one (`attenuo_audit::TenantQuotas`, set by `serve_tenant_shares`).
 //!   `max_sessions` is each tenant's share of `[proxy] max_sessions`, the MCP session
-//!   bindings of its proxy (`crate::session_shares`).
+//!   bindings of its proxy (`crate::session_shares`), and `max_streams` its share of `[proxy]
+//!   max_streams`, the streams open there (`crate::answer_rooms`).
 //! - `[tenancy.overrides.<tenant>]`: the same caps for one tenant, set by the platform and
 //!   never by the tenant's own files. An override may lower or raise what `[tenancy]` sets,
 //!   within the same platform bounds ([`TenancySection::caps_of`]).
@@ -147,6 +148,12 @@ pub struct TenancySection {
     /// ([`tenants_total`] of `[proxy] max_sessions`); at most that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<u64>,
+    /// Streams of one tenant's proxy open at once, the calls in progress counted too, a share of
+    /// `[proxy] max_streams`. Default: an even part of what all tenants may use together
+    /// ([`tenants_total`] of `[proxy] max_streams`), at most [`DEFAULT_TENANT_STREAMS`]; at most
+    /// what all tenants may use together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u64>,
     /// `[tenancy.overrides.<tenant>]`: caps for one tenant, in place of the ones above. Set by
     /// the platform only: a tenant's own file cannot hold them. Each names a tenant whose
     /// directory is in `directory`, never `default`.
@@ -231,6 +238,9 @@ pub struct TenantOverride {
     /// MCP session bindings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<u64>,
+    /// Streams open at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u64>,
 }
 
 /// Refuse the value `v` of `key` when it is not between 1 and `max`.
@@ -270,6 +280,7 @@ impl Default for TenancySection {
             max_policy_bytes: DEFAULT_MAX_POLICY_BYTES,
             max_policy_checks: DEFAULT_MAX_POLICY_CHECKS,
             max_sessions: None,
+            max_streams: None,
             overrides: std::collections::BTreeMap::new(),
             reuse_names: Vec::new(),
             imports: std::collections::BTreeMap::new(),
@@ -324,6 +335,10 @@ pub fn tenants_total(whole: u64) -> u64 {
 /// tenant's waiting appends to one eighth of that pool.
 pub const DEFAULT_TENANT_AUDIT_QUEUE: u64 = 64;
 
+/// The default `max_streams` at most, so that what one tenant's streams hold in memory stays the
+/// same however few tenants there are.
+pub const DEFAULT_TENANT_STREAMS: u64 = 512;
+
 /// The caps of one tenant (ADR-0039 section 8), as `[tenancy]` sets them for every tenant and
 /// a `tenant.toml` `[limits]` may lower them. `None`: no cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -346,7 +361,9 @@ pub struct TenantCaps {
     pub max_policy_checks: u64,
     /// MCP session bindings of the tenant's proxy.
     pub max_sessions: u64,
-    /// Which of the four shares the platform set by hand (in `[tenancy]` for every tenant, or
+    /// Streams of the tenant's proxy open at once.
+    pub max_streams: u64,
+    /// Which of the five shares the platform set by hand (in `[tenancy]` for every tenant, or
     /// in the tenant's `[tenancy.overrides.<tenant>]`). A share not set is a default: its
     /// value above is only its upper bound, and the server gives the tenant an even part of
     /// the tenants' total ([`TenantCaps::in_force`]). A tenant's own `[limits]` never sets a
@@ -367,9 +384,11 @@ pub struct ExplicitShares {
     pub audit_queue_max: bool,
     /// `max_sessions`.
     pub max_sessions: bool,
+    /// `max_streams`.
+    pub max_streams: bool,
 }
 
-/// The tenants' totals of the four shared pools: what all tenants other than the default may
+/// The tenants' totals of the five shared pools: what all tenants other than the default may
 /// use together of each ([`tenants_total`] of each whole).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantTotals {
@@ -381,12 +400,14 @@ pub struct TenantTotals {
     pub audit_queue_max: u64,
     /// Of the proxy's session bindings.
     pub max_sessions: u64,
+    /// Of the proxy's open streams.
+    pub max_streams: u64,
 }
 
 impl TenantTotals {
     /// The totals of the platform `platform`: [`tenants_total`] of each whole the tenants
     /// draw from (`[limits] max_in_flight`, the replay capacity, `[audit] append_queue_max`,
-    /// `[proxy] max_sessions`).
+    /// `[proxy] max_sessions`, `[proxy] max_streams`).
     pub fn of(platform: &super::Config) -> Self {
         let b = Bounds::of(platform);
         Self {
@@ -394,6 +415,7 @@ impl TenantTotals {
             replay_capacity: tenants_total(b.replay_whole),
             audit_queue_max: tenants_total(b.queue_whole),
             max_sessions: tenants_total(b.sessions_whole),
+            max_streams: tenants_total(b.streams_whole),
         }
     }
 
@@ -403,6 +425,7 @@ impl TenantTotals {
             self.replay_capacity,
             self.audit_queue_max,
             self.max_sessions,
+            self.max_streams,
         ][i]
     }
 }
@@ -451,11 +474,12 @@ impl std::fmt::Display for Unfit {
 ///
 /// The first pool that does not fit, in the order of [`TenantTotals`]'s fields.
 pub fn default_shares_fit(totals: &TenantTotals, served: &[TenantCaps]) -> Result<(), Unfit> {
-    const KEYS: [&str; 4] = [
+    const KEYS: [&str; 5] = [
         "max_in_flight",
         "replay_capacity",
         "audit_queue_max",
         "max_sessions",
+        "max_streams",
     ];
     for (i, key) in KEYS.into_iter().enumerate() {
         let (mut set, mut defaults) = (0u64, 0usize);
@@ -491,14 +515,14 @@ pub struct DefaultSplit {
     pub left: TenantTotals,
     /// The tenants whose share of each pool is a default one, in the order of
     /// [`TenantTotals`]'s fields.
-    pub defaults: [usize; 4],
+    pub defaults: [usize; 5],
 }
 
 impl DefaultSplit {
     /// The split of `totals` among `served`, the caps of the tenants served.
     pub fn of(totals: &TenantTotals, served: &[TenantCaps]) -> Self {
         let mut left = *totals;
-        let mut defaults = [0usize; 4];
+        let mut defaults = [0usize; 5];
         for c in served {
             let pools = [
                 (
@@ -521,6 +545,7 @@ impl DefaultSplit {
                     c.max_sessions,
                     &mut left.max_sessions,
                 ),
+                (c.explicit.max_streams, c.max_streams, &mut left.max_streams),
             ];
             for (i, (explicit, value, l)) in pools.into_iter().enumerate() {
                 if explicit {
@@ -569,6 +594,7 @@ impl TenantCaps {
             (self.explicit.replay_capacity, self.replay_capacity),
             (self.explicit.audit_queue_max, self.audit_queue_max),
             (self.explicit.max_sessions, self.max_sessions),
+            (self.explicit.max_streams, self.max_streams),
         ][i]
     }
 
@@ -580,7 +606,7 @@ impl TenantCaps {
         let split = DefaultSplit {
             served,
             left: *totals,
-            defaults: [served; 4],
+            defaults: [served; 5],
         };
         self.in_force_among(totals, &split)
     }
@@ -628,6 +654,13 @@ impl TenantCaps {
                 totals.max_sessions,
                 split.left.max_sessions,
             ),
+            max_streams: part(
+                4,
+                self.explicit.max_streams,
+                self.max_streams,
+                totals.max_streams,
+                split.left.max_streams,
+            ),
             ..*self
         }
     }
@@ -641,6 +674,7 @@ struct Bounds {
     replay_whole: u64,
     queue_whole: u64,
     sessions_whole: u64,
+    streams_whole: u64,
 }
 
 impl Bounds {
@@ -658,13 +692,14 @@ impl Bounds {
             replay_whole: crate::replay::DEFAULT_REPLAY_CAPACITY as u64,
             queue_whole: platform.audit.append_queue_max,
             sessions_whole: u64::try_from(platform.proxy.max_sessions).unwrap_or(u64::MAX),
+            streams_whole: u64::try_from(platform.proxy.max_streams).unwrap_or(u64::MAX),
         }
     }
 }
 
 /// The share pools, in the order of [`TenantTotals`]'s fields: the key, the whole and what
 /// the whole is called in a message.
-fn pools(b: &Bounds) -> [(&'static str, u64, &'static str); 4] {
+fn pools(b: &Bounds) -> [(&'static str, u64, &'static str); 5] {
     [
         ("max_in_flight", b.in_flight_whole, "[limits] max_in_flight"),
         (
@@ -674,6 +709,7 @@ fn pools(b: &Bounds) -> [(&'static str, u64, &'static str); 4] {
         ),
         ("audit_queue_max", b.queue_whole, "[audit] append_queue_max"),
         ("max_sessions", b.sessions_whole, "[proxy] max_sessions"),
+        ("max_streams", b.streams_whole, "[proxy] max_streams"),
     ]
 }
 
@@ -762,11 +798,19 @@ impl TenancySection {
                 tenants_total(b.sessions_whole),
                 "[proxy] max_sessions",
             )?,
+            max_streams: share(
+                "max_streams",
+                self.max_streams,
+                b.streams_whole,
+                DEFAULT_TENANT_STREAMS,
+                "[proxy] max_streams",
+            )?,
             explicit: ExplicitShares {
                 max_in_flight: self.max_in_flight.is_some(),
                 replay_capacity: self.replay_capacity.is_some(),
                 audit_queue_max: self.audit_queue_max.is_some(),
                 max_sessions: self.max_sessions.is_some(),
+                max_streams: self.max_streams.is_some(),
             },
         };
         for (key, v) in [
@@ -805,7 +849,7 @@ impl TenancySection {
         let section = format!("[tenancy.overrides.{name}]");
         let s = section.as_str();
         let b = Bounds::of(platform);
-        let [in_flight, replay, queue, sessions] = pools(&b);
+        let [in_flight, replay, queue, sessions, streams] = pools(&b);
         let share = |v: Option<u64>, (key, whole, of): (&str, u64, &str)| -> anyhow::Result<_> {
             v.map(|v| bounded(s, key, v, share_bound(s, key, whole, of)?, of))
                 .transpose()
@@ -825,6 +869,10 @@ impl TenancySection {
         if let Some(v) = share(o.max_sessions, sessions)? {
             caps.max_sessions = v;
             caps.explicit.max_sessions = true;
+        }
+        if let Some(v) = share(o.max_streams, streams)? {
+            caps.max_streams = v;
+            caps.explicit.max_streams = true;
         }
         if let Some(v) = o.rate_limit_max_keys {
             caps.rate_limit_max_keys = bounded(
@@ -893,6 +941,7 @@ impl TenancySection {
                     o.replay_capacity,
                     o.audit_queue_max,
                     o.max_sessions,
+                    o.max_streams,
                 ][i]
             };
             let sum = self
@@ -1562,6 +1611,7 @@ mod tests {
             replay_capacity: 87_500,
             audit_queue_max: 896,
             max_sessions: 87_500,
+            max_streams: 7_168,
         };
         // One tenant: the whole total (the writer's at most 64); two: half each; three: a
         // third each. So the tenants served can all hold their default shares at once.
@@ -1739,8 +1789,41 @@ mod tests {
             replay_capacity: 87_500,
             audit_queue_max: 896,
             max_sessions: 700,
+            max_streams: 7_168,
         };
         assert_eq!(caps.in_force(&totals, 2).max_sessions, 350);
+    }
+
+    /// A tenant's streams are a share of `[proxy] max_streams`, by default no more than
+    /// [`DEFAULT_TENANT_STREAMS`]; the platform can give it more, for all tenants or for one.
+    #[test]
+    fn the_stream_share_stays_within_the_proxys_streams() {
+        let mut platform = Config::default();
+        let default = TenancySection::default();
+        assert_eq!(default.caps(&platform).unwrap().max_streams, 512);
+        let set = |v| TenancySection {
+            max_streams: Some(v),
+            ..TenancySection::default()
+        };
+        let caps = set(3_584).caps(&platform).unwrap();
+        assert_eq!((caps.max_streams, caps.explicit.max_streams), (3_584, true));
+        for (v, want) in [
+            (0, "[tenancy] max_streams must be at least 1"),
+            (3_585, "[tenancy] max_streams = 3585 is above 3584"),
+        ] {
+            let e = set(v).caps(&platform).unwrap_err().to_string();
+            assert!(e.contains(want), "{v}: {e}");
+        }
+        let mut one = TenancySection::default();
+        let acme = TenantOverride {
+            max_streams: Some(2_000),
+            ..TenantOverride::default()
+        };
+        one.overrides.insert("acme".into(), acme);
+        let of = |name| one.caps_of(&platform, name).unwrap().max_streams;
+        assert_eq!((of("acme"), of("other")), (2_000, 512));
+        platform.proxy.max_streams = 16;
+        assert_eq!(default.caps(&platform).unwrap().max_streams, 14);
     }
 
     /// An override sets one tenant's caps in place of `[tenancy]`'s: up or down, within the
@@ -1962,12 +2045,13 @@ mod tests {
             replay_capacity: 87_500,
             audit_queue_max: 896,
             max_sessions: 700,
+            max_streams: 7_168,
         };
         let big = s.caps_of(&platform, "big").unwrap();
         let plain = s.caps_of(&platform, "plain").unwrap();
         let served = [big, plain, plain];
         let split = DefaultSplit::of(&totals, &served);
-        assert_eq!(split.defaults, [2, 3, 3, 2]);
+        assert_eq!(split.defaults, [2, 3, 3, 2, 3]);
         let p = plain.in_force_among(&totals, &split);
         // Sessions: (700 - 600) / 2 = 50, below 700 / 3.
         assert_eq!(p.max_sessions, 50);

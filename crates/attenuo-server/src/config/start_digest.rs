@@ -862,6 +862,8 @@ fn proxy_table(section: &ProxySection) -> Table {
         session_ttl_seconds,
         max_sessions,
         max_sessions_per_principal,
+        max_streams,
+        max_streams_per_principal,
         record_window_seconds,
         record_window_max_keys,
         list_filter,
@@ -900,6 +902,12 @@ fn proxy_table(section: &ProxySection) -> Table {
         "max_sessions_per_principal",
         max_sessions_per_principal,
         &d.max_sessions_per_principal,
+    );
+    t.put("max_streams", max_streams, &d.max_streams);
+    t.put(
+        "max_streams_per_principal",
+        max_streams_per_principal,
+        &d.max_streams_per_principal,
     );
     t.put(
         "record_window_seconds",
@@ -1242,6 +1250,7 @@ fn tenancy_table(section: &TenancySection) -> Table {
         max_policy_bytes,
         max_policy_checks,
         max_sessions,
+        max_streams,
         overrides,
         // In the digests of the guard, of the tenants and of their keys, which are there only
         // with tenancy on.
@@ -1273,6 +1282,7 @@ fn tenancy_table(section: &TenancySection) -> Table {
     t.put("max_policy_bytes", max_policy_bytes, &d.max_policy_bytes);
     t.put("max_policy_checks", max_policy_checks, &d.max_policy_checks);
     t.opt("max_sessions", max_sessions.as_ref());
+    t.opt("max_streams", max_streams.as_ref());
     let overrides = named(overrides, override_table);
     t.put("overrides", &overrides, &BTreeMap::new());
     t
@@ -1289,6 +1299,7 @@ fn override_table(entry: &TenantOverride) -> Table {
         max_policy_bytes,
         max_policy_checks,
         max_sessions,
+        max_streams,
     } = entry;
     let mut t = Table::default();
     t.opt("max_in_flight", max_in_flight.as_ref());
@@ -1300,6 +1311,7 @@ fn override_table(entry: &TenantOverride) -> Table {
     t.opt("max_policy_bytes", max_policy_bytes.as_ref());
     t.opt("max_policy_checks", max_policy_checks.as_ref());
     t.opt("max_sessions", max_sessions.as_ref());
+    t.opt("max_streams", max_streams.as_ref());
     t
 }
 

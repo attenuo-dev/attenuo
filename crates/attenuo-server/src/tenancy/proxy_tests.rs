@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use attenuo_proxy::answer_room::TENANT;
 use attenuo_proxy::testing::{FakeMcpServer, Spawned};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -86,6 +87,13 @@ async fn mcp(
         headers,
         body,
     }
+}
+
+/// An answer that has to end: a stream that opened instead fails the test and does not hang it.
+async fn ends(answer: impl std::future::Future<Output = Mcp>) -> Mcp {
+    let most = std::time::Duration::from_secs(20);
+    let answer = tokio::time::timeout(most, answer).await;
+    answer.expect("the answer is a stream that stays open")
 }
 
 fn initialize() -> Value {
@@ -2675,6 +2683,218 @@ async fn a_tenant_at_its_session_share_leaves_others_their_sessions() {
     );
 }
 
+/// Listen streams have at most three quarters of each bound: of one run, of a tenant's share, of
+/// what all tenants have together, and of the whole. At each of them the one that is too many is
+/// refused, and calls go on: of the same run, of another of the tenant, of another tenant and of
+/// the default one, those answered by a stream too. Every place comes back.
+#[tokio::test]
+async fn listen_streams_leave_calls_their_places_at_each_bound() {
+    let fake = FakeMcpServer::new(&["read_file", "watch"])
+        .with_listen_stream(true)
+        .with_hanging_tool("watch");
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_streams = 16;
+    f.config.proxy.max_streams_per_principal = 4;
+    // The two shares are more than all tenants may have together, so that bound can be met
+    // while the second tenant is still below its share.
+    f.config.tenancy.as_mut().unwrap().max_streams = Some(8);
+    let (app, state) = f.server();
+    let streams = &state.answer_rooms.streams;
+    assert_eq!(streams.tenants_total(), 14);
+    let mut runs = HashMap::new();
+    for name in ["alpha", "beta", "default"] {
+        let of = tenant(&state, name).await;
+        let path = match name {
+            "default" => "/mcp/github".to_owned(),
+            _ => format!("/t/{name}/mcp/github"),
+        };
+        for n in 0..3 {
+            let token = mint_root(&state, &of).0;
+            runs.insert((name, n), (path.clone(), token));
+        }
+        let (path, token) = &runs[&(name, 0)];
+        let list = Some(tools_list());
+        let r = mcp(&app, "POST", path, Some(token), None, &[], list).await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {:?}", r.body);
+    }
+    let send = |run: (&'static str, i32), body: Option<Value>| {
+        let (path, token) = &runs[&run];
+        let request = Request::builder()
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("authorization", bearer(token))
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let mut open = Vec::new();
+    // The listen streams to open, each with its run, until the next one is refused, and how.
+    for (listen, refused, status, code) in [
+        (
+            vec![("alpha", 0); 3],
+            ("alpha", 0),
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_streams",
+        ),
+        (
+            vec![("alpha", 1); 3],
+            ("alpha", 2),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+        ),
+        (
+            vec![("beta", 0), ("beta", 0), ("beta", 0), ("beta", 1)],
+            ("beta", 1),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+        ),
+        (
+            vec![("default", 0); 2],
+            ("default", 1),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+        ),
+    ] {
+        for run in listen {
+            let stream = send(run, None).await.unwrap();
+            assert_eq!(stream.status(), StatusCode::OK, "{run:?}");
+            open.push(stream);
+        }
+        let (path, token) = &runs[&refused];
+        let r = mcp(&app, "GET", path, Some(token), None, &[], None);
+        let r = ends(r).await;
+        assert_eq!((r.status, &*r.code()), (status, code), "{refused:?}");
+        let held = streams.held();
+        assert_eq!(held.1, open.len());
+        for run in [
+            ("alpha", 0),
+            ("alpha", 2),
+            ("beta", 0),
+            ("beta", 2),
+            ("default", 0),
+        ] {
+            let (path, token) = &runs[&run];
+            let plain = Some(call("read_file"));
+            let r = mcp(&app, "POST", path, Some(token), None, &[], plain).await;
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{run:?} {refused:?}: {:?}",
+                r.body
+            );
+            assert!(r.body["result"].is_object(), "{run:?}: {:?}", r.body);
+            let stream = send(run, Some(call("watch"))).await.unwrap();
+            assert_eq!(stream.status(), StatusCode::OK, "{run:?} {refused:?}");
+            assert_eq!(streams.held().1, held.1 + 1, "{run:?}");
+            drop(stream);
+            assert_eq!(streams.held(), held, "{run:?}");
+        }
+    }
+    assert_eq!(open.len(), 12);
+    drop(open);
+    assert_eq!(streams.held(), (0, 0));
+    let stream = send(("alpha", 0), None).await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+}
+
+/// A tenant at its share of `[proxy] max_streams` is refused one more stream alone: another
+/// tenant and the default tenant open theirs beside it, and its own call goes through once a
+/// stream has ended. Each tenant's long messages have places of their own too.
+#[tokio::test]
+async fn a_tenant_at_its_stream_share_leaves_others_their_streams() {
+    let fake = FakeMcpServer::new(&["read_file"]).with_listen_stream(true);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.proxy.max_streams = 16;
+    let t = f.config.tenancy.as_mut().unwrap();
+    t.overrides.insert(
+        "alpha".into(),
+        crate::config::TenantOverride {
+            max_streams: Some(3),
+            ..Default::default()
+        },
+    );
+    let (app, state) = f.server();
+    let rooms = &state.answer_rooms;
+    assert_eq!(rooms.streams.tenants_total(), 14);
+    assert_eq!(rooms.streams.share_size("alpha"), Some((3, 0)));
+    let mut tokens = Vec::new();
+    for name in ["alpha", "beta", "default"] {
+        let tenant = tenant(&state, name).await;
+        tokens.push(mint_root(&state, &tenant).0);
+    }
+    let listen = |path: &str, token: &str| {
+        let request = Request::get(path)
+            .header("accept", "text/event-stream")
+            .header("authorization", bearer(token))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let pa = "/t/alpha/mcp/github";
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let stream = listen(pa, &tokens[0]).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        open.push(stream);
+    }
+    // Listen streams leave the last place of the share for a call.
+    let r = ends(mcp(&app, "GET", pa, Some(&tokens[0]), None, &[], None)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    let list = Some(tools_list());
+    let r = mcp(&app, "POST", pa, Some(&tokens[0]), None, &[], list).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let last = rooms.streams.pool_of("alpha").unwrap().try_take().unwrap();
+    for (method, body) in [("GET", None), ("POST", Some(tools_list()))] {
+        let r = ends(mcp(&app, method, pa, Some(&tokens[0]), None, &[], body)).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert_eq!(r.code(), "overloaded", "{method}");
+    }
+    for line in ["proxy_streams_open 3", "requests_shed_total 3"] {
+        let text = state.metrics.render();
+        assert!(text.contains(&format!("attenuo_{line}\n")), "{line}");
+    }
+    for (path, token) in [
+        ("/t/beta/mcp/github", &tokens[1]),
+        ("/mcp/github", &tokens[2]),
+    ] {
+        let stream = listen(path, token).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK, "{path}");
+        open.push(stream);
+    }
+    assert_eq!(rooms.streams.held(), (4, 5));
+    let metrics = state.metrics.render();
+    for line in [
+        "attenuo_tenant_stream_share_held{tenant=\"alpha\"} 3",
+        "attenuo_tenant_stream_share_most{tenant=\"alpha\"} 3",
+        "attenuo_proxy_streams_open 5",
+    ] {
+        assert!(metrics.contains(line), "{line}");
+    }
+    drop(last);
+    let r = mcp(
+        &app,
+        "POST",
+        pa,
+        Some(&tokens[0]),
+        None,
+        &[],
+        Some(tools_list()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    drop(open);
+    assert_eq!(rooms.streams.held(), (0, 0));
+
+    let (a, b) = (rooms.room_of("alpha", 2), rooms.room_of("beta", 2));
+    assert!(!Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &rooms.of_default()));
+    assert!(Arc::ptr_eq(&a, &rooms.room_of("alpha", 2)));
+    assert_eq!((a.now().0, a.now().1), (TENANT.medium, TENANT.large));
+}
+
 /// A change of the tenants that lowers a tenant's default share ends none of its live
 /// sessions, and admits no new one until it holds fewer than the new share. The tenant is not
 /// rebuilt; its share is set in place.
@@ -2875,6 +3095,8 @@ async fn a_tenants_own_limits_at_the_cap_take_nothing_from_the_others() {
         assert_eq!(size as u64, before[name].max_in_flight, "{name} in flight");
         let (most, _) = state.session_shares.share_size(name).unwrap();
         assert_eq!(most as u64, before[name].max_sessions, "{name} sessions");
+        let (most, _) = state.answer_rooms.streams.share_size(name).unwrap();
+        assert_eq!(most as u64, before[name].max_streams, "{name} streams");
     }
     let totals = state.caps_in_force(&state.tenants().others()).totals;
     let a = after["alpha"];
@@ -2883,6 +3105,7 @@ async fn a_tenants_own_limits_at_the_cap_take_nothing_from_the_others() {
         ("replay_capacity", a.replay_capacity, totals.replay_capacity),
         ("audit_queue_max", a.audit_queue_max, totals.audit_queue_max),
         ("max_sessions", a.max_sessions, totals.max_sessions),
+        ("max_streams", a.max_streams, totals.max_streams),
     ] {
         assert!(
             own <= (total / 3).max(1),
@@ -3280,16 +3503,18 @@ async fn tenants_at_their_total_leave_the_default_tenant_its_reserve() {
     }
 }
 
-/// The share a tenant whose proxy is built before its share is set gets is the default share
-/// for one more tenant than those served (14 / 4 of a tenants' total of 14, three served),
+/// A tenant whose proxy is built before its share is set gets the default share, of sessions and
+/// of streams, for one more tenant than those served (14 / 4 of a tenants' total of 14, three served),
 /// set again at each change of the tenants served.
 #[tokio::test]
 async fn the_late_session_share_is_the_default_for_one_more_tenant() {
     let mut f = Fixture::new();
     f.config.proxy.max_sessions = 16;
+    f.config.proxy.max_streams = 16;
     let (_app, state) = f.server();
     assert_eq!(state.session_shares.share_size("alpha"), Some((4, 0)));
     assert_eq!(state.session_shares.default_share(), 3);
+    assert_eq!(state.answer_rooms.streams.default_share(), 3);
     let mut fewer = (*state.tenants().others()).clone();
     fewer.entries.remove("alpha");
     state
@@ -3300,6 +3525,7 @@ async fn the_late_session_share_is_the_default_for_one_more_tenant() {
         .unwrap();
     crate::tenancy::forget_unserved(&state);
     assert_eq!(state.session_shares.default_share(), 14 / 3);
+    assert_eq!(state.answer_rooms.streams.default_share(), 14 / 3);
 }
 
 /// An expired session of a quiet tenant gives its place back at the next run of the lease

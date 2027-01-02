@@ -639,7 +639,7 @@ require_listed_tools = true
 # and a tool missing from the catalog under unknown_tools = "deny". Advisory only: a hidden
 # tool that is called is still decided and audited.
 # list_filter = "policy"
-# Memory bounds. An upstream body the proxy must buffer (a JSON list result it filters, one SSE
+# Memory bounds (docs/reference/config.md, "Long answers"). An upstream body the proxy must buffer (a JSON list result it filters, one SSE
 # event) over max_upstream_body_bytes gets 502; a request body over max_request_body_bytes
 # gets 413.
 max_upstream_body_bytes = 16777216
@@ -648,10 +648,15 @@ max_request_body_bytes = 4194304
 # session gets 503 session_registry_full; live sessions are never evicted to make room.
 session_ttl_seconds = 3600
 max_sessions = 100000
-# Live sessions one principal (one root grant and the agents it delegates to) may hold; one more
-# gets 429 too_many_sessions, and other users are unaffected. A session the proxy refuses is
+# Live sessions one principal (one run: a root token and every token made from it) may hold; one
+# more gets 429 too_many_sessions, and other runs are unaffected. A session the proxy refuses is
 # deleted at the upstream.
 max_sessions_per_principal = 64
+# Response streams open at once (the GET listen streams and the requests answered over SSE), the
+# requests whose answer may still be one counted too: one more gets 503 overloaded. And those of
+# one principal: one more gets 429 too_many_streams. Listen streams get three quarters of each.
+max_streams = 4096
+max_streams_per_principal = 128
 # Repeated audit records of one condition (a client retrying initialize on a revoked lease, or
 # several GET listen streams of one token cut at once): the first per delegation chain, tool and
 # reason in each window is recorded, the rest are still refused but only counted in

@@ -3037,7 +3037,7 @@ mod tests {
             ("connect/deletion.rs", 1, "an operator's delete of all connections of a user (ADR-0046), its repeated delete included: a task under the Scope of its request (cluster::scoped), so it deletes, records and asks the tools for nothing in a later term, with the place of that request except for the repeated delete"),
             ("connect/flow.rs", 1, "the repeated delete of a user's connection of which the store does not say whether it is there (ADR-0046): a task under the Scope of the callback that made it (cluster::scoped), so it deletes and records nothing in a later term"),
             ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
-            ("tenancy/taken_out.rs", 3, "the drop of a tenant's state that is out of force, on the blocking pool or a thread of its own, and the watch over an open stream of one: no store, no scope"),
+            ("tenancy/taken_out.rs", 2, "the drop of a tenant's state that is out of force, on the blocking pool or a thread of its own: no store, no scope"),
             ("routes/opened_export.rs", 1, "the lines of an opened copy: a task under the Scope of its request (cluster::scoped)"),
             ("tenancy/policy_checks.rs", 1, "the threads that check the tenants' files and policies, which the reload that starts them waits for: no store, no scope"),
             ("tenancy/egress.rs", 2, "the thread that reads this host's interface addresses for the egress rule's check of the server's own listeners: no store, no scope; the lookup of a name, a call of the system resolver, with the place of its request; no store"),
@@ -3175,8 +3175,9 @@ mod tests {
     /// (`tenancy::reload_lock::ReloadLock`), whole or for one tenant: by the names of its two
     /// methods, whatever the lock is called there and however its wait is awaited.
     fn takers_of_the_reload_lock(code: &str) -> usize {
-        // Another `whole`, which takes no lock: the pool of the MCP sessions of all tenants.
-        const NO_LOCK: &str = "session_shares.whole()";
+        // Another `whole`, which takes no lock: the pools of the MCP sessions and of the open
+        // streams of all tenants.
+        const NO_LOCK: [&str; 2] = ["session_shares.whole()", "streams.whole()"];
         let called = [
             ".whole(",
             ".of_tenant(",
@@ -3184,7 +3185,8 @@ mod tests {
             "ReloadLock::of_tenant",
         ];
         let called: usize = called.iter().map(|c| code.matches(c).count()).sum();
-        called - code.matches(NO_LOCK).count()
+        let other: usize = NO_LOCK.iter().map(|c| code.matches(c).count()).sum();
+        called - other
     }
 
     /// [`takers_of_the_reload_lock`] sees each of these ways to write a taker. It does not see a
@@ -3198,6 +3200,7 @@ mod tests {
             ("ReloadLock::whole(&tenancy.reload).await", 1),
             ("lock.whole().await;lock.of_tenant(&id).await;", 2),
             ("with_session_pool(state.session_shares.whole());", 0),
+            ("metrics.watch_streams(streams.whole());", 0),
             ("crate::reload_reads::of_tenant(id.as_str())", 0),
         ] {
             assert_eq!(takers_of_the_reload_lock(code), takers, "{code}");
@@ -3462,6 +3465,7 @@ mod tests {
         // attenuo-encryption, whose `OpeningWrapper` holds the key of `[encryption]` once it is
         // open, the attempt to open it that runs and how the last one failed.
         const FIELDS: &[(&str, usize, &str)] = &[
+            ("answer_rooms.rs", 1, "the room of each tenant's answers, by name, for as long as a proxy or an answer holds it: found again when the tenant's proxy is built again, and it only refuses one more stream or lets a long message wait"),
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
             ("routes/encryption_keys.rs", 1, "what is still to be sent of one key bundle, which a clock lets go of: one answer's own state"),
@@ -3533,7 +3537,7 @@ mod tests {
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter; and the body of one second of the JWKS and of the document with the keys of the audit log, made of the keys it is kept with"),
             ("limits.rs", 21, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share, places kept for its revokes, count of revokes that wait for its state, turns of the console's accounts at its admin share (made at the first such request, and again when the share has another size) and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, how many each ever gave (cfg(test)), the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
-            ("metrics.rs", 166, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange, the look-ups of console sessions by result, the callbacks of console sign-ins, the counts of sealed records a sink sent unopened and the decisions in runs that have read more than was indexed among them)"),
+            ("metrics.rs", 168, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange, the look-ups of console sessions by result, the callbacks of console sign-ins, the counts of sealed records a sink sent unopened and the decisions in runs that have read more than was indexed among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
@@ -3561,7 +3565,6 @@ mod tests {
             ("user_exchange/memory.rs", 3, "users' tokens got from a token broker (ADR-0046), each kept under the upstream, the URL, the user and the agents it was made for, with the settings each tenant's are got and sent with now (set from the tenants in force after each change of them): no decision reads them, the lease is checked after one is taken and before anything is sent, and a node that takes the lead again finds only tokens within their time; and whether the tenant went, where it is kept and where it is made, after which there are none for good"),
             ("user_connection/memory.rs", 4, "users' access tokens at the tools they signed in at (ADR-0046), each kept under the provider, the issuer and the user key, with the connections that are closed and the settings each is got and sent with (set from the tenants in force after each change of them): no decision reads them, a node that does not serve a term gives none out and drops them, and the lease is checked after one is taken and before anything is sent; the place that the changes of one connection take in turn; and whether the tenant went, where it is kept and where it is made, after which there are none for good"),
             ("user_connection/under_way.rs", 1, "the refreshes and the marks that run now, by the tenant's name and the id of the connection: no decision reads them; one only makes another refresh or mark of the same connection wait or not begin, and whether an orderly stop has begun, after which none begins"),
-            ("tenancy/taken_out.rs", 1, "one answer's own stream, which is closed when the state it came from is out of force: gone with the answer, enforced nowhere"),
             ("connect/callbacks.rs", 1, "the callbacks of the connect pages (ADR-0046) that run now, by the tenant's name and the user: an operator's delete of the user's connections waits for them, and no decision reads them"),
             ("connect/deletes.rs", 3, "what the work that deletes connections of one user (ADR-0046) knows of the other work on them: whose turn it is at the store, which rows have a record, and which deletes are tried again; no decision reads it, and a delete that is tried again ends with its term"),
             ("connect/records.rs", 2, "how many records of the connect pages could not be written, read by no decision"),
@@ -3579,12 +3582,15 @@ mod tests {
             ("external_signer/pkcs11/workers.rs", 3, "the calls that wait for the PKCS#11 module, the sessions with what is known of them and the threads that use them: they only decide which signature is asked for, when, and with which session"),
             ("external_signer/vault.rs", 1, "the last refusal of the Vault token: with which token a signature was refused and how long it may wait for the token file; it decides nothing this node allows"),
             ("cloud/refresh.rs", 2, "a cloud signer's temporary credentials (AWS or Google Cloud) and how their last refresh went, held by the provider and by its refresh thread: what the server signs in with at the key service, never what the node enforces"),
+            ("proxy/answer_room.rs", 2, "the principals with an answer in progress, by root lease, gone with the last one, and the places one answer holds for the message it has in memory: a long message waits for its places and a stream too many is refused, and nothing is allowed by them"),
+            ("proxy/guard.rs", 1, "whether the end of one stream is recorded: set before the record is written, so that it is written once, and gone with the stream"),
+            ("proxy/relay.rs", 2, "what is left of one answer, shared by its body and the task that closes it when nobody takes it, and the same mark of a stream's end that guard.rs sets: gone with the answer"),
             ("proxy/label.rs", 6, "requests forwarded (calls allowed, list requests and the rest) whose answers may still arrive, the counter that names the POST holding them, and those one body has answered, claimed, or taken and not relayed yet: they pass on the answer of a call decided in its own term, and decide nothing new"),
             ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),
             ("proxy/records.rs", 1, "the bound on repeated records: it writes fewer records and decides nothing"),
             ("proxy/session.rs", 3, "MCP session owners: a request must match its session's owner, so they only refuse; each request is decided in its own term; the places a session pool holds and its most (with tenancy on, set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it; and the registries a pool sweeps, which only drops bindings already expired"),
             ("session_shares.rs", 3, "each tenant's share of the proxy's sessions, by name, and the size of the share a tenant whose proxy is built before its share is set gets (both set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it"),
-            ("proxy/testing.rs", 37, "the test upstream's own records (the client answers and the messages it was sent among them), the responses a test authorizer was told were dropped, the upstream messages a test authorizer was asked to record and the methods it fails to record, whether what it recorded had room, the upstream requests it was told were refused, the malformed client messages it was told of, and the answers a test sets on it while it runs (its raw answers to initialize and other methods, the status of its answers to DELETE, whether it lost every session, the answer of a session it loses once, the held answer to a ping): tests only, the upstream's own behaviour, never what the node enforces"),
+            ("proxy/testing.rs", 39, "the test upstream's own records (the client answers and the messages it was sent among them), the responses a test authorizer was told were dropped, the upstream messages a test authorizer was asked to record and the methods it fails to record, whether what it recorded had room, what each of those messages held of the room for answers, how long it takes to write a refusal, the upstream requests it was told were refused, the malformed client messages it was told of, and the answers a test sets on it while it runs (its raw answers to initialize and other methods, the status of its answers to DELETE, whether it lost every session, the answer of a session it loses once, the held answer to a ping): tests only, the upstream's own behaviour, never what the node enforces"),
             ("proxy/user_credential.rs", 1, "the index of one list of tokens to search an answer for (ADR-0046), made once from the tokens of that list and never changed: what an answer is searched for is the list, whether its index is made or not"),
         ];
         let mut calls = std::collections::BTreeMap::new();

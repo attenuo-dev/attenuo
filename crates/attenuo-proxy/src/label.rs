@@ -130,6 +130,7 @@
 //! and filtered as that request's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -143,6 +144,7 @@ use time::OffsetDateTime;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::answer_room::Held;
 use crate::auth::{Authorizer, REASON_LABEL_ERROR};
 use crate::filter::{same_id, ListKind};
 use crate::jsonrpc::{self, attenuo_error, denied_response, error_response, id_of, CODE_DENIED};
@@ -1954,6 +1956,8 @@ pub(crate) struct Labeller {
     origin: Option<Arc<MessageOrigin>>,
     /// See [`Labeller::dropping_errors_without_id`].
     drop_unmatched: bool,
+    /// The places of the message that is labelled ([`Labeller::holding`]).
+    held: Option<Held>,
 }
 
 impl Labeller {
@@ -1965,6 +1969,22 @@ impl Labeller {
             answers,
             origin: None,
             drop_unmatched: false,
+            held: None,
+        }
+    }
+
+    /// The messages labelled have the places `held` in memory: a record that outlasts the answer
+    /// keeps them until it is written.
+    pub(crate) fn holding(mut self, held: Held) -> Self {
+        self.held = Some(held);
+        self
+    }
+
+    /// Run `record`, the record of a message, with the places of the message.
+    async fn in_places<F: Future>(&self, record: F) -> F::Output {
+        match self.held.as_ref().and_then(Held::kept) {
+            Some(places) => places.hold_message(record).await,
+            None => record.await,
         }
     }
 
@@ -2092,10 +2112,12 @@ impl Labeller {
         // copy would cost as much as the message is long.
         let mut slot = message_slot(msg);
         let part = Arc::new(slot.as_deref_mut().map_or(Value::Null, Value::take));
-        let recorded = self
-            .authorizer
-            .record_upstream_message(&message, &part, OffsetDateTime::now_utc())
-            .await;
+        let now = OffsetDateTime::now_utc();
+        let recorded = self.in_places(
+            self.authorizer
+                .record_upstream_message(&message, &part, now),
+        );
+        let recorded = recorded.await;
         if let Some(slot) = slot {
             *slot = Arc::unwrap_or_clone(part);
         }
@@ -2232,17 +2254,14 @@ impl Labeller {
         // Lent for the call and put back, as in `record_message`.
         let (slot, is_error) = result_slot(msg);
         let part = Arc::new(slot.take());
-        let recorded = self
-            .authorizer
-            .record_result(
-                &pending.call,
-                pending.decision_id,
-                &part,
-                is_error,
-                OffsetDateTime::now_utc(),
-            )
-            .instrument(span.clone())
-            .await;
+        let recorded = self.authorizer.record_result(
+            &pending.call,
+            pending.decision_id,
+            &part,
+            is_error,
+            OffsetDateTime::now_utc(),
+        );
+        let recorded = self.in_places(recorded).instrument(span.clone()).await;
         *slot = Arc::unwrap_or_clone(part);
         match recorded {
             Ok(()) if refuse => {

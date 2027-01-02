@@ -771,6 +771,48 @@ async fn a_streams_record_has_the_place_it_took() {
     assert!(plain.room_to_record().await.is_none());
 }
 
+/// A record keeps what its message takes at the proxy until it is written, whoever goes, with
+/// turns and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_keeps_the_room_of_its_message() {
+    for turns in [true, false] {
+        let s = Arc::new(setup_with(ASKS, SHORT, turns));
+        let authorizer = Arc::new(s.authorizer());
+        let call = ToolCall::new("mail", "read", json!({}));
+        let (of, now) = (ResultCall::of(&s.chain, &call), s.now);
+        let held = Arc::new(());
+        let room = attenuo_proxy::Room::new(Arc::clone(&held));
+        let busy = turns.then(|| s.busy());
+        let record = async move {
+            let value: Arc<Value> = Arc::new(json!({"text": TEXT}));
+            let record = authorizer.record_upstream_message(&of, &value, now);
+            room.hold_message(record).await
+        };
+        if let Some(busy) = busy {
+            let request = tokio::spawn(record);
+            let of = Arc::clone(&s);
+            let waits = tokio::task::spawn_blocking(move || of.until_waiting(1));
+            waits.await.unwrap();
+            request.abort();
+            let _ = request.await;
+            assert_eq!(Arc::strong_count(&held), 2, "the record is not written yet");
+            drop(busy);
+        } else {
+            record.await.unwrap();
+        }
+        let of = Arc::clone(&s);
+        let written = tokio::task::spawn_blocking(move || of.until_recorded(1));
+        written.await.unwrap();
+        for _ in 0..500 {
+            if Arc::strong_count(&held) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+}
+
 /// A tenant has places for as many records as there are turns, within bounds.
 #[test]
 fn the_places_for_records_follow_the_turns() {

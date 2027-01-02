@@ -354,6 +354,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
+ "http-body",
  "reqwest",
  "serde",
  "serde_json",

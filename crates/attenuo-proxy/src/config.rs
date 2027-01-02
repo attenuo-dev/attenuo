@@ -251,6 +251,23 @@ pub struct ProxyConfig {
     /// them together. Never serialized.
     #[serde(skip)]
     pub body_room: Option<SharedBodyRoom>,
+    /// Most streams open at once, and calls in progress, whose answers may be streams. One more
+    /// gets `503` `overloaded`. Listen streams get at most three quarters of these and of the next.
+    /// Not used with [`ProxyConfig::answer_room`]. Default
+    /// [`crate::answer_room::DEFAULT_MAX_STREAMS`].
+    #[serde(default = "default_max_streams")]
+    pub max_streams: usize,
+    /// Most of them of one principal (the chain's root lease). One more gets `429`
+    /// `too_many_streams`. Not used with [`ProxyConfig::answer_room`]. Default
+    /// [`crate::answer_room::DEFAULT_MAX_STREAMS_PER_PRINCIPAL`].
+    #[serde(default = "default_max_streams_per_principal")]
+    pub max_streams_per_principal: usize,
+    /// The room that the answers of this proxy share with those of others
+    /// ([`crate::answer_room`]): long messages wait in it, and streams are counted in it. `None`
+    /// (the default): a room of its own, with the places of
+    /// [`WHOLE`](crate::answer_room::WHOLE) and the two limits above. Never serialized.
+    #[serde(skip)]
+    pub answer_room: Option<std::sync::Arc<crate::AnswerRoom>>,
     /// The keep time of a request awaited in a session whose `POST` ended without its answer:
     /// the upstream may still answer it on the listen stream or in another body of the session
     /// for this long ([`crate::label`]). A request whose `POST` is open stays awaited however
@@ -344,6 +361,14 @@ fn default_max_sessions_per_principal() -> usize {
     crate::session::DEFAULT_MAX_SESSIONS_PER_PRINCIPAL
 }
 
+fn default_max_streams() -> usize {
+    crate::answer_room::DEFAULT_MAX_STREAMS
+}
+
+fn default_max_streams_per_principal() -> usize {
+    crate::answer_room::DEFAULT_MAX_STREAMS_PER_PRINCIPAL
+}
+
 fn default_stream_recheck() -> Duration {
     DEFAULT_STREAM_RECHECK
 }
@@ -387,6 +412,9 @@ impl ProxyConfig {
             session_ttl: crate::session::DEFAULT_SESSION_TTL,
             max_sessions: crate::session::DEFAULT_MAX_SESSIONS,
             max_sessions_per_principal: crate::session::DEFAULT_MAX_SESSIONS_PER_PRINCIPAL,
+            max_streams: crate::answer_room::DEFAULT_MAX_STREAMS,
+            max_streams_per_principal: crate::answer_room::DEFAULT_MAX_STREAMS_PER_PRINCIPAL,
+            answer_room: None,
             record_window: crate::records::DEFAULT_RECORD_WINDOW,
             record_window_max_keys: crate::records::DEFAULT_RECORD_WINDOW_MAX_KEYS,
             list_filter: ListFilterMode::Capabilities,
@@ -408,6 +436,19 @@ impl ProxyConfig {
     /// Set [`ProxyConfig::session_pool`].
     pub fn with_session_pool(mut self, pool: std::sync::Arc<crate::session::SessionPool>) -> Self {
         self.session_pool = Some(pool);
+        self
+    }
+
+    /// Bound the streams open at once: `max` of them, `per_principal` of one principal.
+    pub fn with_max_streams(mut self, max: usize, per_principal: usize) -> Self {
+        self.max_streams = max;
+        self.max_streams_per_principal = per_principal;
+        self
+    }
+
+    /// Share `room` among the answers of this proxy and of others.
+    pub fn with_answer_room(mut self, room: std::sync::Arc<crate::AnswerRoom>) -> Self {
+        self.answer_room = Some(room);
         self
     }
 

@@ -5,10 +5,10 @@ use serde_json::Value;
 use super::*;
 
 /// A small generator of numbers, the same on every run.
-struct Gen(u64);
+pub(crate) struct Gen(pub(crate) u64);
 
 impl Gen {
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -28,7 +28,7 @@ impl Gen {
         format!("\"{inner}\"")
     }
 
-    fn json(&mut self, depth: usize) -> String {
+    pub(crate) fn json(&mut self, depth: usize) -> String {
         let n = if depth == 0 { 4 } else { 6 };
         let (a, b) = (self.space(), self.space());
         let text = match self.below(n) {
@@ -69,7 +69,7 @@ fn count(text: &str, form: bool, piece: usize) -> usize {
 }
 
 /// What a parser makes of a text before it meets a fault, or its end: each value, and each key.
-fn made_before_a_fault(text: &str) -> usize {
+pub(crate) fn made_before_a_fault(text: &str) -> usize {
     use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
     struct Made<'a>(&'a mut usize);
     impl<'de> DeserializeSeed<'de> for Made<'_> {
@@ -167,6 +167,30 @@ fn the_count_is_never_below_what_a_parser_makes() {
         assert!(counted >= made, "{counted} of {made}: {text}");
     }
     assert!(whole == 20_000 && broken > 5_000, "{broken}");
+}
+
+/// Text is skipped in blocks. The count is the one of byte after byte all the same, wherever in a
+/// block a string, an escape or a line ends, for JSON and for the lines of an event stream.
+#[test]
+fn a_text_read_in_blocks_counts_as_byte_after_byte() {
+    const BYTES: &[u8] = b"\"\\\n\r[{,:";
+    let mut g = Gen(0x2545_f491_4f6c_dd1d);
+    for round in 0..4_000 {
+        let text: Vec<u8> = (0..g.below(400))
+            .map(|_| *BYTES.get(g.below(100)).unwrap_or(&b'x'))
+            .collect();
+        let empty = || match round % 2 {
+            0 => Values::new(false),
+            _ => Values::of_events(),
+        };
+        let (mut whole, mut apart) = (empty(), empty());
+        let cut = g.below(text.len() + 1);
+        whole.read(&text[..cut]);
+        whole.read(&text[cut..]);
+        text.iter().for_each(|b| apart.json_byte(*b));
+        let state = |v: &Values| (v.count, v.objects, v.in_string, v.escaped);
+        assert_eq!(state(&whole), state(&apart), "{text:?}");
+    }
 }
 
 /// A form counts its names and values, and the JSON in its fields however it is encoded.
