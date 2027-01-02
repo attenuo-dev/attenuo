@@ -13,7 +13,7 @@
 //!
 //! The client that reads on gets an error, so that it does not take what it got for the whole.
 //!
-//! A long message goes out in pieces of [`PIECE`], each a copy: what waits in the connection's
+//! A long message goes out in pieces of `PIECE`, each a copy: what waits in the connection's
 //! own buffer then does not keep the whole message in memory.
 
 use std::borrow::Cow;
