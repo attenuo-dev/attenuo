@@ -918,7 +918,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - Nothing is sent twice. The connection is not kept, and the HTTP library's own retry is off. What a caller may call again is in the documentation of each method.
   - `Refreshed::new_refresh_token` is `None` when the tool gave none or the same one again. The caller goes on with the old one.
   - A login without a refresh token comes back as `RedeemError::NotKept`, with the token to end it with: `EndsSoon` with an `expires_in`, `NeverEnds` without one and without `allow_non_expiring`. An answer that breaks a rule gives no token at all, so there is nothing to end such a login with.
-  - `end_login` says what the tool ended: the login, or an access token of it (`github` and `slack`). In the second case it is not known whether the refresh token ended too. With a refresh token only, both kinds are asked for an access token first, which uses up the stored one. When the tool refuses the stored one, the answer is `Ended::NotKnown`: the login has ended, or it goes on with a token from an answer that was lost. When the refresh works and the end after it does not, the error is `EndError::AfterRefresh`. When the answer to that refresh is lost, it is `EndError::Failed`, and `may_have_been_used` says that the stored token may be used up. The page treats all of these as an access token that ended: it says where the user can end the login.
+  - `end_login` says what the tool ended: the login, or an access token of it (`github` and `slack`). In the second case it is not known whether the refresh token ended too. With a refresh token only, both kinds are asked for an access token first, which uses up the stored one. When the tool refuses the stored one, the answer is `Ended::NotKnown`: the login has ended, or it goes on with a token from an answer that was lost. When the refresh works and the end after it does not, the error is `EndError::AfterRefresh`. `EndError::Failed` can also mean that the stored token is used up: when no answer came to the refresh, or none that can be read, `may_have_been_used` says yes. The page treats all of these as an access token that ended: it says where the user can end the login.
   - GitHub's `unverified_user_email` refuses a code for good, and does not end a login at a refresh.
   - Digits between quotes count as a number of seconds, up to 10 of them.
   - An answer without `token_type` counts as `Bearer` at `oauth` and `github`, because of Atlassian's example. Slack's has to say `user`. Any other type is refused.
@@ -994,6 +994,9 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
     | page sessions in all | 10,000 | the least used one of the tenant with the most goes, with an unfinished flow or without. Of two tenants with as many, it is the one whose least used session is older |
     | life of a page session | 15 minutes without use, 1 hour in all | sign in again |
     | query of a callback | 8 KiB, and 4 KiB for the `code` | `400` |
+    | codes sent to one tool of one tenant (PR 6e) | 16 at once | 32 wait, up to 10 seconds each, in turns by user; then `503`. With one more, the newest of the user with the most waiting gets `503` at once |
+    | disconnects of one user at one tool that are at work (PR 6e) | 4 | one more gets `503` at once, and the page says that one is under way |
+    | requests to end a login at one tool of one tenant (PR 6e) | 16 at once, beside the 64 for refreshes | one more waits up to 10 seconds, then the tool is not asked, and the log says so |
 
   - Who starts thousands of sign-ins fills nothing. A callback with a made-up code costs one request to the provider, within the limit above.
 - **Tests.** The sign-out form is sent once by a real browser, the headless Chromium that CI has for the console. `Origin: null` and no `Origin` are refused. A sign-in cookie with a changed byte in each part, of another tenant, after its end, after a restart, and with the `state` of another sign-in. A callback sent twice, against a provider that takes a code once. Two sign-ins in two tabs both end well. Two identity providers, H and P: an answer of H at the address of P, and an answer at P's address with the `iss` of H, get no session, and nothing is sent to P. A wrong `iss` is refused also when the metadata does not name `iss`, and a missing one when it does. "Sign in as someone else" has `prompt=login` in the address, and another sign-in has not. A provider that is busy with 16 codes of one tenant takes one of another tenant. The session id from before a sign-in is refused after it. A sign-in entry, a `user_key_claim` and a `tenant` that changed end the session and the sign-in under way. An ID token with another `tenant` and with none. A cookie of another tenant. A cookie on `/mcp`, `/token` and `/admin`, and a bearer token on `/connect`, have no effect. Two providers with the same `sub`. A provider with pairwise subjects only. The end of a session by time without use and in all. Each limit with one entry too many. A user with four sessions, each with an unfinished flow, can sign in. With 10,000 sessions in five tenants, each with an unfinished flow, a user of a sixth tenant can sign in. Every header on every answer, errors included. A name full of HTML. A standby.
@@ -1026,7 +1029,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - PR 6e: a flow is added to a session under the lock of `Sessions`, and has to be looked for there again in the callback.
   - PR 7c: `[admin_ui]` on the same host sets cookies of other names, and neither reads the other's.
 
-  Each mutation was run against `tenancy/connect_tests.rs`, `tenancy/connect_rules_tests.rs`, `connect/sessions_tests.rs`, `connect/signed_in_tests.rs` and `oidc_client/client_tests.rs`.
+  Each mutation was run against `tenancy/connect_tests.rs`, `tenancy/connect_rules_tests.rs`, `connect/sessions_tests.rs`, `connect/signed_in_tests.rs`, `oidc_client/client_tests.rs` and `upstream_provider/client_tests.rs`.
 
   | Mutation | Failing tests |
   |---|---|
@@ -1070,6 +1073,9 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   | the cookie of a session that is over, or of a sign-in that failed, stays | `cookies_that_are_of_no_use_go` |
   | a form of an ended session with its right token is taken | `a_form_of_an_ended_session_is_refused` |
   | `HEAD` begins a sign-in; it ends one; the `405` of another method names `HEAD` | `only_get_does_something_for_a_sign_in` |
+  | a sign-in without a user key has no record | `the_user_is_told_apart_by_the_claim_of_the_setting` |
+  | the revoke address of a tool has a client of its own | `the_addresses_of_an_entry_share_a_client`, `the_pages_make_a_client_for_each_ca_file_and_one_for_each_entry` |
+  | a client of the platform is shared by an address on loopback and another one | `the_addresses_of_an_entry_share_a_client` |
   | `HEAD` at a tenant without the pages is `405` | `a_tenant_without_the_pages_has_none` |
   | the egress rule is not asked about the discovery document; about the token endpoint | `the_discovery_address_is_under_the_egress_rule`; `a_code_goes_only_where_the_egress_rule_lets_it` |
   | a client that was not made under the egress rule is not reported | `a_client_outside_the_egress_rule_is_not_served` |
@@ -1104,7 +1110,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - **`elicitationId`** is the base64url of a format byte, 16 random bytes, the end time in 8 bytes, the user tag and the outer tag: 76 characters. Both tags are HMAC-SHA-256, cut to 16 bytes, over canonical JSON. The user tag is over tenant, provider, issuer, user key, random bytes and end time. The outer tag is over tenant, provider and all bytes before it. The key is 32 random bytes of the process. Tags are compared in constant time. The `POST` needs no `e`: its CSRF token belongs to the page session that was shown the consent page. When the user has to sign in first, the provider and the note go into the cookie of the sign-in (PR 6d), and are checked once the user is known.
   - **The consent page** names the user first and carries the digest of the settings it showed (PR 7b). The `POST` shows it again when the digest is no longer the one in force. The flow keeps the digest.
   - **The verifier** is derived from the 32-byte secret in the flow's cookie, under a label of its own. Each flow has a cookie of its own, up to 4 in one browser. The server keeps SHA-256 values only. A flow lives 10 minutes, a user has at most 4 at once and a fifth ends the oldest, and at most 16 codes of one tenant are redeemed at once at one tool. A flow belongs to the page session it began in, or to the one it moved to (PR 6d).
-  - **The callback's order:** take `state` (once, whatever comes after); compare the provider, the cookie and the page session; compare `iss`; compare the digest of the flow with the one in force; take the place of the connection, for which it waits at most 30 seconds, and else the page says to try again; read the user's list, which needs every index key, and by its id the row that will be replaced, for the name of its account; ask the store whether it is ready to store; redeem; look at the page session once more; write `connect.connected`; close the entry in memory; store, with the digest of the flow and the day the connection ends by its age; open the entry with the new id and the access token; write `connect.ended` for each connection it replaced; give the place back; answer with a redirect to `/connect`, so that the code leaves the address bar. When a step before "redeem" fails, the code is not sent.
+  - **The callback's order:** take `state` (once, whatever comes after); compare the provider, the cookie and the page session; compare `iss`; compare the digest of the flow with the one in force; take the place of the connection, for which it waits at most 30 seconds, and else the page says to try again; read the user's list, which needs every index key, and by its id the row that will be replaced, for the name of its account; ask the store whether it is ready to store; redeem; look at the page session once more; write `connect.connected`, and when it is not known whether that is in the log, write `connect.not_stored` for the same id and store nothing; close the entry in memory; store, with the digest of the flow and the day the connection ends by its age; open the entry with the new id and the access token; write `connect.ended` for each connection it replaced; give the place back; answer with a redirect to `/connect`, so that the code leaves the address bar. When a step before "redeem" fails, the code is not sent.
   - **What this part adds to the store of PR 5:**
     - *The id comes from the caller.* PR 5 makes it inside `put_user_connection`, so nobody knows it before. This part adds a function that makes an id and an argument that takes it, of a type that only that function gives. The record names this id. The store still refuses an id that is there already.
     - *The error of `put_user_connection` says "not stored" or "not known".* PR 5 gives the same error for both and only logs the difference. "Not stored" means that the new row is not there and cannot appear any more. All else is "not known".
@@ -1116,6 +1122,173 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
 - **Mutations.** Take the user from the link. Leave each part out of each tag. Go on when the link does not fit. Make `state` before the consent. Allow a second use of `state`. Leave out PKCE. Compare `iss` without its last slash. Do not compare the page session with the one that began. Store the row before the record. Leave out `connect.not_stored`. Do not ask the tool to end a login that is not kept. Leave out the digest before a request to revoke; store the digest in force. Give the place back before the tool has answered. One cookie name for all flows. End a page session that has an unfinished flow at a tenant's limit. Leave the entry open while the row is stored. Open it again after "not known". Read "not known" as "not stored". After the 12 seconds, ask the tool without a look for a newer row. Leave out the second look at the list.
 - **Must not break.** PR 6d. The table's rules of PR 5.
 - **After.** PR 6c, PR 6d and PR 7b.
+- **As built, part 1 (2026-12-25).** The store's additions, the link, the consent page, the flow, the callback, its records and the flows of a session. `connect/link.rs` has the note, `connect/flow.rs` the cookie of a flow, the callback and what it does when a step fails, `connect/records.rs` the records, `connect/sessions.rs` the flows. No server mounts the routes. Part 2 has the rest of the scope.
+
+  What differs from the plan, or was left open by it or the ADR:
+  - **The store.** `NewConnectionId::random` makes an id and `put_user_connection` takes it. Its error is `PutError::NotStored` or `NotKnown`. "Not stored" is said only when the transaction was rolled back or never begun, or when the delete by the id has been answered.
+  - **The form of the records** is that of an operator's action, so that the format of the log stays. The user key is the subject, and the reason is a fixed word: `signed_in_at_tool`, `not_stored`, `not_known`, `replaced`, `link_of_another_user`, `another_session`, `no_user_key`. The provider, the issuer, the id of the connection and the name of the account are among the arguments, of which a record keeps the digest. So the user key and the reason can be read in a record, and the rest can only be compared. The log line of a record has its id, the tenant, the provider and the id of the connection. `connect.not_stored` has the id of its `connect.connected` in `decision_id`. A record of these is synced to disk whatever `[audit] durability` says.
+  - **`connect.refused`** is written for a link of another user, for a callback in another page session, and for an ID token that does not name the user as the runs do. A record needs a user, so a callback of a browser that is not signed in has a log line only.
+  - **The key of the links** is another one in each term of the leader, as that of the sign-ins. A link that ends more than a minute after one made now is refused, since a clock that was ahead made it.
+  - **The cookie of a flow** is `__Host-attenuo-connect-to.<tenant>.<16 hex digits>`, and holds the time the flow ends and 32 random bytes. `state` is 32 random bytes of its own. The digits are the start of its SHA-256, by which the flow is found.
+  - **A fifth flow** ends the one that ends first. One whose callback has begun goes only when there is no other.
+  - **Who is not signed in** and comes with a note of the right form gets the choice of a sign-in, and comes back to the link after it. With a note of another form the page says that the link is no longer valid. Without a note the user signs in and comes to the list.
+  - **Just before the code is sent** the callback looks at the settings, the page session and the lead once more, after its waits.
+  - **From the code on** the work is a task of its own, so it ends as it should when the browser goes away, also at `[limits] request_timeout_seconds`. When that is over before the code is sent, nothing was sent.
+  - **The older connection's access token** goes out of the memory when the store is asked, whatever becomes of the new row. After "not stored" the next call reads the older row and refreshes it.
+  - **After "not known"** the delete by the id is tried without the place, so that the user can sign in anew. If that sign-in is there first, its entry stays as it is. When the row had been stored, the older connection is gone, and the delete writes its `connect.ended` if none was written.
+  - **The page after a failure** says that the login may still be listed at the tool whenever the tool does not say that the whole login has ended. That is always so at GitHub and Slack, where only the access token is ended.
+  - **The tenant's access tokens** (PR 7b) are kept at the tenant's `Place`, and end with it.
+
+  For the later parts:
+  - PR 7c: `connect::Links` is to be given to `UserConnections::with_links`, and the source of the proxy to use `Pages::place().connections()`. The orderly stop has to end the refreshes of `Sessions`. The number of records that could not be written needs a metric.
+  - PR 8a: a user's page sessions and flows end before the connections are deleted.
+
+  That a user who is removed while the callback runs gets no row is PR 8a's, since nothing removes one yet; here the end of the page session stands for it.
+
+  Each mutation was run by itself against the tests of `connect/` and `tenancy/connect_flow_tests.rs`.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | the user is taken from the link: a note of another user is as good | `a_link_is_another_users_when_the_issuer_or_the_key_differs`, `a_link_opens_the_page_of_its_own_user_only` |
+  | the tenant, the provider, the random bytes or the end time is left out of the user tag | `the_users_tag_covers_the_tenant_the_tool_the_random_bytes_and_the_time` |
+  | the issuer or the user key is left out of it | `a_link_is_another_users_when_the_issuer_or_the_key_differs` |
+  | the tenant or the provider is left out of the outer tag | `a_link_is_good_at_its_tool_of_its_tenant_in_its_term_and_process_only` |
+  | the bytes before it are left out of the outer tag | `a_changed_link_is_none` |
+  | the page goes on when the link does not fit | `a_link_opens_the_page_of_its_own_user_only`, `a_restart_ends_the_links_and_the_flows` |
+  | the end time of a link is not looked at; its key is the same in each term | `a_link_ends_after_fifteen_minutes`; `a_link_is_good_at_its_tool_of_its_tenant_in_its_term_and_process_only` |
+  | `state` is made before the consent | `a_flow_begins_with_the_button_of_the_page_only` |
+  | the button is not asked for the digest, `Origin` or the CSRF token | the same |
+  | a second use of `state` is allowed | `a_callback_of_something_else_connects_nothing`, `a_flow_is_taken_once_and_counts_until_its_callback_has_ended` |
+  | the end time of a flow is not looked at | the same two |
+  | the verifier is the same for all flows | `the_verifier_comes_from_the_whole_cookie` |
+  | `iss` is not compared (PR 6c has the comparison without the last slash) | `an_answer_of_another_issuer_is_refused` |
+  | the page session or the cookie is not compared; an `error` of the tool is passed over | `a_callback_of_something_else_connects_nothing` |
+  | the provider in the path is not compared | `an_answer_at_the_address_of_another_tool_is_refused` |
+  | the digest is not compared in the callback | `a_flow_ends_when_the_settings_change` |
+  | one cookie name for all flows | `two_tabs_both_connect` |
+  | the cookie of a flow stays after its callback | the same, `a_user_connects_a_tool_from_the_link_of_an_agent` |
+  | a user has more than four flows | `a_user_has_four_flows` |
+  | a session whose callback runs goes at a tenant's limit | `a_session_whose_callback_runs_stays_at_the_limit` |
+  | the store is not asked before the code is sent | `a_code_is_not_sent_when_the_login_could_not_be_stored` |
+  | a list that cannot be read is passed over there | the same |
+  | the callback waits longer for the place | `a_callback_waits_thirty_seconds_for_the_place` |
+  | the work after the code ends with the request | `a_callback_goes_on_without_its_browser` |
+  | the page session is not looked at after the code | `a_login_is_kept_for_the_user_who_is_still_signed_in` |
+  | the row is stored before the record | `the_record_comes_before_the_row`, `a_login_without_a_record_is_not_stored` |
+  | `connect.not_stored` is left out; it does not name the record it follows | `a_login_that_is_not_stored_is_ended_and_recorded` |
+  | the entry stays open while the row is stored; it stays closed after "not stored" | the same |
+  | the tool is not asked to end a login that is not kept | `a_login_without_a_record_is_not_stored` and six more |
+  | the tool is asked without the access token at hand | `a_login_without_a_record_is_not_stored` |
+  | the digest is left out before a request to revoke; the digest in force is stored | `a_login_of_older_settings_goes_nowhere` |
+  | the place is given back before the tool has answered | `a_new_sign_in_waits_until_the_tool_ended_the_last_one` |
+  | the entry is opened again after "not known"; "not known" is read as "not stored"; the delete is tried once | `a_login_that_may_be_stored_is_deleted_in_the_end` |
+  | a replaced connection has no record; the ones that a failed sign-in replaced have none | `a_new_sign_in_replaces_the_connection`; `a_login_that_may_be_stored_is_deleted_in_the_end` |
+  | the account is left out of the record | `a_new_sign_in_replaces_the_connection` |
+  | a link of another user has no record; each time has one | `a_link_opens_the_page_of_its_own_user_only`; `a_foreign_link_makes_one_record_a_minute` |
+  | a record that cannot be written is not counted | `both_faults_at_once_leave_no_login` |
+  | just before the code is sent, the settings or the page session is not looked at; the lead is not | `what_changes_during_the_wait_stops_the_code`; `a_node_without_the_lead_sends_no_code` |
+  | the digest in force is not asked for at the button; in the callback | `a_button_of_settings_that_are_not_in_force_begins_nothing`; `what_changes_during_the_wait_stops_the_code` |
+  | a record is not synced to disk | `the_records_of_the_pages_are_synced` |
+  | a record that may be in the log is not followed by `connect.not_stored`; one that is not there is followed | `a_record_that_may_be_in_the_log_is_followed_by_not_stored`; `a_login_without_a_record_is_not_stored` |
+  | the minute of a refusal is for all issuers, or for all tenants; it stays after the record failed | `the_minute_of_a_refusal_is_for_one_user_of_one_tenant` |
+  | the next record of a refusal does not say how many were left out | `a_foreign_link_makes_one_record_a_minute` |
+  | the delete of a row after "not known" goes on without the lead, or when the tenant is not served | `a_row_is_not_taken_back_without_the_lead_or_the_tenant` |
+  | `connect.ended` is written for an older connection that is there after all; the record does not say that one may be gone | `an_older_connection_that_is_there_after_all_has_not_ended` |
+  | the cookies of a fifth flow stay | `a_browser_has_the_cookies_of_four_flows` |
+  | the place of a code is held while the row is stored | `the_place_of_a_code_is_free_once_the_tool_has_answered` |
+  | the code is sent without one of the 16 places; the page names another reason | `no_code_is_sent_without_a_place_at_the_tool` |
+  | the places of a tool go at a reload while a code is on its way | `a_reload_gives_no_more_places_for_codes`, `the_places_of_a_tool_stay_while_a_code_is_on_its_way` |
+  | the work after the code does not hold the place of its request | `a_callback_goes_on_without_its_browser` |
+  | the delete of a row after "not known" holds it | `a_login_that_may_be_stored_holds_no_place_of_its_request` |
+  | the settings of the default tenant are not put in force at the start | `a_user_connects_a_tool_on_a_server_without_tenancy` |
+  | the time of the row is another one; the end of the refresh token is left out; a token that never ends gets an end | `a_row_has_the_times_of_its_login` |
+  | without the lead, the entry is opened; the tool is asked to end the login | `a_node_without_the_lead_opens_no_entry`; `a_node_without_the_lead_keeps_and_ends_no_login` |
+  | the log does not say that the login may still be at the tool | `a_login_that_may_be_left_at_the_tool_is_in_the_log` |
+
+  The places for the codes to a tool are a lane of its own in the same code as those of the sign-ins on the page (`oidc_client/places.rs`, PR 6d), one for each tool of each tenant. The turns go by user, because a code for a tool is sent only for a user who is signed in. There is no rate, and no pause after a tool has asked for less: a user has one code at a time on its way to a tool, while the place of the connection is held.
+
+- **As built, part 2 (2026-12-25).** The disconnect with its record, in `connect/disconnect.rs`, and what the list shows beside the state.
+
+  What differs from the plan, or was left open by it or the ADR:
+  - **The work** is a task of its own from the first step on. The entry in memory is closed before the task begins, so no call uses the connection from the moment the form is accepted.
+  - **What is deleted** is the newest row that is there when the work begins, and every older one beside it. The `position` that the store gave each row says which is newer, and `connections_of_user` returns it. No two rows of a tenant have the same one, and a time is not compared. A row with a higher position stays, and the tool is asked nothing after that, also not about an older row that went. The answer is then `303` to the list, which shows it.
+  - **A sign-in that was ahead** of the disconnect in the turn for the place ends first, and its row is the newest one then. The button ends that connection too.
+  - **When the store fails** at the first look, nothing is deleted and the page says to look at the list again. When it fails after a row was found, the entry stays closed and the same is tried again, 0.5 seconds later and then with twice the wait, 30 seconds at most. This ends when the store has answered, the node leads no more, the tenant is not served any more, or a later disconnect of the same user goes on with it. A new sign-in that is stored opens the entry and ends the tries of every disconnect that was trying (`Connections::signed_in`), before anything looks at the rows again. Without the place another turn is needed before the tool is asked.
+  - **The place in `max_in_flight`.** The first run of a disconnect takes the place of its request along, to the end of its last request to the tool, as a refresh does (PR 7b). So a slow tool cannot make more of this work than there are places. A delete that is tried again holds none, and neither does what follows it, because it can go on for as long as the store fails. The same holds for the delete by id after a sign-in that was not stored. A first run that deleted nothing ends with the page and does not wait for its turn: there is no login to end and no entry to close once more. A row that another disconnect claimed is that one's work, and a sign-in that stores its row later keeps it.
+  - **The entry stays closed** from the moment the form is accepted until the work has ended, whoever else closes or drops it. Only a sign-in that is stored opens it.
+  - **A tenant that is not served any more** has other entries in memory once it is served again, and this work cannot close those. So it looks at that before each delete and before the page is made. Then nothing more is deleted, and the page says to look at the list again. What is left is the moment between that look and the delete: when the tenant is served again in it, and a call fetches an access token in it, that token works until it ends. The page does not say then that the connection has ended.
+  - **Four at once.** The count has every disconnect of the user at that tool that has not ended, also one that tries the delete again or waits for the tool.
+  - **Requests to end a login** have 16 places of their own for each tool of a tenant, for a disconnect and for a sign-in that is not kept. They do not count in the 64 places of the refreshes.
+  - **A delete whose answer is lost** has its record once the next look says that the row is not there. A look that still sees the row, or that fails, says nothing: the delete may still be on its way to its commit. So the row is kept in mind until it has gone, whatever the later deletes find. That holds too when a sign-in has ended the tries or a later disconnect goes on with them: the row is then looked for by its id, with the same waits. The disconnect that first knows that a row has gone claims it (`Connections::went`), so of several disconnects one writes the record and asks the tool. When the tries end without an answer, the log line names the connection.
+  - **An entry that opens late.** A sign-in that has the place for more than 12 seconds can store its row, and a disconnect deletes that row before the sign-in opens the entry. The disconnect closes the entry of each row that went once more when it has its turn. The access token works until then, which is the time between the end of the sign-in and that turn.
+  - **The record** has `tool_is_asked` among its arguments: `true`, `false`, or `null` when the work has no turn yet and so nobody knows. The reason is `disconnected_by_user`. A connection that the tool had refused before has a record like every other, and so has one that a new sign-in replaces: the record `connect.ended` of the refusal names the refusal, not the end of the row.
+  - **The log** has one line with the tenant, the provider and the id of the connection for each login that may still be at the tool, with the reason, and never with the user. These lines have no limit in time. That of a disconnect stands for a login that was stored. A sign-in that is not kept has one when its code was redeemed or may have been. A tool that answers `500` to a code may have redeemed it, so while a tool does that a user can make lines for which no login exists.
+  - **The page** says where the user can end the login in every case but two: there was no connection, and it held no login any more. It is sent before the tool is asked, so it does not say what the tool answered. The log does: `ended`, `access_token_ended`, `refused_by_tool`, `not_known`, `not_ended` or `refreshed_and_not_ended`. After the third, the fourth and the last one the stored token may be used up. Nobody asks a second time.
+  - **An access token of the memory** that a call would not get any more, because its time is over, is not sent to GitHub or Slack. One refresh is made first, as without one.
+  - **The list** asks for a new sign-in where a call would be told so: also for a connection past its age, and for a token that never ends when the entry does not allow that any more. A row that does not open is shown as connected, without an account. "Sign in again" leads to the page on which the user agrees.
+  - **`state` is used up on arrival**, as ADR section 8 says: it works once. So a callback that finds 16 codes at the tool, or the place of the connection taken, ends its flow although nothing was sent, and a reload of its address finds none. The page says to start again. A callback that cannot be read uses nothing up: with a parameter that comes twice, a `code` over 4 KiB or a query over 8 KiB, the answer is `400` and the flow stays unfinished. It still needs its cookie and its page session, and ends after its 10 minutes. The callback of a sign-in on the page (PR 6d) can be loaded again, because its cookie stays.
+
+  For PR 7c: a disconnect is not in the list of what is under way, so the orderly stop does not wait for one. A stop while a delete is tried again leaves the row, and the page has said that it may still be stored. `connect_revocations_total` can count the words of the log line.
+
+  Each mutation was run by itself against the tests of `connect/`, `tenancy/connect_flow_tests.rs`, `tenancy/connect_disconnect_tests.rs` and `user_connection/`.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | the entry is not closed before the wait for the place | `a_disconnect_waits_twelve_seconds_for_the_place` and two more |
+  | it is not closed again when a sign-in opened it; the access token of that one is not used | `a_sign_in_that_was_ahead_is_ended_too` |
+  | the entry is not dropped at the end | `nothing_is_deleted_without_the_keys` and two more |
+  | the wait for the place is longer | `a_disconnect_waits_twelve_seconds_for_the_place` and two more |
+  | after the 12 seconds the tool is asked without a look for a newer row; a list that cannot be read is passed over there | `a_newer_sign_in_stays_and_the_tool_is_asked_nothing` |
+  | the second look at the list is left out | `an_older_row_beside_the_newer_one_goes_too` |
+  | a newer row is deleted too | `the_tool_is_asked_nothing_beside_a_newer_row` |
+  | the time of a row says which is newer | `an_older_row_with_a_later_time_goes_too` |
+  | the tool is asked beside a newer row; the record says that it is | `the_tool_is_asked_nothing_beside_a_newer_row` |
+  | a new sign-in does not end the tries | `a_sign_in_ends_the_tries_of_a_disconnect`, `a_delete_whose_answer_is_lost_is_recorded_after_a_new_sign_in` |
+  | a callback that fails opens the entry | `a_callback_that_fails_does_not_open_the_entry` |
+  | a fifth disconnect waits too; one that has ended counts | `a_fifth_disconnect_is_answered_at_once` |
+  | the tenant's state is not looked at before a delete; before the page | `a_disconnect_ends_with_the_state_it_began_in`; `the_page_says_ended_only_while_the_tenant_is_served` |
+  | the access token of another connection is sent | `an_access_token_ends_the_login_of_its_own_connection_only` |
+  | a row that is still there has a record; one that another deleted has | `a_row_that_stayed_has_one_record`; `a_row_that_another_deleted_has_no_record_here` |
+  | a delete whose answer is lost has no record after a new sign-in; a row that a later disconnect goes on with has one | `a_delete_whose_answer_is_lost_is_recorded_after_a_new_sign_in`; `a_row_that_a_later_disconnect_deletes_has_one_record` |
+  | a row that can still be seen after a lost answer is forgotten; it is forgotten when the next delete finds none | `a_row_that_goes_after_it_was_seen_again_is_recorded` |
+  | the same when a later disconnect goes on; a look that fails counts as "the row has gone" | `a_row_that_goes_while_a_later_disconnect_deletes_is_recorded` |
+  | a row is forgotten when the next look at the list fails | `a_look_that_fails_does_not_forget_a_row` |
+  | a row that has gone is not claimed | `a_row_has_one_record_when_the_answer_is_slow`, `a_row_that_a_later_disconnect_deletes_has_one_record` |
+  | the entry of a row that went is not closed again | `an_entry_that_opens_after_its_row_has_gone_is_closed` |
+  | the tenant's state is looked at before the first delete only | `the_older_row_stays_when_the_tenant_goes_after_the_first` |
+  | the record after the tries says `null` beside a newer row | `the_record_after_the_tries_knows_of_a_newer_row` |
+  | the tool is asked without one of the 16 places; no line says that it is not asked | `a_disconnect_without_a_place_at_the_tool_asks_nothing` |
+  | the log does not name the connection when the tries end | `the_log_names_a_row_of_which_nothing_is_known` |
+  | the tool is asked without the lead | `a_disconnect_that_loses_the_lead_after_the_delete_asks_nothing` |
+  | requests to end a login take the places of the refreshes; they wait longer | `the_ends_of_logins_have_places_of_their_own` |
+  | a login that is not kept is ended without such a place | `a_login_is_ended_when_there_is_a_place_for_it` |
+  | a disconnect of an earlier term holds an entry of the next one | `a_new_term_begins_with_no_entry` |
+  | the delete is tried again once only; the place is held meanwhile | `a_delete_that_fails_is_tried_again` |
+  | the first run does not hold the place of its request; what is tried again holds it | `a_disconnect_keeps_the_place_of_its_request_to_the_end`; `a_delete_that_is_tried_again_holds_no_place_of_a_request` |
+  | a first run that deleted nothing waits for its turn | `a_disconnect_that_deleted_nothing_does_not_wait_for_its_turn` |
+  | after the tries the tool is asked without another turn | `after_the_tries_the_tool_is_asked_in_turn`, `a_row_that_went_before_the_tries_is_not_forgotten` |
+  | after the tries nobody looks for a newer row | `a_delete_whose_answer_is_lost_is_recorded_after_a_new_sign_in` |
+  | the rows that went before the tries are forgotten | `a_row_that_went_before_the_tries_is_not_forgotten` |
+  | the entry goes when another disconnect drops it, while the delete is tried again | `the_entry_stays_closed_for_the_one_who_still_deletes` |
+  | the tries go on without the lead; they go on when the tenant is not served | `a_delete_is_not_tried_again_without_the_lead_or_the_tenant` |
+  | a delete whose answer is lost has no record | `a_delete_whose_answer_is_lost_is_recorded` |
+  | the tool is not asked for a row that went before the fault | `a_login_is_ended_while_an_older_row_stays` |
+  | a fault of the store is shown as "you have no connection" | `nothing_is_deleted_without_the_keys` and four more |
+  | a login that does not open stops the delete; it empties the list | `a_login_that_does_not_open_does_not_stop_a_disconnect` |
+  | the digest is left out; it is compared for the record only | `the_settings_are_compared_right_before_the_tool_is_asked`, `a_login_of_older_settings_is_not_sent_to_the_new_ones` |
+  | the place is given back before the tool has answered | `a_new_sign_in_waits_until_the_tool_ended_the_login` |
+  | an access token whose time is over is used | `a_login_without_an_access_token_is_refreshed_to_end_it` |
+  | the record is left out; it always says that the tool is asked; the account is left out | `a_user_disconnects_a_tool` and others |
+  | a token that may be used up is logged as "not ended" | `the_log_says_what_the_tool_answered` |
+  | the work ends with the request | `a_disconnect_goes_on_without_its_browser` and six more |
+  | the list passes over the digest | `a_login_of_older_settings_is_not_sent_to_the_new_ones` |
+  | the list passes over the age, or over `allow_non_expiring` | `the_list_asks_for_a_sign_in_where_a_call_would` |
+
+  Four mutations of the two parts are found by no test, since something else gives the same result:
+  - The callback does not compare the user, or the digest of the sign-in settings, of the page session when it looks at it again. A flow moves only to a session of the same user, and a session whose settings changed ends with the reload (`Sessions::follow`).
+  - A new flow does not first drop the user's flows whose time is over. Those end first, so they are the ones that a fifth flow takes the place of.
+  - The page of a disconnect does not ask for the lead. The gate of the server answers `503 not_leader` in its place.
+  - After the tries, a newer row is not taken as the reason to ask nothing. The look for a newer row that follows finds it.
 
 ### PR 7a. What the proxy tells the agent. Security-marked.
 

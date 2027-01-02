@@ -26,11 +26,29 @@ const KEYS_RETRY_AFTER: u64 = 5;
 /// "user_connection"`.
 pub(crate) struct UserConnections<T: Tool> {
     logins: Logins<T>,
+    links: Option<Arc<dyn Links>>,
+}
+
+/// The pages on which a user signs in at a tool.
+pub(crate) trait Links: Send + Sync + 'static {
+    /// A link for `who`, and the `elicitationId` in it. `None` when there is no page for the tool,
+    /// or this node may not serve now.
+    fn link(&self, who: &Who) -> Option<(String, String)>;
 }
 
 impl<T: Tool> UserConnections<T> {
     pub(crate) fn new(logins: Logins<T>) -> Self {
-        Self { logins }
+        Self {
+            logins,
+            links: None,
+        }
+    }
+
+    /// With the pages that the agent is told of.
+    #[must_use]
+    pub(crate) fn with_links(mut self, links: Arc<dyn Links>) -> Self {
+        self.links = Some(links);
+        self
     }
 
     /// The connection that a request of `user` would use, with the settings of its provider.
@@ -48,14 +66,20 @@ impl<T: Tool> UserConnections<T> {
         Some((who, &route.provider))
     }
 
-    /// What the agent of `user` is told when there is no connection.
-    fn sign_in(user: &CredentialUser, who: &Who) -> Option<SignIn> {
+    /// What the agent of `user` is told when there is no connection, with a link that is good for
+    /// this user alone.
+    fn sign_in(&self, user: &CredentialUser, who: &Who) -> Option<SignIn> {
         // The name of a provider is letters, digits, `-` and `_`.
         let text = format!(
             "attenuo: the user has to sign in at `{}` before this server can be used",
             who.provider
         );
-        SignIn::new(user, &text).ok()
+        let sign_in = SignIn::new(user, &text).ok()?;
+        match self.links.as_ref().and_then(|links| links.link(who)) {
+            // The sign-in without a page still says what is missing.
+            Some((url, id)) => sign_in.clone().with_page(&url, &id).ok().or(Some(sign_in)),
+            None => Some(sign_in),
+        }
     }
 }
 
@@ -86,7 +110,7 @@ impl<T: Tool> UserCredentialSource for UserConnections<T> {
         if !self.logins.needs_sign_in(&who, settings).await {
             return None;
         }
-        Self::sign_in(key.user(), &who)
+        self.sign_in(key.user(), &who)
     }
 
     async fn credential(&self, key: &CredentialKey) -> Result<Obtained, UserCredentialError> {
@@ -95,7 +119,7 @@ impl<T: Tool> UserCredentialSource for UserConnections<T> {
         match self.logins.get(&who, key, settings).await {
             Ok((credential, false)) => Ok(Obtained::at_once(credential)),
             Ok((credential, true)) => Ok(Obtained::after_waiting(credential)),
-            Err(No::SignIn) => Err(match Self::sign_in(key.user(), &who) {
+            Err(No::SignIn) => Err(match self.sign_in(key.user(), &who) {
                 Some(sign_in) => UserCredentialError::SignInRequired(sign_in),
                 None => unusable,
             }),
@@ -137,7 +161,7 @@ impl<T: Tool> UserCredentialSource for UserConnections<T> {
             return None;
         }
         self.logins.count(&who.provider, Outcome::RefusedByUpstream);
-        Self::sign_in(user, &who)
+        self.sign_in(user, &who)
     }
 }
 

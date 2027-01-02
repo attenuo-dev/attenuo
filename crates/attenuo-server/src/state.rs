@@ -589,6 +589,28 @@ impl AppState {
         })));
     }
 
+    /// For `examples/connect_pages.rs`: the link that an agent of the user `user_key` of `issuer`
+    /// gets for the tool `provider` of the default tenant.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn connect_link_for_tests(
+        &self,
+        provider: &str,
+        issuer: &str,
+        user_key: &str,
+    ) -> Option<String> {
+        use crate::user_connection::Links as _;
+        let pages = self.tenants().default_tenant().connect.clone()?;
+        let clock = Arc::clone(&self.clock);
+        let links = crate::connect::Links::new(pages, clock, Arc::clone(&self.leadership));
+        let who = crate::user_connection::Who {
+            provider: provider.to_owned(),
+            issuer: issuer.to_owned(),
+            user_key: user_key.to_owned(),
+        };
+        links.link(&who).map(|(url, _)| url)
+    }
+
     /// The start. `seams` are the defaults on every path a config reaches: only the tests'
     /// constructors above set them.
     fn start(
@@ -1061,11 +1083,12 @@ impl AppState {
         let connect = config
             .user_connections
             .accepted()
-            .then(|| Arc::new(crate::connect::Connect::new()));
+            .then(|| Arc::new(crate::connect::Connect::new(&leadership)));
         let pages = match &connect {
             Some(shared) => {
                 let tenant = attenuo_core::TenantId::default_tenant();
-                crate::connect::Pages::from_config(config, &tenant, "", shared)?
+                let logins = Arc::new(crate::user_connection::Settings::of(config, |_| None)?);
+                crate::connect::Pages::from_config(config, &tenant, "", shared, logins)?
             }
             None => None,
         };

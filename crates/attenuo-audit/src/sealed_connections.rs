@@ -58,10 +58,10 @@ use crate::error::{AuditError, SealingFault};
 use crate::seal::{TagField, ValueEnvelope};
 use crate::sealed_rows::{with_ready, Forms, FormsByKey, Ready, TenantValues, READS_OF_THE_KEYS};
 use crate::user_connections::{
-    check_provider, check_tenant, new_connection_id, not_configured, valid_connection_id,
-    ConnectionChange, ConnectionCredential, ConnectionOfUser, ConnectionPage, ConnectionRef,
-    ConnectionState, ConnectionUser, DeletedConnection, ListedConnection, ListedUser,
-    ProviderDeletion, PutConnection, UserConnection, MAX_CONNECTIONS_DELETED,
+    check_provider, check_tenant, not_configured, valid_connection_id, ConnectionChange,
+    ConnectionCredential, ConnectionOfUser, ConnectionPage, ConnectionRef, ConnectionState,
+    ConnectionUser, DeletedConnection, ListedConnection, ListedUser, NewConnectionId,
+    ProviderDeletion, PutConnection, PutError, UserConnection, MAX_CONNECTIONS_DELETED,
     MAX_CONNECTIONS_LISTED,
 };
 use crate::value_seal::{ConnectionCells, ConnectionContent, TenantSealer, ValueReader};
@@ -97,6 +97,7 @@ pub(crate) struct ListedRow {
     pub(crate) provider: String,
     pub(crate) user_info: String,
     pub(crate) state: ConnectionState,
+    pub(crate) position: i64,
     pub(crate) created_at: OffsetDateTime,
     pub(crate) updated_at: OffsetDateTime,
 }
@@ -354,15 +355,19 @@ pub(crate) fn ready_to_store(
 pub(crate) fn put(
     store: &impl ConnectionRows,
     tenant: &TenantId,
+    id: NewConnectionId,
     provider: &str,
     user: &ConnectionUser,
     credential: &ConnectionCredential,
     at: OffsetDateTime,
-) -> Result<PutConnection, AuditError> {
-    check_tenant(tenant)?;
-    check_provider(provider)?;
-    let values = values(store, tenant)?;
-    let id = new_connection_id()?;
+) -> Result<PutConnection, PutError> {
+    let ready = || {
+        check_tenant(tenant)?;
+        check_provider(provider)?;
+        values(store, tenant)
+    };
+    let values = ready().map_err(PutError::NotStored)?;
+    let id = id.into_string();
     let tagged = user.tag_value();
     let forms = RefCell::new(Forms::new(TagField::User, &tagged));
     let unanswered = Cell::new(None);
@@ -407,8 +412,9 @@ pub(crate) fn put(
             )
         }
         Err(e) => {
+            // Rolled back, or never begun. A row that has the id already is another sign-in's.
             let Some((_, first)) = unanswered.take() else {
-                return Err(e);
+                return Err(PutError::NotStored(e));
             };
             in_doubt = Some(first);
             Err(e)
@@ -442,7 +448,14 @@ pub(crate) fn put(
             replaced.more = !first.is_empty();
         }
     }
-    Err(replaced.failed(e))
+    // A deletion that finds no row proves that none will come.
+    let not_there = taken_back.is_ok();
+    let e = replaced.failed(e);
+    Err(if not_there {
+        PutError::NotStored(e)
+    } else {
+        PutError::NotKnown(e)
+    })
 }
 
 /// The second step of [`put`]: delete the user's rows at `provider` that are older than
@@ -550,6 +563,7 @@ pub(crate) fn list_user(
             at: row.at,
             provider: row.provider,
             state: row.state,
+            position: row.position,
             created_at: row.created_at,
             updated_at: row.updated_at,
         });
@@ -886,12 +900,13 @@ macro_rules! user_connections_by_rows {
             fn put_user_connection(
                 &self,
                 tenant: &attenuo_core::TenantId,
+                id: crate::NewConnectionId,
                 provider: &str,
                 user: &crate::ConnectionUser,
                 credential: &crate::ConnectionCredential,
                 at: time::OffsetDateTime,
-            ) -> Result<crate::PutConnection, crate::AuditError> {
-                crate::sealed_connections::put(self, tenant, provider, user, credential, at)
+            ) -> Result<crate::PutConnection, crate::PutError> {
+                crate::sealed_connections::put(self, tenant, id, provider, user, credential, at)
             }
 
             fn ready_to_store_connection(
@@ -1148,6 +1163,7 @@ mod tests {
                 provider: "github".into(),
                 user_info: self.cells.user_info.clone(),
                 state: ConnectionState::Connected,
+                position: 1,
                 created_at: OffsetDateTime::UNIX_EPOCH,
                 updated_at: OffsetDateTime::UNIX_EPOCH,
             }])

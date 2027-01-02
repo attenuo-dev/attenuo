@@ -88,7 +88,10 @@ use crate::store::{
 };
 #[cfg(doc)]
 use crate::store::{StoreRetention, TenantLeaseStore, TenantServerStore};
-use crate::user_connections::{ConnectionOfUser, ConnectionUser, UserConnectionsIn};
+use crate::user_connections::{
+    ConnectionCredential, ConnectionOfUser, ConnectionUser, DeletedConnection, NewConnectionId,
+    PutConnection, PutError, UserConnection, UserConnectionsIn,
+};
 
 /// A store bound to one tenant: what a request handler holds in place of the store itself
 /// (see the module docs). Cheap to share behind an [`Arc`]; the store is shared, not copied.
@@ -221,6 +224,53 @@ impl<S: UserConnectionsIn + ?Sized> TenantScoped<S> {
         user: &ConnectionUser,
     ) -> Result<Vec<ConnectionOfUser>, AuditError> {
         self.inner.connections_of_user(&self.tenant, user)
+    }
+
+    /// Keep the credential of a user of the handle's tenant
+    /// ([`UserConnectionsIn::put_user_connection`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::put_user_connection`].
+    pub fn put_user_connection(
+        &self,
+        id: NewConnectionId,
+        provider: &str,
+        user: &ConnectionUser,
+        credential: &ConnectionCredential,
+        at: OffsetDateTime,
+    ) -> Result<PutConnection, PutError> {
+        self.inner
+            .put_user_connection(&self.tenant, id, provider, user, credential, at)
+    }
+
+    /// Whether a credential could be stored for the handle's tenant now
+    /// ([`UserConnectionsIn::ready_to_store_connection`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::ready_to_store_connection`].
+    pub fn ready_to_store_connection(&self) -> Result<(), AuditError> {
+        self.inner.ready_to_store_connection(&self.tenant)
+    }
+
+    /// The connection `id` of the handle's tenant ([`UserConnectionsIn::connection_by_id`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::connection_by_id`].
+    pub fn connection_by_id(&self, id: &str) -> Result<Option<UserConnection>, AuditError> {
+        self.inner.connection_by_id(&self.tenant, id)
+    }
+
+    /// Delete the connection `id` of the handle's tenant
+    /// ([`UserConnectionsIn::delete_connection`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UserConnectionsIn::delete_connection`].
+    pub fn delete_connection(&self, id: &str) -> Result<Option<DeletedConnection>, AuditError> {
+        self.inner.delete_connection(&self.tenant, id)
     }
 }
 

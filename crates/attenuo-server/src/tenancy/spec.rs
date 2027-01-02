@@ -312,6 +312,9 @@ pub struct TenantSpec {
     /// (ADR-0046), with the digests in `files` of the files it names: which of the tenant's
     /// tokens outlive a tenants reload ([`crate::user_exchange::Tokens::put_in_force`]).
     pub(crate) user_exchange: std::sync::Arc<crate::user_exchange::Settings>,
+    /// What decides where a user's login at each tool may go, as `user_exchange`
+    /// ([`crate::user_connection::Settings`], ADR-0046 section 8).
+    pub(crate) user_connection: std::sync::Arc<crate::user_connection::Settings>,
 }
 
 impl TenantSpec {
@@ -493,9 +496,17 @@ impl ReadTenant {
                 |path| Some(files.get(names.of(path)?)?.sha256.clone()),
             )
             .map_err(|e| format!("{e:#}"))?;
-            Ok((operators, user_exchange))
+            let user_connection = crate::user_connection::Settings::of_sections(
+                file.connect.as_ref(),
+                &file.idps,
+                &file.upstreams,
+                &file.upstream_providers,
+                |path| Some(files.get(names.of(path)?)?.sha256.clone()),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            Ok((operators, user_exchange, user_connection))
         };
-        let (operators, user_exchange) = check().map_err(|e| {
+        let (operators, user_exchange, user_connection) = check().map_err(|e| {
             cx.policies.forget(id.as_str());
             format!("tenant `{id}`: {}", short(e, cx.directory))
         })?;
@@ -510,6 +521,7 @@ impl ReadTenant {
                 operators: std::sync::Arc::new(operators),
                 console_roles_refused,
                 user_exchange: std::sync::Arc::new(user_exchange),
+                user_connection: std::sync::Arc::new(user_connection),
             },
             files: bytes,
         })

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use attenuo_audit::value_seal::testing::{unavailable, Call, TestSealing};
 use attenuo_audit::{
     AuditError, ConnectionCredential, ConnectionRef, ConnectionUser, CredentialKind,
-    DeletedConnection, ListedConnection, UserConnectionsIn,
+    DeletedConnection, ListedConnection, NewConnectionId, PutError, UserConnectionsIn,
 };
 use attenuo_core::TenantId;
 use serde_json::{json, Map, Value};
@@ -16,6 +16,11 @@ use zeroize::Zeroizing;
 
 /// The issuer that most tests take.
 pub const ISSUER: &str = "https://idp.example";
+
+/// The id of a connection that is about to be stored.
+pub fn id() -> NewConnectionId {
+    NewConnectionId::random().unwrap()
+}
 
 /// The user `key` of [`ISSUER`].
 pub fn user(key: &str) -> ConnectionUser {
@@ -245,7 +250,7 @@ pub fn failed_commits(s: &impl UserConnectionsIn, t: &TenantId, how: &CommitFail
     };
     let put = |text: &str| {
         (how.work)();
-        let put = s.put_user_connection(t, "github", &who, &credential(text), at);
+        let put = s.put_user_connection(t, id(), "github", &who, &credential(text), at);
         put.unwrap().at
     };
     let token = || {
@@ -260,15 +265,15 @@ pub fn failed_commits(s: &impl UserConnectionsIn, t: &TenantId, how: &CommitFail
 
     // The first sign-in: it replaced nothing, and it is taken back.
     failing("INSERT");
-    let got = s.put_user_connection(t, "github", &who, &credential("one"), at);
-    as_it_is(got.unwrap_err());
+    let got = s.put_user_connection(t, id(), "github", &who, &credential("one"), at);
+    as_it_is(taken_back(got.unwrap_err()));
     assert_eq!(token(), None);
     // One that replaces another. The one it replaced is named when the new one is found, since
     // the transaction then was made.
     let one = put("one");
     failing("INSERT");
-    let got = s.put_user_connection(t, "github", &who, &credential("two"), at);
-    let named = may_be_gone(got.unwrap_err());
+    let got = s.put_user_connection(t, id(), "github", &who, &credential("two"), at);
+    let named = may_be_gone(taken_back(got.unwrap_err()));
     let (gone, kept) = if how.stands {
         (vec![one.id.clone()], None)
     } else {
@@ -337,6 +342,18 @@ pub fn failed_commits(s: &impl UserConnectionsIn, t: &TenantId, how: &CommitFail
     (how.work)();
 }
 
+/// The error of a sign-in that was taken back: its connection is not there, and will not come.
+fn taken_back(e: PutError) -> AuditError {
+    assert!(e.is_not_stored(), "{e:?}");
+    e.into()
+}
+
+/// The error of a sign-in that could not be taken back.
+fn may_be_there(e: PutError) -> AuditError {
+    assert!(!e.is_not_stored(), "{e:?}");
+    e.into()
+}
+
 /// `e` is the error of a call that deleted nothing.
 fn as_it_is(e: AuditError) {
     let in_part = matches!(e, AuditError::ConnectionsDeletedInPart { .. });
@@ -371,7 +388,7 @@ pub fn failed_take_backs<S: UserConnectionsIn + 'static>(
 ) {
     let who = user("someone");
     let put = |text: &str| {
-        s.put_user_connection(t, "github", &who, &credential(text), super::t0())
+        s.put_user_connection(t, id(), "github", &who, &credential(text), super::t0())
             .map(|put| put.at)
     };
     let tokens = || {
@@ -393,12 +410,15 @@ pub fn failed_take_backs<S: UserConnectionsIn + 'static>(
     };
     let stays = |text: &str| (!how.stands).then(|| text.to_owned());
     second_look_fails();
-    let e = put("one").unwrap_err();
+    let e = may_be_there(put("one").unwrap_err());
     assert!(matches!(e, AuditError::Sealing { .. }), "{e:?}");
     assert_eq!(tokens(), stays("one"));
     let two = put("two").unwrap();
     second_look_fails();
-    assert_eq!(may_be_gone(put("three").unwrap_err()), [two.id]);
+    assert_eq!(
+        may_be_gone(may_be_there(put("three").unwrap_err())),
+        [two.id]
+    );
     assert_eq!(tokens(), stays("three"));
 
     s.delete_user_connections(t, &who).unwrap();
@@ -407,7 +427,14 @@ pub fn failed_take_backs<S: UserConnectionsIn + 'static>(
     keys.after_next_lookup(move || {
         keys_of.sealer(tenant.as_str()).rotate_index();
         other
-            .put_user_connection(&tenant, "github", &of, &credential("other"), super::t0())
+            .put_user_connection(
+                &tenant,
+                id(),
+                "github",
+                &of,
+                &credential("other"),
+                super::t0(),
+            )
             .unwrap();
         keys_of.on_call(move |_, call| {
             if matches!(call, Call::Lookup { .. }) {
@@ -416,8 +443,12 @@ pub fn failed_take_backs<S: UserConnectionsIn + 'static>(
             Ok(())
         });
     });
-    assert_eq!(may_be_gone(put("mine").unwrap_err()), [""; 0]);
-    keys.no_hook();
-    (how.work)();
+    let e = put("mine").unwrap_err();
+    // The deletion of the older one fails. Whether the one that takes the new one back fails too
+    // depends on the store of the test.
+    let not_stored = e.is_not_stored();
+    assert_eq!(may_be_gone(e.into()), [""; 0]);
+    let now = tokens();
+    assert!(!not_stored || now.as_deref() != Some("mine"), "{now:?}");
     s.delete_user_connections(t, &who).unwrap();
 }

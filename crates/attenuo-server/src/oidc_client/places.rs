@@ -12,7 +12,8 @@
 //! (ADR-0050 section 4), whose keys are accounts. In that one a key has a share of its own, and the
 //! accounts of tenants ([`Group`]) have one together. [`RefusedCodes`] says which accounts may not
 //! use it. The pages have one open lane for each sign-in entry of each tenant, and no kept one,
-//! since they know no browser from before.
+//! since they know no browser from before; and one for each tool of each tenant, for the codes of
+//! its users, with turns by user.
 //!
 //! All of it is in memory: only the leader serves these routes. A [`Place`] and a turn are given
 //! back when they are dropped, so also when the client goes away.

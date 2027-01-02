@@ -33,6 +33,7 @@
 //! No value of a request, of the cookie or of the provider's answer is in a log line or on the
 //! page of a refusal.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use attenuo_audit::ConnectionUser;
@@ -44,7 +45,9 @@ use axum::response::Response;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use super::link::E_CHARS;
 use super::pages::Refusal;
+use super::records::Refused;
 use super::sessions::{Mark, NoSession, SettingsDigest, SignedIn};
 use super::{Pages, SignIn};
 use crate::idp::{claims, IntakeError, VerifiedAssertion};
@@ -54,13 +57,14 @@ use crate::oidc_client::{
 };
 use crate::routes::admin::constant_time_eq;
 use crate::state::AppState;
+use crate::tenant::TenantCtx;
 
 /// The first byte of the cookie of a sign-in. Another one is refused.
 const FORMAT: u8 = 1;
 /// How long a sign-in may take: 10 minutes.
 pub(super) const SIGN_IN_SECONDS: i64 = 600;
-/// Most unfinished sign-ins of one tenant in one browser. One more removes the cookie of the one
-/// that ends first.
+/// Most unfinished sign-ins of one tenant in one browser, and most unfinished flows at tools. One
+/// more removes the cookie of the one that ends first.
 pub(super) const IN_ONE_BROWSER: usize = 4;
 /// The places for the codes of one sign-in entry of one tenant. The rate, the burst and the time a
 /// code waits ([`crate::oidc_client::places::WAIT`]) are those of the console's open places, the
@@ -77,12 +81,17 @@ pub(super) const CODES: LaneLimits = LaneLimits {
     // All come as one group.
     tenants: 16,
 };
+/// The places for the codes that one tenant sends to one of its tools. Their turns go by user. They
+/// have no rate: only a user who is signed in can have a code sent, and only one at a time to a
+/// tool, for as long as the place of the connection is held.
+pub(super) const CODES_TO_A_TOOL: LaneLimits = LaneLimits {
+    per_second: None,
+    ..CODES
+};
 /// Largest query of a callback, in bytes.
 pub(super) const MAX_QUERY: usize = 8 * 1024;
 /// Largest `code`, in bytes.
 pub(super) const MAX_CODE: usize = 4 * 1024;
-/// How long the `e` of a link is, in characters of base64url.
-const E_CHARS: usize = 76;
 
 const CHECKSUM: &[u8] = b"attenuo connect sign-in checksum v1\0";
 const SECRET: &[u8] = b"attenuo connect sign-in secret v1\0";
@@ -94,7 +103,7 @@ const VERIFIER: &[u8] = b"attenuo connect sign-in pkce verifier v1\0";
 /// minute for each tenant, provider and reason. Each names the tenant.
 pub(super) static LOG: LogLimit = LogLimit::new(Duration::from_secs(60));
 
-/// The key of the sign-ins: 32 random bytes of the process.
+/// A key of the pages, that of the sign-ins or that of the links: 32 random bytes of the process.
 pub(super) struct Key(Zeroizing<[u8; 32]>);
 
 impl Key {
@@ -103,7 +112,7 @@ impl Key {
     }
 
     /// The key in the term `term` of the leader.
-    fn in_term(&self, term: u64) -> hmac::Key {
+    pub(super) fn in_term(&self, term: u64) -> hmac::Key {
         let process = hmac::Key::new(hmac::HMAC_SHA256, &*self.0);
         let of_term = hmac::sign(&process, &term.to_be_bytes());
         hmac::Key::new(hmac::HMAC_SHA256, of_term.as_ref())
@@ -130,6 +139,11 @@ impl Link {
             provider: provider.to_owned(),
             e: e.to_owned(),
         })
+    }
+
+    /// The two parts as parameters of a request for a sign-in.
+    pub(super) fn query(&self) -> String {
+        format!("to={}&e={}", self.provider, self.e)
     }
 
     /// Where it leads, after the start of the pages' paths. Both parts need no encoding.
@@ -250,7 +264,7 @@ fn checked(tenant: &str, mark: &Mark, body: &[u8]) -> Vec<u8> {
     [CHECKSUM, &length, tenant.as_bytes(), mark, body].concat()
 }
 
-fn decode(value: &str) -> Option<Vec<u8>> {
+pub(super) fn decode(value: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
@@ -268,12 +282,24 @@ fn cookie_name(tenant: &str, state: &str) -> String {
     format!("{}{digest}", cookie_prefix(tenant))
 }
 
-/// The cookies of the browser's other sign-ins at `tenant` that have to go when one more begins at
-/// `now`: those that are over or cannot be read, and of the others the ones that end first, until
-/// [`IN_ONE_BROWSER`] less one are left. The checksums are not looked at: whatever a browser holds
-/// counts.
-fn cookies_to_clear(headers: &HeaderMap, tenant: &str, now: i64) -> Vec<String> {
-    let prefix = cookie_prefix(tenant);
+/// When the sign-in of a cookie ends, by what the cookie says.
+fn ends_by_cookie(value: &[u8]) -> Option<i64> {
+    let body = value.get(..value.len().checked_sub(32)?)?;
+    Some(Unfinished::read(body)?.ends_at)
+}
+
+/// The cookies of the browser's other sign-ins, or flows at tools, that have to go when one more
+/// begins at `now`. Their names begin with `prefix`, each lasts `lasts` seconds, and `ends_at` reads
+/// from a value when it ends. Those that are over or cannot be read go, and of the others the ones
+/// that end first, until [`IN_ONE_BROWSER`] less one are left. The checksums are not looked at:
+/// whatever a browser holds counts.
+pub(super) fn cookies_to_clear(
+    headers: &HeaderMap,
+    prefix: &str,
+    now: i64,
+    lasts: i64,
+    ends_at: impl Fn(&[u8]) -> Option<i64>,
+) -> Vec<String> {
     let mut kept: Vec<(i64, &str)> = Vec::new();
     let mut gone = Vec::new();
     let pairs = headers
@@ -283,14 +309,13 @@ fn cookies_to_clear(headers: &HeaderMap, tenant: &str, now: i64) -> Vec<String> 
         .flat_map(|text| text.split(';'))
         .filter_map(|pair| pair.trim().split_once('='));
     for (name, value) in pairs {
-        let digits = name.strip_prefix(&prefix);
+        let digits = name.strip_prefix(prefix);
         if !digits.is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_hexdigit())) {
             continue;
         }
         let ends_at = decode(value)
-            .and_then(|bytes| Unfinished::read(bytes.get(..bytes.len().checked_sub(32)?)?))
-            .map(|u| u.ends_at)
-            .filter(|at| (now + 1..=now + SIGN_IN_SECONDS).contains(at));
+            .and_then(|bytes| ends_at(&bytes))
+            .filter(|at| (now + 1..=now + lasts).contains(at));
         match ends_at {
             Some(at) => kept.push((at, name)),
             None => gone.push(name.to_owned()),
@@ -349,10 +374,12 @@ pub(super) async fn begin(
     let to = entry
         .client
         .authorization_url(&d, &state, &nonce, &verifier, more)?;
-    let mut cookies: Vec<HeaderValue> = cookies_to_clear(headers, &pages.tenant, now)
-        .iter()
-        .map(|name| clear_cookie(name, "Lax"))
-        .collect();
+    let prefix = cookie_prefix(&pages.tenant);
+    let mut cookies: Vec<HeaderValue> =
+        cookies_to_clear(headers, &prefix, now, SIGN_IN_SECONDS, ends_by_cookie)
+            .iter()
+            .map(|name| clear_cookie(name, "Lax"))
+            .collect();
     let value = sign_in.seal(&key, &pages.tenant, &entry.mark);
     cookies.push(set_cookie(
         &cookie_name(&pages.tenant, &state),
@@ -363,15 +390,18 @@ pub(super) async fn begin(
 }
 
 /// The query of a callback, with each parameter that is read.
-struct Answer {
-    state: String,
-    code: Option<String>,
-    iss: Option<String>,
-    error: bool,
+pub(super) struct Answer {
+    pub(super) state: String,
+    pub(super) code: Option<String>,
+    pub(super) iss: Option<String>,
+    pub(super) error: bool,
 }
 
 impl Answer {
-    fn of(query: &str) -> Result<Self, Refusal> {
+    /// # Errors
+    ///
+    /// [`Refusal::SignInOver`] without a `state`, and [`Refusal::BadRequest`].
+    pub(super) fn of(query: &str) -> Result<Self, Refusal> {
         if query.len() > MAX_QUERY {
             return Err(Refusal::BadRequest);
         }
@@ -401,27 +431,33 @@ impl Answer {
     }
 }
 
+/// What a callback knows of the browser that sent it.
+pub(super) struct Browser<'a> {
+    pub(super) headers: &'a HeaderMap,
+    /// The address whose turns its code waits in.
+    pub(super) address: &'a str,
+}
+
 /// Finish the sign-in whose answer came to the address of the entry `name`. Once `state` led to the
 /// cookie of a sign-in, it is removed whatever comes of it, but for one case: there was no place in
-/// a queue, so the code was not sent ([`Refusal::leaves_the_sign_in`]). `client` is the address
-/// whose turns it waits in.
+/// a queue, so the code was not sent ([`Refusal::leaves_the_sign_in`]).
 pub(super) async fn finish(
     pages: &Pages,
-    server: &AppState,
+    server: &Arc<AppState>,
+    tenant: &TenantCtx,
     name: &str,
     query: &str,
-    headers: &HeaderMap,
-    client: &str,
+    browser: &Browser<'_>,
 ) -> (Result<Onward, Refusal>, Option<HeaderValue>) {
     let answer = match Answer::of(query) {
         Ok(answer) => answer,
         Err(refusal) => return (Err(refusal), None),
     };
     let cookie_name = cookie_name(&pages.tenant, &answer.state);
-    let Some(value) = cookie(headers, &cookie_name) else {
+    let Some(value) = cookie(browser.headers, &cookie_name) else {
         return (Err(Refusal::SignInOver), None);
     };
-    let done = finish_with(pages, server, name, answer, value, headers, client).await;
+    let done = finish_with(pages, server, tenant, name, answer, value, browser).await;
     let stays = done.as_ref().is_err_and(|r| r.leaves_the_sign_in());
     let clear = (!stays).then(|| clear_cookie(&cookie_name, "Lax"));
     (done, clear)
@@ -429,12 +465,12 @@ pub(super) async fn finish(
 
 async fn finish_with(
     pages: &Pages,
-    server: &AppState,
+    server: &Arc<AppState>,
+    tenant: &TenantCtx,
     name: &str,
     answer: Answer,
     value: &str,
-    headers: &HeaderMap,
-    client: &str,
+    browser: &Browser<'_>,
 ) -> Result<Onward, Refusal> {
     let (now, term) = (server.now(), super::term(server));
     let seconds = now.unix_timestamp();
@@ -468,7 +504,7 @@ async fn finish_with(
         return Err(Refusal::OtherProvider);
     }
     let token = {
-        let place = entry.lane.place(Group::Main, client).await;
+        let place = entry.lane.place(Group::Main, browser.address).await;
         let _place = place.map_err(Refusal::TooManyCodes)?;
         let token = entry.client.redeem(&d, &code, &secrets.verifier).await;
         if let Err(ProviderFault::AskLess(pause)) = &token {
@@ -485,10 +521,21 @@ async fn finish_with(
     if !nonce.is_some_and(|n| constant_time_eq(n.as_bytes(), secrets.nonce.as_bytes())) {
         return Err(Refusal::TokenRefused);
     }
-    let who = entry.signed_in(&verified)?;
+    let who = match entry.signed_in(&verified) {
+        Err(Refusal::NoUserKey) => {
+            let user = (entry.issuer.as_str(), verified.subject.as_str());
+            let provider = sign_in.link.as_ref().map(|link| link.provider.as_str());
+            let records = &pages.shared.records;
+            records
+                .refused(server, tenant, provider, user, Refused::NoUserKey)
+                .await;
+            return Err(Refusal::NoUserKey);
+        }
+        who => who?,
+    };
 
     let id = random32();
-    let old = super::session_id(headers, &pages.tenant);
+    let old = super::session_id(browser.headers, &pages.tenant);
     // The requests to the provider took a while. The term is that of the beginning: when it is
     // over, there is no session.
     let seconds = server.now().unix_timestamp();

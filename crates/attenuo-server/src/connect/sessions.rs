@@ -19,7 +19,16 @@
 //! **A tenant's place.** Each tenant with pages has a [`Place`], kept from one build of the
 //! tenant's state to the next. It is closed when the tenant is no longer served, and a closed one
 //! takes no session any more. A tenant that is served again gets a new one. So a request that began
-//! before the tenant was disabled cannot leave a session behind.
+//! before the tenant was disabled cannot leave a session behind. The place also has the tenant's
+//! access tokens at the tools ([`Connections`]): they are for the settings that are in force, and go
+//! with the tenant.
+//!
+//! **The flows at the tools** that a user began and that have not ended ([`Flow`]) are in the
+//! session they were begun in. They end with it, and a new sign-in of the same user in the same
+//! browser takes them along. A user has [`FLOWS_PER_USER`] at most, in all sessions together.
+//! [`Sessions::take_flow`] gives a flow to one callback, once. It is still counted until that
+//! callback has ended ([`Sessions::end_flow`]), and the callback asks with [`Sessions::whose_flow`]
+//! whether the session it is in now is still there.
 //!
 //! **One lock** guards all of it. It is held for looks at the memory only, never over a request to
 //! a provider or a call to the store. A new session looks at each session there is, which are
@@ -31,9 +40,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use attenuo_audit::ConnectionUser;
 
-use super::CODES;
-use crate::oidc_client::places::Lane;
+use super::{CODES, CODES_TO_A_TOOL};
+use crate::oidc_client::places::{Lane, LaneLimits};
 use crate::oidc_client::random32;
+use crate::user_connection::{Connections, Settings, UnderWay};
 
 /// A session that was not used for this long has ended: 15 minutes.
 pub(super) const IDLE_SECONDS: i64 = 15 * 60;
@@ -46,6 +56,8 @@ pub(super) const CLOCK_STEP_SECONDS: i64 = 60;
 pub(super) const PER_USER: usize = 4;
 /// Most sessions of one tenant.
 pub(super) const PER_TENANT: usize = 2_000;
+/// Most unfinished flows at tools of one user of a tenant.
+pub(super) const FLOWS_PER_USER: usize = 4;
 /// Most sessions of all tenants together.
 pub(super) const IN_ALL: usize = 10_000;
 
@@ -79,11 +91,45 @@ impl std::fmt::Debug for SignedIn {
 }
 
 /// A flow at a tool that a session began and that has not ended. A flow is unfinished until its
-/// callback has ended or its time is over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// callback has ended or its time is over. The secrets of it are not here.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct Flow {
+    /// The SHA-256 of its `state`, by which it is found.
+    pub(super) id: IdDigest,
+    /// The SHA-256 of what its cookie holds.
+    pub(super) cookie: [u8; 32],
+    /// The `[[upstream_providers]]` entry.
+    pub(super) provider: String,
+    /// The digest of the settings that the user agreed to
+    /// ([`crate::user_connection::ProviderSettings::digest_for`]).
+    pub(super) settings: String,
     /// Unix seconds.
     pub(super) ends_at: i64,
+    /// Whether its callback has begun.
+    pub(super) taken: bool,
+}
+
+impl Flow {
+    fn is_unfinished(&self, now: i64) -> bool {
+        self.taken || self.ends_at > now
+    }
+}
+
+/// A flow that a callback has taken.
+pub(super) struct Taken {
+    pub(super) flow: Flow,
+    /// The session it is in.
+    pub(super) session: IdDigest,
+}
+
+/// What is in force for a tenant that is served.
+#[derive(Default)]
+pub(crate) struct InForce {
+    /// The sign-in entries with the digest of the settings of each.
+    pub(crate) sign_ins: Vec<(String, SettingsDigest)>,
+    /// The tools.
+    pub(crate) tools: Arc<Settings>,
 }
 
 struct Session {
@@ -106,15 +152,16 @@ impl Session {
     }
 
     fn has_flow(&self, now: i64) -> bool {
-        self.flows.iter().any(|f| f.ends_at > now)
+        self.flows.iter().any(|f| f.is_unfinished(now))
     }
 }
 
 /// What a tenant has on the pages for as long as it is served, whatever is built for it anew: the
-/// right to have sessions, the marks of its sign-in entries, and the lane of each of them for the
-/// codes that are sent.
+/// right to have sessions, the marks of its sign-in entries, the lane of each of them and of each
+/// tool for the codes that are sent, and the users' access tokens at the tools.
 pub(crate) struct Place {
     tenant: String,
+    connections: Arc<Connections>,
     closed: AtomicBool,
     marks: Mutex<BTreeMap<(String, SettingsDigest), Mark>>,
     lanes: Mutex<BTreeMap<String, Arc<Lane>>>,
@@ -139,7 +186,7 @@ impl Place {
     }
 
     /// Keep what is of the entries `in_force`: the marks of their settings, and the lanes by their
-    /// names. The lane of an entry that is gone goes once no state has it.
+    /// names. The lane of an entry that is gone, and that of a tool, goes once no state has it.
     fn keep_those_of(&self, in_force: &[(String, SettingsDigest)]) {
         let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
         marks.retain(|of, _| in_force.contains(of));
@@ -148,13 +195,28 @@ impl Place {
         lanes.retain(|name, lane| is_there(name) || Arc::strong_count(lane) > 1);
     }
 
+    /// The tenant's access tokens at the tools, with the settings in force.
+    pub(crate) fn connections(&self) -> &Arc<Connections> {
+        &self.connections
+    }
+
+    /// The lane for the codes to the tool `provider`.
+    pub(super) fn lane_to(&self, provider: &str) -> Arc<Lane> {
+        // No name has a slash.
+        self.lane(format!("to/{provider}"), CODES_TO_A_TOOL)
+    }
+
     /// The lane for the codes of the sign-in entry `entry`. It stays the same one when the entry
     /// gets other settings, so a change of them gives no more places and does not end a pause.
     pub(super) fn lane_of(&self, entry: &str) -> Arc<Lane> {
+        self.lane(entry.to_owned(), CODES)
+    }
+
+    fn lane(&self, name: String, limits: LaneLimits) -> Arc<Lane> {
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         // What a lane counts is for the metrics of the console. Nobody reads it here.
-        let new = || Lane::new(CODES, None);
-        Arc::clone(lanes.entry(entry.to_owned()).or_insert_with(new))
+        let new = || Lane::new(limits, None);
+        Arc::clone(lanes.entry(name).or_insert_with(new))
     }
 }
 
@@ -172,10 +234,23 @@ struct All {
     uses: u64,
 }
 
+/// The term in which this node leads, `None` when it does not.
+pub(crate) type Term = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 /// See the module.
-#[derive(Default)]
 pub(crate) struct Sessions {
     all: Mutex<All>,
+    term: Term,
+    /// The refreshes of the whole server.
+    under_way: Arc<UnderWay>,
+}
+
+/// Tests: on a node that leads in one term.
+#[cfg(test)]
+impl Default for Sessions {
+    fn default() -> Self {
+        Self::new(Arc::new(|| Some(1)))
+    }
 }
 
 /// Why [`Sessions::begin`] made no session.
@@ -188,6 +263,15 @@ pub(super) enum NoSession {
 }
 
 impl Sessions {
+    /// None yet, on a node that leads in the term that `term` gives.
+    pub(crate) fn new(term: Term) -> Self {
+        Self {
+            all: Mutex::default(),
+            term,
+            under_way: UnderWay::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, All> {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -195,6 +279,11 @@ impl Sessions {
     /// The place of `tenant`, made when it has none. The caller is building what the tenant's
     /// pages are served from.
     pub(super) fn place_of(&self, tenant: &str) -> Arc<Place> {
+        let connections = || {
+            let name = (tenant != attenuo_core::tenant::DEFAULT_TENANT).then_some(tenant);
+            let term = Arc::clone(&self.term);
+            Connections::new(name, Box::new(move || term()), Arc::clone(&self.under_way))
+        };
         let mut all = self.lock();
         let of = all
             .tenants
@@ -202,6 +291,7 @@ impl Sessions {
             .or_insert_with(|| OfTenant {
                 place: Arc::new(Place {
                     tenant: tenant.to_owned(),
+                    connections: connections(),
                     closed: AtomicBool::new(false),
                     marks: Mutex::default(),
                     lanes: Mutex::default(),
@@ -211,18 +301,25 @@ impl Sessions {
         Arc::clone(&of.place)
     }
 
-    /// Bring the tenants in line with what is in force: `now` gives the settings of each sign-in
-    /// entry of a tenant, or `None` for one that is not served. The place of such a one is closed
-    /// and its sessions end, and so does each session whose settings are not among those given.
-    /// The marks of such settings go ([`Place::mark_of`]), and the lanes of entries that are gone.
-    pub(crate) fn follow(&self, now: impl Fn(&str) -> Option<Vec<(String, SettingsDigest)>>) {
+    /// Bring the tenants in line with what is in force: `read` reads it, and what that gives says
+    /// it of each tenant, `None` for one that is not served. The place of such a one is closed and
+    /// its sessions end, and so does each session whose settings are not among those given. The
+    /// marks of such settings go ([`Place::mark_of`]), the lanes of entries and tools that are
+    /// gone, and the access tokens of tools whose settings changed.
+    ///
+    /// `read` is called under the lock, so of two calls the later one never applies an older set.
+    pub(crate) fn follow<F: Fn(&str) -> Option<InForce>>(&self, read: impl FnOnce() -> F) {
         let mut all = self.lock();
+        let now = read();
         all.tenants.retain(|name, of| match now(name) {
             None => {
                 of.place.closed.store(true, Ordering::Release);
+                of.place.connections.shut_down();
                 false
             }
-            Some(in_force) => {
+            Some(InForce { sign_ins, tools }) => {
+                let in_force = sign_ins;
+                of.place.connections.put_in_force(&tools);
                 of.place.keep_those_of(&in_force);
                 of.sessions.retain(|_, s| {
                     let has = |(entry, digest): &(String, SettingsDigest)| {
@@ -357,16 +454,112 @@ impl Sessions {
                 settings: [0; 32],
             };
             self.begin(&place, term, now, None, id, who).unwrap();
-            self.begin_flow(&place, &id, Flow { ends_at: until });
+            let flow = Flow {
+                id,
+                cookie: [0; 32],
+                provider: "tracker".into(),
+                settings: String::new(),
+                ends_at: until,
+                taken: false,
+            };
+            assert!(self.begin_flow(&place, term, now, &id, flow));
         }
     }
 
-    /// Tests: the session `id` begins a flow at a tool.
-    #[cfg(test)]
-    pub(super) fn begin_flow(&self, place: &Arc<Place>, id: &IdDigest, flow: Flow) {
+    /// The session `id` begins `flow`. Of a user with [`FLOWS_PER_USER`] the one that ends first
+    /// goes, in whichever of the user's sessions it is, and one whose callback has begun only when
+    /// there is no other. `false`, and nothing changes, when the session has ended.
+    #[must_use]
+    pub(super) fn begin_flow(
+        &self,
+        place: &Arc<Place>,
+        term: u64,
+        now: i64,
+        id: &IdDigest,
+        flow: Flow,
+    ) -> bool {
         let mut all = self.lock();
-        let of = all.at(place).unwrap();
-        of.sessions.get_mut(id).unwrap().flows.push(flow);
+        let Some(of) = all.at(place) else {
+            return false;
+        };
+        let Some(session) = of.sessions.get(id).filter(|s| s.is_live(term, now)) else {
+            return false;
+        };
+        let user = session.who.user.clone();
+        for s in of.sessions.values_mut().filter(|s| s.who.user == user) {
+            s.flows.retain(|f| f.is_unfinished(now));
+        }
+        loop {
+            let own = of.sessions.iter().filter(|(_, s)| s.who.user == user);
+            let flows = own.flat_map(|(at, s)| s.flows.iter().map(move |f| (*at, f)));
+            let all: Vec<_> = flows
+                .map(|(at, f)| (f.taken, f.ends_at, at, f.id))
+                .collect();
+            if all.len() < FLOWS_PER_USER {
+                break;
+            }
+            let Some((_, _, at, first)) = all.into_iter().min() else {
+                break;
+            };
+            if let Some(s) = of.sessions.get_mut(&at) {
+                s.flows.retain(|f| f.id != first);
+            }
+        }
+        if let Some(s) = of.sessions.get_mut(id) {
+            s.flows.push(flow);
+        }
+        true
+    }
+
+    /// The flow with this id, for its callback: it is given out once, whatever comes of it. `None`
+    /// when there is none, or its time is over, or its session has ended.
+    pub(super) fn take_flow(
+        &self,
+        place: &Arc<Place>,
+        term: u64,
+        now: i64,
+        id: &IdDigest,
+    ) -> Option<Taken> {
+        let mut all = self.lock();
+        let of = all.at(place)?;
+        let live = of.sessions.iter_mut().filter(|(_, s)| s.is_live(term, now));
+        for (session, s) in live {
+            if let Some(flow) = s.flows.iter_mut().find(|f| f.id == *id) {
+                if flow.taken || flow.ends_at <= now {
+                    return None;
+                }
+                flow.taken = true;
+                return Some(Taken {
+                    flow: flow.clone(),
+                    session: *session,
+                });
+            }
+        }
+        None
+    }
+
+    /// Who is signed in with the session that has the flow `id` now. It is another session than the
+    /// one the flow began in when the user signed in anew. This is no use of it.
+    pub(super) fn whose_flow(
+        &self,
+        place: &Arc<Place>,
+        term: u64,
+        now: i64,
+        id: &IdDigest,
+    ) -> Option<SignedIn> {
+        let mut all = self.lock();
+        let mut sessions = all.at(place)?.sessions.values();
+        let s = sessions.find(|s| s.flows.iter().any(|f| f.id == *id))?;
+        s.is_live(term, now).then(|| s.who.clone())
+    }
+
+    /// The flow `id` has ended.
+    pub(super) fn end_flow(&self, place: &Arc<Place>, id: &IdDigest) {
+        if let Some(of) = self.lock().at(place) {
+            for s in of.sessions.values_mut() {
+                s.flows.retain(|f| f.id != *id);
+            }
+        }
     }
 
     /// Tests: the unfinished flows of the session `id`, `None` when it has ended.

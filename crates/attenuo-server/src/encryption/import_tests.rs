@@ -18,9 +18,9 @@ use attenuo_audit::{
     enable_encryption_record, Approval, ApprovalState, ApprovalStore, AuditEntry, AuditLog,
     AuditRetention, AuditSink, CheckpointKeys, ConnectionChange, ConnectionCredential,
     ConnectionUser, CredentialKind, Durability, EncryptionState, Fence, HopLimit, KeyCheck, KeyRow,
-    KeyRowPurpose, KeyRowState, KeyRowsIn, LeaseRegistry, LeaseTree, NewNotice, NoticeOutbox,
-    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneExpect, PruneLimits,
-    RunLimits, SetValuesSealed, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
+    KeyRowPurpose, KeyRowState, KeyRowsIn, LeaseRegistry, LeaseTree, NewConnectionId, NewNotice,
+    NoticeOutbox, PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneExpect,
+    PruneLimits, RunLimits, SetValuesSealed, SqliteAudit, SqliteEncryptionStep, SqliteLeaseStore,
     UserConnectionsIn, PRUNE_TOOL, SEALED_READER_VERSION,
 };
 use attenuo_core::{
@@ -218,7 +218,14 @@ fn write_connections(store: &SqliteLeaseStore, n: u32) {
     let (t, now) = (default_tenant(), OffsetDateTime::now_utc());
     let sign_in = |provider: &str| {
         let token = refresh_token(format!("{provider}-first-{n}"));
-        let put = store.put_user_connection(&t, provider, &alice(n), &token, now);
+        let put = store.put_user_connection(
+            &t,
+            NewConnectionId::random().unwrap(),
+            provider,
+            &alice(n),
+            &token,
+            now,
+        );
         put.unwrap().at
     };
     let (github, slack) = (sign_in("github"), sign_in("slack"));
@@ -647,7 +654,14 @@ fn an_encrypted_store_goes_over_and_opens_with_the_same_kek() {
     let again = refresh_token("github-again".into());
     let now = OffsetDateTime::now_utc();
     let put = store
-        .put_user_connection(&default_tenant(), "github", &alice(1), &again, now)
+        .put_user_connection(
+            &default_tenant(),
+            NewConnectionId::random().unwrap(),
+            "github",
+            &alice(1),
+            &again,
+            now,
+        )
         .unwrap();
     assert_eq!(put.replaced.len(), 1);
     assert_eq!(put.replaced[0].id, old.at.id);

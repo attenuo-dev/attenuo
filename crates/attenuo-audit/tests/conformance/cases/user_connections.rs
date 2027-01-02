@@ -9,7 +9,8 @@ use std::sync::{Arc, Barrier};
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AuditError, ConnectionChange, ConnectionOfUser, ConnectionRef, ConnectionState, ConnectionUser,
-    CredentialKind, DeletedConnection, ListedUser, PutConnection, SealingFault, UserConnection,
+    CredentialKind, DeletedConnection, ListedUser, NewConnectionId, PutConnection, PutError,
+    SealingFault, TenantScoped, UserConnection,
 };
 use attenuo_core::TenantId;
 use serde_json::{json, Map};
@@ -17,7 +18,7 @@ use time::macros::datetime;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::common::connections::{
-    all, credential, credential_of, delete_provider, ids, nested, user, ISSUER,
+    all, credential, credential_of, delete_provider, id, ids, nested, user, ISSUER,
 };
 use crate::common::t0;
 use crate::factory::{Db, Factory, Options, RawLeases};
@@ -64,8 +65,14 @@ fn gone(id: &str, provider: &str, state: ConnectionState) -> DeletedConnection {
     }
 }
 
-fn not_configured<T: std::fmt::Debug>(got: Result<T, AuditError>, name: &str) {
-    let e = got.expect_err("there are no keys");
+fn not_configured<T, E>(got: Result<T, E>, name: &str)
+where
+    T: std::fmt::Debug,
+    E: Into<AuditError>,
+{
+    let Err(e) = got.map_err(Into::into) else {
+        panic!("{name}: there are no keys");
+    };
     assert!(
         matches!(
             e,
@@ -91,7 +98,9 @@ pub fn a_store_without_keys_keeps_none(f: &dyn Factory) {
     let db = f.open();
     let (s, t) = (&db.raw, &db.tenant);
     let (who, cred) = (user("someone"), credential("a-token"));
-    not_configured(s.put_user_connection(t, "github", &who, &cred, t0()), name);
+    let put = s.put_user_connection(t, id(), "github", &who, &cred, t0());
+    assert!(matches!(put, Err(PutError::NotStored(_))), "{name}");
+    not_configured(put, name);
     not_configured(s.ready_to_store_connection(t), name);
     not_configured(s.user_connection(t, "github", &who), name);
     not_configured(s.connection_by_id(t, &"0".repeat(32)), name);
@@ -131,10 +140,25 @@ pub fn a_sign_in_is_kept_and_read_back(f: &dyn Factory) {
     let first = credential("first");
     // A time in another offset, with a part of a second.
     let at = datetime!(2026-12-01 12:00:05.25 +02:00);
+    let new = id();
+    let named = new.as_str().to_owned();
     let PutConnection { at: one, replaced } = s
-        .put_user_connection(t, "github", &who, &first, at)
+        .put_user_connection(t, new, "github", &who, &first, at)
         .unwrap();
     assert_eq!(replaced, [], "{name}");
+    assert_eq!(one.id, named, "{name}: the id is the caller's");
+    // An id that is there already is refused, for the same user and for another, and the row that
+    // has it stays as it was.
+    for of in [&who, &user("another")] {
+        let again = NewConnectionId::for_tests(&named);
+        let got = s.put_user_connection(t, again, "gitlab", of, &first, at);
+        assert!(
+            matches!(got, Err(PutError::NotStored(_))),
+            "{name}: {got:?}"
+        );
+        assert!(s.user_connection(t, "gitlab", of).unwrap().is_none());
+        assert_eq!(all(&**s, t).len(), 1, "{name}");
+    }
     assert_eq!((one.id.len(), one.version), (32, 1), "{name}");
     let by_id = |id: &str| s.connection_by_id(t, id).unwrap();
     let found: [Option<UserConnection>; 2] = [
@@ -154,7 +178,7 @@ pub fn a_sign_in_is_kept_and_read_back(f: &dyn Factory) {
 
     let second = credential_of(CredentialKind::AccessToken, "second", Map::new());
     let PutConnection { at: two, replaced } = s
-        .put_user_connection(t, "github", &who, &second, t0())
+        .put_user_connection(t, id(), "github", &who, &second, t0())
         .unwrap();
     let first_one = gone(&one.id, "github", ConnectionState::Connected);
     assert_eq!(replaced, [first_one], "{name}");
@@ -188,7 +212,7 @@ pub fn the_widest_values_are_kept(f: &dyn Factory) {
     let data = Map::from_iter([("d".to_owned(), json!("x".repeat(room)))]);
     let widest = credential_of(CredentialKind::RefreshToken, &text, data);
     let provider = "p".repeat(64);
-    s.put_user_connection(t, &provider, &who, &widest, t0())
+    s.put_user_connection(t, id(), &provider, &who, &widest, t0())
         .unwrap();
     let got = s.user_connection(t, &provider, &who).unwrap().unwrap();
     let of = s.replace_connection_credential(t, &provider, &got.at, &widest, t0());
@@ -203,7 +227,7 @@ pub fn the_widest_values_are_kept(f: &dyn Factory) {
         let deepest = Map::from_iter([("d".to_owned(), nested(DEEPEST - 1, &inner))]);
         let deepest = credential_of(CredentialKind::RefreshToken, "a-token", deepest);
         let who = user("someone");
-        s.put_user_connection(t, "github", &who, &deepest, t0())
+        s.put_user_connection(t, id(), "github", &who, &deepest, t0())
             .unwrap();
         let got = s.user_connection(t, "github", &who).unwrap().unwrap();
         assert_eq!(got.credential.unwrap().data(), deepest.data());
@@ -219,7 +243,7 @@ pub fn a_change_takes_the_version(f: &dyn Factory) {
     let (s, t) = (&db.raw, &db.tenant);
     let who = user("someone");
     let one = s
-        .put_user_connection(t, "github", &who, &credential("one"), t0())
+        .put_user_connection(t, id(), "github", &who, &credential("one"), t0())
         .unwrap()
         .at;
     let later = t0() + Duration::minutes(5);
@@ -280,7 +304,7 @@ pub fn nothing_is_changed_once_a_sign_in_is_needed(f: &dyn Factory) {
     let (s, t) = (&db.raw, &db.tenant);
     let who = user("someone");
     let one = s
-        .put_user_connection(t, "github", &who, &credential("one"), t0())
+        .put_user_connection(t, id(), "github", &who, &credential("one"), t0())
         .unwrap()
         .at;
     let later = t0() + Duration::minutes(5);
@@ -310,7 +334,7 @@ pub fn nothing_is_changed_once_a_sign_in_is_needed(f: &dyn Factory) {
         assert_eq!(got.unwrap(), ConnectionChange::Changed, "{name}");
     }
     let new = s
-        .put_user_connection(t, "github", &who, &credential("new"), later)
+        .put_user_connection(t, id(), "github", &who, &credential("new"), later)
         .unwrap();
     let ended = gone(&one.id, "github", ConnectionState::SignInNeeded);
     assert_eq!(new.replaced, [ended], "{name}");
@@ -335,7 +359,7 @@ pub fn each_tenant_provider_and_user_is_its_own(f: &dyn Factory) {
     // The same characters, parted in another place.
     let shifted = ConnectionUser::new(format!("{ISSUER}some"), "one").unwrap();
     let put = |t: &TenantId, provider: &str, who: &ConnectionUser, text: &str| {
-        s.put_user_connection(t, provider, who, &credential(text), t0())
+        s.put_user_connection(t, id(), provider, who, &credential(text), t0())
             .unwrap()
             .at
     };
@@ -409,7 +433,7 @@ pub fn a_users_connections_are_deleted_at_every_provider(f: &dyn Factory) {
     let mut leavers = Vec::new();
     for provider in ["github", "gitlab", "slack"] {
         for who in ["stays", "leaver"] {
-            let put = s.put_user_connection(t, provider, &user(who), &credential(who), t0());
+            let put = s.put_user_connection(t, id(), provider, &user(who), &credential(who), t0());
             let at = put.unwrap().at;
             if who == "leaver" {
                 leavers.push(at);
@@ -445,7 +469,7 @@ pub fn a_providers_connections_are_deleted_in_steps(f: &dyn Factory) {
     let (s, t) = (&db.raw, &db.tenant);
     let put = |provider: &str, n: usize| {
         let who = user(&format!("user-{n}"));
-        s.put_user_connection(t, provider, &who, &credential("one"), t0())
+        s.put_user_connection(t, id(), provider, &who, &credential("one"), t0())
             .unwrap()
             .at
     };
@@ -485,7 +509,8 @@ pub fn a_providers_connections_are_deleted_in_steps(f: &dyn Factory) {
 }
 
 /// The list of one user's own connections has each provider once, by name, with the version a
-/// change takes and the times, and nothing of a credential.
+/// change takes, the times and its place in the order of the sign-ins, and nothing of a credential.
+/// A sign-in through the handle of the tenant is one like any other.
 pub fn a_users_own_list_has_each_provider_once(f: &dyn Factory) {
     let name = f.name();
     let db = keyed(f);
@@ -494,7 +519,7 @@ pub fn a_users_own_list_has_each_provider_once(f: &dyn Factory) {
     assert_eq!(s.connections_of_user(t, &who).unwrap(), [], "{name}");
     let later = t0() + Duration::minutes(5);
     let put = |provider: &str, who: &ConnectionUser, at| {
-        let put = s.put_user_connection(t, provider, who, &credential("a-token"), at);
+        let put = s.put_user_connection(t, id(), provider, who, &credential("a-token"), at);
         put.unwrap().at
     };
     let slack = put("slack", &who, t0());
@@ -503,16 +528,31 @@ pub fn a_users_own_list_has_each_provider_once(f: &dyn Factory) {
     let github = put("github", &who, later);
     let slack =
         done(s.replace_connection_credential(t, "slack", &slack, &credential("b-token"), later));
-    let own = |at: &ConnectionRef, provider: &str, created_at| ConnectionOfUser {
+    let handle = TenantScoped::new(t.clone(), s.clone());
+    let wiki = handle.put_user_connection(id(), "wiki", &who, &credential("c-token"), later);
+    let wiki = wiki.unwrap().at;
+    let listed = s.connections_of_user(t, &who).unwrap();
+    // `slack` came first and `wiki` last. A change is no new sign-in.
+    let position = |n: usize| listed[n].position;
+    assert!(
+        position(1) < position(0) && position(0) < position(2),
+        "{name}"
+    );
+    let own = |n, at: &ConnectionRef, provider: &str, created_at| ConnectionOfUser {
         at: at.clone(),
         provider: provider.to_owned(),
         state: ConnectionState::Connected,
+        position: position(n),
         created_at,
         updated_at: later,
     };
-    let listed = s.connections_of_user(t, &who).unwrap();
-    let want = [own(&github, "github", later), own(&slack, "slack", t0())];
+    let want = [
+        own(0, &github, "github", later),
+        own(1, &slack, "slack", t0()),
+        own(2, &wiki, "wiki", later),
+    ];
     assert_eq!(listed, want, "{name}");
+    assert_eq!(handle.connections_of_user(&who).unwrap(), want, "{name}");
     let text = format!("{listed:?}");
     assert!(!text.contains("token") && !text.contains("someone"));
 }
@@ -527,7 +567,7 @@ pub fn a_list_goes_page_by_page(f: &dyn Factory) {
         .map(|n| {
             let (who, at) = (format!("user-{n}"), t0() + Duration::minutes(n));
             let cred = credential(&format!("a-token-{n}"));
-            let put = s.put_user_connection(t, "github", &user(&who), &cred, at);
+            let put = s.put_user_connection(t, id(), "github", &user(&who), &cred, at);
             (put.unwrap().at.id, who, at)
         })
         .collect();
@@ -592,7 +632,9 @@ pub fn the_platform_and_unknown_forms_are_refused(f: &dyn Factory) {
     let p = &p;
     refused(
         "put",
-        s.put_user_connection(p, "github", &who, &cred, t0()).err(),
+        s.put_user_connection(p, id(), "github", &who, &cred, t0())
+            .err()
+            .map(AuditError::from),
     );
     refused("ready", s.ready_to_store_connection(p).err());
     refused("read", s.user_connection(p, "github", &who).err());
@@ -614,7 +656,9 @@ pub fn the_platform_and_unknown_forms_are_refused(f: &dyn Factory) {
     for provider in ["", "not a name", "a/b", "g\u{f6}", &"x".repeat(65)] {
         refused(
             provider,
-            s.put_user_connection(t, provider, &who, &cred, t0()).err(),
+            s.put_user_connection(t, id(), provider, &who, &cred, t0())
+                .err()
+                .map(AuditError::from),
         );
         refused(provider, s.user_connection(t, provider, &who).err());
         refused(
@@ -648,7 +692,10 @@ pub fn the_platform_and_unknown_forms_are_refused(f: &dyn Factory) {
     }
     // A time that no text of the table can hold.
     let far = time::PrimitiveDateTime::MIN.assume_utc();
-    let e = s.put_user_connection(t, "github", &who, &cred, far).err();
+    let e = s
+        .put_user_connection(t, id(), "github", &who, &cred, far)
+        .err()
+        .map(AuditError::from);
     let text = e.as_ref().map(ToString::to_string).unwrap_or_default();
     assert!(text.contains("user connection") && text.contains("time"));
     refused("a time", e);
@@ -662,7 +709,7 @@ pub fn a_second_handle_sees_them(f: &dyn Factory) {
     let second = f.open_second(&db);
     let (a, b, t) = (&db.raw, &second.raw, &db.tenant);
     let put = |s: &Arc<dyn RawLeases>, text: &str| {
-        s.put_user_connection(t, "github", &user("someone"), &credential(text), t0())
+        s.put_user_connection(t, id(), "github", &user("someone"), &credential(text), t0())
             .unwrap()
             .at
     };
@@ -717,7 +764,14 @@ pub fn of_two_changes_of_one_version_one_is_made(f: &dyn Factory) {
     let db = keyed(f);
     let (s, t) = (&db.raw, &db.tenant);
     let mut at = s
-        .put_user_connection(t, "github", &user("someone"), &credential("start"), t0())
+        .put_user_connection(
+            t,
+            id(),
+            "github",
+            &user("someone"),
+            &credential("start"),
+            t0(),
+        )
         .unwrap()
         .at;
     let handles = two_handles(f, &db);
@@ -767,6 +821,7 @@ pub fn two_sign_ins_at_the_same_time_leave_one(f: &dyn Factory) {
                 db.raw
                     .put_user_connection(
                         &db.tenant,
+                        id(),
                         "github",
                         &user("someone"),
                         &credential(text),
@@ -803,14 +858,21 @@ pub fn a_deletion_beside_sign_ins_leaves_a_whole_one_or_none(f: &dyn Factory) {
     let handles = two_handles(f, &db);
     for round in 0..8 {
         for provider in ["gitlab", "slack"] {
-            s.put_user_connection(t, provider, &who(), &credential("old"), t0())
+            s.put_user_connection(t, id(), provider, &who(), &credential("old"), t0())
                 .unwrap();
         }
         let (put, deleted) = at_once(
             &handles,
             |db| {
                 db.raw
-                    .put_user_connection(&db.tenant, "github", &who(), &credential("new"), t0())
+                    .put_user_connection(
+                        &db.tenant,
+                        id(),
+                        "github",
+                        &who(),
+                        &credential("new"),
+                        t0(),
+                    )
                     .unwrap()
                     .at
             },

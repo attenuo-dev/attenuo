@@ -28,7 +28,7 @@ use attenuo_core::{
 use serde_json::json;
 
 use crate::audit::{forged_row, issuer, keys, limits, now, prune_record, roles_ready, signed};
-use crate::common::connections::{credential, user};
+use crate::common::connections::{credential, id, user};
 use crate::common::{chain, record};
 use crate::{base, eventually, fresh, hold, sqlstate, wait_blocked, Schema};
 
@@ -1517,7 +1517,8 @@ fn call(
             };
             match m {
                 "put_user_connection" => {
-                    unit(s.put_user_connection(&tenant, "github", &user, &credential, t))
+                    let put = s.put_user_connection(&tenant, id(), "github", &user, &credential, t);
+                    unit(put.map_err(AuditError::from))
                 }
                 "ready_to_store_connection" => unit(s.ready_to_store_connection(&tenant)),
                 "user_connection" => unit(s.user_connection(&tenant, "github", &user)),

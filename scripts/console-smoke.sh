@@ -27,8 +27,9 @@
 # examples/mock_idp.rs and each tenant's routes; tests/console/tenants.test.cjs signs in with
 # roles in two of them and checks the tenant picker and every page for each tenant. The last
 # server has the connect pages on (examples/connect_pages.rs, which accepts `[connect]` through a
-# test-only function and is its users' identity provider too), where tests/console/connect.test.cjs
-# signs a user in and out. All servers are stopped on exit, pass or fail.
+# test-only function and is its users' identity provider and the tool too), where
+# tests/console/connect.test.cjs signs a user in, connects the tool from the link of an agent,
+# disconnects it and signs the user out. All servers are stopped on exit, pass or fail.
 #
 # Needs Node 20 or later and Playwright with its Chromium: `npm ci` in tests/console, then
 # `npx playwright install --with-deps chromium` (CI does both). A machine with Playwright
@@ -488,9 +489,10 @@ client_secret_path = "$CONNECT/client-secret"
 name = "tracker"
 client_id = "attenuo-at-tracker"
 client_secret_path = "$CONNECT/tracker-secret"
-authorize_url = "https://auth.tracker.test/authorize"
-token_url = "https://auth.tracker.test/token"
-issuer = "https://auth.tracker.test"
+authorize_url = "http://127.0.0.1:$CONNECT_IDP_PORT/tool/authorize"
+token_url = "http://127.0.0.1:$CONNECT_IDP_PORT/tool/token"
+revoke_url = "http://127.0.0.1:$CONNECT_IDP_PORT/tool/revoke"
+issuer = "http://127.0.0.1:$CONNECT_IDP_PORT/tool"
 
 [[upstreams]]
 name = "github"
@@ -548,6 +550,7 @@ CONSOLE_SMOKE_SSO_SERVER="http://127.0.0.1:$SSO_MAIN_PORT" \
 CONSOLE_SMOKE_SSO_OFF_UI="http://localhost:$SSO_OFF_UI_PORT" \
 CONSOLE_SMOKE_CONNECT="http://localhost:$CONNECT_PORT" \
 CONSOLE_SMOKE_CONNECT_NAME="$CONNECT_NAME" \
+CONSOLE_SMOKE_CONNECT_IDP="http://127.0.0.1:$CONNECT_IDP_PORT" \
 CONSOLE_SMOKE_SSO_NAME="$SSO_NAME" \
 CONSOLE_SMOKE_SSO_IDP="http://127.0.0.1:$SSO_IDP_PORT" \
 CONSOLE_SMOKE_TEN_UI="http://localhost:$TEN_UI_PORT" \

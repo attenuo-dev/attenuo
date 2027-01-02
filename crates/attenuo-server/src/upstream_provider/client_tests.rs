@@ -1467,6 +1467,43 @@ async fn the_ca_of_the_entry_is_accepted_at_both_addresses() {
     assert_eq!(ended, Err(EndError::Failed(none)));
 }
 
+/// The two addresses of an entry share a client with the CA of the entry. A client of the platform
+/// takes the environment's proxy or not by its address, so there an address on loopback and another
+/// one have two.
+#[test]
+fn the_addresses_of_an_entry_share_a_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ca.pem");
+    let ca = rcgen::generate_simple_self_signed(["ca.test".to_owned()]).unwrap();
+    std::fs::write(&file, ca.cert.pem()).unwrap();
+    let egress = Egress::new(EgressAllow::parse(&["127.0.0.0/8".to_owned()]).unwrap());
+    let (local, far) = ("http://127.0.0.1:9", "https://tool.test");
+    let made = |token: &str, end: &str| {
+        let tool = Tool {
+            base: token.to_owned(),
+            got: Arc::default(),
+            answers: Arc::default(),
+        };
+        let more = json!({ "ca_pem_path": file, "revoke_url": format!("{end}/revoke") });
+        let count = || crate::idp::jwks::CA_CLIENTS_MADE.with(std::cell::Cell::get);
+        let before = count();
+        let client = tool.client("oauth", more.clone());
+        let platform = count() - before;
+        assert_eq!(client.end.unwrap().url.as_str(), format!("{end}/revoke"));
+        let tenants = with_egress(&egress, "acme", || tool.client("oauth", more));
+        assert_eq!(tenants.end.unwrap().egress.unwrap().tenant(), "acme");
+        (platform, count() - before - platform)
+    };
+    for (token, end, want) in [
+        (local, local, (1, 1)),
+        (far, far, (1, 1)),
+        (local, far, (2, 1)),
+        (far, local, (2, 1)),
+    ] {
+        assert_eq!(made(token, end), want, "{token} {end}");
+    }
+}
+
 /// A tenant's client asks the tenant's egress rule for each address, right before the request.
 #[tokio::test]
 async fn a_tenants_client_keeps_to_its_egress_rule() {

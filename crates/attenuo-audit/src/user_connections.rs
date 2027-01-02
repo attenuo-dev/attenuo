@@ -163,14 +163,43 @@ pub(crate) fn valid_connection_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A new connection's id: 16 random bytes in lowercase hex.
-pub(crate) fn new_connection_id() -> Result<String, AuditError> {
-    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-    let mut bytes = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| AuditError::Storage("no random bytes for a connection's id".into()))?;
-    Ok(hex::encode(bytes))
+/// The id of a connection that is about to be stored: 16 random bytes in lowercase hex. The caller
+/// of [`put_user_connection`](UserConnectionsIn::put_user_connection) makes it, so that it can
+/// name the connection in a record before there is one. [`random`](Self::random) alone makes one,
+/// and it is good for one call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewConnectionId(String);
+
+impl NewConnectionId {
+    /// A new id.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when the system gives no random bytes.
+    pub fn random() -> Result<Self, AuditError> {
+        use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| AuditError::Storage("no random bytes for a connection's id".into()))?;
+        Ok(Self(hex::encode(bytes)))
+    }
+
+    /// The id, as the row will have it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        self.0
+    }
+
+    /// Tests: the id `id`, which a row may have already.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn for_tests(id: &str) -> Self {
+        Self(id.to_owned())
+    }
 }
 
 /// Who a connection belongs to: the issuer of the identity provider the user signs in with, and
@@ -402,6 +431,41 @@ pub struct PutConnection {
     pub replaced: Vec<DeletedConnection>,
 }
 
+/// Why a sign-in was not stored, and what became of its connection.
+#[derive(Debug, thiserror::Error)]
+pub enum PutError {
+    /// The new connection is not there and cannot appear any more: nothing was written, or it was
+    /// rolled back or deleted again, and a deletion that finds none proves that none will come.
+    #[error("the connection was not stored: {0}")]
+    NotStored(#[source] AuditError),
+    /// The new connection may be there, or may still appear: the answer to its commit did not
+    /// arrive, or a step after it failed, and the store could not take it back.
+    #[error("it is not known whether the connection was stored: {0}")]
+    NotKnown(#[source] AuditError),
+}
+
+impl PutError {
+    /// What failed.
+    pub fn error(&self) -> &AuditError {
+        match self {
+            Self::NotStored(e) | Self::NotKnown(e) => e,
+        }
+    }
+
+    /// Whether the new connection is known not to be there, for good.
+    pub fn is_not_stored(&self) -> bool {
+        matches!(self, Self::NotStored(_))
+    }
+}
+
+impl From<PutError> for AuditError {
+    fn from(e: PutError) -> Self {
+        match e {
+            PutError::NotStored(e) | PutError::NotKnown(e) => e,
+        }
+    }
+}
+
 /// What one call deleted of a provider's connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
@@ -451,6 +515,9 @@ pub struct ConnectionOfUser {
     pub provider: String,
     /// Whether it can be used.
     pub state: ConnectionState,
+    /// Where it stands in the order in which the tenant's connections were stored: one that is
+    /// stored later has a higher number, whatever the clock said, and no number is given twice.
+    pub position: i64,
     /// When the user signed in.
     pub created_at: OffsetDateTime,
     /// When it last changed.
@@ -499,8 +566,8 @@ pub struct ConnectionPage {
 /// to be gone. No error names a user, a token or a length.
 pub trait UserConnectionsIn: Send + Sync {
     /// Keep the credential of `user`, who signed in at `provider` at the time `at`. An older
-    /// connection of the same user at the same provider is replaced as a whole: the new one has a
-    /// new id and version 1. When this returns it is durable, and it is the user's only one.
+    /// connection of the same user at the same provider is replaced as a whole: the new one has
+    /// the id `id` and version 1. When this returns it is durable, and it is the user's only one.
     ///
     /// Whether another process stored a connection of the user under an index key made
     /// meanwhile is looked up once more after the commit. When that cannot be done the new
@@ -509,23 +576,28 @@ pub trait UserConnectionsIn: Send + Sync {
     /// connection is taken back too when the answer to its commit did not arrive: the store waits
     /// until that commit has ended, as a deletion does (see
     /// [`delete_connection`](Self::delete_connection)). When that fails as well, it can stay, or
-    /// still come, until the next sign-in or a deletion, which is logged.
+    /// still come, until the next sign-in or a deletion, which is logged. The caller is told with
+    /// [`PutError::NotKnown`], and can delete it by its id until that is no error.
     ///
     /// # Errors
     ///
+    /// [`PutError::NotStored`] when the new connection is not there and cannot appear any more, and
+    /// [`PutError::NotKnown`] when that is not sure. The error inside is
     /// [`AuditError::Sealing`]: of kind [`SealingFault::NotConfigured`] for a tenant without keys,
     /// and any other when the keys cannot be had or one index key cannot be used: an older
     /// connection of the user may then be stored under it. [`AuditError::Storage`] for a provider
-    /// that is not named as one can be. [`AuditError::ConnectionsDeletedInPart`] when it failed
-    /// after it had replaced a connection, with what it replaced, or when it may have.
+    /// that is not named as one can be, and for an `id` that a row has already, which stays as it
+    /// is. [`AuditError::ConnectionsDeletedInPart`] when it failed after it had replaced a
+    /// connection, with what it replaced, or when it may have.
     fn put_user_connection(
         &self,
         tenant: &TenantId,
+        id: NewConnectionId,
         provider: &str,
         user: &ConnectionUser,
         credential: &ConnectionCredential,
         at: OffsetDateTime,
-    ) -> Result<PutConnection, AuditError>;
+    ) -> Result<PutConnection, PutError>;
 
     /// Whether a credential could be stored for `tenant` now: its keys to seal with were got
     /// ready, and the store began and ended a write transaction, which on Postgres only the

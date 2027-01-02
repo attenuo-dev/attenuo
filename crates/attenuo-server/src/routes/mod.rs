@@ -1026,7 +1026,7 @@ pub(crate) fn admin_record(
 }
 
 /// [`admin_record`] of the originating subject `subject`: for a change that no caller of the
-/// admin API made.
+/// admin API made, or for what a user did on the connect pages ([`crate::connect`]).
 pub(crate) fn admin_record_by(
     subject: String,
     tool: &str,

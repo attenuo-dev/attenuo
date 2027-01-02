@@ -8,6 +8,10 @@
 //! | `GET /connect` | the user's tools and their state, or the choice of a sign-in |
 //! | `GET /connect/sign-in?with=<name>` | begins a sign-in ([`signed_in`]); `&again=1` asks the provider to show its sign-in again, and `&to=<provider>&e=<note>` is the link the user came with |
 //! | `GET /connect/signed-in/{name}` | where the provider of the `[[connect.sign_in]]` entry sends the browser back to |
+//! | `GET /connect/to/{provider}?e=<note>` | the link that an agent gets ([`link`]): the page on which the user agrees to connect the tool |
+//! | `POST /connect/to/{provider}` | begins a flow ([`flow`]) and shows the link to the tool |
+//! | `GET /connect/callback/{provider}` | where the tool sends the browser back to |
+//! | `POST /connect/disconnect/{provider}` | ends a connection ([`disconnect`]) |
 //! | `POST /connect/sign-out` | ends the session |
 //! | `GET /connect/style.css` | the style sheet |
 //!
@@ -28,7 +32,20 @@
 //! **Every answer** has the headers of [`with_headers`], also one of a layer around the routes, a
 //! standby's among them. There is no script on any page.
 
+#[cfg(not(test))]
+mod disconnect;
+#[cfg(test)]
+pub(crate) mod disconnect;
+#[cfg(not(test))]
+mod flow;
+#[cfg(test)]
+pub(crate) mod flow;
+mod link;
 mod pages;
+#[cfg(not(test))]
+mod records;
+#[cfg(test)]
+pub(crate) mod records;
 mod sessions;
 mod signed_in;
 
@@ -37,7 +54,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use attenuo_audit::ConnectionState;
+use attenuo_audit::{ConnectionState, CredentialKind as LoginKind, UserConnection};
 use attenuo_core::TenantId;
 use attenuo_proxy::CredentialKind;
 use attenuo_token::UserKeyClaim;
@@ -49,6 +66,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::json;
 
+use crate::cluster::Leadership;
 use crate::config::{Config, ConnectSection, ConnectSignIn, IdpConfig};
 use crate::idp::{jwks, IdpRegistry};
 use crate::oidc_client::places::Lane;
@@ -58,10 +76,16 @@ use crate::oidc_client::{
 use crate::routes::admin::constant_time_eq;
 use crate::state::AppState;
 use crate::tenant::TenantCtx;
-use pages::{Refusal, ToolState};
+use crate::upstream_provider::ProviderClient;
+use crate::user_connection::{ends_at, Kept, ProviderSettings, Settings, Who};
+#[allow(unused_imports)] // No server makes links yet: the settings are refused at start.
+pub(crate) use link::Links;
+use link::Whose;
+use pages::{Account, Refusal, ToolState};
+use records::Refused;
 use sessions::{IdDigest, Mark, SettingsDigest, SignedIn};
-pub(crate) use sessions::{Place, Sessions};
-use signed_in::{with_cookies, Link, CODES};
+pub(crate) use sessions::{InForce, Place, Sessions};
+use signed_in::{with_cookies, Link, CODES, CODES_TO_A_TOOL};
 
 /// Timeout of each request to an identity provider.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,6 +93,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FORM: usize = 4 * 1024;
 /// The field of a form that holds the token of its session.
 const FORM_TOKEN: &str = "csrf";
+/// The field of the consent form that holds the digest of the settings it showed.
+const FORM_SETTINGS: &str = "settings";
 const FORM_TOKEN_LABEL: &[u8] = b"attenuo connect csrf v1\0";
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
@@ -91,19 +117,31 @@ const HEADERS: [(HeaderName, &str); 6] = [
     (header::CACHE_CONTROL, "no-store"),
 ];
 
-/// What the pages of all tenants share: the key of the sign-ins under way and the sessions.
+/// What the pages of all tenants share: the keys of the sign-ins under way and of the links, the
+/// sessions, and the bound on the records.
 pub(crate) struct Connect {
     key: signed_in::Key,
+    links: link::LinkKey,
+    records: records::Records,
     pub(crate) sessions: Sessions,
 }
 
 impl Connect {
-    /// With a new key and no session: a restart ends all that was.
-    pub(crate) fn new() -> Self {
+    /// With new keys and no session: a restart ends all that was.
+    pub(crate) fn new(leadership: &Arc<Leadership>) -> Self {
+        let leadership = Arc::clone(leadership);
         Self {
             key: signed_in::Key::new(),
-            sessions: Sessions::default(),
+            links: link::LinkKey::new(),
+            records: records::Records::new(),
+            sessions: Sessions::new(Arc::new(move || leadership.serving().map(|(term, _)| term))),
         }
+    }
+
+    /// Tests: how many records of the pages could not be written.
+    #[cfg(test)]
+    pub(crate) fn unwritten(&self) -> u64 {
+        self.records.unwritten()
     }
 }
 
@@ -115,10 +153,14 @@ pub(crate) struct Pages {
     /// What the paths of the pages start with, as a browser sees them: the path of `public_url`
     /// and the tenant's prefix.
     start: String,
+    /// What the addresses of the pages start with: `public_url` and the tenant's prefix.
+    address: String,
     /// The `Origin` of a form of these pages.
     origin: String,
     entries: Vec<SignIn>,
-    tools: Vec<Tool>,
+    tools: Vec<Arc<Tool>>,
+    /// What decides where a user's login may go, for all tools of the file.
+    logins: Arc<Settings>,
 }
 
 /// A `[[connect.sign_in]]` entry.
@@ -146,6 +188,12 @@ struct SignIn {
 struct Tool {
     provider: String,
     upstreams: Vec<String>,
+    settings: Arc<ProviderSettings>,
+    client: ProviderClient,
+    /// Where the tool sends the browser back to: an address of this tool alone.
+    redirect_uri: String,
+    /// The places for the codes that are sent.
+    lane: Arc<Lane>,
 }
 
 /// The digest of the settings of a sign-in: the whole entry, and the issuer, `user_key_claim` and
@@ -181,7 +229,8 @@ pub(crate) fn settings_of(
 impl Pages {
     /// The pages of `tenant` as `config` has them, or `None` when they are off. For a tenant
     /// other than the default it is called with the tenant's checked files in place and inside
-    /// its egress rule. `prefix` is what the tenant's routes start with.
+    /// its egress rule. `prefix` is what the tenant's routes start with, and `logins` the
+    /// settings of the tools in the same file.
     ///
     /// # Errors
     ///
@@ -191,6 +240,7 @@ impl Pages {
         tenant: &TenantId,
         prefix: &str,
         shared: &Arc<Connect>,
+        logins: Arc<Settings>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
         let Some(connect) = config.connect.as_ref().filter(|c| c.enabled) else {
             return Ok(None);
@@ -251,18 +301,40 @@ impl Pages {
             let upstreams = config.upstreams.iter().filter(of);
             upstreams.map(|u| u.name.clone()).collect()
         };
-        let tools = config.upstream_providers.iter().map(|p| Tool {
-            provider: p.name.clone(),
-            upstreams: uses(&p.name),
-        });
+        let mut tools = Vec::new();
+        for p in &config.upstream_providers {
+            let upstreams = uses(&p.name);
+            let Some(settings) = logins.providers.get(&p.name) else {
+                continue;
+            };
+            if upstreams.is_empty() {
+                continue;
+            }
+            let client = ProviderClient::new(p, Config::provider_secret(p)?)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", p.at()))?;
+            tools.push(Arc::new(Tool {
+                provider: p.name.clone(),
+                upstreams,
+                settings: Arc::clone(settings),
+                client,
+                redirect_uri: format!("{public}{prefix}/connect/callback/{}", p.name),
+                lane: place.lane_to(&p.name),
+            }));
+        }
+        if tenant.is_default() {
+            // Its settings are those of the start for as long as the server runs.
+            place.connections().put_in_force(&logins);
+        }
         Ok(Some(Arc::new(Self {
             shared: Arc::clone(shared),
             place,
             tenant: tenant.as_str().to_owned(),
             start: format!("{}{prefix}", url.path().trim_end_matches('/')),
+            address: format!("{public}{prefix}"),
             origin: url.origin().ascii_serialization(),
             entries,
-            tools: tools.filter(|t| !t.upstreams.is_empty()).collect(),
+            tools,
+            logins,
         })))
     }
 
@@ -271,10 +343,13 @@ impl Pages {
         &self.place
     }
 
-    /// The sign-in entries with the digests of their settings.
-    pub(crate) fn settings(&self) -> Vec<(String, SettingsDigest)> {
+    /// The settings of these pages, for [`Sessions::follow`].
+    pub(crate) fn in_force(&self) -> InForce {
         let of = |e: &SignIn| (e.name.clone(), e.settings);
-        self.entries.iter().map(of).collect()
+        InForce {
+            sign_ins: self.entries.iter().map(of).collect(),
+            tools: Arc::clone(&self.logins),
+        }
     }
 
     /// For each request the pages make to a provider, the tenant whose egress rule its client
@@ -282,7 +357,24 @@ impl Pages {
     pub(crate) fn bound_to(&self) -> Vec<Option<&str>> {
         let keys = self.entries.iter().flat_map(|e| e.verifier.bound_to());
         let codes = self.entries.iter().map(|e| e.client.bound_to());
-        codes.chain(keys).collect()
+        let tools = self.tools.iter().map(|t| t.client.bound_to());
+        codes.chain(keys).chain(tools).collect()
+    }
+
+    /// Tests: how many codes could be sent to the tool `provider` at once now.
+    #[cfg(test)]
+    pub(crate) fn free_codes(&self, provider: &str) -> usize {
+        self.lane_to(provider).free().0
+    }
+
+    /// Tests: the lane for the codes to the tool `provider`.
+    #[cfg(test)]
+    pub(crate) fn lane_to(&self, provider: &str) -> Arc<Lane> {
+        Arc::clone(&self.tool(provider).unwrap().lane)
+    }
+
+    fn tool(&self, provider: &str) -> Option<&Arc<Tool>> {
+        self.tools.iter().find(|t| t.provider == provider)
     }
 
     fn entry(&self, name: &str) -> Option<&SignIn> {
@@ -333,7 +425,8 @@ fn form_token(id: &[u8; 32]) -> String {
 }
 
 /// The routes of the pages, for the main router. A tenant's go through the routes of the tenants.
-/// The two of a sign-in take `GET` only. `HEAD` would do what a `GET` does, and use up the sign-in.
+/// The two of a sign-in and the callback of a tool take `GET` only. `HEAD` would do what a `GET`
+/// does, and use up the sign-in.
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/connect", get(home))
@@ -345,6 +438,12 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             "/connect/signed-in/{name}",
             get(signed_in).head(no_head).fallback(only_get),
         )
+        .route("/connect/to/{provider}", get(consent).post(agreed))
+        .route(
+            "/connect/callback/{provider}",
+            get(callback).head(no_head).fallback(only_get),
+        )
+        .route("/connect/disconnect/{provider}", post(disconnected))
         .route("/connect/sign-out", post(sign_out))
         .route("/connect/style.css", get(style))
 }
@@ -416,25 +515,39 @@ async fn home(State(state): State<Arc<AppState>>, tenant: TenantCtx, req: Reques
         let gone = headers
             .contains_key(header::COOKIE)
             .then(|| clear_cookie(&session_cookie(&pages.tenant), "Lax"));
-        return with_cookies(pages::choice(&pages), gone);
+        return with_cookies(pages::choice(&pages, None), gone);
     };
     let user = who.user.clone();
+    let of = Arc::clone(&pages);
     let connections = tenant
         .blocking(&state, move |_, t| {
-            t.stores.leases.connections_of_user(&user)
+            let store = &t.stores.leases;
+            let mut all = HashMap::new();
+            for row in store.connections_of_user(&user)? {
+                if of.tool(&row.provider).is_some() {
+                    // The list has no credential. One that does not open is shown without it.
+                    let read = store.connection_by_id(&row.at.id).ok().flatten();
+                    all.insert(row.provider, (row.state, read));
+                }
+            }
+            Ok::<_, attenuo_audit::AuditError>(all)
         })
         .await;
     let tools = match connections {
         Ok(connections) => {
-            let state_of = |tool: &Tool| {
-                let mut at = connections.iter().filter(|c| c.provider == tool.provider);
-                match at.next().map(|c| c.state) {
-                    None => ToolState::NotConnected,
-                    Some(ConnectionState::Connected) => ToolState::Connected,
-                    Some(ConnectionState::SignInNeeded) => ToolState::SignInNeeded,
-                }
-            };
-            let tools = pages.tools.iter().map(|t| (t, state_of(t)));
+            let now = state.now();
+            let tools = pages.tools.iter().map(|tool| {
+                let (state, account) = match connections.get(&tool.provider) {
+                    None => (ToolState::NotConnected, Account::Unknown),
+                    Some((ConnectionState::SignInNeeded, _)) => {
+                        (ToolState::SignInNeeded, Account::Unknown)
+                    }
+                    Some((ConnectionState::Connected, row)) => {
+                        shown(tool, who.user.issuer(), row.as_ref(), now)
+                    }
+                };
+                (&**tool, state, account)
+            });
             Some(tools.collect())
         }
         Err(e) => {
@@ -448,6 +561,38 @@ async fn home(State(state): State<Arc<AppState>>, tenant: TenantCtx, req: Reques
         }
     };
     pages::tools(&pages, &who, &form_token(&id), tools)
+}
+
+/// What the page shows of a connection that holds a login, for a user of `issuer`: whether the
+/// login can be used, as a call would find it, and the account.
+fn shown(
+    tool: &Tool,
+    issuer: &str,
+    row: Option<&UserConnection>,
+    now: time::OffsetDateTime,
+) -> (ToolState, Account) {
+    let read = row.and_then(|row| {
+        let credential = row.credential.as_ref()?;
+        let kept = Kept::of(credential)?;
+        Some((row.created_at, credential.kind(), kept))
+    });
+    let Some((signed_in, kind, kept)) = read else {
+        return (ToolState::Connected, Account::Unknown);
+    };
+    let settings = &tool.settings;
+    let ends = ends_at(signed_in, settings.max_days, Some(kept.ends_at));
+    let may_be_sent = kind == LoginKind::RefreshToken || settings.entry.allow_non_expiring;
+    let state = if settings.digest_for(issuer) != Some(kept.settings.as_str()) {
+        ToolState::SettingsChanged
+    } else if ends <= now || !may_be_sent {
+        ToolState::SignInNeeded
+    } else {
+        ToolState::Connected
+    };
+    (
+        state,
+        kept.account.map_or(Account::NotNamed, Account::Named),
+    )
 }
 
 /// `GET /connect/sign-in`: on to the identity provider.
@@ -502,14 +647,159 @@ async fn signed_in(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let client = crate::limits::peer_key(peer);
-    let headers = req.headers();
-    let (done, clear) = signed_in::finish(&pages, &state, &name, query, headers, &client).await;
+    let browser = signed_in::Browser {
+        headers: req.headers(),
+        address: &crate::limits::peer_key(peer),
+    };
+    let (done, clear) = signed_in::finish(&pages, &state, &tenant, &name, query, &browser).await;
     let answer = match done {
         Ok(onward) => with_cookies(see(&onward.to), onward.cookies),
         Err(refusal) => refused(&pages, refusal),
     };
     with_cookies(answer, clear)
+}
+
+/// `GET /connect/to/{provider}`: the page on which the user agrees, when the link fits.
+async fn consent(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+    Path(mut params): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let Some(pages) = tenant.connect.clone() else {
+        return no_pages();
+    };
+    let provider = params.remove("provider").unwrap_or_default();
+    let query = req.uri().query().unwrap_or_default();
+    if query.len() > signed_in::MAX_QUERY {
+        return refused(&pages, Refusal::BadRequest);
+    }
+    let mut notes = form_urlencoded::parse(query.as_bytes()).filter(|(n, _)| n == "e");
+    // Two notes are none that was made here.
+    let e = notes.next().map(|(_, e)| match notes.next() {
+        None => e.into_owned(),
+        Some(_) => String::new(),
+    });
+    let headers = req.headers();
+    let link = e.as_ref().map(|e| Link::of(&provider, e));
+    let (Some(who), Some(id)) = (
+        pages.who(&state, headers),
+        raw_session_id(headers, &pages.tenant),
+    ) else {
+        return match link {
+            Some(None) => refused(&pages, Refusal::LinkOver),
+            link => pages::choice(&pages, link.flatten().as_ref()),
+        };
+    };
+    let Some(tool) = pages.tool(&provider) else {
+        return refused(&pages, Refusal::NoSuchTool);
+    };
+    if let Some(e) = &e {
+        let (now, term) = (state.now().unix_timestamp(), term(&state));
+        let links = &pages.shared.links;
+        match links.check(term, now, &pages.tenant, &provider, e, &who.user) {
+            Some(Whose::Theirs) => {}
+            Some(Whose::Another) => {
+                let user = (who.user.issuer(), who.user.key());
+                let records = &pages.shared.records;
+                let why = Refused::LinkOfAnother;
+                records
+                    .refused(&state, &tenant, Some(&provider), user, why)
+                    .await;
+                return pages::for_someone_else(&pages, &who, link.flatten().as_ref());
+            }
+            None => return pages::link_over(&pages, &who),
+        }
+    }
+    let from = match e {
+        Some(_) => pages::From::Link,
+        None => pages::From::Nowhere,
+    };
+    pages::consent(&pages, tool, &who, &form_token(&id), from)
+}
+
+/// `POST /connect/to/{provider}`: the user agreed, so the flow begins.
+async fn agreed(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+    Path(mut params): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let Some(pages) = tenant.connect.clone() else {
+        return no_pages();
+    };
+    let provider = params.remove("provider").unwrap_or_default();
+    let headers = req.headers().clone();
+    let form = match checked_form(&pages, &state, req).await {
+        Ok(form) => form,
+        Err(refusal) => return refused(&pages, refusal),
+    };
+    let Some(tool) = pages.tool(&provider) else {
+        return refused(&pages, Refusal::NoSuchTool);
+    };
+    let whose = Who {
+        provider,
+        issuer: form.who.user.issuer().to_owned(),
+        user_key: form.who.user.key().to_owned(),
+    };
+    let settings = tool.settings.digest_for(&whose.issuer);
+    let same = pages
+        .place
+        .connections()
+        .same_digest(&whose, &tool.settings);
+    let Some(settings) = settings.filter(|s| same && form.settings.as_deref() == Some(*s)) else {
+        // Not what the user has read.
+        let changed = pages::From::Changed;
+        return pages::consent(&pages, tool, &form.who, &form.token, changed);
+    };
+    let at = (state.now().unix_timestamp(), term(&state));
+    match flow::begin(
+        &pages,
+        tool,
+        &headers,
+        at,
+        &form.session,
+        settings.to_owned(),
+    ) {
+        Ok((to, cookies)) => with_cookies(pages::onward(&pages, tool, &form.who, &to), cookies),
+        Err(refusal) => refused(&pages, refusal),
+    }
+}
+
+/// `GET /connect/callback/{provider}`: back from the tool.
+async fn callback(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+    Path(mut params): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let Some(pages) = tenant.connect.clone() else {
+        return no_pages();
+    };
+    let provider = params.remove("provider").unwrap_or_default();
+    let query = req.uri().query().unwrap_or_default();
+    flow::finish(&pages, &state, &tenant, &provider, query, req.headers()).await
+}
+
+/// `POST /connect/disconnect/{provider}`: end the user's connection at the tool.
+async fn disconnected(
+    State(state): State<Arc<AppState>>,
+    tenant: TenantCtx,
+    Path(mut params): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let Some(pages) = tenant.connect.clone() else {
+        return no_pages();
+    };
+    let provider = params.remove("provider").unwrap_or_default();
+    let form = match checked_form(&pages, &state, req).await {
+        Ok(form) => form,
+        Err(refusal) => return refused(&pages, refusal),
+    };
+    let Some(tool) = pages.tool(&provider).cloned() else {
+        return refused(&pages, Refusal::NoSuchTool);
+    };
+    disconnect::disconnect(&pages, &state, &tenant, tool, form.who.user).await
 }
 
 /// `POST /connect/sign-out`: end the session.
@@ -539,6 +829,12 @@ async fn style(tenant: TenantCtx) -> Response {
 struct Form {
     /// What the session is found by.
     session: IdDigest,
+    /// Whose it is.
+    who: SignedIn,
+    /// The token in the forms of the session.
+    token: String,
+    /// The field [`FORM_SETTINGS`], when it is there once.
+    settings: Option<String>,
 }
 
 /// The rules of every `POST` (see the module). The headers are looked at before the body is read.
@@ -566,14 +862,20 @@ async fn checked_form(pages: &Pages, state: &AppState, req: Request) -> Result<F
         false => Refusal::FormTooLarge,
     })?;
     let id = raw_session_id(headers, &pages.tenant).ok_or(Refusal::SessionOver)?;
-    pages.who(state, headers).ok_or(Refusal::SessionOver)?;
-    let mut tokens = form_urlencoded::parse(&body).filter(|(name, _)| name == FORM_TOKEN);
-    let token = tokens.next().filter(|_| tokens.next().is_none());
+    let who = pages.who(state, headers).ok_or(Refusal::SessionOver)?;
+    let one = |field: &str| {
+        let mut all = form_urlencoded::parse(&body).filter(|(name, _)| name == field);
+        let value = all.next().map(|(_, value)| value.into_owned());
+        value.filter(|_| all.next().is_none())
+    };
     let expected = form_token(&id);
-    if !token.is_some_and(|(_, t)| constant_time_eq(t.as_bytes(), expected.as_bytes())) {
+    if !one(FORM_TOKEN).is_some_and(|t| constant_time_eq(t.as_bytes(), expected.as_bytes())) {
         return Err(Refusal::WrongFormToken);
     }
     Ok(Form {
         session: sha256(&id),
+        who,
+        token: expected,
+        settings: one(FORM_SETTINGS),
     })
 }

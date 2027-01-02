@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{SqliteLeaseStore, UserConnectionsIn};
-use common::connections::{credential, user};
+use common::connections::{credential, id, user};
 use rusqlite::ffi;
 
 /// What fails next. A sync that fails can be followed by a write that fails.
@@ -142,7 +142,14 @@ fn what_a_deletion_did_not_find_is_not_in_the_file_either() {
         let store = SqliteLeaseStore::open(&path).unwrap();
         let store = store.with_value_sealing(keys.clone());
         let sign_in = |who: &str, token: &str| {
-            store.put_user_connection(t, "github", &user(who), &credential(token), common::t0())
+            store.put_user_connection(
+                t,
+                id(),
+                "github",
+                &user(who),
+                &credential(token),
+                common::t0(),
+            )
         };
         if before == 1 {
             let one = sign_in("someone", "older").unwrap().at.id;

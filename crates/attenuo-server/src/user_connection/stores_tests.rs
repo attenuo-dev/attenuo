@@ -6,7 +6,7 @@
 //! `ATTENUO_REQUIRE_POSTGRES=1`.
 
 use attenuo_audit::value_seal::testing::TestSealing;
-use attenuo_audit::SqliteLeaseStore;
+use attenuo_audit::{NewConnectionId, SqliteLeaseStore};
 
 use super::*;
 
@@ -56,7 +56,14 @@ impl Node {
         let kept = kept.with_token(CredentialKind::RefreshToken, refresh);
         let (tenant, now) = (&self.bed.tenant, self.bed.wall());
         self.store
-            .put_user_connection(tenant, "tracker", &Self::user(), &kept.unwrap(), now)
+            .put_user_connection(
+                tenant,
+                NewConnectionId::random().unwrap(),
+                "tracker",
+                &Self::user(),
+                &kept.unwrap(),
+                now,
+            )
             .unwrap();
     }
 
