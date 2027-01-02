@@ -89,6 +89,13 @@ async fn mcp(
     }
 }
 
+/// An answer that has to end: a stream that opened instead fails the test and does not hang it.
+async fn ends(answer: impl std::future::Future<Output = Mcp>) -> Mcp {
+    let most = std::time::Duration::from_secs(20);
+    let answer = tokio::time::timeout(most, answer).await;
+    answer.expect("the answer is a stream that stays open")
+}
+
 fn initialize() -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -2757,7 +2764,8 @@ async fn listen_streams_leave_calls_their_places_at_each_bound() {
             open.push(stream);
         }
         let (path, token) = &runs[&refused];
-        let r = mcp(&app, "GET", path, Some(token), None, &[], None).await;
+        let r = mcp(&app, "GET", path, Some(token), None, &[], None);
+        let r = ends(r).await;
         assert_eq!((r.status, &*r.code()), (status, code), "{refused:?}");
         let held = streams.held();
         assert_eq!(held.1, open.len());
@@ -2834,14 +2842,14 @@ async fn a_tenant_at_its_stream_share_leaves_others_their_streams() {
         open.push(stream);
     }
     // Listen streams leave the last place of the share for a call.
-    let r = mcp(&app, "GET", pa, Some(&tokens[0]), None, &[], None).await;
+    let r = ends(mcp(&app, "GET", pa, Some(&tokens[0]), None, &[], None)).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     let list = Some(tools_list());
     let r = mcp(&app, "POST", pa, Some(&tokens[0]), None, &[], list).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let last = rooms.streams.pool_of("alpha").unwrap().try_take().unwrap();
     for (method, body) in [("GET", None), ("POST", Some(tools_list()))] {
-        let r = mcp(&app, method, pa, Some(&tokens[0]), None, &[], body).await;
+        let r = ends(mcp(&app, method, pa, Some(&tokens[0]), None, &[], body)).await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
         assert_eq!(r.code(), "overloaded", "{method}");
     }
