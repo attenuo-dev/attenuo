@@ -26,8 +26,8 @@ const AUTHZEN: [&str; 3] = [
     "/access/v1/search/action",
 ];
 /// A body of this many bytes is one of about 16,000 units. With `max_body_values` 1000 and the
-/// proxy's limit at 2 MiB the largest body has 18,384: a run has room for one of them, and so has
-/// an address.
+/// proxy's limit at 2 MiB the largest body has 18,384, and a medium one at most 1,838: a run has
+/// room for one large one, and so has an address.
 const LONG: usize = 2 * 1024 * 1024 - 1;
 
 struct Harness {
@@ -90,10 +90,14 @@ impl Harness {
     }
 
     async fn root(&self, subject: &str) -> String {
+        self.root_of("planner", subject).await
+    }
+
+    async fn root_of(&self, agent: &str, subject: &str) -> String {
         let body = json!({
             "subject": subject,
             "issuer": "https://idp.example",
-            "agent": "planner",
+            "agent": agent,
             "capabilities": ["github:read_file"],
         });
         let (status, v) = self
@@ -333,28 +337,198 @@ async fn an_unsigned_chain_is_read_as_an_unknown_callers() {
     h.stop().await;
 }
 
+/// The answer's head and the first bytes after it, as they come.
+async fn answer_on(conn: &mut TcpStream) -> String {
+    let mut answer = Vec::new();
+    let mut buf = [0; 4_096];
+    while !String::from_utf8_lossy(&answer).contains("\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(10), conn.read(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(n > 0, "closed without an answer");
+        answer.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&answer).to_lowercase()
+}
+
+/// The runs of one agent have three quarters of the places, at the proxy and the AuthZEN routes
+/// together, and the run of another agent finds room beside them.
+#[tokio::test]
+async fn the_runs_of_one_agent_leave_room_to_other_agents() {
+    let h = Harness::start(|_| {}).await;
+    let list = long(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string());
+    // Three large places: two runs of the planner hold 32,768 of 55,152 units, and three would
+    // hold more than three quarters.
+    let mut held = Vec::new();
+    for (subject, path) in [("alice", "/mcp/github"), ("bob", AUTHZEN[0])] {
+        let root = h.root(subject).await;
+        let (conn, _) = h
+            .filled((path, Some(&root)), "/mcp/github", Some(&root), &list)
+            .await;
+        held.push(conn);
+    }
+    let same = h.root("carol").await;
+    let other = h.root_of("reviewer", "carol").await;
+    for (root, free) in [(&same, false), (&other, true)] {
+        for (path, body) in [("/mcp/github", &list), (AUTHZEN[0], &long(&evaluation()))] {
+            let (status, v) = h.post(path, Some(root), body.clone()).await;
+            let refused = status == StatusCode::SERVICE_UNAVAILABLE;
+            assert_eq!(refused, !free, "{path}: {status} {v}");
+        }
+    }
+    drop(held);
+    h.until(StatusCode::OK, "/mcp/github", Some(&same), &list)
+        .await;
+    h.stop().await;
+}
+
+/// A client that asks before it sends its body (`Expect: 100-continue`) is told that there is no
+/// room for it, and not to go on.
+#[tokio::test]
+async fn a_body_without_room_is_refused_before_it_is_asked_for() {
+    let h = Harness::start(|_| {}).await;
+    let root = h.root("alice").await;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let mcp = ("/mcp/github", Some(root.as_str()));
+    let (stalled, _) = h.filled(mcp, mcp.0, mcp.1, &long(&list)).await;
+    let host = h.url("").trim_start_matches("http://").to_owned();
+    for path in ["/mcp/github", AUTHZEN[0]] {
+        for (len, want) in [(LONG, "http/1.1 503"), (200_000, "http/1.1 100")] {
+            let mut conn = TcpStream::connect(&host).await.unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nExpect: 100-continue\r\n\
+                 Content-Length: {len}\r\nAuthorization: Bearer {root}\r\n\r\n"
+            );
+            conn.write_all(head.as_bytes()).await.unwrap();
+            let answer = answer_on(&mut conn).await;
+            assert!(answer.starts_with(want), "{path} {len}: {answer}");
+        }
+    }
+    drop(stalled);
+    h.stop().await;
+}
+
+/// Two tables that one run sends at the same moment are both read, and so is one beside a long
+/// body of the run that is in progress: how large a table is shows only while it arrives, and
+/// until then it must not need the medium place that another body of its run has.
+#[tokio::test]
+async fn a_table_is_read_beside_the_other_long_bodies_of_its_run() {
+    // The largest body has 56,384 units and a medium one 5,638. A table of 19,000 rows has some
+    // 19,400, and its first 4,000 rows some 4,100.
+    let h = Harness::start(|c| c.limits.max_body_values = 20_000).await;
+    let root = h.root("alice").await;
+    let host = h.url("").trim_start_matches("http://").to_owned();
+    let open = |declared: usize| {
+        let head = format!(
+            "POST /mcp/github HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {declared}\r\nAuthorization: Bearer {root}\r\n\r\n"
+        );
+        let host = &host;
+        async move {
+            let mut conn = TcpStream::connect(host).await.unwrap();
+            conn.write_all(head.as_bytes()).await.unwrap();
+            conn
+        }
+    };
+    let table = call(19_000);
+    let (first, rest) = table.as_bytes().split_at(8_000);
+    let mut tables = Vec::new();
+    for _ in 0..2 {
+        let mut conn = open(table.len()).await;
+        conn.write_all(first).await.unwrap();
+        tables.push(conn);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for conn in &mut tables {
+        conn.write_all(rest).await.unwrap();
+        let answer = answer_on(conn).await;
+        assert!(answer.starts_with("http/1.1 200"), "{answer}");
+    }
+    // A text of 600 KB has some 4,700 units from its declared length on.
+    let held = open(600_000).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, v) = h.post("/mcp/github", Some(&root), table.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    drop(held);
+    assert_eq!(h.shed(), 0);
+    h.stop().await;
+}
+
+/// A body of no declared length that outgrows the medium place of its run, while the large one is
+/// taken, is refused on its way. Its client has sent all of it by then, reads the answer, and
+/// goes on with the same connection; what the body held is free.
+#[tokio::test]
+async fn a_body_that_loses_its_room_on_the_way_gets_an_answer() {
+    let h = Harness::start(|_| {}).await;
+    let root = h.root("alice").await;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let host = h.url("").trim_start_matches("http://").to_owned();
+    let mcp = ("/mcp/github", Some(root.as_str()));
+    let (stalled, _) = h.filled(mcp, mcp.0, mcp.1, &long(&list)).await;
+    let mut conn = TcpStream::connect(&host).await.unwrap();
+    for (size, want) in [
+        (1_500_000, "http/1.1 503"),
+        (200_000, "http/1.1 200"),
+        (1_500_000, "http/1.1 503"),
+    ] {
+        let mut request = format!(
+            "POST /mcp/github HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Transfer-Encoding: chunked\r\nAuthorization: Bearer {root}\r\n\r\n"
+        );
+        let body = format!("{list}{}", " ".repeat(size - list.len()));
+        for piece in body.as_bytes().chunks(10_000) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            request.push_str(&format!("{:x}\r\n{piece}\r\n", piece.len()));
+        }
+        request.push_str("0\r\n\r\n");
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let answer = answer_on(&mut conn).await;
+        assert!(answer.starts_with(want), "{size}: {answer}");
+        assert!(!answer.contains("connection: close"), "{size}: {answer}");
+        assert_eq!(
+            answer.contains("retry-after: 1\r\n"),
+            want.ends_with("503"),
+            "{answer}"
+        );
+        // The rest of the answer, which is short.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = conn.try_read(&mut [0; 65_536]);
+    }
+    drop(stalled);
+    h.stop().await;
+}
+
 #[test]
-fn nonsense_in_max_body_values_refuses_to_start() {
-    for (n, ok) in [
-        (999, false),
-        (1_000, true),
-        (1_000_000, true),
-        (1_000_001, false),
+fn nonsense_in_the_keys_of_long_bodies_refuses_to_start() {
+    for (values, rooms, wrong) in [
+        (999, 1, Some("max_body_values")),
+        (1_000, 1, None),
+        (1_000_000, 64, None),
+        (1_000_001, 1, Some("max_body_values")),
+        (1_000, 0, Some("long_body_rooms")),
+        (1_000, 65, Some("long_body_rooms")),
     ] {
         let mut cfg = Config::default();
         cfg.audit.sqlite_path = ":memory:".into();
-        cfg.limits.max_body_values = n;
-        match attenuo_server::build(&cfg) {
-            Ok(_) => assert!(ok, "{n}"),
-            Err(e) => {
-                assert!(!ok, "{n}: {e:#}");
+        cfg.limits.max_body_values = values;
+        cfg.limits.long_body_rooms = rooms;
+        match (attenuo_server::build(&cfg), wrong) {
+            (Ok(_), None) => {}
+            (Err(e), Some(key)) => {
                 let text = format!("{e:#}");
-                assert!(
-                    text.contains("[limits] max_body_values must be between"),
-                    "{text}"
-                );
+                let want = format!("[limits] {key} must be between");
+                assert!(text.contains(&want), "{text}");
             }
+            (built, _) => panic!("{values} {rooms}: {:?}", built.err()),
         }
     }
-    assert_eq!(Config::default().limits.max_body_values, 100_000);
+    let limits = Config::default().limits;
+    assert_eq!(
+        (limits.max_body_values, limits.long_body_rooms),
+        (100_000, 1)
+    );
 }

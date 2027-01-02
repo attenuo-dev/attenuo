@@ -44,7 +44,7 @@ use crate::label::{
 use crate::listed::ListedTools;
 use crate::log_window::{bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
-use crate::request_body::{self, BodyLimits, BodyRefused, ReadBody};
+use crate::request_body::{self, BodyCaller, BodyLimits, BodyRefused, ReadBody};
 use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen};
 use crate::session::{
     session_digest, session_tag, BindOutcome, SessionCheck, SessionOwner, SessionRegistry,
@@ -1943,13 +1943,17 @@ async fn read_request_body(
 ) -> Result<ReadBody, Response> {
     let limits = state.body_limits;
     // A caller is a run: the chain's root lease.
-    let caller = chain_id_of(chain).unwrap_or_default();
+    let run = chain_id_of(chain).unwrap_or_default();
+    let caller = BodyCaller {
+        run: &run,
+        agent: chain.current_agent().map(|a| a.0.as_str()),
+    };
     let refused = match request_body::read(
         headers,
         body,
         limits,
         state.body_room.as_ref().map(|r| &*r.0),
-        &caller,
+        caller,
     )
     .await
     {

@@ -277,7 +277,7 @@ pub use proxy::{
     REASON_UPSTREAM_SIGN_IN_REQUIRED, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
     REASON_UPSTREAM_USER_NOT_ELIGIBLE, REASON_UPSTREAM_USER_REFUSED,
 };
-pub use request_body::BodyRoom;
+pub use request_body::{BodyCaller, BodyRoom, BodyUnits};
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
 pub use session::{FullAt, SessionOwner, SessionPlace, SessionPool, SessionRegistry};

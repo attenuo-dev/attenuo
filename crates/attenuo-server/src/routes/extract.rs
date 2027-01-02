@@ -251,7 +251,10 @@ impl FromRequest<Arc<AppState>> for Body {
 /// which no two accounts share, and else its address.
 fn caller_of(extensions: &Extensions) -> Caller {
     match extensions.get::<AdminIdentity>() {
-        Some(operator) => Caller::Known(operator.subject()),
+        Some(operator) => Caller::Known {
+            run: operator.subject(),
+            agent: None,
+        },
         None => unknown_caller(extensions),
     }
 }
@@ -358,7 +361,7 @@ mod tests {
             });
             caller_of(&extensions)
         };
-        assert!(matches!(caller("a"), Caller::Known(_)));
+        assert!(matches!(caller("a"), Caller::Known { agent: None, .. }));
         assert_eq!(caller("a"), caller("a"));
         assert_ne!(caller("a"), caller("b"));
         assert!(matches!(caller_of(&Extensions::new()), Caller::Unknown(_)));

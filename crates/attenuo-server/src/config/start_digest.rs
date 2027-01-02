@@ -1146,6 +1146,7 @@ fn limits_table(section: &LimitsSection) -> Table {
     let LimitsSection {
         max_in_flight,
         max_body_values,
+        long_body_rooms,
         max_decisions_at_once,
         decision_wait_seconds,
         header_read_timeout_seconds,
@@ -1164,6 +1165,7 @@ fn limits_table(section: &LimitsSection) -> Table {
     let mut t = Table::default();
     t.put("max_in_flight", max_in_flight, &d.max_in_flight);
     t.put("max_body_values", max_body_values, &d.max_body_values);
+    t.put("long_body_rooms", long_body_rooms, &d.long_body_rooms);
     t.opt("max_decisions_at_once", max_decisions_at_once.as_ref());
     t.put(
         "decision_wait_seconds",

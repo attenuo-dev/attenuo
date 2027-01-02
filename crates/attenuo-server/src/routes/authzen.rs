@@ -184,9 +184,10 @@ impl Asker {
 ///
 /// The bearer is checked first, before any of the body is read. A request with a bad bearer, or
 /// with none while `[authzen] allow_unsigned_chain` is off, gets its `401` then: nobody looks at
-/// its body, which is thrown away ([`super::extract::read_off`]), and it makes no fetch. With a bearer, a long body takes its room as the run's
-/// ([`crate::body_rooms`]). With an unsigned chain the PEP's credentials can be in the body, so
-/// it is read as one of a caller not known yet.
+/// its body (a short one is thrown away, [`super::extract::read_off`]), and it makes no fetch.
+/// With a bearer, a long body takes its room as the run's ([`crate::body_rooms`]). With an
+/// unsigned chain the PEP's credentials can be in the body, so it is read as one of a caller not
+/// known yet.
 ///
 /// Then `first` parses the body, the keys of the PEP that the request's assertion names are
 /// fetched ([`PepKeys::fetch`]), and `second` authenticates the PEP and decides.
@@ -223,7 +224,10 @@ where
         }
     };
     let caller = match &bearer {
-        Some(b) => Caller::Known(attenuo_core::chain_id_of(&b.chain).unwrap_or_default()),
+        Some(b) => Caller::Known {
+            run: attenuo_core::chain_id_of(&b.chain).unwrap_or_default(),
+            agent: b.chain.current_agent().map(|a| a.0.clone()),
+        },
         None => unknown_caller(&parts.extensions),
     };
     let body = super::extract::read(&state, &headers, &parts.extensions, body, &caller)

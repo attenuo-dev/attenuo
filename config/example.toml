@@ -690,6 +690,9 @@ max_in_flight = 1024
 # rows of 10 values without names. All long bodies together may hold a fixed multiple of it:
 # at most about 2 GiB at 100000. Between 1000 and 1000000.
 max_body_values = 100000
+# How many times that multiple, for servers with many callers that send long bodies at once:
+# each step is about 2 GiB more at 100000. Between 1 and 64.
+long_body_rooms = 1
 # Seconds for a request's headers to arrive (also the idle time of a kept-alive connection).
 header_read_timeout_seconds = 30
 # Seconds for a request body to arrive once the headers are in; past it, 408.

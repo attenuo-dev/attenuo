@@ -3472,7 +3472,7 @@ mod tests {
             ("authz/turns.rs", 6, "the line of turns for policy work, who waits in it and whether their request is still there, and the run and user locks: they say when a decision is made, not what it is"),
             ("audit_export/mod.rs", 6, "the export thread's state: each step acts in one term (Workers), and a batch of an earlier term is never sent; a test record of the kind of background work the thread ran as"),
             ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
-            ("body_rooms.rs", 1, "what the long request bodies in progress hold of their rooms, by caller and by tenant: taken and given back with each request, and it only refuses one more"),
+            ("body_rooms.rs", 2, "what the long request bodies in progress hold of their rooms, by caller, agent and tenant, and how much of it each has: taken and given back with each request, and it only refuses one more"),
             ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),

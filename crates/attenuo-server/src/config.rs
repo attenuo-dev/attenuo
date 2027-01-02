@@ -3691,7 +3691,7 @@ impl ProxySection {
 ///   once its headers are sent.
 /// - `max_body_values` bounds the JSON values of one request body on every listener but the
 ///   identity provider's, before it is parsed (`413`), and with them what all long bodies hold
-///   together (`503`, `crate::body_rooms`).
+///   together (`503`, `crate::body_rooms`), of which there is `long_body_rooms` times as much.
 /// - `header_read_timeout_seconds` bounds the wait for a request's headers on every listener,
 ///   the idle time of a kept-alive connection included; past it the connection is closed.
 /// - `request_body_timeout_seconds` bounds the read of a request body, from the moment its
@@ -3720,10 +3720,15 @@ pub struct LimitsSection {
     pub max_in_flight: u64,
     /// Most JSON values, the keys of objects included, in one request body; more gets `413`
     /// `request_too_large` before the body is parsed. The room that all long bodies share, and
-    /// with it the memory of the server, is a fixed multiple of it
+    /// with it the memory of the server, is a multiple of it
     /// (`crate::body_rooms`). Default 100000, between 1000 and 1000000.
     #[serde(default = "default_max_body_values")]
     pub max_body_values: u64,
+    /// How many times the places of `crate::body_rooms` the long bodies have: in the whole
+    /// server, for all tenants together and, those of medium size, for one tenant. The memory
+    /// they take together grows with it. Default 1, between 1 and 64.
+    #[serde(default = "default_long_body_rooms")]
+    pub long_body_rooms: u64,
     /// With `[tenancy]` on: how many pieces of policy work run at once (evaluations of the
     /// policy, and the digests and fingerprints of results), and one more for each tenant that
     /// has none running. When all turns are taken the next one goes round the tenants that
@@ -3811,6 +3816,10 @@ pub const DEFAULT_MAX_BODY_VALUES: u64 =
     attenuo_proxy::request_body::DEFAULT_MAX_BODY_VALUES as u64;
 /// Smallest `[limits] max_body_values`.
 pub const MIN_BODY_VALUES: u64 = 1_000;
+/// Default `[limits] long_body_rooms`.
+pub const DEFAULT_LONG_BODY_ROOMS: u64 = 1;
+/// Largest `[limits] long_body_rooms`.
+pub const MAX_LONG_BODY_ROOMS: u64 = 64;
 /// Default `[limits] decision_wait_seconds`.
 pub const DEFAULT_DECISION_WAIT_SECONDS: u64 = 10;
 /// Default `[limits] header_read_timeout_seconds` (hyper's own default).
@@ -3847,6 +3856,10 @@ fn default_max_in_flight() -> u64 {
 
 fn default_max_body_values() -> u64 {
     DEFAULT_MAX_BODY_VALUES
+}
+
+fn default_long_body_rooms() -> u64 {
+    DEFAULT_LONG_BODY_ROOMS
 }
 
 fn default_decision_wait_seconds() -> u64 {
@@ -3890,6 +3903,7 @@ impl Default for LimitsSection {
         Self {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             max_body_values: DEFAULT_MAX_BODY_VALUES,
+            long_body_rooms: DEFAULT_LONG_BODY_ROOMS,
             max_decisions_at_once: None,
             decision_wait_seconds: DEFAULT_DECISION_WAIT_SECONDS,
             header_read_timeout_seconds: DEFAULT_HEADER_READ_TIMEOUT_SECONDS,
@@ -3926,8 +3940,8 @@ impl LimitsSection {
     /// When a timeout is outside its range (`header_read_timeout_seconds` 1 to 300,
     /// `decision_wait_seconds` 1 to 60, the other two 1 to 3600), `max_decisions_at_once` is
     /// outside 1 to 4096, `max_in_flight` or a rate is over 1000000, `rate_limit_max_keys` is
-    /// outside 100 to 1000000, or `max_body_values` is outside 1000 to 1000000; the message
-    /// names the first.
+    /// outside 100 to 1000000, `max_body_values` is outside 1000 to 1000000, or
+    /// `long_body_rooms` outside 1 to 64; the message names the first.
     pub fn check(&self) -> anyhow::Result<()> {
         for (name, value, min, max) in [
             ("max_in_flight", self.max_in_flight, 0, MAX_LIMITS_COUNT),
@@ -3936,6 +3950,12 @@ impl LimitsSection {
                 self.max_body_values,
                 MIN_BODY_VALUES,
                 MAX_LIMITS_COUNT,
+            ),
+            (
+                "long_body_rooms",
+                self.long_body_rooms,
+                1,
+                MAX_LONG_BODY_ROOMS,
             ),
             (
                 "max_decisions_at_once",

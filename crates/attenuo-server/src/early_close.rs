@@ -14,7 +14,9 @@
 //! that is what the proxy avoids on purpose, an unauthenticated caller could make the server
 //! read 4 MiB for every refusal, and the connection is only worth keeping for the one retry.
 //! A short body is another matter on the AuthZEN routes, where a proxy may send the requests of
-//! many PEPs on one connection: it is read off (`crate::routes::extract::read_off`).
+//! many PEPs on one connection: it is read off (`crate::routes::extract::read_off`). So is the
+//! rest of a long body that was let in and lost its room on the way (`crate::body_rooms`), which
+//! costs no more than the body itself would have.
 //! The header is not set on HTTP/2, where it is not allowed and an unread stream is reset on
 //! its own.
 
