@@ -22,9 +22,10 @@ fn config(dir: &std::path::Path) -> Config {
     cfg
 }
 
-/// Every admin route, with a method it is mounted for, plus a wrong method on one of them (a
-/// mounted path answers 405 to that, an unknown one 404, so it must be gone too).
+/// Mounted admin API requests with tenancy off and the dev mint on. Exercise
+/// each on both listeners so a misspelled path cannot pass as an isolated route.
 const ADMIN_REQUESTS: &[(&str, &str)] = &[
+    ("GET", "/admin/whoami"),
     ("POST", "/admin/root-token"),
     ("POST", "/admin/leases/revoke"),
     ("POST", "/admin/leases/revoke?preview=true"),
@@ -39,6 +40,12 @@ const ADMIN_REQUESTS: &[(&str, &str)] = &[
     ("GET", "/admin/audit/checkpoints"),
     ("GET", "/admin/audit/checkpoint"),
     ("GET", "/admin/audit/export?from=1"),
+    ("GET", "/admin/audit/export/sinks"),
+    ("GET", "/admin/audit/prune/plan"),
+    ("POST", "/admin/audit/prune"),
+    ("GET", "/admin/audit/anchors"),
+    ("GET", "/admin/encryption/keys"),
+    ("POST", "/admin/encryption/rewrap"),
     ("GET", "/admin/policies"),
     ("GET", "/admin/policies/check"),
     ("POST", "/admin/policies/evaluate"),
@@ -46,9 +53,18 @@ const ADMIN_REQUESTS: &[(&str, &str)] = &[
     ("POST", "/admin/operators/reload"),
     ("POST", "/admin/agents/reload"),
     ("POST", "/admin/keys/reload"),
+    ("POST", "/admin/tls/reload"),
+    ("GET", "/admin/cluster"),
+    ("POST", "/admin/console/sessions/revoke"),
+    ("GET", "/admin/console/accounts"),
+    ("GET", "/admin/console/groups"),
     ("GET", "/admin/approvals"),
     ("GET", "/admin/approvals/a-1"),
     ("POST", "/admin/approvals/a-1"),
+];
+
+/// A wrong method (405 on a mounted route) and bare prefixes.
+const OTHER_REQUESTS: &[(&str, &str)] = &[
     ("DELETE", "/admin/audit"),
     ("GET", "/admin/"),
     ("GET", "/admin"),
@@ -112,7 +128,7 @@ async fn admin_paths_on_the_main_listener_answer_as_unknown_paths_do() {
     let main = spawn_router(router).await.unwrap();
     let base = main.url("");
     let client = reqwest::Client::new();
-    for &(method, path) in ADMIN_REQUESTS {
+    for &(method, path) in ADMIN_REQUESTS.iter().chain(OTHER_REQUESTS) {
         // An unknown path of the same shape, outside /admin.
         let unknown = format!("/no-such-route{}", path.trim_start_matches("/admin"));
         for bearer in [None, Some(ADMIN), Some("wrong")] {
@@ -179,6 +195,16 @@ async fn the_admin_listener_serves_the_admin_api_behind_the_admin_bearer() {
         .unwrap();
     let base = admin.url("");
     let client = reqwest::Client::new();
+    for &(method, path) in ADMIN_REQUESTS {
+        for bearer in [None, Some("wrong")] {
+            let got = answer(&client, &base, method, path, bearer).await;
+            assert_eq!(
+                got.status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} (bearer {bearer:?})"
+            );
+        }
+    }
     let got = answer(&client, &base, "GET", "/admin/audit/verify", None).await;
     assert_eq!(got.status, StatusCode::UNAUTHORIZED);
     let www = got
@@ -187,8 +213,6 @@ async fn the_admin_listener_serves_the_admin_api_behind_the_admin_bearer() {
         .find(|(n, _)| n == "www-authenticate")
         .map(|(_, v)| v.clone());
     assert_eq!(www.as_deref(), Some(&b"Bearer realm=\"attenuo-admin\""[..]));
-    let got = answer(&client, &base, "GET", "/admin/audit/verify", Some("wrong")).await;
-    assert_eq!(got.status, StatusCode::UNAUTHORIZED);
     let got = answer(&client, &base, "GET", "/admin/audit/verify", Some(ADMIN)).await;
     assert_eq!(got.status, StatusCode::OK);
     // The admin answers carry the same headers as on the main listener.
