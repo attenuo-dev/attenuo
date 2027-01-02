@@ -109,6 +109,8 @@ pub use labels::{
 pub(crate) use pipeline::KeptCall;
 #[cfg(test)]
 pub(crate) use pipeline::KEY_UNAVAILABLE_DIAGNOSTIC;
+#[cfg(test)]
+pub(crate) use pipeline::SHORT_TEXTS;
 pub(crate) use pipeline::{issued_here, CHAIN_NOT_ISSUED_DETAIL};
 pub use pipeline::{
     Pipeline, PipelineDecision, DIAG_TENANT_QUOTA_EXCEEDED, DIAG_TOO_MANY_PENDING_APPROVALS,

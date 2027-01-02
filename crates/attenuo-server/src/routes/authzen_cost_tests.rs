@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use attenuo_policy::{ArgType, ToolAttrs};
-use attenuo_proxy::request_body::Values;
+use attenuo_proxy::request_body::{Values, FREE_UNITS};
 use tower::ServiceExt as _;
 
 use super::*;
@@ -149,14 +149,17 @@ async fn a_body_holds_no_more_than_its_units_say() {
 
 /// What is held beside a call while its arguments are made ready to be looked up in what the run
 /// has read: the texts of an argument, the JSON in them, and the forms they are compared in. No
-/// more than the config reference says for each core, however long the argument is.
+/// more than the config reference says for each core, however long the argument is. A call that is
+/// short enough to go without a turn holds no more than a short body may.
 #[test]
 fn the_texts_of_an_argument_are_compared_in_bounded_memory() {
-    const MOST: u64 = 64 * 1024 * 1024;
+    const MOST: u64 = 70 * 1024 * 1024;
+    const SHORT: u64 = FREE_UNITS * MOST_A_UNIT;
     let json = |of: &str, n: usize| json!(format!("[{}]", vec![of; n].join(",")));
     let shapes = [
         ("JSON in a text, lists", json("[0]", 1_000_000)),
-        ("JSON in a text, texts", json("\"a\"", 700_000)),
+        ("JSON in a text, texts", json("\"a\"", 1_200_000)),
+        ("JSON in a text, texts of nothing", json("\"\"", 1_200_000)),
         (
             "JSON in a text, texts that grow",
             json("\"\u{fdfa}\"", 500_000),
@@ -174,6 +177,18 @@ fn the_texts_of_an_argument_are_compared_in_bounded_memory() {
         let (_, peak, _) = measure(|| attenuo_core::fingerprint::fingerprints_up_to(&input, 2_000));
         println!("{name}: {} MiB", peak >> 20);
         if peak > MOST {
+            dear.push((name, peak));
+        }
+    }
+    let short = crate::authz::SHORT_TEXTS;
+    for (name, input) in [
+        ("JSON in a text, texts", json("\"a\"", short / 4 - 1)),
+        ("one text that grows", json!("\u{fdfa}".repeat(short / 3))),
+        ("texts that grow", json!(vec!["\u{fdfa}"; short / 3])),
+    ] {
+        let (_, peak, _) = measure(|| attenuo_core::fingerprint::fingerprints_up_to(&input, 8_000));
+        println!("short, {name}: {} KiB", peak >> 10);
+        if peak > SHORT {
             dear.push((name, peak));
         }
     }

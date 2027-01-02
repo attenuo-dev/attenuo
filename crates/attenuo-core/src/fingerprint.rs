@@ -506,8 +506,12 @@ impl Texts {
     /// Take `s`, until the budget has been taken: the string that crosses it is cut at a
     /// character boundary.
     fn take(&mut self, s: &str, is_name: bool) {
+        // An empty one has no fingerprint, and would be kept without a byte of the budget.
+        if s.is_empty() {
+            return;
+        }
         if self.budget == 0 {
-            self.cut |= !s.is_empty();
+            self.cut = true;
             return;
         }
         let mut end = s.len().min(self.budget);

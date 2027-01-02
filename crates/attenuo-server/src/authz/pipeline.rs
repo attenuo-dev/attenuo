@@ -237,14 +237,14 @@ pub(super) struct ArgProbes<'a> {
 ///
 /// The bound limits the lookups and what they return, not the fingerprinting, whose cost is
 /// that of the request body (SR-99); the fingerprints kept meanwhile are those of the arguments
-/// that can still fit. Its texts take many times their bytes in memory while it runs, so it has a
-/// turn ([`crate::cpu_turn`]).
+/// that can still fit. Its texts take many times their bytes in memory while it runs, so a call
+/// that is not [short](is_short) has a turn ([`crate::cpu_turn`]).
 pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> ArgProbes<'a> {
     let mut out = ArgProbes::default();
     let mut fit: BTreeMap<(usize, &str), Vec<Fingerprint>> = BTreeMap::new();
     // The first argument, in the order above, that has no room. None after it has.
     let mut full: Option<(usize, &str)> = None;
-    let turn = crate::cpu_turn::turns().take();
+    let turn = (!is_short(call)).then(|| crate::cpu_turn::turns().take());
     for (name, value) in &call.arguments {
         if pinned.contains(name) {
             continue;
@@ -289,6 +289,30 @@ pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> A
         }
     }
     out
+}
+
+/// The most bytes of text in the arguments of a short call ([`is_short`]).
+pub(crate) const SHORT_TEXTS: usize = 16 * 1024;
+
+/// Whether the texts and names in the arguments of `call` have at most [`SHORT_TEXTS`] bytes. To
+/// compare them takes less memory than the request body may hold anyway, so it waits for nobody.
+fn is_short(call: &ToolCall) -> bool {
+    use serde_json::Value;
+
+    /// What is left of `room` after the texts in `value`, if anything.
+    fn after(value: &Value, room: usize) -> Option<usize> {
+        match value {
+            Value::String(s) => room.checked_sub(s.len()),
+            Value::Array(all) => all.iter().try_fold(room, |room, v| after(v, room)),
+            Value::Object(all) => all.iter().try_fold(room, |room, (name, v)| {
+                after(v, room.checked_sub(name.len())?)
+            }),
+            Value::Null | Value::Bool(_) | Value::Number(_) => Some(room),
+        }
+    }
+    let all = &mut call.arguments.values();
+    all.try_fold(SHORT_TEXTS, |room, v| after(v, room))
+        .is_some()
 }
 
 /// The entries of `found` a decision carries, at most [`MAX_UNTRUSTED_ARG_ENTRIES`], in the order

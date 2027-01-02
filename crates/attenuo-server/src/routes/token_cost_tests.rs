@@ -33,9 +33,13 @@ fn server() -> (tempfile::TempDir, Arc<AppState>, TenantCtx) {
 }
 
 /// The units of `body`, and the most bytes it holds while it is read and answered, its own
-/// included: the steps of [`exchange`] for it, on one thread. The actor token is kept, as it is
+/// included, and what is wrong with it: the steps of [`exchange`] for it, on one thread. The actor token is kept, as it is
 /// while a key for it is fetched.
-fn cost((state, tenant): (&Arc<AppState>, &TenantCtx), form: bool, body: String) -> (u64, u64) {
+fn cost(
+    (state, tenant): (&Arc<AppState>, &TenantCtx),
+    form: bool,
+    body: String,
+) -> (u64, u64, String) {
     let body = Bytes::from(body);
     let of = match form {
         true => "application/x-www-form-urlencoded",
@@ -46,7 +50,7 @@ fn cost((state, tenant): (&Arc<AppState>, &TenantCtx), form: bool, body: String)
     values.read(&body);
     let now = state.now();
     let clients = tenant.clients.snapshot();
-    let (_, peak, _) = measure(|| {
+    let (answer, peak, _) = measure(|| {
         let mut value = parse_body(&headers, &body)?;
         let actor = take_actor_token(&mut value, state.actor_auth)?;
         let read = actor.as_deref().map(attenuo_token::jose::unverified);
@@ -59,7 +63,8 @@ fn cost((state, tenant): (&Arc<AppState>, &TenantCtx), form: bool, body: String)
         drop(read);
         answer
     });
-    (values.units(body.len()), peak + body.len() as u64)
+    let wrong = answer.expect_err("the subject token is none").detail;
+    (values.units(body.len()), peak + body.len() as u64, wrong)
 }
 
 /// A token exchange with `more`, as a form or as JSON.
@@ -93,11 +98,16 @@ fn body(form: bool, more: &str) -> String {
     }
 }
 
-fn details(capability: &str, n: usize) -> String {
+/// What `of` gives for each number below `n`, with `by` between them.
+fn each(n: usize, of: impl Fn(usize) -> String, by: &str) -> String {
+    (0..n).map(of).collect::<Vec<_>>().join(by)
+}
+
+fn details(n: usize, capability: impl Fn(usize) -> String) -> String {
     format!(
         "\"authorization_details\":[{{\"type\":\"{AUTHORIZATION_DETAILS_TYPE}\",\
          \"capabilities\":[{}]}}]",
-        vec![capability; n].join(",")
+        each(n, capability, ",")
     )
 }
 
@@ -122,7 +132,11 @@ fn the_body_of_a_token_request_holds_no_more_than_its_units_say() {
             true,
             words("may_act", "a", "\u{3000}"),
         ),
-        ("form, words of scope", true, words("scope", "a:b", "+")),
+        (
+            "form, words of scope",
+            true,
+            format!("scope={}", each(n, |i| format!("a:{i}"), "+")),
+        ),
         (
             "form, resources",
             true,
@@ -133,20 +147,22 @@ fn the_body_of_a_token_request_holds_no_more_than_its_units_say() {
             true,
             format!("a={}", "b".repeat(2_000_000)),
         ),
-        ("capabilities", false, details("\"a:b\"", n)),
         (
-            "capabilities of two members",
+            "capabilities",
             false,
-            details("{\"server\":\"a\",\"tool\":\"b\"}", n / 4),
+            details(n / 4, |i| format!("{{\"server\":\"a\",\"tool\":\"{i}\"}}")),
         ),
         (
             "constraints",
             false,
-            details(
-                "{\"server\":\"a\",\"tool\":\"b\",\"constraints\":{\"c\":{\"equals\":0}}}",
-                n / 8,
-            ),
+            details(n / 8, |i| {
+                format!(
+                    "{{\"server\":\"a\",\"tool\":\"{i}\",\"constraints\":\
+                     {{\"c\":{{\"op\":\"equals\",\"value\":0}}}}}}"
+                )
+            }),
         ),
+        ("no capabilities", false, details(n, |_| "\"a:b\"".into())),
         (
             "resources",
             false,
@@ -165,8 +181,23 @@ fn the_body_of_a_token_request_holds_no_more_than_its_units_say() {
     ];
     let mut dear = Vec::new();
     for (name, form, more) in shapes {
-        let (units, held) = cost(on, form, body(form, &more));
-        println!("{name}: {units} units, {} bytes each", held / units);
+        let one = details(1, |_| "{\"server\":\"a\",\"tool\":\"b\"}".into());
+        let more = match (
+            more.contains("capabilities") || more.contains("scope="),
+            form,
+        ) {
+            (true, _) => more,
+            (_, true) => more + "&scope=a:b",
+            (_, false) => format!("{more},{one}"),
+        };
+        let (units, held, wrong) = cost(on, form, body(form, &more));
+        // Each goes as far as the subject token, which is none, or the check of its resources.
+        let far = wrong.contains("malformed token") || wrong.contains("without `resource`");
+        assert!(far || name == "no capabilities", "{name}: {wrong}");
+        println!(
+            "{name}: {units} units, {} bytes each, {wrong}",
+            held / units
+        );
         if held > units * MOST_A_UNIT {
             dear.push((name, held / units));
         }
@@ -195,7 +226,7 @@ fn the_tokens_of_a_short_body_hold_no_more_than_a_free_body_may() {
             clientauth::CLIENT_ASSERTION_TYPE
         );
         let body = body(false, &more).replace("x.y.z", &token);
-        let (units, held) = cost((&state, &tenant), false, body);
+        let (units, held, _) = cost((&state, &tenant), false, body);
         println!("tokens of {name}: {units} units, {held} bytes");
         assert!(
             units <= FREE_UNITS && held <= FREE_UNITS * MOST_A_UNIT,

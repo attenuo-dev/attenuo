@@ -198,7 +198,9 @@ impl Holding<'_> {
 ///   read by the parser up to its first fault only, and up to there this reads it the same way.
 /// - **A form** (`application/x-www-form-urlencoded`, a token request): a name and a value for
 ///   each `&`, and, since a field can hold JSON or a list of words, the marks above and white
-///   space too, percent-encoded or not and inside a string or not.
+///   space too, percent-encoded or not and inside a string or not. A word of `scope`, which
+///   becomes an object with two members, is counted as two values and costs no more than two
+///   units.
 #[derive(Debug, Clone)]
 pub struct Values {
     count: usize,

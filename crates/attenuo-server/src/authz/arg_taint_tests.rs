@@ -822,23 +822,28 @@ fn an_upstream_message_is_trusted_only_by_a_method_entry() {
 }
 
 /// The texts of a call's arguments are made ready to be compared on a turn, so no more calls than
-/// there are turns hold theirs at once.
+/// there are turns hold theirs at once. A short call needs none.
 #[test]
-fn the_arguments_of_a_call_wait_for_a_turn() {
+fn the_arguments_of_a_long_call_wait_for_a_turn() {
     let turns = crate::cpu_turn::turns();
     let held: Vec<_> = (0..turns.most()).map(|_| turns.take()).collect();
-    let (ended, end) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let call = ToolCall::new(
-            "fs",
-            "read",
-            json!({"path": "a long enough text to look up"}),
-        );
-        let probes = super::pipeline::arg_probes(&call, &Default::default());
-        ended.send(probes.probes.is_empty()).unwrap();
-    });
-    let wait = std::time::Duration::from_millis;
-    assert!(end.recv_timeout(wait(200)).is_err(), "ran without a turn");
+    let run = |bytes: usize| {
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = "a word ".repeat(bytes / 7 + 1);
+            let args = json!({"in": [{"name": text[..bytes - 4]}]});
+            let call = ToolCall::new("fs", "read", args);
+            let probes = super::pipeline::arg_probes(&call, &Default::default());
+            ended.send(probes.probes.is_empty()).unwrap();
+        });
+        end
+    };
+    let wait = std::time::Duration::from_secs(30);
+    let short = super::pipeline::SHORT_TEXTS;
+    assert_eq!(run(short).recv_timeout(wait), Ok(false));
+    let long = run(short + 1);
+    let soon = std::time::Duration::from_millis(200);
+    assert!(long.recv_timeout(soon).is_err(), "ran without a turn");
     drop(held);
-    assert_eq!(end.recv_timeout(wait(30_000)), Ok(false));
+    assert_eq!(long.recv_timeout(wait), Ok(false));
 }

@@ -12,6 +12,7 @@ use attenuo_core::{DelegationChain, ToolCall};
 use attenuo_policy::authzen::EvaluationRequest;
 use attenuo_policy::{ArgLabels, CallLabels, SessionLabels};
 use attenuo_token::{TokenError, VerifiedToken, Verifier};
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
@@ -226,8 +227,15 @@ pub async fn evaluate_policies(
     tenant: TenantCtx,
     Body(body): Body,
 ) -> Result<Json<Value>, ApiError> {
-    let now = state.now();
-    let mut raw: Value = parse_json(&body)?;
+    state
+        .blocking(move |s| dry_run(&tenant, &body, s.now()))
+        .await
+}
+
+/// The answer of [`evaluate_policies`] to `body`. It reads the store, and waits for a turn to
+/// compare the arguments ([`crate::cpu_turn`]).
+fn dry_run(tenant: &TenantCtx, body: &Bytes, now: OffsetDateTime) -> Result<Json<Value>, ApiError> {
+    let mut raw: Value = parse_json(body)?;
     let Some(obj) = raw.as_object_mut() else {
         return Err(ApiError::bad_request(
             "invalid_request",
