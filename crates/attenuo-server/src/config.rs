@@ -4375,7 +4375,7 @@ pub enum SpiffeBundleProfile {
 }
 
 /// `[[agents]]` and `[[peps]]` `tls_client_crl_stale` and `tls_client_crl_missing`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientCrlRule {
     /// Accept the certificate.

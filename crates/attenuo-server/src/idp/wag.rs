@@ -252,7 +252,7 @@ impl WagRegistry {
                  some expire; use fewer entries, or shorter max_assertion_lifetime_seconds"
             );
         }
-        let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
+        let mut clients = jwks::EntryClients::new(FETCH_TIMEOUT);
         for cfg in list {
             check_entry(cfg, config)?;
             let name = label(cfg);
@@ -271,9 +271,9 @@ impl WagRegistry {
                     jwks::check_fetch_url(url).map_err(|e| {
                         anyhow::anyhow!("{name}: jwks_url {:?}: {e}", jwks::url_for_log(url))
                     })?;
-                    let client =
-                        jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
-                            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+                    let (client, _) = clients
+                        .client(cfg.ca_pem_path.as_deref())
+                        .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
                     // As for `[[agents]] jwks_url`: in `client_auth = "none"` anyone may send
                     // a WAG, so a made-up `kid` must not cost the WIP's real keys. A failed
                     // refetch for an unknown `kid` keeps the keys still within their TTL, and

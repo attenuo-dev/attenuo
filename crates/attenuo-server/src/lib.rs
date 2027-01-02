@@ -169,6 +169,9 @@ pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
 mod restored;
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) mod test_memory;
 // Every test of this crate that captures log lines needs it, whatever other tests run beside it.
 #[cfg(test)]
 #[allow(dead_code, unreachable_pub, unsafe_code)]

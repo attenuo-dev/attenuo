@@ -404,9 +404,9 @@ impl IdpRegistry {
     /// [`from_config`](Self::from_config), which logs nothing when `quiet`: the caller then
     /// logs the warnings itself where it needs them ([`log_warnings`]).
     pub(crate) fn load(idps: &[IdpConfig], our_issuer: &str, quiet: bool) -> anyhow::Result<Self> {
-        // One client for every entry without `ca_pem_path`; an entry with one gets its own,
-        // so its extra roots are trusted for its fetches and no other.
-        let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
+        // One client for every entry without `ca_pem_path` and one for each such file, so its
+        // extra roots are trusted for the fetches of the entries that name it and no other.
+        let mut clients = jwks::EntryClients::new(FETCH_TIMEOUT);
         let mut out: Vec<TrustedIdp> = Vec::with_capacity(idps.len());
         let mut issuers = std::collections::BTreeSet::new();
         for cfg in idps {
@@ -475,7 +475,8 @@ impl IdpRegistry {
                     jwks::url_for_log(source)
                 )
             })?;
-            let client = jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
+            let (client, _) = clients
+                .client(cfg.ca_pem_path.as_deref())
                 .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             let jwks = JwksCache::new(
                 client,

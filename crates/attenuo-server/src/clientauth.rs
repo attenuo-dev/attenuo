@@ -889,9 +889,8 @@ impl Clients {
         check_endpoint_ids(&[(section, entries)])?;
         let mut list: Vec<Client> = Vec::with_capacity(entries.len());
         let mut by_id: HashMap<String, usize> = HashMap::with_capacity(entries.len());
-        // One HTTP client for every entry with `jwks_url` and no `ca_pem_path`, made only
-        // when there is one.
-        let mut shared_client: Option<crate::idp::jwks::FetchClient> = None;
+        // For the entries with `jwks_url`.
+        let mut clients = crate::idp::jwks::EntryClients::new(CLIENT_JWKS_FETCH_TIMEOUT);
         let mut pki_names: HashMap<PkiNameKey, usize> = HashMap::new();
         let mut cert_index: HashMap<[u8; 32], usize> = HashMap::new();
         // The `jwks_url` of each entry with `tls_client_cert_from_jwks`, normalised.
@@ -933,7 +932,7 @@ impl Clients {
                     a.id
                 );
             }
-            let (remote, ca_pem_sha256) = match remote_keys(section, a, &mut shared_client)? {
+            let (remote, ca_pem_sha256) = match remote_keys(section, a, &mut clients)? {
                 Some((cache, ca)) => (Some(Arc::new(cache)), ca),
                 None => (None, None),
             };
@@ -2311,8 +2310,8 @@ fn client_pki_settings(
     };
     let crls = match &a.tls_client_crl_paths {
         None => None,
-        Some(paths) => Some(Arc::new(
-            crate::client_crl::load(
+        Some(paths) => Some(
+            crate::client_crl::shared(
                 &crate::client_crl::Settings {
                     paths,
                     issuers: a.tls_client_crl_issuer_pem_path.as_deref(),
@@ -2323,7 +2322,7 @@ fn client_pki_settings(
                 crls,
             )
             .map_err(fail)?,
-        )),
+        ),
     };
     Ok(Some(Pki {
         ca_path: path.clone(),
@@ -2560,7 +2559,7 @@ fn client_spiffe_settings(
 fn remote_keys(
     section: &str,
     a: &AgentConfig,
-    shared: &mut Option<crate::idp::jwks::FetchClient>,
+    clients: &mut crate::idp::jwks::EntryClients,
 ) -> anyhow::Result<Option<(JwksCache<ClientKey>, Option<String>)>> {
     let fail = |msg: String| anyhow::anyhow!("{section} `{}`: {msg}", a.id);
     let Some(url) = &a.jwks_url else {
@@ -2590,19 +2589,7 @@ fn remote_keys(
     if ttl == 0 {
         return Err(fail("jwks_ttl_seconds must be positive".into()));
     }
-    let shared = match shared {
-        Some(c) => c,
-        None => shared.insert(crate::idp::jwks::fetch_client(
-            CLIENT_JWKS_FETCH_TIMEOUT,
-            &[],
-        )?),
-    };
-    let (client, ca_pem_sha256) = crate::idp::jwks::entry_client_and_ca_digest(
-        shared,
-        a.ca_pem_path.as_deref(),
-        CLIENT_JWKS_FETCH_TIMEOUT,
-    )
-    .map_err(fail)?;
+    let (client, ca_pem_sha256) = clients.client(a.ca_pem_path.as_deref()).map_err(fail)?;
     let cache = JwksCache::with_parser(
         client,
         format!("{section} `{}`", shown(&a.id)),
@@ -2944,10 +2931,16 @@ pub(crate) fn shown(id: &str) -> String {
     out
 }
 
-/// The most agents [`ClientRules::check`] names in its warnings for one `[[idps]]` entry whose
-/// `client_ids` leaves them out. The rest are counted in one more warning, so that the warnings
-/// do not grow with the agents times the identity providers.
+/// The most agents [`ClientRules::check`] names in its warnings for the `[[idps]]` entries whose
+/// `client_ids` leave them out, over all the entries. The rest are counted in one more warning
+/// for each entry, so that the warnings do not grow with the agents times the identity
+/// providers.
 pub(crate) const CLIENT_ID_WARNINGS: usize = 16;
+
+/// The most entries named in one warning about CAs without a CRL
+/// ([`crate::client_crl::CrlSet::missing_warning`]). The entries that share their CRLs get one
+/// warning, which counts the rest.
+const CRL_WARNING_NAMES: usize = 16;
 
 impl ClientRules {
     /// The rules of `config`. `[[actor_trust]]` is read from the config, as the registry
@@ -3132,25 +3125,42 @@ impl ClientRules {
             }
         }
         let mut warnings: Vec<String> = published.into_iter().collect();
+        // The entries of each set of CRLs, in the order of the lists.
+        let mut sets: Vec<(&crate::client_crl::CrlSet, Vec<String>, usize)> = Vec::new();
+        let mut at = HashMap::new();
         for list in [&agent_list, &pep_list] {
             for c in &list.list {
-                let prefix = format!("{} `{}`", list.kind.section(), shown(&c.id));
-                if let Some(w) = c
-                    .pki
-                    .as_ref()
-                    .and_then(|p| p.crls.as_ref())
-                    .and_then(|s| s.missing_warning(&prefix))
-                {
-                    warnings.push(w);
+                let Some(set) = c.pki.as_ref().and_then(|p| p.crls.as_deref()) else {
+                    continue;
+                };
+                let i = *at.entry(std::ptr::from_ref(set)).or_insert_with(|| {
+                    sets.push((set, Vec::new(), 0));
+                    sets.len() - 1
+                });
+                let (_, named, more) = &mut sets[i];
+                if named.len() < CRL_WARNING_NAMES {
+                    named.push(format!("{} `{}`", list.kind.section(), shown(&c.id)));
+                } else {
+                    *more += 1;
                 }
             }
         }
+        for (set, named, more) in sets {
+            let mut entries = named.join(", ");
+            if more > 0 {
+                entries.push_str(&format!(" and {more} more entries"));
+            }
+            warnings.extend(set.missing_warning(&entries));
+        }
+        let mut may_name = CLIENT_ID_WARNINGS;
         for (issuer, client_ids) in &self.idps {
-            let unnamed = agent_list
+            let mut unnamed = agent_list
                 .list
                 .iter()
                 .filter(|a| !client_ids.contains(&a.id));
-            for agent in unnamed.clone().take(CLIENT_ID_WARNINGS) {
+            let may_name_here = may_name;
+            for agent in unnamed.by_ref().take(may_name_here) {
+                may_name -= 1;
                 warnings.push(format!(
                     "[[idps]] `{}`: client_ids has no entry for the agent `{1}`: its ID \
                      tokens must carry aud = `{1}` (the agent id). Set client_ids.{1} = \
@@ -3159,10 +3169,12 @@ impl ClientRules {
                     shown(&agent.id)
                 ));
             }
-            let more = unnamed.skip(CLIENT_ID_WARNINGS).count();
+            let more = unnamed.count();
             if more > 0 {
+                let other = if may_name_here == 0 { "" } else { "other " };
                 warnings.push(format!(
-                    "[[idps]] `{}`: client_ids has no entry for {more} other agent(s) either",
+                    "[[idps]] `{}`: client_ids has no entry for {more} {other}agent(s): the ID \
+                     tokens of each must carry aud = the agent id (SR-37)",
                     shown(&crate::idp::jwks::url_for_log(issuer))
                 ));
             }
@@ -5210,27 +5222,34 @@ mod tests {
             warnings.retain(|w| w.contains("client_ids has no entry"));
             warnings
         };
-        // 16 for the first provider, all but `a03` for the second: nothing to count.
+        // The first provider's agents take the 16 names, so those of the second, all but `a03`,
+        // are counted only.
         let few = warned(16);
-        assert_eq!(few.len(), 31, "{few:?}");
-        assert!(!few.iter().any(|w| w.contains("other agent(s)")));
-        assert!(!few
+        assert_eq!(few.len(), 17, "{few:?}");
+        assert!(few[..16]
+            .iter()
+            .all(|w| w.contains("idp0") && w.contains("for the agent `a")));
+        assert!(
+            few[16].contains("idp1") && few[16].contains("no entry for 15 agent(s)"),
+            "{few:?}"
+        );
+        let many = warned(40);
+        assert_eq!(many.len(), 18, "{many:?}");
+        assert!(
+            many[16].contains("idp0") && many[16].contains("no entry for 24 other agent(s)"),
+            "{many:?}"
+        );
+        assert!(
+            many[17].contains("idp1") && many[17].contains("no entry for 39 agent(s)"),
+            "{many:?}"
+        );
+        // What the first provider leaves of the 16 is the second's.
+        let both = warned(7);
+        assert_eq!(both.len(), 13, "{both:?}");
+        assert!(both.iter().all(|w| w.contains("for the agent `a")));
+        assert!(!both
             .iter()
             .any(|w| w.contains("idp1") && w.contains("`a03`")));
-        let many = warned(40);
-        assert_eq!(many.len(), 34, "{many:?}");
-        let rest: Vec<_> = many
-            .iter()
-            .filter(|w| w.contains("other agent(s)"))
-            .collect();
-        assert!(
-            rest[0].contains("idp0") && rest[0].contains("for 24 other agent(s)"),
-            "{rest:?}"
-        );
-        assert!(
-            rest[1].contains("idp1") && rest[1].contains("for 23 other agent(s)"),
-            "{rest:?}"
-        );
     }
 
     /// An id in a warning is escaped and at most 200 characters of it are there.

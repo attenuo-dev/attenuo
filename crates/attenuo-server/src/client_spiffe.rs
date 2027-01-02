@@ -1051,6 +1051,9 @@ pub(crate) struct Sources {
     state_files: HashSet<PathBuf>,
     /// One HTTP client for the sources without an endpoint CA file, made on first need.
     shared_client: Option<crate::idp::jwks::FetchClient>,
+    /// One HTTP client for the sources that name the same endpoint CA file.
+    ca_clients: crate::idp::jwks::CaClients,
+    bootstraps: crate::client_spiffe_endpoint::Bootstraps,
     clock: Arc<dyn attenuo_core::Clock>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     /// The `[[actor_trust]]` bundle URLs (normalised) and their trust domains: a URL that one
@@ -1070,6 +1073,8 @@ impl Sources {
             by_url: HashMap::new(),
             state_files: HashSet::new(),
             shared_client: None,
+            ca_clients: crate::idp::jwks::CaClients::only(FETCH_TIMEOUT),
+            bootstraps: crate::client_spiffe_endpoint::Bootstraps::default(),
             clock,
             metrics,
             actor_trust,
@@ -1175,10 +1180,7 @@ impl Sources {
                         path.display().to_string()
                     )
                 };
-                let (roots, sha256) =
-                    crate::idp::jwks::read_ca_pem_ders_and_digest(path).map_err(fail)?;
-                let client =
-                    crate::idp::jwks::fetch_client_only(FETCH_TIMEOUT, &roots).map_err(fail)?;
+                let (client, sha256) = self.ca_clients.client(path).map_err(fail)?;
                 (client, Some(path.to_path_buf()), Some(sha256), None)
             }
             Profile::Spiffe(set) => {
@@ -1218,6 +1220,7 @@ impl Sources {
                 })?;
                 let ep = crate::client_spiffe_endpoint::Endpoint::load(
                     set,
+                    &mut self.bootstraps,
                     &key,
                     trust_domain,
                     self.clock.now_utc().unix_timestamp(),

@@ -311,6 +311,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "toml_parser",
  "tower",
  "tower-http 0.7.1",
  "tracing",

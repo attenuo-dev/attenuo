@@ -1530,6 +1530,9 @@ mod meeting_for_tests;
 mod registry_tests;
 
 #[cfg(test)]
+mod memory_tests;
+
+#[cfg(test)]
 mod names_tests;
 
 #[cfg(test)]
