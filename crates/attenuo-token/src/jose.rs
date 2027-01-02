@@ -150,6 +150,9 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+/// The members of a JSON object of a token.
+type Members = Map<String, Value>;
+
 /// The header and the claims of the compact JWS `token`, decoded and not checked: for a verifier
 /// that needs them to choose the key. Each is counted before it is parsed, so what is held of a
 /// token that anyone can have made stays small, however long the token is.
@@ -158,7 +161,7 @@ impl std::error::Error for Unreadable {}
 ///
 /// [`Unreadable`]: not three parts, a part that is not the base64url of a JSON object, or one
 /// with more values than [`MAX_HEADER_VALUES`] or [`MAX_UNVERIFIED_CLAIMS`].
-pub fn unverified(token: &str) -> Result<(Map<String, Value>, Map<String, Value>), Unreadable> {
+pub fn unverified(token: &str) -> Result<(Members, Members), Unreadable> {
     let mut parts = token.split('.');
     let (Some(header), Some(claims), Some(_), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
