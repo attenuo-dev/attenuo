@@ -241,6 +241,23 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
+/// The bootstrap files read for the sources of one list at one load, by path: the sources that
+/// name one file hold one bundle from it, until each has fetched its own.
+#[derive(Default)]
+pub(crate) struct Bootstraps(std::collections::HashMap<PathBuf, (Arc<Roots>, String)>);
+
+impl Bootstraps {
+    /// [`read_bootstrap`], once for each path.
+    fn read(&mut self, path: &Path) -> Result<(Arc<Roots>, String), String> {
+        if let Some(read) = self.0.get(path) {
+            return Ok(read.clone());
+        }
+        let read = read_bootstrap(path)?;
+        self.0.insert(path.to_owned(), read.clone());
+        Ok(read)
+    }
+}
+
 /// What a source of `key` (the normalised URL) for `trust_domain` is checked by.
 pub(crate) struct Settings<'a> {
     pub(crate) id: &'a str,
@@ -249,18 +266,19 @@ pub(crate) struct Settings<'a> {
 }
 
 impl Endpoint {
-    /// Read the bootstrap file and the state file (when it exists) of `settings`, for the
-    /// source of `key` and `trust_domain`, at `now`. A message without the entry's name. Logs
-    /// what is held and its warnings, unless `quiet`.
+    /// Read the bootstrap file, unless `bootstraps` has it, and the state file (when it exists)
+    /// of `settings`, for the source of `key` and `trust_domain`, at `now`. A message without
+    /// the entry's name. Logs what is held and its warnings, unless `quiet`.
     pub(crate) fn load(
         settings: &Settings<'_>,
+        bootstraps: &mut Bootstraps,
         key: &str,
         trust_domain: &str,
         now: i64,
         quiet: bool,
     ) -> Result<Self, String> {
         let (bootstrap, bootstrap_sha256) =
-            read_bootstrap(settings.bootstrap_path).map_err(|e| {
+            bootstraps.read(settings.bootstrap_path).map_err(|e| {
                 format!(
                     "tls_client_spiffe_bundle_bootstrap_path {:?}: {e}",
                     settings.bootstrap_path.display().to_string()
@@ -2060,6 +2078,42 @@ mod tests {
         files.bootstrap(&[&r2]);
         let s = source(&clock, &endpoint.url(), &files).unwrap();
         assert!(s.bundle(now(&clock), |_| true).await.is_ok());
+    }
+
+    /// The sources of one list that name one bootstrap file hold one bundle from it, each
+    /// source the one of the file it names, and the next load reads the files again.
+    #[test]
+    fn sources_of_one_list_share_the_bundle_of_a_bootstrap_file() {
+        let (r1, r2) = (TestCa::new("root-1"), TestCa::new("root-2"));
+        let (one, two) = (Files::new(&[&r1]), Files::new(&[&r2]));
+        let states = tempfile::tempdir().unwrap();
+        let clock = attenuo_core::ManualClock::new();
+        let load = || {
+            let mut list = Sources::new(clock.clone(), None, Vec::new());
+            [&one, &two, &one, &two]
+                .iter()
+                .enumerate()
+                .map(|(i, files)| {
+                    let settings = Settings {
+                        id: ENDPOINT_ID,
+                        bootstrap_path: &files.bootstrap_path(),
+                        state_path: &states.path().join(format!("{i}.json")),
+                    };
+                    let url = format!("https://127.0.0.1:1/{i}");
+                    let s = list.source(&url, TD, Profile::Spiffe(&settings)).unwrap();
+                    s.inner.endpoint.as_ref().unwrap().trust.get().0
+                })
+                .collect::<Vec<_>>()
+        };
+        let roots = load();
+        assert!(Arc::ptr_eq(&roots[0], &roots[2]) && Arc::ptr_eq(&roots[1], &roots[3]));
+        for (i, want) in [(0, sha(&[&r1])), (1, sha(&[&r2]))] {
+            assert_eq!(roots[i].sha256(), want);
+        }
+        one.bootstrap(&[&r2]);
+        let now = load();
+        assert!(now.iter().all(|r| r.sha256() == sha(&[&r2])));
+        assert!(!Arc::ptr_eq(&now[0], &now[1]));
     }
 
     #[tokio::test]

@@ -1111,19 +1111,21 @@ async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
         ..Rules::default()
     };
     let h = Harness::start(&pki.lists(only_root)).await;
-    // The reload answers the warning that the intermediate's certificates are refused, for
-    // each entry.
+    // The reload answers the warning that the intermediate's certificates are refused, once for
+    // the two entries with the same CRLs.
     let r = h.reload(&pki.lists(only_root)).await;
     r.ok("the same lists");
     let warned = crl_warnings(&r, "CN=crl test intermediate CA");
-    assert_eq!(warned.len(), 2, "{}", r.body);
-    for (w, id) in warned.iter().zip(["coder", "reviewer"]) {
-        assert!(w.starts_with(&format!("[[agents]] `{id}`")), "{w}");
-        assert!(
-            w.contains("is refused as client_certificate_revocation_unknown"),
-            "{w}"
-        );
-    }
+    assert_eq!(warned.len(), 1, "{}", r.body);
+    let w = &warned[0];
+    assert!(
+        w.starts_with("[[agents]] `coder`, [[agents]] `reviewer`: no CRL in"),
+        "{w}"
+    );
+    assert!(
+        w.contains("is refused as client_certificate_revocation_unknown"),
+        "{w}"
+    );
     // tls_client_crl_missing unset: "refuse".
     for fwd in [false, true] {
         h.exchange(via(fwd, &mid_leaf), "coder")
@@ -1142,10 +1144,12 @@ async fn a_missing_crl_is_refused_by_default_and_allowed_when_asked() {
     r.ok("reload");
     assert_eq!(r.body["agents"]["changed"], json!(["coder", "reviewer"]));
     let warned = crl_warnings(&r, "CN=crl test intermediate CA");
-    assert_eq!(warned.len(), 2, "{}", r.body);
-    for w in &warned {
-        assert!(w.contains("is accepted with no revocation check"), "{w}");
-    }
+    assert_eq!(warned.len(), 1, "{}", r.body);
+    assert!(
+        warned[0].contains("is accepted with no revocation check"),
+        "{}",
+        warned[0]
+    );
     // Not listed anywhere the server reads: accepted.
     for fwd in [false, true] {
         h.exchange(via(fwd, &mid_leaf), "coder")
@@ -1782,7 +1786,7 @@ async fn a_crl_dropped_then_restored_older_is_not_caught() {
     let r = h.reload(&without).await;
     r.ok("the intermediate's CRL dropped");
     let warned = crl_warnings(&r, "CN=crl test intermediate CA");
-    assert_eq!(warned.len(), 2, "{}", r.body);
+    assert_eq!(warned.len(), 1, "{}", r.body);
     let logged = log_lines("agents reload");
     assert!(
         logged
@@ -2138,6 +2142,45 @@ async fn a_pep_through_an_intermediate_without_a_crl_is_warned_and_counted() {
         "{}",
         seen[0]
     );
+    h.stop().await;
+}
+
+/// The entries with the same CRL settings get one warning about a CA without a CRL: it names
+/// sixteen of them and counts the rest.
+#[tokio::test]
+async fn entries_with_the_same_crls_share_their_warning() {
+    let pki = Pki::new(OffsetDateTime::now_utc());
+    let entry = |section: &str, i: usize| {
+        format!(
+            "[[{section}]]\nid = \"{section}-{i}\"\ntls_client_ca_pem_path = \"{}\"\n\
+             tls_client_auth_san_uri = \"{}\"\ntls_client_crl_paths = [\"{}\"]\n\
+             tls_client_crl_issuer_pem_path = \"{}\"\n\n",
+            pki.path("ca.pem").display(),
+            spiffe(&format!("{section}-{i}")),
+            pki.path("root.crl").display(),
+            pki.path("mid.pem").display(),
+        )
+    };
+    let of = |agents: usize, peps: usize| -> String {
+        let peps = (0..peps).map(|i| entry("peps", i));
+        (0..agents)
+            .map(|i| entry("agents", i))
+            .chain(peps)
+            .collect()
+    };
+    let named: Vec<String> = (0..15)
+        .map(|i| format!("[[agents]] `agents-{i}`"))
+        .chain(["[[peps]] `peps-0`".to_owned()])
+        .collect();
+    let h = Harness::start(&of(15, 1)).await;
+    for (peps, more) in [(1, ""), (4, " and 3 more entries")] {
+        let r = h.reload(&of(15, peps)).await;
+        r.ok("the lists");
+        let warned = crl_warnings(&r, "CN=crl test intermediate CA");
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        let start = format!("{}{more}: no CRL in tls_client_crl_paths", named.join(", "));
+        assert!(warned[0].starts_with(&start), "{}", warned[0]);
+    }
     h.stop().await;
 }
 

@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 5 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well. Of step 2 two parts are there, and nothing uses them: the table for connections (PR 5), and the settings, which are read, checked and refused at start (PR 6b).
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 to PR 5 are done: step 1 is built, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file can have it too, with tenancy on, which is experimental as well. Of step 2 three parts are there, and nothing uses them: the table for connections (PR 5), the settings, which are read, checked and refused at start (PR 6b), and the client of a tool, which has no caller (PR 6c).
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -834,7 +834,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - The digest `config` of a cluster's nodes (`config/start_digest.rs`) has each key of the sections, as it has those of `[[token_brokers]]`. A `max_connection_days` that has the default and one that is not in the file are two digests. Of `extra_authorize_params` it has the names and not the values, which no message shows either, and of the files only that `ca_pem_path` is set.
 
   For the later parts:
-  - The client secrets are read, checked and dropped. PR 6c, 6d and 7c need a function that returns them, as `BrokerSecrets` does, for a tenant from the bytes that were checked.
+  - The client secrets are read, checked and dropped. PR 6d and 7c need a function that returns them, as `BrokerSecrets` does, for a tenant from the bytes that were checked.
   - PR 6c: with `pkce = true` at Slack the client does not send `client_secret` with the code, as Slack's page says.
   - PR 7c: `POST /admin/agents/reload` can bring an agent whose id is the page's `client_id`. That check reads no `[connect]`, so it has to be made there too.
   - PR 7c: a policy reload of a tenant logs the warnings about providers (`log_provider_warnings`). No tenant with the settings can be in force, so no test runs that line yet.
@@ -894,6 +894,80 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
 - **Mutations.** Follow a redirect. Read `5xx` as a refused login. Read Slack's token from the wrong level. Keep the old refresh token when a new one came. Put the client secret in a log line. Skip the egress rule. Send GitHub's call a refresh token.
 - **Must not break.** The brokers' suite, message for message.
 - **After.** PR 6b, for the types.
+- **What the published pages say (read on 2026-12-25).** GitHub's were read in the source of its documentation. Of the others a summary of each page was read, not the full text, because their hosts could not be opened from the build machine. Nothing was tried at a real tool.
+  - **Slack.** With [token rotation](https://docs.slack.dev/authentication/using-token-rotation) an access token lives 43,200 seconds. A refresh token works once, and the used one is revoked "after a short grace period". A refresh does not end the older access token at once, and of more than two the oldest is revoked. The answer to a refresh has the user's token at its top, with `token_type` `user`. [`oauth.v2.access`](https://docs.slack.dev/reference/methods/oauth.v2.access.md) recommends HTTP Basic, has the user's token in `authed_user`, answers a refusal with `ok: false`, and has the codes that `slack.rs` lists. [With PKCE](https://docs.slack.dev/authentication/using-pkce) an app is a public client: it leaves out `client_secret` for a code, the example of a refresh has none either, and every refresh token ends after 30 days. [`oauth.v2.user.access`](https://docs.slack.dev/reference/methods/oauth.v2.user.access.md) exists and gives the user's token at the top. It is not used: the page of `oauth.v2.access` has an error for a flow that began at another address (`oauth_authorization_url_mismatch`). [`auth.revoke`](https://docs.slack.dev/reference/methods/auth.revoke) ends the token it is called with and says nothing about refresh tokens.
+  - **GitHub.** A [refresh](https://github.com/github/docs/blob/main/content/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens.md) ends the used refresh token and the older access token. A new pair lives 8 hours and 6 months (`refresh_token_expires_in`). `scope` is always empty for a GitHub App. [Refusals](https://github.com/github/docs/blob/main/content/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app.md) have codes of GitHub's own. [The call that ends one token](https://docs.github.com/en/rest/apps/oauth-applications) takes an access token of a GitHub App or an OAuth App, with Basic authentication, and answers 204. No page says whether the refresh token ends with it. Another call, [`POST /credentials/revoke`](https://docs.github.com/en/rest/credentials/revoke), does take refresh tokens of GitHub Apps. It is meant for tokens found in public, takes no authentication, tells the owner of the token, answers 202 without saying what was ended, and is documented for `github.com` only. The client does not use it.
+  - **Atlassian.** Its [refresh tokens](https://developer.atlassian.com/cloud/oauth/getting-started/refresh-tokens) rotate: each use gives a new one and disables the old one. A refused one is `403` with `invalid_grant`. The example of an answer has no `token_type`, and the page names no address that ends a login. So the kind `oauth` fits it.
+  - **Google.** For [web servers](https://developers.google.com/identity/protocols/oauth2/web-server), a refresh token comes with `access_type=offline` only, and again with `prompt=consent`. The answer to a refresh has none, so the old one stays. The number of refresh tokens for one user and client is limited, and the oldest stop working. The revoke address takes either token, ends the refresh token with the access token, and answers 400 for an error.
+  - **Standards.** [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html) section 2.4: `iss` is compared as a plain string, also in an error. [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009.html): 200 also for a token that the server does not know, after 503 the token still exists, and one token may end the whole grant. [RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html) sections 4.1.2 and 6: a code is used once, and a new refresh token replaces the old. [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html): a verifier has 43 to 128 characters. [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html): `resource` goes with the sign-in, the code and the refresh. [OpenID Connect Discovery](https://openid.net/specs/openid-connect-discovery-1_0-final.html): `subject_types_supported` is required, and nothing says which type a client gets when both are listed.
+- **As built (2026-12-25).** `token_endpoint.rs` has what the client of a broker and that of a tool share. `upstream_provider/` has `ProviderClient`, with `authorization_url`, `check_iss`, `redeem`, `refresh` and `end_login`. No part of the server calls it. It is a public module of the crate, as `cloud` and `encryption` were before they were used, so no lint has an exception for it.
+
+  What a caller needs to know:
+  - **`AskError`** is a closed list, and holds no text from outside:
+
+    | Value | When | May the token have been used |
+    |---|---|---|
+    | `Refused` | the codes that refuse a code or a login for good | no, and it is of no use any more |
+    | `NotAccepted` | another error code, or a `4xx` without one | no |
+    | `Unreadable` | a redirect, an answer that breaks a rule, or a `200` with a token beside an error code | yes |
+    | `Busy` | `5xx`, `429`, `408`, or a code that says so (`temporarily_unavailable`, Slack's `ratelimited`) | yes |
+    | `NoConnection` | nothing was sent, also because the egress rule refused | no |
+    | `NoAnswer` | no answer in 10 seconds, or the connection closed without one or in the middle of a `200` | yes |
+
+  - An `error` counts with status 200 too, for every kind. With a token beside it, the answer cannot be read, since the tool may have used up the refresh token.
+  - Nothing is sent twice. The connection is not kept, and the HTTP library's own retry is off. What a caller may call again is in the documentation of each method.
+  - `Refreshed::new_refresh_token` is `None` when the tool gave none or the same one again. The caller goes on with the old one.
+  - A login without a refresh token comes back as `RedeemError::NotKept`, with the token to end it with: `EndsSoon` with an `expires_in`, `NeverEnds` without one and without `allow_non_expiring`. An answer that breaks a rule gives no token at all, so there is nothing to end such a login with.
+  - `end_login` says what the tool ended: the login, or an access token of it (`github` and `slack`). In the second case it is not known whether the refresh token ended too. With a refresh token only, both kinds are asked for an access token first, which uses up the stored one. When the tool refuses the stored one, the answer is `Ended::NotKnown`: the login has ended, or it goes on with a token from an answer that was lost. When the refresh works and the end after it does not, the error is `EndError::AfterRefresh`. When the answer to that refresh is lost, it is `EndError::Failed`, and `may_have_been_used` says that the stored token may be used up. The page treats all of these as an access token that ended: it says where the user can end the login.
+  - GitHub's `unverified_user_email` refuses a code for good, and does not end a login at a refresh.
+  - Digits between quotes count as a number of seconds, up to 10 of them.
+  - An answer without `token_type` counts as `Bearer` at `oauth` and `github`, because of Atlassian's example. Slack's has to say `user`. Any other type is refused.
+  - An `expires_in` below 30 seconds is not refused, as that of a broker is: the refresh token that came with it would be lost.
+  - With `pkce = true` at Slack no `client_secret` is sent, for a code and for a refresh. `invalid_auth` does not end a login there: Slack gives it for an address that is not allowed too.
+  - The scopes of an answer are kept to be shown. What cannot be a scope is left out, and so is what goes past 4,096 characters.
+  - The name of the account is `team.name` at Slack, or `enterprise.name` for an app of a whole organization. The other kinds give none.
+  - The digest of the settings, the look whether this node leads, and the 64 requests at one tool belong to PR 7b, which has to do them right before the call. A call that has to be finished belongs in a task of its own: when its future is dropped, the answer is lost.
+  - The function that returns the client secrets of the entries is not here. The part that makes the clients for the server needs it (PR 7c, or PR 6d for the sign-in entries).
+
+  Each mutation was switched on alone in one test binary, with the tests of `upstream_provider`, and each made the tests named here fail. A line with several has each of them alone.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | a redirect is followed; `5xx` is not looked at; `Retry-After` is left out | `a_redirect_and_another_status_are_no_answer`, `a_login_is_ended_as_rfc_7009_has_it` |
+  | `5xx` is read as a refused login | the same two, `an_error_code_means_what_it_means_at_its_kind`, `a_login_at_slack_is_ended_with_an_access_token` |
+  | Slack's token is read from the top at a sign-in; from `authed_user` at a refresh; `ok` is not read; a token of any type is taken | `slacks_tokens_are_read_from_their_level_and_are_a_users` |
+  | the old refresh token is kept when a new one came; the same token counts as a new one | `a_refresh_tells_a_new_refresh_token_from_none` |
+  | the client secret is in a log line; the answer is; `Debug` of a secret shows it; a description that repeats the client secret, a token, or a part of one is shown | `no_secret_reaches_the_log_or_a_debug_output` |
+  | the egress rule is not part of the client; it is not asked before the request | `a_tenants_client_keeps_to_its_egress_rule` |
+  | GitHub's call gets the refresh token; 404 counts as ended; a login that is refused at the refresh before the end is an error, or counts as ended | `a_login_at_github_is_ended_with_an_access_token` |
+  | the whole grant is ended at GitHub | the same, `each_kind_has_the_addresses_of_its_tool` |
+  | a refresh whose answer was lost is sent again | `a_lost_answer_is_not_asked_for_again`, `a_tool_that_hangs_is_waited_for_ten_seconds` |
+  | a lost answer says that the token was not used | `a_failure_says_whether_the_token_may_have_been_used`, `a_lost_answer_is_not_asked_for_again` |
+  | a request has 30 seconds | `a_tool_that_hangs_is_waited_for_ten_seconds` |
+  | no challenge is sent; the verifier itself is; PKCE is used although it is off; Slack gets `scope`; GitHub is not asked for `offline_access`, or for its account picker | `the_address_of_a_sign_in_has_the_parameters_of_its_kind_and_no_others` |
+  | no verifier is sent; Slack gets a secret with PKCE; no `resource` at a refresh; no `User-Agent` | `a_request_has_the_fields_of_its_kind_and_no_others` |
+  | an `error` with status 200 is passed over; `invalid_client` ends a login; Slack's `invalid_auth` does; GitHub's `bad_refresh_token` does not; `temporarily_unavailable` is a refusal; a `4xx` without a code is an answer that cannot be read | `an_error_code_means_what_it_means_at_its_kind` |
+  | a login that ends soon is kept; one that never ends without `allow_non_expiring`; none that never ends | `a_login_without_a_refresh_token_is_kept_only_when_it_never_ends_and_may` |
+  | any `token_type` counts as `Bearer`; an answer needs one; a refresh token may have any character; a time has no upper limit | `an_answer_is_read_strictly_and_the_log_names_the_rule` |
+  | the kind of the token to end is wrong; the access token is ended in place of the refresh token; a token the tool does not know is an error; an `error` with status 200 is not looked at | `a_login_is_ended_as_rfc_7009_has_it` |
+  | `revoked` is not read; an access token past its time counts as an ended login | `a_login_at_slack_is_ended_with_an_access_token` |
+  | `iss` is compared without its last slash; it is accepted without an issuer; a required one may be missing | `the_iss_of_an_answer_is_the_issuer_of_the_entry` |
+  | the name of an account is not cut; it keeps hidden characters; the organization comes before the workspace | `the_name_of_an_account_is_cut_and_has_no_hidden_character` |
+  | text that is no scope is kept; the scopes asked for are not given when the tool names none | `the_scopes_are_those_that_the_tool_names` |
+  | `http://` to any host is accepted; the API of a host with data residency is on the host itself | `each_kind_has_the_addresses_of_its_tool` |
+  | all requests and failures share one limit of log lines | `a_refusal_is_logged_with_its_code_and_once_a_minute` |
+  | a `200` that is cut off is an answer that cannot be read | `a_lost_answer_is_not_asked_for_again` |
+  | an end that fails after its refresh is a plain failure | `an_end_that_fails_after_its_refresh_says_that_the_token_is_used_up` |
+  | `unverified_user_email` ends a login | `an_address_that_is_not_verified_at_github_ends_no_login` |
+  | a token beside an error is passed over | `a_token_beside_an_error_is_no_refusal` |
+  | `null` is a value of the wrong type | `a_member_that_is_null_is_missing`, `the_name_of_an_account_is_cut_and_has_no_hidden_character` |
+  | the CAs of the entry are left out at both addresses; at `revoke_url` alone | `the_ca_of_the_entry_is_accepted_at_both_addresses` |
+  | a header with a credential is not marked | `the_credential_in_a_header_is_marked_sensitive` |
+  | `408` is a refusal | `a_redirect_and_another_status_are_no_answer` |
+  | a name that is cut after a space keeps it | `the_name_of_an_account_is_cut_and_has_no_hidden_character` |
+  | digits between quotes are refused; a text of any length is a number | `an_answer_is_read_strictly_and_the_log_names_the_rule` |
+
+  Two made no test of `upstream_provider` fail. An answer without `Content-Length` that is too large is read whole: the function is shared, and `an_answer_that_is_too_large_is_not_read` of the brokers' suite fails. The library's own retry is on: it acts on HTTP/2 only, which the build does not have, so the behaviour is the same. The setting is there for the day HTTP/2 is turned on.
 
 ### PR 6d. The pages and the sign-in on them. Security-marked.
 
@@ -973,10 +1047,10 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
     | Answer to a refresh | The row | The agent gets |
     |---|---|---|
     | `invalid_grant`, `interaction_required`, `login_required`, `consent_required`, GitHub's `bad_refresh_token`, Slack's codes for a refused token | read again, and marked by id and version when it is unchanged, with the record `connect.ended`. The entry in memory is closed before that, and only if it names that id | that a sign-in is needed |
-    | `invalid_client`, `unauthorized_client`, `invalid_scope`, `unsupported_grant_type`, a redirect, an answer that cannot be read, another `4xx` | stays; an error log, once a minute for each provider | `502 upstream_credential_unavailable` |
-    | `5xx`, `429` | stays, and rests as in step 1 | `503` |
+    | `invalid_client`, `unauthorized_client`, `invalid_scope`, `unsupported_grant_type`, a redirect, an answer that cannot be read, `access_denied`, another `4xx` but `408` | stays; an error log, once a minute for each provider | `502 upstream_credential_unavailable` |
+    | `5xx`, `429`, `408` | stays, and rests as in step 1 | `503` |
     | no connection | stays, and the provider is paused for 5 seconds | `503` |
-    | no answer in time, or closed without one | stays; one more try after 2 seconds, which is inside a grace period, then the usual rest | `503` |
+    | no answer in time, or closed without a whole one | stays; one more try after 2 seconds, which is inside a grace period, then the usual rest | `503` |
 
   - **Waits:** 64 requests at once at one provider, up to 5 seconds for one of them, then up to 10 for the tool. An access token with no `expires_in` but with a refresh token is used for one hour. After a `401` there is at most one refresh in 10 seconds.
   - **A `401` for a token that never ends** leaves the row, is counted, and is answered with the error about the sign-in. For 10 seconds the question before the decision then says no.
@@ -996,6 +1070,7 @@ They are cut into eight parts, and PR 8a comes before the last of them. The deci
   - what a takeover can cost, and what a change of a provider's entry does;
   - when a connection ends by its age, with a value in the file and without;
   - where a user ends a login at GitHub;
+  - that a user whose tool goes on refusing in words that end no connection can disconnect and sign in again;
   - what it means when every link is "made for someone else" or no link ever fits (the claim is wrong, or the provider gives the page another `sub` than attenuo).
 - **Tests.** 5,000 mixed calls of two users, two tenants and two providers at once, with a reload in the middle: each call carries its own user's token. All logs, records, metrics and pages of that run searched for every token, code, `state` and `e`. A start without `[encryption]` is refused. A connection of 181 days is ended although nobody uses it: with `[connect]` on, with it off, with the provider gone, and in a disabled tenant. One that was made under 365 days and is 200 days old stays when the server starts without the value, without `[connect]`, and with the tenant disabled, and ends after its 365 days, also when it was refreshed without the value. One whose row does not open stays. An end by age with another digest deletes the row and asks no tool. A start without `[connect]` warns when there are rows, and not when there are none. A reload that changes a provider, a sign-in entry, `user_key_claim`, or an upstream's host, at each step of a flow and of a refresh. A tenant that is disabled leaves no page session, flow or access token. The pages by hand in two real browsers, and with one MCP client that opens URLs, also for the refused `initialize`.
 - **Mutations.** Standard 1 for the tenant. Accept the settings without `[encryption]`. A reload keeps the access tokens of a provider that changed. The daily look runs on a standby, goes by the last change and not by the sign-in, takes 180 days when the file has no value, or runs with `[connect]` on only. A reload keeps the page sessions of a sign-in entry that changed.

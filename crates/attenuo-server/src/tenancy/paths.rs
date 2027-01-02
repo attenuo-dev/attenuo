@@ -43,12 +43,18 @@ use crate::tenancy::beneath::{Dir, FileId, Kind, Look, NotBeneath, Root};
 /// Largest file this module reads: 16 MiB.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest `tenant.toml`, and largest tool catalog and schema of a tenant's policies: 4 MiB each.
+/// A parse takes many times the size of the file
+/// ([`crate::tenancy::bounds::count`]).
+pub(crate) const MAX_TENANT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The most bytes of all the files of one tenant together, `tenant.toml` and each file it names
 /// counted once. A load holds them all until the tenant is checked, and
 /// [`READS_AT_ONCE`](crate::tenancy::reads::READS_AT_ONCE) tenants are loaded at a time.
 pub(crate) const MAX_TENANT_BYTES: u64 = 4 * MAX_FILE_BYTES;
 
-/// Why [`TenantDir::read_file_of`] reads nothing of a file with more than `max` bytes.
+/// How the reason starts for which [`TenantDir::read_file_of`] reads nothing of a file with more
+/// than `max` bytes. The size of the file follows.
 pub(crate) fn larger_than(max: u64) -> String {
     format!("is larger than {max} bytes")
 }
@@ -318,7 +324,7 @@ impl TenantDir {
             .metadata()
             .map_err(|e| format!("cannot be read: {e}"))?;
         if meta.len() > max {
-            return Err(larger_than(max));
+            return Err(format!("{} (it has {})", larger_than(max), meta.len()));
         }
         #[cfg(test)]
         AFTER_SIZE.with(|h| {

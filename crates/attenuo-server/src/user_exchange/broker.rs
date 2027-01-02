@@ -8,7 +8,8 @@
 //! tenant's egress rule. A loopback broker is never reached through a proxy named in the
 //! environment, which would see the client secret. Each request makes a connection of its own:
 //! the broker may close a kept one just when a statement is sent on it, and the statement could
-//! not be sent again.
+//! not be sent again. The parts of this that the client of a tool has too are in
+//! `crate::token_endpoint`.
 //!
 //! **Time.** A connection has [`CONNECT_TIMEOUT`], and everything from the call of `fetch` to
 //! the end of the answer has [`REQUEST_TIMEOUT`]. [`Fetched::expires_in`] is what the broker
@@ -37,10 +38,7 @@ use attenuo_proxy::credential::{name_for_debug, url_for_debug};
 use attenuo_proxy::user_credential::is_bearer_token;
 use attenuo_proxy::CredentialConfig;
 use attenuo_token::exchange::TOKEN_EXCHANGE_GRANT_TYPE;
-use attenuo_token::subject::is_invisible;
 use axum::body::Bytes;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use base64::Engine as _;
 use reqwest::header::{self, HeaderValue};
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -48,67 +46,24 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::fetch::{FetchError, Fetched};
-use crate::config::{url_host_is_loopback, BrokerClientAuth, BrokerGrant, TokenBroker};
-use crate::idp::jwks::{build_egress, check_fetch_url, error_chain, pin_localhost, read_ca_pem};
+use crate::config::{BrokerClientAuth, BrokerGrant, TokenBroker};
+use crate::idp::jwks::{build_egress, check_fetch_url, error_chain, read_ca_pem};
 use crate::idp::JWT_BEARER_GRANT_TYPE;
 use crate::tenancy::egress::ClientEgress;
+use crate::token_endpoint::{
+    basic_header, code_shown, form_body, http_client, object, present, quoted, send, shown,
+    spellings, text, whole_body, whole_seconds, Failure, Said, Why, LOG_EVERY, MAX_CAUSE,
+    MAX_DESCRIPTION, MAX_EXPIRES_IN,
+};
 
-/// The longest a request may take, from the call of [`BrokerClient::fetch`] to the last byte of
-/// the answer.
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// The longest the connection may take, the look-up of the name and the TLS handshake included.
-/// A broker that cannot be connected to in this time counts as [`FetchError::NoConnection`].
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The largest answer that is read.
-const MAX_ANSWER_BYTES: usize = 64 * 1024;
 /// The shortest `expires_in` accepted, in seconds. A shorter one would mean a request to the
 /// broker for almost every call.
 const MIN_EXPIRES_IN: u64 = 30;
-/// The longest `expires_in` given on, in seconds: a year. A broker that says more is taken at a
-/// year, so that no time made from it is out of range.
-const MAX_EXPIRES_IN: u64 = 365 * 24 * 60 * 60;
-/// The longest `Retry-After` given on, in seconds.
-const MAX_RETRY_AFTER: u64 = 60;
-/// How much of an `error_description` a log line shows, in characters.
-const MAX_DESCRIPTION: usize = 200;
-/// How much of an `error` that is not a registered code a log line shows, in characters.
-const MAX_CODE: usize = 64;
-/// How much of the cause of a failed connection a log line shows, in characters.
-const MAX_CAUSE: usize = 500;
 /// How many characters in a row of a statement's signature make a text one that repeats it.
 const SIGNATURE_RUN: usize = 16;
-/// At most one log line of a kind for each broker in this time.
-const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// The token type both grants are asked for (RFC 8693 section 3).
 const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-
-/// The OAuth error codes in the registry of IANA that a token endpoint can answer. Any other
-/// `error` is text from outside.
-const REGISTERED_CODES: &[&str] = &[
-    "access_denied",
-    "authorization_pending",
-    "consent_required",
-    "expired_token",
-    "insufficient_user_authentication",
-    "interaction_required",
-    "invalid_authorization_details",
-    "invalid_client",
-    "invalid_dpop_proof",
-    "invalid_grant",
-    "invalid_request",
-    "invalid_scope",
-    "invalid_target",
-    "login_required",
-    "server_error",
-    "slow_down",
-    "temporarily_unavailable",
-    "unauthorized_client",
-    "unsupported_grant_type",
-    "unsupported_response_type",
-    "unsupported_token_type",
-    "use_dpop_nonce",
-];
 
 /// What an upstream's entry asks the broker for. `Debug` shows the values as those of
 /// [`CredentialConfig`]: without what could be a secret in a URL.
@@ -176,73 +131,20 @@ impl std::fmt::Debug for BrokerClient {
     }
 }
 
-/// Why a request gave no token, with what the log line says. It holds text of the broker, so it
-/// stays in this module and has no `Debug`.
-enum Failure {
-    UserRefused(Said),
-    Unusable {
-        status: Option<u16>,
-        why: Why,
-    },
-    Busy {
-        status: u16,
-        retry_after_seconds: Option<u64>,
-    },
-    /// With the cause.
-    NoConnection(String),
-    /// No whole answer in time, with the cause.
-    TimedOut(String),
-    /// The connection closed without an answer, with the cause.
-    Closed(String),
-}
-
-/// Why an answer cannot be used.
-enum Why {
-    /// The rule it breaks.
-    Rule(&'static str),
-    /// The broker refuses attenuo.
-    Said(Said),
-}
-
-/// The `error` and `error_description` of a refusal, as the broker sent them.
-struct Said {
-    status: u16,
-    error: String,
-    description: Option<String>,
-}
-
-impl Failure {
-    fn rule(status: StatusCode, rule: &'static str) -> Self {
-        Self::Unusable {
-            status: Some(status.as_u16()),
-            why: Why::Rule(rule),
-        }
-    }
-
-    fn error(&self) -> FetchError {
-        match self {
-            Self::UserRefused(_) => FetchError::UserRefused,
-            Self::Unusable { .. } => FetchError::Unusable,
-            Self::Busy {
-                retry_after_seconds,
-                ..
-            } => FetchError::Busy {
-                retry_after_seconds: *retry_after_seconds,
-            },
-            Self::NoConnection(_) => FetchError::NoConnection,
-            Self::TimedOut(_) => FetchError::TimedOut,
-            Self::Closed(_) => FetchError::Closed,
-        }
-    }
-
-    /// The kind of its log line: each has a limit of its own.
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::UserRefused(_) => "user_refused",
-            Self::Unusable { .. } => "unusable",
-            Self::Busy { .. } => "busy",
-            Self::NoConnection(_) | Self::TimedOut(_) | Self::Closed(_) => "no_answer",
-        }
+/// What the caller learns of a failure, without the text of the broker.
+fn error_of(failure: &Failure) -> FetchError {
+    match failure {
+        Failure::UserRefused(_) => FetchError::UserRefused,
+        Failure::Unusable { .. } => FetchError::Unusable,
+        Failure::Busy {
+            retry_after_seconds,
+            ..
+        } => FetchError::Busy {
+            retry_after_seconds: *retry_after_seconds,
+        },
+        Failure::NoConnection(_) => FetchError::NoConnection,
+        Failure::TimedOut(_) => FetchError::TimedOut,
+        Failure::Closed(_) => FetchError::Closed,
     }
 }
 
@@ -269,29 +171,6 @@ struct ErrorAnswer {
     error: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     error_description: Option<Value>,
-}
-
-/// A member that is there, also when it is `null`, which is a value of the wrong type and not a
-/// member that is missing.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
-}
-
-/// `body` as a JSON object whose members in `T` stand once at most.
-///
-/// # Errors
-///
-/// The rule it breaks. The parser's own message may quote the answer and is dropped.
-fn object<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, &'static str> {
-    // A struct can be read from an array too, member by member.
-    if body.trim_ascii_start().first() != Some(&b'{') {
-        return Err("the answer is not a JSON object");
-    }
-    serde_json::from_slice(body).map_err(|e| match e.classify() {
-        // Every member is read as any value, so only a second one of a name is left.
-        serde_json::error::Category::Data => "the answer has a member twice",
-        _ => "the answer is not JSON",
-    })
 }
 
 impl BrokerClient {
@@ -325,40 +204,21 @@ impl BrokerClient {
             .build()
             .map_err(|e| format!("the HTTP client cannot be built ({})", error_chain(&e)))?;
 
-        let basic = |id: &str, secret: &str| Zeroizing::new(format!("{id}:{secret}"));
-        // Form-encoded first (RFC 6749 section 2.3.1).
-        let encoded = Zeroizing::new(form_encoded(&client_secret));
-        let credential = basic(&form_encoded(&broker.client_id), &encoded);
         let authorization = match broker.client_auth {
             BrokerClientAuth::ClientSecretBasic => {
-                let value = Zeroizing::new(format!("Basic {}", STANDARD.encode(&*credential)));
-                let mut value = HeaderValue::from_str(&value)
-                    .map_err(|_| "the client secret cannot be sent in a header".to_owned())?;
-                value.set_sensitive(true);
-                Some(value)
+                Some(basic_header(&broker.client_id, &client_secret)?)
             }
             BrokerClientAuth::ClientSecretPost => None,
         };
-        let mut spellings = vec![client_secret.clone()];
-        for text in [
-            &client_secret,
-            &credential,
-            &basic(&broker.client_id, &client_secret),
-        ] {
-            // Without padding, so that a text with it and one without are both found.
-            for alphabet in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
-                spellings.push(Zeroizing::new(alphabet.encode(text.as_bytes())));
-            }
-        }
         Ok(Self {
             name: broker.name.clone(),
             token_url,
             grant: broker.grant,
             subject_token_type: broker.subject_token_type().to_owned(),
             client_id: broker.client_id.clone(),
+            spellings: spellings(&broker.client_id, &client_secret),
             client_secret,
             authorization,
-            spellings,
             http,
             egress,
             log: LogLimit::new(LOG_EVERY),
@@ -383,7 +243,7 @@ impl BrokerClient {
     ) -> Result<Fetched, FetchError> {
         self.ask(statement, target).await.map_err(|failure| {
             self.log_failure(&failure, statement, target);
-            failure.error()
+            error_of(&failure)
         })
     }
 
@@ -410,17 +270,8 @@ impl BrokerClient {
         if let Some(value) = &self.authorization {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
-        let resp = request.send().await.map_err(no_answer)?;
+        let resp = send(request).await?;
         let status = resp.status();
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(Failure::Busy {
-                status: status.as_u16(),
-                retry_after_seconds: retry_after(resp.headers()),
-            });
-        }
-        if status.is_redirection() {
-            return Err(Failure::rule(status, "the answer is a redirect"));
-        }
         if status != StatusCode::OK && !status.is_client_error() {
             return Err(Failure::rule(status, "the status is not 200"));
         }
@@ -458,11 +309,7 @@ impl BrokerClient {
             fields.push(("client_id", &self.client_id));
             fields.push(("client_secret", &self.client_secret));
         }
-        // Room for every byte as `%xx`, so that growing leaves no copy of the secret behind.
-        let room = fields.iter().map(|(k, v)| k.len() + 3 * v.len() + 2).sum();
-        let mut form = form_urlencoded::Serializer::new(String::with_capacity(room));
-        form.extend_pairs(fields);
-        Bytes::from_owner(Zeroizing::new(form.finish().into_bytes()))
+        form_body(fields)
     }
 
     /// The token of a `200` answer.
@@ -548,9 +395,9 @@ impl BrokerClient {
         };
         let said = Said {
             status: status.as_u16(),
-            error,
+            error: Zeroizing::new(error),
             description: match answer.error_description {
-                Some(Value::String(text)) => Some(text),
+                Some(Value::String(text)) => Some(Zeroizing::new(text)),
                 _ => None,
             },
         };
@@ -644,11 +491,7 @@ impl BrokerClient {
         said: &'a Said,
         statement: &str,
     ) -> (Cow<'a, str>, Cow<'static, str>) {
-        let error = if REGISTERED_CODES.contains(&said.error.as_str()) {
-            Cow::Borrowed(said.error.as_str())
-        } else {
-            self.shown(&said.error, MAX_CODE, statement)
-        };
+        let error = code_shown(&said.error, |text, max| self.shown(text, max, statement));
         let description = match &said.description {
             Some(text) => self.shown(text, MAX_DESCRIPTION, statement),
             None => Cow::Borrowed("(none)"),
@@ -670,144 +513,18 @@ impl BrokerClient {
                     .windows(SIGNATURE_RUN)
                     .any(|w| runs.contains(w))
         };
-        // The second is the text with form encoding undone, whatever the case of its digits.
-        if repeats(text)
-            || form_urlencoded::parse(text.as_bytes()).any(|(k, v)| repeats(&k) || repeats(&v))
-        {
-            return Cow::Borrowed("(left out: it repeats the client secret or the statement)");
-        }
-        Cow::Owned(quoted(text, max))
+        let left_out = "(left out: it repeats the client secret or the statement)";
+        shown(text, max, left_out, repeats)
     }
 }
 
-/// The client for `token_url`, without the CAs of the entry.
-fn http_client(token_url: &str, egress: Option<&ClientEgress>) -> reqwest::ClientBuilder {
-    let b = attenuo_tls::http_client_builder(attenuo_tls::Peer::TokenBroker)
-        .timeout(REQUEST_TIMEOUT)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0);
-    match egress {
-        // No proxy, and every name through the tenant's rule.
-        Some(egress) => egress.apply(b),
-        None => {
-            let b = pin_localhost(b);
-            if url_host_is_loopback(token_url) {
-                b.no_proxy()
-            } else {
-                b
-            }
-        }
-    }
-}
-
-/// `text` form-encoded (`application/x-www-form-urlencoded`).
-fn form_encoded(text: &str) -> String {
-    form_urlencoded::byte_serialize(text.as_bytes()).collect()
-}
-
-/// The text of a member, when it is there and is text.
-fn text(value: &Option<Value>) -> Option<&str> {
-    value.as_ref()?.as_str()
-}
-
-/// A number of seconds that is whole and not negative, also one written as `3600.0` or `3.6e3`.
-/// One too large for the type is the largest. A number in a string is none: RFC 6749 has a JSON
-/// number there, and no broker that this feature works with is known to send a string.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn whole_seconds(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        let seconds = value.as_f64()?;
-        // The cast stops at the largest `u64`.
-        (seconds >= 0.0 && seconds.fract() == 0.0).then_some(seconds as u64)
-    })
-}
-
-/// `Retry-After` in seconds, at most [`MAX_RETRY_AFTER`]. `None` when there is none, more than
-/// one, or one that is not a number of seconds.
-fn retry_after(headers: &header::HeaderMap) -> Option<u64> {
-    let mut values = headers.get_all(header::RETRY_AFTER).iter();
-    let value = values.next()?.to_str().ok()?.trim();
-    if values.next().is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // Digits that do not fit are a number above every limit.
-    Some(value.parse().unwrap_or(u64::MAX).min(MAX_RETRY_AFTER))
-}
-
-/// The whole body of an answer, of at most [`MAX_ANSWER_BYTES`].
-async fn whole_body(mut resp: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let status = resp.status();
-    let too_large = || Failure::rule(status, "the answer is larger than 64 KiB");
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_ANSWER_BYTES as u64)
-    {
-        return Err(too_large());
-    }
-    // Room for all of it at once, so that growing leaves no copy of a token behind.
-    let mut body = Zeroizing::new(Vec::with_capacity(MAX_ANSWER_BYTES));
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) if body.len() + chunk.len() > MAX_ANSWER_BYTES => {
-                return Err(too_large());
-            }
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-            Ok(None) => return Ok(body),
-            Err(e) if e.is_timeout() => return Err(no_answer(e)),
-            Err(_) => return Err(Failure::rule(status, "the answer ends before its end")),
-        }
-    }
-}
-
-/// Why there is no status line, or no whole answer in time.
-fn no_answer(e: reqwest::Error) -> Failure {
-    let not_http = {
-        let mut at: Option<&(dyn std::error::Error + 'static)> = Some(&e);
-        std::iter::from_fn(|| {
-            let this = at?;
-            at = this.source();
-            Some(this)
-        })
-        .filter_map(|e| e.downcast_ref::<hyper::Error>())
-        .any(hyper::Error::is_parse)
-    };
-    let (no_connection, timed_out) = (e.is_connect(), e.is_timeout());
-    let cause = error_chain(&e.without_url());
-    if no_connection {
-        Failure::NoConnection(cause)
-    } else if timed_out {
-        Failure::TimedOut(cause)
-    } else if not_http {
-        Failure::Unusable {
-            status: None,
-            why: Why::Rule("the answer is not HTTP"),
-        }
-    } else {
-        Failure::Closed(cause)
-    }
-}
-
-/// The first `max` characters of `text` between quotes, with every control character, every
-/// character that does not show ([`is_invisible`]), every white space but a space, `"` and `\`
-/// escaped. So a text cannot end its field, start a line or read as another text.
-fn quoted(text: &str, max: usize) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars().take(max) {
-        match c {
-            '"' | '\\' => out.extend(['\\', c]),
-            c if c.is_control() || is_invisible(c) || (c.is_whitespace() && c != ' ') => {
-                out.extend(c.escape_unicode());
-            }
-            c => out.push(c),
-        }
-    }
-    if text.chars().nth(max).is_some() {
-        out.push_str("...");
-    }
-    out.push('"');
-    out
-}
+// Names that the tests below take from here.
+#[cfg(test)]
+use {
+    crate::token_endpoint::form_encoded,
+    base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    base64::Engine as _,
+};
 
 #[cfg(test)]
 #[path = "broker_tests.rs"]

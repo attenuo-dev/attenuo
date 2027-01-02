@@ -114,6 +114,8 @@ cryptoki = { version = "0.12.1", default-features = false }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 clap = { version = "4", features = ["derive"] }
 toml = "1"
+# The lexer `toml` itself reads with: a tenant's file is counted with it before it is parsed.
+toml_parser = "1"
 serde_urlencoded = "0.7"
 form_urlencoded = "1"
 serde_path_to_error = "0.1"
