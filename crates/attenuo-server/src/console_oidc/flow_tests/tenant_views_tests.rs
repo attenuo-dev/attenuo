@@ -36,6 +36,27 @@ pub(super) async fn start(alpha_token: &str) -> H {
     start_with(alpha_token, None).await
 }
 
+/// Take the console role of `alpha` out of its file, and reload the tenants.
+pub(super) async fn take_alphas_role_away(h: &H) {
+    let file = h
+        .dir
+        .path()
+        .join("tenants/alpha")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let start = text.find("[[console_roles]]").unwrap();
+    let end = text[start..].find("[[operators]]").unwrap() + start;
+    std::fs::write(&file, format!("{}{}", &text[..start], &text[end..])).unwrap();
+    let r = client()
+        .post(h.admin.url("/admin/tenants/reload"))
+        .bearer_auth(ADMIN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{:?}", r.text().await);
+}
+
 /// [`start`], with `[admin_ui.scim]` accepted when it is given.
 async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSection>) -> H {
     let dir = tempfile::tempdir().unwrap();
@@ -1113,23 +1134,7 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
     let (st, who) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(who["roles"]["tenants"][0]["tenant"], "alpha", "{who}");
-    let file = h
-        .dir
-        .path()
-        .join("tenants/alpha")
-        .join(crate::tenancy::spec::TENANT_FILE);
-    let text = std::fs::read_to_string(&file).unwrap();
-    let start = text.find("[[console_roles]]").unwrap();
-    let end = text[start..].find("[[operators]]").unwrap() + start;
-    std::fs::write(&file, format!("{}{}", &text[..start], &text[end..])).unwrap();
-    let r = client()
-        .post(h.admin.url("/admin/tenants/reload"))
-        .bearer_auth(ADMIN)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "{:?}", r.text().await);
+    take_alphas_role_away(&h).await;
     let key = session_key(&session);
     let now = h.state.now().unix_timestamp();
     assert!(h

@@ -41,6 +41,9 @@ const METHODS: &[(&str, &str)] = &[
 /// Calls on a method router that add no method.
 const LAYERS: &[&str] = &["layer", "route_layer", "with_state"];
 
+/// Functions that take a method router and return it with layers on its methods.
+const WRAPPERS: &[&str] = &["placed"];
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -173,6 +176,9 @@ fn methods_of(router: &str, file: &Path, path: &str) -> Vec<&'static str> {
         let name = name.rsplit("::").next().unwrap_or(name);
         if let Some((_, m)) = METHODS.iter().find(|(f, _)| *f == name) {
             out.push(*m);
+        } else if WRAPPERS.contains(&name) {
+            let (inner, _) = until_close(&rest[open + 1..]);
+            out.extend(methods_of(inner, file, path));
         } else if !LAYERS.contains(&name) {
             panic!(
                 "{}: the method router of `{path}` calls `{name}(..)`; teach \

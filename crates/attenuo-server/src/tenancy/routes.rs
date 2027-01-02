@@ -278,7 +278,11 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
         return tenant_unknown().into_response();
     };
     let revoke = crate::limits::is_tenant_revoke(&req);
-    let tenant = match resolve_for(&state, &id, revoke).await {
+    let (tenant, waited) = crate::place::waited(resolve_for(&state, &id, revoke)).await;
+    if waited {
+        crate::console_oidc::look_up_again(&mut req);
+    }
+    let tenant = match tenant {
         Ok(tenant) => tenant,
         Err(NoState::Unknown) => return tenant_unknown().into_response(),
         Err(NoState::Busy) => {
