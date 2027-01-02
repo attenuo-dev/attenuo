@@ -1868,7 +1868,7 @@ async fn a_tenant_at_its_room_for_long_bodies_leaves_others_theirs() {
     .largest();
     let room = state.body_rooms.known_of(Some("alpha"));
     let medium = largest / crate::body_rooms::MEDIUM_IN_LARGE;
-    let medium = std::iter::repeat_n(medium, 2 * crate::body_rooms::KNOWN.medium.tenant as usize);
+    let medium = (0..2 * crate::body_rooms::KNOWN.medium.tenant).map(|_| medium);
     let held: Vec<_> = (medium.chain([largest]).enumerate())
         .map(|(i, units)| {
             let run = format!("run {i}");

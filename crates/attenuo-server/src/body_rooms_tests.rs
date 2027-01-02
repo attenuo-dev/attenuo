@@ -224,6 +224,17 @@ fn an_agent_has_three_quarters_of_what_its_tenant_has() {
             }
             assert!(of.take(of_agent("new", "a"), MEDIUM / 2).is_none());
         }
+        // What it has of one size is not counted in the other.
+        let room = room_times(KNOWN, times);
+        let of = BodyRooms::of(&room, None);
+        let medium: Vec<_> = (0..15 * times)
+            .map(|i| of.take(of_agent(&i.to_string(), "a"), MEDIUM).unwrap())
+            .collect();
+        let large: Vec<_> = (0..2 * times)
+            .map(|i| of.take(of_agent(&i.to_string(), "a"), LARGE).unwrap())
+            .collect();
+        drop((medium, large));
+        assert_empty(&room);
         // The one large place of a tenant is for any of its agents.
         let room = room_times(KNOWN, times);
         let of = BodyRooms::of(&room, Some("t"));
