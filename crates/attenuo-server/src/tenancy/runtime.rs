@@ -265,6 +265,7 @@ fn build_checked(
         crate::authz::Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
             .with_recorded(stores.recorded.clone())
             .with_tenant(spec.id.clone())
+            .with_turns(default.pipeline.turns().cloned())
             .with_nul_free_rejections(state.leadership.has_lease())
             .with_metrics(state.metrics.clone())
             .with_approval_ttl(c.approvals.ttl())

@@ -5,6 +5,9 @@
 //! decision. The real implementation (token verification + policy engine + audit log) plugs in
 //! behind this trait; tests use `testing::StaticAuthorizer` (behind the `testing` feature).
 
+use std::any::Any;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -457,6 +460,33 @@ pub struct Authenticated {
     pub resources: Vec<String>,
 }
 
+tokio::task_local! {
+    static ROOM: Room;
+}
+
+/// Room to record a message ([`Authorizer::room_to_record`]). It is free again when the last
+/// clone is dropped.
+#[derive(Debug, Clone)]
+pub struct Room(#[allow(dead_code)] Arc<dyn Any + Send + Sync>);
+
+impl Room {
+    /// Room that is free again when `held` is dropped.
+    pub fn new(held: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(held))
+    }
+
+    /// Run `work` with this room: [`Room::current`] is this one in it.
+    pub async fn hold<F: Future>(self, work: F) -> F::Output {
+        ROOM.scope(self, work).await
+    }
+
+    /// The room that the message being recorded has already. An implementation that records on
+    /// another task takes it along, so that the room is not free before the record is written.
+    pub fn current() -> Option<Self> {
+        ROOM.try_with(Clone::clone).ok()
+    }
+}
+
 /// Authentication and authorization, as the proxy sees it.
 #[async_trait]
 pub trait Authorizer: Send + Sync {
@@ -694,6 +724,17 @@ pub trait Authorizer: Send + Sync {
         let _ = (chain, server, session_digest, now);
     }
 
+    /// Room to record one message of a stream, or `None` when this authorizer keeps no count of
+    /// what it records at once (the default). The proxy asks before it makes the value that is
+    /// recorded, and reads no further in the stream until it has been recorded: a message waits
+    /// for room as bytes and not as a parsed value, and when the client has gone it is dropped
+    /// and not recorded. The room is held ([`Room::hold`]) while
+    /// [`Authorizer::record_result`] and [`Authorizer::record_upstream_message`] run for the
+    /// message: see [`Room::current`].
+    async fn room_to_record(&self) -> Option<Room> {
+        None
+    }
+
     /// Record the upstream's answer to an allowed request of any method that gets a decision
     /// (`tools/call`, `resources/read`, `tasks/result`, ...;
     /// [`crate::label::is_labelled_method`]) before the proxy relays it (output labelling,
@@ -701,6 +742,9 @@ pub trait Authorizer: Send + Sync {
     /// `is_error`, or the whole message when it holds more than one of these; `decision_id` is the id the call's decision returned. `call` names the call
     /// and its chain as the call's decision record does, with the digest of its arguments and
     /// not the arguments: what the proxy keeps of a call while it waits.
+    ///
+    /// `result` is counted so that an implementation can work on it on another thread without a
+    /// copy. It should have let go of its own count when it returns, else the proxy copies it.
     ///
     /// Implementations that keep an audit log must append a `tool_result` record and, for an
     /// untrusted result, add a label to the delegation run's taint state. `Err` carries a
@@ -711,7 +755,7 @@ pub trait Authorizer: Send + Sync {
         &self,
         call: &ResultCall,
         decision_id: Uuid,
-        result: &Value,
+        result: &Arc<Value>,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<(), String> {
@@ -737,7 +781,7 @@ pub trait Authorizer: Send + Sync {
     async fn record_upstream_message(
         &self,
         message: &ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         now: OffsetDateTime,
     ) -> Result<(), String> {
         let _ = (message, value, now);

@@ -53,6 +53,9 @@ pub struct ArgTaint {
     /// Set when the span index could not be read (every unpinned argument then counts), or an
     /// argument was too large to look up ([`MAX_ARG_PROBES`]; that argument then counts).
     pub error: Option<String>,
+    /// No turn came to match the arguments (`super::turns`): every unpinned one counts, and the
+    /// call is denied for the wait.
+    pub(super) no_turn: bool,
 }
 
 /// `labels.untrusted_args` as JSON: `[{arg, seq, kind}]`, `seq` omitted for `unreadable`. What

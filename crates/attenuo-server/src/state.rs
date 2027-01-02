@@ -927,6 +927,7 @@ impl AppState {
         let mut pipeline = Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
             .with_recorded(stores.recorded.clone())
             .with_tenant(stores.leases.tenant().clone())
+            .with_turns(at_start.is_some().then(|| config.limits.turns()))
             // Postgres cannot record U+0000: a rejection record names the caller's text
             // without it (the request is refused either way).
             .with_nul_free_rejections(leadership.has_lease())
@@ -1861,9 +1862,10 @@ impl AppState {
         let state = Arc::clone(self);
         // Carry the caller's span and trace context onto the blocking thread.
         let carry = crate::telemetry::Carry::capture();
-        match tokio::task::spawn_blocking(move || on_blocking_thread(|| carry.run(|| f(&state))))
-            .await
-        {
+        // The guard is this future's: when the request goes, its work leaves the line of turns.
+        let (asker, _present) = crate::authz::turns::Asker::new();
+        let run = move || on_blocking_thread(|| carry.run(|| asker.scope(|| f(&state))));
+        match tokio::task::spawn_blocking(run).await {
             Ok(r) => r,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
         }
