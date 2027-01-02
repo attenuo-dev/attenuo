@@ -214,6 +214,51 @@ their behalf.
 - Respond to review with new commits rather than force-pushing while review is in progress, so comments keep their context. Squash or tidy at the end if asked.
 - CI must be green. Do not add `#[allow(...)]` or ignore a cargo-deny finding to get there without saying why in the PR.
 
+## Reviewing your first pull request
+
+Anyone can review a change. Pick one [open pull request](https://github.com/attenuo-dev/attenuo/pulls)
+and one claim you can check, such as whether the documented command works on
+a fresh checkout. Read the linked issue and the tests alongside the diff.
+If you find a possible security problem, stop the public discussion of that
+finding and [report it privately](SECURITY.md).
+
+GitHub's **Files changed** view is enough for a reading review. To inspect
+a PR targeting `main` locally, use a full clone with this repository as
+`origin`. Replace `983` with the PR number. These commands leave your working
+tree alone. Check the printed commit against the PR before reporting results.
+
+```sh
+pr=983
+git fetch origin main &&
+base=$(git rev-parse FETCH_HEAD) &&
+git fetch origin "refs/pull/$pr/head" &&
+head=$(git rev-parse FETCH_HEAD) &&
+echo "$head" &&
+git diff --stat "$base...$head" &&
+git diff --check "$base...$head"
+```
+
+Read the changes with `git diff "$base...$head"`. Before running any PR code,
+including build scripts, inspect it and use an isolated environment without
+credentials or access to live services. Start with the [local checks](#start-with-the-part-you-changed)
+for that area. For an authorization change, look for both a permitted request
+and one that must be refused. For a fix, check whether the regression test
+would have caught the old behaviour.
+
+Leave a comment with the commit, what you checked, what you saw and what
+remains untested. For example:
+
+> At `<commit>`, the documented Linux command passed in a fresh Python 3.12
+> environment. I checked that the sign-off tests ran. I haven't tried macOS.
+
+Point to a specific line for a requested change and explain its effect.
+When the author pushes again, compare the new commit with the one you
+reviewed and recheck affected claims. If you'd like to review an area
+regularly, share the area and examples of your reviews in
+[Discussions](https://github.com/attenuo-dev/attenuo/discussions).
+[Governance](GOVERNANCE.md#roles) describes the formal roles and
+[MAINTAINERS.md](MAINTAINERS.md) lists the current team.
+
 ## Definition of done
 
 A change is done when all of the following hold:
