@@ -600,6 +600,9 @@ fn world() -> &'static World {
                     require_listed_tools: require_listed,
                     max_upstream_body_bytes: 1024 * 1024,
                     max_request_body_bytes: MAX_BODY,
+                    max_request_body_values:
+                        attenuo_proxy::request_body::DEFAULT_MAX_BODY_VALUES,
+                    body_room: None,
                     session_ttl: std::time::Duration::from_secs(60),
                     max_sessions: 64,
                     max_sessions_per_principal: 64,

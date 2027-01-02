@@ -59,6 +59,19 @@ pub fn free_port() -> std::net::SocketAddr {
     );
 }
 
+/// The answer to `req`, sent again when the connection breaks: a server that refuses a long body
+/// before it was read closes the connection, and then the answer can be lost to a client that is
+/// still sending.
+pub async fn answer_of(req: reqwest::RequestBuilder) -> reqwest::Response {
+    for _ in 0..20 {
+        let again = req.try_clone().expect("a body in memory");
+        if let Ok(answer) = again.send().await {
+            return answer;
+        }
+    }
+    req.send().await.expect("an answer")
+}
+
 /// Lower-case hex SHA-256 of `s`, the form of a `secret_sha256` in the server config.
 pub fn sha256_hex(s: &str) -> String {
     use sha2::Digest;

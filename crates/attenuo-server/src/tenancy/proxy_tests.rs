@@ -1849,6 +1849,72 @@ async fn a_full_mcp_rate_table_of_one_tenant_refuses_no_other_tenant() {
     }
 }
 
+/// A tenant whose long request bodies take all of its room gets `overloaded` for one more, at its
+/// proxy and its AuthZEN routes, and its short bodies are read. Another tenant and the default
+/// one read long bodies beside it. `[limits] max_body_values` binds at a tenant's routes too.
+#[tokio::test]
+async fn a_tenant_at_its_room_for_long_bodies_leaves_others_theirs() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.max_body_values = 1_000;
+    let (app, state) = f.server();
+    let largest = attenuo_proxy::request_body::BodyLimits {
+        bytes: f.config.proxy.max_request_body_bytes,
+        values: 1_000,
+    }
+    .largest();
+    let room = state.body_rooms.known_of(Some("alpha"));
+    let held: Vec<_> = (0..crate::body_rooms::KNOWN.tenant)
+        .map(|i| room.take(&format!("run {i}"), largest).unwrap())
+        .collect();
+
+    let long = |mut body: Value| {
+        body["pad"] = json!("a".repeat(200_000));
+        body
+    };
+    let many = |mut body: Value| {
+        body["pad"] = json!(vec![0; 1_000]);
+        body
+    };
+    for (tenant_id, prefix) in [("alpha", "/t/alpha"), ("beta", "/t/beta"), ("default", "")] {
+        let full = tenant_id == "alpha";
+        let (token, _) = mint_root(&state, tenant(&state, tenant_id).await.as_ref());
+        let at_proxy = async |body: Value| {
+            let path = format!("{prefix}/mcp/github");
+            mcp(&app, "POST", &path, Some(&token), None, &[], Some(body)).await
+        };
+        let at_authzen = async |body: Value| {
+            let path = format!("{prefix}/access/v1/evaluation");
+            let auth = bearer(&token);
+            send(&app, "POST", &path, &[("authorization", &auth)], Some(body)).await
+        };
+        let r = at_proxy(long(initialize())).await;
+        if full {
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+            assert_eq!(r.code(), "overloaded", "{:?}", r.body);
+            assert_eq!(r.headers["retry-after"], "1");
+        } else {
+            assert_eq!(r.status, StatusCode::OK, "{tenant_id}: {:?}", r.body);
+        }
+        let r = at_authzen(long(authzen_body("read_file"))).await;
+        let want = match full {
+            true => StatusCode::SERVICE_UNAVAILABLE,
+            false => StatusCode::OK,
+        };
+        assert_eq!(r.status, want, "{tenant_id}: {}", r.json());
+
+        let r = at_proxy(initialize()).await;
+        assert_eq!(r.status, StatusCode::OK, "{tenant_id}: {:?}", r.body);
+        let r = at_proxy(many(initialize())).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", r.body);
+        let r = at_authzen(many(authzen_body("read_file"))).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.json());
+    }
+    drop(held);
+    assert_eq!(state.body_rooms.held(), (0, 0));
+}
+
 /// GET (the listen stream) and DELETE with a session id of another tenant are unknown there:
 /// A's at B and at the default tenant, and the default tenant's at A (`404 session_unknown`),
 /// and nothing goes upstream, so neither session ends. A's and the default tenant's sessions

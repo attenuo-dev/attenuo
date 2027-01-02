@@ -39,6 +39,7 @@ use super::turns::{Asker, Held, NoTurn, RunLock, Turns};
 use super::usage::{micros, record_usage, run_usage_charges, UsageInputs};
 use super::windows::{read_windows, user_stripe, USER_LOCK_STRIPES};
 mod recheck;
+pub(crate) use recheck::KeptCall;
 
 use super::{
     ArgTaint, BudgetView, CounterSource, LimitHit, RunLabels, SharedPolicy, MAX_ARG_PROBES,
@@ -298,6 +299,30 @@ pub(super) fn arg_probes<'a>(call: &'a ToolCall, pinned: &BTreeSet<String>) -> A
         }
     }
     out
+}
+
+/// The most bytes of text in the arguments of a short call ([`is_short`]).
+pub(crate) const SHORT_TEXTS: usize = 16 * 1024;
+
+/// Whether the texts and names in the arguments of `call` have at most [`SHORT_TEXTS`] bytes. To
+/// compare them takes less memory than the request body may hold anyway, so it waits for nobody.
+fn is_short(call: &ToolCall) -> bool {
+    use serde_json::Value;
+
+    /// What is left of `room` after the texts in `value`, if anything.
+    fn after(value: &Value, room: usize) -> Option<usize> {
+        match value {
+            Value::String(s) => room.checked_sub(s.len()),
+            Value::Array(all) => all.iter().try_fold(room, |room, v| after(v, room)),
+            Value::Object(all) => all.iter().try_fold(room, |room, (name, v)| {
+                after(v, room.checked_sub(name.len())?)
+            }),
+            Value::Null | Value::Bool(_) | Value::Number(_) => Some(room),
+        }
+    }
+    let all = &mut call.arguments.values();
+    all.try_fold(SHORT_TEXTS, |room, v| after(v, room))
+        .is_some()
 }
 
 /// The entries of `found` a decision carries, at most [`MAX_UNTRUSTED_ARG_ENTRIES`], in the order
@@ -623,6 +648,14 @@ impl Pipeline {
         self.metrics.observe_turn_wait(waiting.elapsed());
         let _turn = turn?;
         Some(work())
+    }
+
+    /// The turn to compare the texts of `call`, which take many times their bytes in memory
+    /// meanwhile, when there is no line for it: without tenancy a call that is not
+    /// [short](is_short) waits for a turn of a core ([`crate::cpu_turn`]).
+    fn turn_of_a_core(&self, call: &ToolCall) -> Option<crate::cpu_turn::CpuTurn<'static>> {
+        let needed = self.turns.is_none() && !is_short(call);
+        needed.then(|| crate::cpu_turn::turns().take())
     }
 
     /// [`in_turn`](Self::in_turn) for work that is done whether or not its request still waits
@@ -2184,7 +2217,10 @@ impl Pipeline {
             fingerprinted,
             too_large,
             pairs: _,
-        }) = self.in_turn(until, || arg_probes(call, &pinned))
+        }) = self.in_turn(until, || {
+            let _core = self.turn_of_a_core(call);
+            arg_probes(call, &pinned)
+        })
         else {
             let names = call.arguments.keys().map(String::as_str);
             let all: Vec<&str> = names.filter(|n| !pinned.contains(*n)).collect();

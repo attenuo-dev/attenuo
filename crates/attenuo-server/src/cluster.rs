@@ -2172,6 +2172,9 @@ impl Leadership {
 mod hang_watchdog;
 
 #[cfg(test)]
+pub(crate) use tests::{proxy_sources, sources};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3110,13 +3113,13 @@ mod tests {
     }
 
     /// The sources of the server, without tests, comments, and (with `squeeze`) blanks.
-    fn sources(squeeze: bool) -> Vec<(String, String)> {
+    pub(crate) fn sources(squeeze: bool) -> Vec<(String, String)> {
         sources_of("src", "", squeeze)
     }
 
     /// The sources of the proxy crate, which the server mounts (its MCP sessions and the
     /// answers it awaits), named `proxy/<path>`.
-    fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
+    pub(crate) fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
         sources_of("../attenuo-proxy/src", "proxy/", squeeze)
     }
 
@@ -3467,11 +3470,13 @@ mod tests {
             ("authz/turns.rs", 6, "the line of turns for policy work, who waits in it and whether their request is still there, and the run and user locks: they say when a decision is made, not what it is"),
             ("audit_export/mod.rs", 6, "the export thread's state: each step acts in one term (Workers), and a batch of an earlier term is never sent; a test record of the kind of background work the thread ran as"),
             ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
+            ("body_rooms.rs", 1, "what the long request bodies in progress hold of their rooms, by caller and by tenant: taken and given back with each request, and it only refuses one more"),
             ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
             ("cluster.rs", 55, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains of tenants that are not served, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, how many changes asked for a record of the digests in force and which of them the last try covered, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests, and for the report alone what the last refused takeover and the last load refused, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cpu_turn.rs", 3, "how many calls compare long arguments now, and the signal that one ended: it says when that is done, not what comes of it"),
             ("delegated_keys/mod.rs", 3, "the end of the keys' thread, the lock that holds that end off while a new key is recorded and published, and whether the thread runs"),
             ("delegated_keys/manager.rs", 8, "the keys the thread made, the certificates it read and the withdrawal still owed to the store, all of one (term, epoch) and dropped with it; the lock that makes one key at a time; the hold of a keys reload on the first of these locks; and whether its last try failed or has to wait, or the rows of a new term are not read yet, which only the metrics and readiness show. What of them is in force goes there through change_memory"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
@@ -3484,6 +3489,7 @@ mod tests {
             ("encryption/run_limits.rs", 2, "the keys of the run limits that a server with [encryption] opens before it serves, given once at start, and whether they did not open (ADR-0040): only readiness and the metrics read it, and a call that needs such a key asks the store itself"),
             ("encryption/sealer.rs", 1, "a tenant's value sealer (ADR-0040): the lock under which one operation at a time writes key records to the chain; it holds nothing, and no config reaches it yet"),
             ("forwarded.rs", 4, "log counters"),
+            ("place.rs", 1, "what one request holds until it and its work have ended: gone with the request"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
             ("idp/wag.rs", 4, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before; and a test hook"),
             (

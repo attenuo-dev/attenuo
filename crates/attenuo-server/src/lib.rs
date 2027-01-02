@@ -126,6 +126,7 @@ pub mod config;
 mod connect;
 pub mod console_oidc;
 pub mod console_scim;
+pub(crate) mod cpu_turn;
 mod delegated_keys;
 #[cfg(test)]
 pub(crate) mod delivery_proxy_tests;
@@ -186,6 +187,7 @@ pub mod rollback;
 // Used by the integration tests.
 pub mod routes;
 // Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
+pub(crate) mod body_rooms;
 pub(crate) mod session_shares;
 // The listener that the console's identity provider calls (ADR-0045).
 pub(crate) mod scim;
@@ -822,7 +824,9 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     // Validated in `AppState::from_config`.
     let mut proxy_config = config
         .proxy
-        .apply(ProxyConfig::new(config.server.listen, upstreams));
+        .apply(ProxyConfig::new(config.server.listen, upstreams))
+        .with_max_request_body_values(state.body_rooms.max_values())
+        .with_body_room(state.body_rooms.known_of(None));
     // With tenancy on, the default tenant's sessions count in the whole of `[proxy]
     // max_sessions` that the tenants' shares are part of ([`session_shares`]). Off, nothing
     // changes: `max_sessions` alone bounds them.
