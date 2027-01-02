@@ -81,12 +81,14 @@ pub(crate) fn keep<T: Held + 'static>(held: T) -> Result<(), T> {
 /// `work`, holding the place of the request that calls this, for a task that goes on when the
 /// request's handler is dropped.
 pub(crate) fn along<F: Future>(work: F) -> impl Future<Output = F::Output> {
-    let place = current();
-    async move {
-        match place {
-            Some(place) => PLACE.scope(place, work).await,
-            None => work.await,
-        }
+    along_with(current(), work)
+}
+
+/// The same with a `place` from [`current`], for a part of such a task: the rest of it holds none.
+pub(crate) async fn along_with<F: Future>(place: Option<Arc<Place>>, work: F) -> F::Output {
+    match place {
+        Some(place) => PLACE.scope(place, work).await,
+        None => work.await,
     }
 }
 

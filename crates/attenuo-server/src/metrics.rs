@@ -664,15 +664,17 @@ pub const UNDO_KINDS: [&str; 4] = [
 
 /// The tools of `admin_actions_unaudited_total`: the actions that stand without
 /// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] without the
-/// promotion, a budget refund, and a new group of console accounts), and
+/// promotion, a budget refund, the delete of a user's connections, and a new group of console
+/// accounts), and
 /// [`UNAUDITED_FOR_A_KEY`].
-pub const UNAUDITED_TOOLS: [&str; 13] = [
+pub const UNAUDITED_TOOLS: [&str; 14] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
     attenuo_audit::SLACK_TOOLS[4],
     "admin.budget.refund",
+    crate::connect::deletion::TOOL,
     attenuo_audit::ACCOUNT_DEACTIVATE_TOOL,
     attenuo_audit::ACCOUNT_DELETE_TOOL,
     crate::scim::group_calls::CREATE_TOOL,
@@ -3051,8 +3053,8 @@ impl Metrics {
              admin.operators.reload, admin.agents.reload, admin.keys.withdraw, \
              admin.console.accounts.deactivate, admin.console.accounts.delete, \
              admin.console.groups.create, admin.console.groups.change, \
-             admin.console.groups.delete, admin.budget.refund): the audit log failed, or it was \
-             at its bound of unsigned entries while the external signer could not sign and the \
+             admin.console.groups.delete, admin.budget.refund, admin.connections.delete): the \
+             audit log failed, or it was at its bound of unsigned entries while the external signer could not sign and the \
              checkpoint slack was used up. The record each would have had is in the error log.",
             "counter",
         );

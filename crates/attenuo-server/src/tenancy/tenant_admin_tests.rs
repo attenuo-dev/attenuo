@@ -104,6 +104,7 @@ fn request(path_of: &str, method: &str, route: &str, of: &Objects) -> (String, O
             body
         }
         "/admin/leases/revoke" => json!({"chain_id": of.other_lease.0, "reason": "test"}),
+        "/admin/connections/delete" => json!({"issuer": "https://idp.example", "user_key": "u"}),
         "/admin/approvals/{id}" => json!({"decision": "grant"}),
         _ => json!({}),
     });
@@ -200,6 +201,8 @@ fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects, entrie
         }
         ("POST", "/admin/approvals/{id}") => v["state"] == "granted",
         ("POST", "/admin/leases/revoke") => v["revoked_count"] == 1,
+        // `beta` has no connect pages. `connect_deletion_tests` has tenants with them.
+        ("POST", "/admin/connections/delete") => v["code"] == "not_found",
         ("POST", "/admin/leases/{lease_id}/revoke") => v["revoked"] == 1,
         ("POST", "/admin/policies/reload" | "/admin/keys/reload") => v["tenant"] == "beta",
         _ => false,
@@ -320,6 +323,10 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
             r if r.contains("{lease_id}") || r.contains("{id}") || r.contains("refund") => {
                 assert_eq!(a.status, StatusCode::NOT_FOUND, "{method} {route}: {text}");
             }
+            // No tenant here has connect pages.
+            "/admin/connections/delete" => {
+                assert_eq!(a.status, StatusCode::NOT_FOUND, "{method} {route}: {text}");
+            }
             _ => assert_eq!(a.status, StatusCode::OK, "{method} {route}: {text}"),
         }
         assert_eq!(rows(&file, Some("beta")), before, "{method} {route}");
@@ -346,7 +353,11 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         let (path, body) = request("beta", method, route, &beta);
         let a = send(&app, method, &path, &[("authorization", &betas)], body).await;
         let text = String::from_utf8_lossy(&a.bytes).into_owned();
-        let right = a.status == StatusCode::OK
+        let status = match *route {
+            "/admin/connections/delete" => StatusCode::NOT_FOUND,
+            _ => StatusCode::OK,
+        };
+        let right = a.status == status
             && is_betas_answer(method, route, &text, &beta, own)
             && !of_alpha.iter().any(|part| text.contains(part));
         if !right {

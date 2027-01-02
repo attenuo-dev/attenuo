@@ -9,6 +9,7 @@
 //! - [`IDLE_SECONDS`] without use, or [`LIFE_SECONDS`] in all, by the server's clock. A clock that
 //!   went back by more than [`CLOCK_STEP_SECONDS`] ends the sessions used after the time it shows.
 //! - A new sign-in in the same browser, or a sign-out.
+//! - An operator deletes the connections of its user ([`Sessions::end_all_of`]).
 //! - The limits: [`PER_USER`], [`PER_TENANT`], [`IN_ALL`] (see [`Sessions::begin`]).
 //! - The term of the leader it was made in is over. The node that leads next has none of them, and
 //!   this one does not take them up again when it leads another time.
@@ -432,6 +433,18 @@ impl Sessions {
         if let Some(of) = self.lock().at(place) {
             of.sessions.remove(id);
         }
+    }
+
+    /// End every session of `user` at `place`, with the flows that were begun in them: how many
+    /// there were.
+    pub(super) fn end_all_of(&self, place: &Arc<Place>, user: &ConnectionUser) -> usize {
+        let mut all = self.lock();
+        let Some(of) = all.at(place) else {
+            return 0;
+        };
+        let before = of.sessions.len();
+        of.sessions.retain(|_, s| s.who.user != *user);
+        before - of.sessions.len()
     }
 
     /// Tests: the lane for the codes of the entry `entry` of `tenant`.

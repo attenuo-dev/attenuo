@@ -5,6 +5,8 @@
 //! decision, a broken audit chain), so scripts can tell the two apart.
 //! `budget refund` also exits 3 when the decision was already refunded, so a retried refund can
 //! be told from one that found nothing to refund (2).
+//! `connection delete` exits 2 when nothing was deleted and no provider that the server signs users
+//! in with has the issuer that was given.
 //! `health` exits 1, never 2, when the server is not healthy (Docker reserves 2 in a
 //! `HEALTHCHECK`).
 //! A reader that closes stdout early (`| head`) changes none of these: the output stops and
@@ -68,8 +70,8 @@ use time::OffsetDateTime;
 
 use cli::{
     AdminCmd, AdminKeyCmd, AdminTlsCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd,
-    Cli, Command, EncryptionCmd, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd,
-    PolicyCmd, TenantCmd, TokenCmd,
+    Cli, Command, ConnectionCmd, EncryptionCmd, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd,
+    OperatorCmd, PolicyCmd, TenantCmd, TokenCmd,
 };
 use client::{query_escape, Client};
 use prune_cmd::{audit_prune, PruneArgs};
@@ -597,6 +599,17 @@ async fn run(cli: Cli) -> Result<Outcome> {
             decision_id,
             reason,
         }) => budget_refund(&client?, &decision_id, &reason, json).await,
+        Command::Connection(ConnectionCmd::Delete {
+            issuer,
+            user_key,
+            reason,
+        }) => {
+            let mut body = json!({ "issuer": issuer, "user_key": user_key });
+            if let Some(reason) = reason {
+                body["reason"] = json!(reason);
+            }
+            connection_delete(&client?, &body, json, CONNECTION_DELETE_TIMEOUT).await
+        }
         Command::Lease(LeaseCmd::Show { id }) => {
             let resp = client?
                 .admin_get(&format!("/admin/leases/{}", query_escape(&id)))
@@ -1435,6 +1448,60 @@ async fn budget_refund(
             None => Err(e),
         },
     }
+}
+
+/// How long `connection delete` waits for the answer. The server waits for the sign-ins that run,
+/// which wait for the identity provider and for a tool, and then up to 12 seconds for whatever else
+/// is at work on the connections.
+const CONNECTION_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `connection delete`: `POST /admin/connections/delete`. It is the status "no" when nothing was
+/// deleted and the server's settings do not know the issuer. An error that says what was deleted is
+/// printed with that. It waits for the answer for as long as `within`.
+async fn connection_delete(
+    client: &Client,
+    body: &Value,
+    json: bool,
+    within: std::time::Duration,
+) -> Result<Outcome> {
+    let path = "/admin/connections/delete";
+    let answer = client.admin_post_within(path, body, within).await;
+    let resp = match answer {
+        Ok(resp) => resp,
+        Err(mut e) => {
+            let is_timeout = |e: &reqwest::Error| e.is_timeout() && !e.is_connect();
+            if e.chain().any(|c| c.downcast_ref().is_some_and(is_timeout)) {
+                return Err(e.context(format!(
+                    "no answer in {} seconds. The delete goes on at the server: send the same \
+                     call again to know what became of it",
+                    within.as_secs()
+                )));
+            }
+            if let Some(refused) = e.downcast_mut::<client::ApiError>() {
+                if refused.body["connections"].is_object() {
+                    if json {
+                        print_json(&refused.body)?;
+                    }
+                    let said = render::render_connections_left(&refused.body["connections"]);
+                    refused.push_line(&said);
+                }
+            }
+            return Err(e);
+        }
+    };
+    if json {
+        print_json(&resp)?;
+    } else {
+        out!("{}", render::render_connections_deleted(&resp))?;
+    }
+    if resp["issuer_in_force"] == false && resp["deleted"] == 0 {
+        errln!(
+            "error: nothing was deleted, and no [[connect.sign_in]] entry of the server has this \
+             issuer: check --issuer"
+        );
+        return Ok(Outcome::No);
+    }
+    Ok(Outcome::Ok)
 }
 
 /// The exit status and message for a refund the server refused: nothing to refund (404
@@ -3144,6 +3211,33 @@ async fn audit_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that takes the request and gives no answer in time goes on with the delete, and the
+    /// error says so. One that cannot be reached has begun none.
+    #[tokio::test]
+    async fn a_delete_without_an_answer_goes_on_at_the_server() {
+        // The kernel takes the connection, and nobody reads from it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body = json!({ "issuer": "https://idp.example", "user_key": "u1" });
+        let said = async || {
+            let token = Some("connections-test-admin".to_owned());
+            let client = Client::new(&url, None, token, &tls::Tls::default()).unwrap();
+            let within = std::time::Duration::from_secs(1);
+            let error = match connection_delete(&client, &body, false, within).await {
+                Ok(_) => panic!("there was an answer"),
+                Err(error) => error,
+            };
+            format!("{error:#}")
+        };
+        let goes_on = "no answer in 1 seconds. The delete goes on at the server: send the same \
+                       call again to know what became of it";
+        let text = said().await;
+        assert!(text.starts_with(goes_on), "{text}");
+        drop(listener);
+        let text = said().await;
+        assert!(!text.contains("goes on at the server"), "{text}");
+    }
 
     #[test]
     fn refund_refusals_get_their_own_line_and_exit_status() {

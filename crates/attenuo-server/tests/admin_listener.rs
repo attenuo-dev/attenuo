@@ -32,6 +32,7 @@ const ADMIN_REQUESTS: &[(&str, &str)] = &[
     ("POST", "/admin/leases/l-1/revoke"),
     ("GET", "/admin/leases/l-1/tree"),
     ("POST", "/admin/budgets/refund"),
+    ("POST", "/admin/connections/delete"),
     ("GET", "/admin/audit"),
     ("GET", "/admin/audit/verify"),
     ("GET", "/admin/audit/entries/1"),

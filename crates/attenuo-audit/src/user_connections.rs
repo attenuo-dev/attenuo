@@ -661,6 +661,19 @@ pub trait UserConnectionsIn: Send + Sync {
         user: &ConnectionUser,
     ) -> Result<Vec<ConnectionOfUser>, AuditError>;
 
+    /// As [`connections_of_user`](Self::connections_of_user), with every connection at a provider,
+    /// the newest first. More than one is there only when a process stopped between the two steps
+    /// of a sign-in. For whoever deletes all of them and ends each at its provider.
+    ///
+    /// # Errors
+    ///
+    /// As [`connections_of_user`](Self::connections_of_user).
+    fn all_connections_of_user(
+        &self,
+        tenant: &TenantId,
+        user: &ConnectionUser,
+    ) -> Result<Vec<ConnectionOfUser>, AuditError>;
+
     /// Put `credential`, which `provider` gave, in the place of the one in the connection `of`, at
     /// the time `at`, if that connection still has its version: of two calls with one version, one
     /// is made. The user, the provider and the id stay. `provider` is sealed with the credential,

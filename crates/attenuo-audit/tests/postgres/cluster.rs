@@ -836,6 +836,7 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("UserConnectionsIn", "user_connection", Read),
         ("UserConnectionsIn", "connection_by_id", Read),
         ("UserConnectionsIn", "connections_of_user", Read),
+        ("UserConnectionsIn", "all_connections_of_user", Read),
         ("UserConnectionsIn", "replace_connection_credential", Write),
         ("UserConnectionsIn", "mark_connection_sign_in_needed", Write),
         ("UserConnectionsIn", "delete_connection", Write),
@@ -1524,6 +1525,7 @@ fn call(
                 "user_connection" => unit(s.user_connection(&tenant, "github", &user)),
                 "connection_by_id" => unit(s.connection_by_id(&tenant, &of.id)),
                 "connections_of_user" => unit(s.connections_of_user(&tenant, &user)),
+                "all_connections_of_user" => unit(s.all_connections_of_user(&tenant, &user)),
                 "replace_connection_credential" => {
                     unit(s.replace_connection_credential(&tenant, "github", &of, &credential, t))
                 }

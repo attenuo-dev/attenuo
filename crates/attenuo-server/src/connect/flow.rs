@@ -47,6 +47,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::deletes::OfUser;
 use super::pages::{self, Left, NotKept, Older, Refusal};
 use super::records::{About, Event, Refused, Unwritten};
 use super::sessions::{Flow, IdDigest, SignedIn};
@@ -78,8 +79,10 @@ thread_local! {
     /// said this instead. When it could not be stored, the store seems not to know that.
     pub(crate) static LOSE_THE_ANSWER: std::cell::Cell<Option<LostAnswer>> =
         const { std::cell::Cell::new(None) };
-    /// Tests: this thread's next callback waits for a permit of it once its row is stored and before
-    /// its entry is opened.
+    /// Tests: this thread's next callback waits for a permit of it right before it stores the row.
+    pub(crate) static HOLD_THE_STORE: std::cell::Cell<Option<Arc<tokio::sync::Semaphore>>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests: the same, once the row is stored and before its entry is opened.
     pub(crate) static HOLD_AFTER_THE_STORE: std::cell::Cell<Option<Arc<tokio::sync::Semaphore>>> =
         const { std::cell::Cell::new(None) };
     /// Tests: what happens once the store has said that the next login of this thread's callbacks
@@ -324,6 +327,11 @@ async fn check(
         settings: flow.settings,
         tool: Arc::clone(tool),
         connections,
+        of_user: under_way
+            .pages
+            .shared
+            .deletes
+            .of(&under_way.pages.tenant, &who.user),
         under_way,
         who,
         whose,
@@ -354,6 +362,8 @@ struct Connecting {
     settings: String,
     who: SignedIn,
     whose: Who,
+    /// What others know who delete connections of the user.
+    of_user: Arc<OfUser>,
     /// The id that the connection gets.
     connection: String,
     /// The same, until the row is stored under it.
@@ -391,6 +401,14 @@ impl Connecting {
                 return self.not_kept(why.into(), left, self.older_now());
             }
         };
+        // Before the look at the page session, and until the work has ended.
+        let pages = &self.under_way.pages;
+        let _stores = pages
+            .shared
+            .callbacks
+            .storing(&pages.tenant, &self.who.user);
+        #[cfg(test)]
+        self.note("the last look at the session");
         if !self.under_way.is_of(&self.state, &self.who.user) {
             return self
                 .end(&login, NotKept::SessionOver, self.older_now())
@@ -432,6 +450,11 @@ impl Connecting {
         // From here on no call uses the older connection, whatever becomes of its row.
         let closed = self.connections.close(&self.whose).number;
         let (provider, user) = (self.tool.provider.clone(), self.who.user.clone());
+        #[cfg(test)]
+        if let Some(hold) = HOLD_THE_STORE.take() {
+            hold.acquire().await.unwrap().forget();
+        }
+        let turn = self.of_user.turn().await;
         let put = self.tenant.blocking(&self.state, move |_, t| {
             let store = &t.stores.leases;
             store.put_user_connection(id, &provider, &user, &credential, signed_in)
@@ -443,6 +466,17 @@ impl Connecting {
             (Some(_), Err(PutError::NotStored(error))) => Err(PutError::NotKnown(error)),
             (_, put) => put,
         };
+        let replaced = match &put {
+            Ok(put) => &put.replaced[..],
+            Err(error) => match error.error() {
+                AuditError::ConnectionsDeletedInPart { deleted, .. } => &deleted[..],
+                _ => &[],
+            },
+        };
+        for row in replaced {
+            self.of_user.went(&row.id);
+        }
+        drop(turn);
         #[cfg(test)]
         if let Some(hold) = HOLD_AFTER_THE_STORE.take() {
             hold.acquire().await.unwrap().forget();
@@ -514,7 +548,16 @@ impl Connecting {
             stored_end: Some(kept.ends_at),
             settings: self.settings.clone(),
         };
+        #[cfg(test)]
+        self.note("the entry is opened");
         self.connections.signed_in(&self.place, opening);
+    }
+
+    #[cfg(test)]
+    fn note(&self, step: &'static str) {
+        let pages = &self.under_way.pages;
+        let callbacks = &pages.shared.callbacks;
+        callbacks.note(step, &pages.tenant, Some(&self.who.user));
     }
 
     /// The store failed after `connect.connected`.
@@ -556,6 +599,7 @@ impl Connecting {
                 pages: Arc::clone(&self.under_way.pages),
                 connections: Arc::clone(&self.connections),
                 whose: self.whose.clone(),
+                of_user: Arc::clone(&self.of_user),
                 older: older.map(|row| self.about(&row.id, row.account.as_deref())),
                 id: about.connection,
                 closed,
@@ -674,6 +718,7 @@ struct Removing {
     pages: Arc<Pages>,
     connections: Arc<Connections>,
     whose: Who,
+    of_user: Arc<OfUser>,
     /// The connection that it replaced if it was stored, and that no record says has ended.
     older: Option<About>,
     id: String,
@@ -687,10 +732,10 @@ impl Removing {
         // Whether the row may have been there: a delete found it, or one failed after it may have.
         let mut was_there = false;
         loop {
-            if self.connections.is_shut_down() || !self.state.leadership.serves_admitted() {
+            if self.is_over() {
                 tracing::error!(
                     tenant = %self.pages.tenant, provider = %self.whose.provider,
-                    connection = %self.id,
+                    connection = %self.id, older = self.older_id(),
                     "it is not known whether a user's login at a tool was stored, and this node \
                      cannot delete it any more"
                 );
@@ -728,21 +773,61 @@ impl Removing {
     }
 
     /// If the row had been stored it had replaced the older one. Write that this has ended, when
-    /// the store says that it is gone.
+    /// the store says that it is gone. A look that fails is made again, with the waits of the
+    /// delete.
     async fn look_for_the_older(&self) {
         let Some(older) = &self.older else {
             return;
         };
+        let mut wait = DELETE_AGAIN.0;
+        while let Err(error) = self.look_once(older).await {
+            if let Some(suppressed) = LOG.allow(&format!("older\0{}", self.pages.tenant)) {
+                tracing::warn!(
+                    tenant = %self.pages.tenant, provider = %self.whose.provider,
+                    older = %older.connection, %error, suppressed,
+                    "it cannot be read whether a sign-in replaced a user's older connection; it is \
+                     tried again"
+                );
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(DELETE_AGAIN.1);
+            if self.is_over() {
+                tracing::error!(
+                    tenant = %self.pages.tenant, provider = %self.whose.provider,
+                    connection = %self.id, older = self.older_id(),
+                    "it is not known whether a sign-in replaced a user's older connection, and \
+                     there is no record that it ended"
+                );
+                return;
+            }
+        }
+    }
+
+    async fn look_once(&self, older: &About) -> Result<(), AuditError> {
+        let _turn = self.of_user.turn().await;
         let id = older.connection.clone();
         let read = self.tenant.blocking(&self.state, move |_, t| {
             t.stores.leases.connection_by_id(&id)
         });
-        if matches!(read.await, Ok(None)) {
+        // Whoever deleted it since has the record.
+        if read.await?.is_none() && self.of_user.went(&older.connection) {
             let records = &self.pages.shared.records;
             let _ = records
                 .write(&self.state, &self.tenant, Event::Replaced, older)
                 .await;
         }
+        Ok(())
+    }
+
+    /// The tenant is not served any more by the state that this began in, or this node leads no
+    /// more.
+    fn is_over(&self) -> bool {
+        self.connections.is_shut_down() || !self.state.leadership.serves_admitted()
+    }
+
+    /// For the log: the connection of which it is not known whether it was replaced.
+    fn older_id(&self) -> Option<&str> {
+        self.older.as_ref().map(|older| &*older.connection)
     }
 }
 

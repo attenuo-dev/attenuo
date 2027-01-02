@@ -713,6 +713,7 @@ pub(crate) fn log_unaudited(
         "admin.keys.reload" => "keys reload",
         "admin.keys.withdraw" => "withdrawal of the delegated token keys",
         "admin.budget.refund" => "budget refund",
+        crate::connect::deletion::TOOL => "delete of a user's connections",
         "admin.operators.reload" => "operators reload",
         "admin.agents.reload" => "agents reload",
         crate::scim::accounts::DEACTIVATE_TOOL => "deactivate of a console account",
