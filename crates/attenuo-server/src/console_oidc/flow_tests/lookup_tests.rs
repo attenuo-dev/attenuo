@@ -124,7 +124,7 @@ async fn a_look_up_waits_for_its_turn_on_every_route() {
 
 /// `path`, asked with `session` while every turn is taken: when it waits, `meanwhile` runs, and
 /// then the turns are given back.
-async fn waited(
+pub(super) async fn waited(
     h: &H,
     (method, path): (&str, &str),
     session: &str,
@@ -185,6 +185,118 @@ async fn the_time_a_look_up_waited_counts() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["code"], "console_session_invalid", "{body}");
     assert_eq!(counted(&h, "none"), none + 1);
+}
+
+/// The turns at the admin share of `alpha`, which the console's requests take.
+fn turns_at_alpha(h: &H) -> super::super::lookups::AccountTurns {
+    let new = |places| h.oidc.sessions().lookups().at_admin_share(places);
+    h.state.limits.console_turns("alpha", new).unwrap()
+}
+
+/// One account has its part of a tenant's admin share at a time. Its next request waits for its
+/// turn and goes on when one comes back, while another account, a token and a revoke are let in.
+/// The turn is held for the whole request, as the place is.
+#[tokio::test]
+async fn an_account_takes_turns_at_a_tenants_admin_share() {
+    let token = "alpha-op-of-the-admin-turn-tests";
+    let h = tenant_views_tests::start(token).await;
+    h.idp.claims(|c| {
+        c.insert("team".into(), json!(["alpha-ops"]));
+    });
+    let session = h.sign_in().await;
+    let page = "/t/alpha/admin/whoami";
+    assert_eq!(answer(&h, "GET", page, &session).await.0, StatusCode::OK);
+    let turns = turns_at_alpha(&h);
+    let (places, room) = turns.free();
+    let said = h.oidc.sign_ins.open_session(&session).unwrap();
+    let asks = super::super::lookups::Asks {
+        account: said.account,
+        ..ANYONE
+    };
+    let mut held = Vec::new();
+    for _ in 0..(places / 4).max(2) {
+        held.push(turns.turn(asks).await.unwrap());
+    }
+    assert!(held.len() < places);
+    let waits = answer(&h, "GET", page, &session);
+    let meanwhile = async {
+        while turns.free().1 == room {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The turns held here have no places, and nor has who waits.
+        assert_eq!(h.state.limits.admin_share_of("alpha"), Some((0, places)));
+        let cookies = &h.oidc.sign_ins;
+        // One of this account whose time has passed waits for nothing.
+        let ends_at = h.state.now().unix_timestamp();
+        let over = cookies.session(&super::super::SessionCookie { ends_at, ..said });
+        let (status, _, body) = answer(&h, "GET", page, &over).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let account = cookies.session_account(&h.idp.issuer, "bob");
+        let other = cookies.session(&super::super::SessionCookie { account, ..said });
+        let (status, _, body) = answer(&h, "GET", page, &other).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let r = client().get(h.url(page)).bearer_auth(token);
+        assert_eq!(r.send().await.unwrap().status(), StatusCode::OK);
+        let (status, _, body) = answer(&h, "POST", "/t/alpha/admin/leases/revoke", &session).await;
+        assert!(status.is_client_error(), "{status} {body}");
+        assert_eq!(turns.free().1, room - 1, "it still waits");
+        drop(held);
+    };
+    let both = async { tokio::join!(waits, meanwhile) };
+    let ((status, _, body), ()) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("it waits for a turn of its account");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(turns.free(), (places, room));
+
+    // While its look-up waits the request holds its turn, and its place.
+    let lookups = h.oidc.sessions().lookups();
+    let taken = lookups.take_all(false);
+    let line = lookups.free().1;
+    let asked = answer(&h, "GET", page, &session);
+    let (got, ()) = tokio::join!(asked, async {
+        while lookups.free().1 == line {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(turns.free().0, places - 1);
+        drop(taken);
+    });
+    assert_eq!(got.0, StatusCode::OK);
+    assert_eq!(turns.free(), (places, room));
+}
+
+/// With no turn to have at a tenant's admin share a request with a session's cookie gets the
+/// `503 overloaded` of a full share, for every cookie that this server made, and nothing is
+/// looked up. A cookie of another make, and the platform's own routes, need none.
+#[tokio::test]
+async fn with_no_turn_at_the_admin_share_it_is_overloaded() {
+    let token = "alpha-op-of-the-full-share-tests";
+    let h = tenant_views_tests::start(token).await;
+    h.idp.claims(|c| {
+        c.insert("team".into(), json!(["alpha-ops"]));
+    });
+    let session = h.sign_in().await;
+    let page = "/t/alpha/admin/whoami";
+    let places = h.state.limits.take_admin_share_of("alpha");
+    let full = answer(&h, "GET", page, &session).await;
+    assert_eq!(full.0, StatusCode::SERVICE_UNAVAILABLE, "{full:?}");
+    drop(places);
+    let found = ["live", "none", "foreign", "overloaded"].map(|r| counted(&h, r));
+    let taken = turns_at_alpha(&h).take_all(true);
+    for cookie in [&session, &h.made_cookie(super::super::random32())] {
+        assert_eq!(answer(&h, "GET", page, cookie).await, full);
+    }
+    let now = ["live", "none", "foreign", "overloaded"].map(|r| counted(&h, r));
+    assert_eq!(now, found);
+    // With a token beside the cookie the token counts.
+    let r = h.session_req(reqwest::Method::GET, page, &session);
+    let r = r.bearer_auth(token).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (status, _, body) = answer(&h, "GET", page, "v1.none-of-ours").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(h.whoami(&session).await.0, StatusCode::OK);
+    drop(taken);
+    assert_eq!(answer(&h, "GET", page, &session).await.0, StatusCode::OK);
 }
 
 /// A sign-in and a step-up that wrote their session, and look whether the store kept it, need no

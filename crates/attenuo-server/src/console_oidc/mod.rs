@@ -406,24 +406,26 @@ impl ConsoleOidc {
         let places = Lane::new(
             LaneLimits {
                 places: CALLBACK_PLACES,
-                per_second: section.sign_in_calls_per_second,
+                per_second: Some(section.sign_in_calls_per_second),
                 burst: CALLBACK_BURST,
                 room: MAX_WAITING_CALLBACKS,
+                wait: places::WAIT,
                 per_key: CALLBACK_PLACES,
                 tenants: CALLBACK_PLACES,
             },
-            metrics.sign_in_callbacks(false).clone(),
+            Some(metrics.sign_in_callbacks(false).clone()),
         );
         let kept = Lane::new(
             LaneLimits {
                 places: KEPT_PLACES,
-                per_second: 1,
+                per_second: Some(1),
                 burst: KEPT_BURST,
                 room: MAX_WAITING_KNOWN,
+                wait: places::WAIT,
                 per_key: KEPT_PLACES_PER_ACCOUNT,
                 tenants: KEPT_PLACES_OF_TENANTS,
             },
-            metrics.sign_in_callbacks(true).clone(),
+            Some(metrics.sign_in_callbacks(true).clone()),
         );
         tracing::warn!(
             issuer = %section.issuer,
@@ -1844,8 +1846,12 @@ async fn finish_verified(
     let account = oidc
         .sign_ins
         .account(&verified.issuer, &verified.subject, tenant_only);
+    let in_session = oidc
+        .sign_ins
+        .session_account(&verified.issuer, &verified.subject);
     tracing::info!(
         account = %hex::encode(account.tag),
+        session_account = %hex::encode(in_session),
         issuer = %verified.issuer,
         sub = ?verified.subject,
         display = ?who.name,
@@ -2492,6 +2498,48 @@ fn under_other_tenant(req: &Request) -> bool {
     prefixed && !tenant.is_default()
 }
 
+/// Middleware of the tenants' admin routes on the console, in front of
+/// [`crate::limits::admin_place`]: a request with a session cookie that this server made waits
+/// for its account's turn at the tenant's admin share, so one account does not fill it. Any
+/// other request, one whose cookie's time has passed, and a revoke, which takes its place
+/// later, pass at once. This layer is outside of that one, so who waits holds no place.
+///
+/// The turn is held as the place is, until the handler and its blocking work are over. Which
+/// kind of account it is plays no part here: the cookie's mark is for the look-ups alone.
+pub(crate) async fn admin_turn(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
+    let limits = &ctx.state.limits;
+    let sent = if req.headers().contains_key(header::AUTHORIZATION)
+        || crate::limits::is_tenant_revoke(&req)
+    {
+        SentSession::Nothing
+    } else {
+        sent_session(&ctx.oidc, req.headers())
+    };
+    // One whose time has passed is refused without the store, so it waits for nothing.
+    let now = ctx.state.now().unix_timestamp();
+    let sent = match sent {
+        SentSession::Session(sent) if now < sent.ends_at => sent,
+        _ => return next.run(req).await,
+    };
+    let turns = crate::tenancy::routes::split(req.uri().path()).and_then(|(segment, _)| {
+        let new = |places| ctx.oidc.sessions.lookups().at_admin_share(places);
+        Some((segment.to_owned(), limits.console_turns(segment, new)?))
+    });
+    let Some((tenant, turns)) = turns else {
+        return next.run(req).await;
+    };
+    let asks = lookups::Asks {
+        account: sent.account,
+        of_tenants: false,
+    };
+    match turns.turn(asks).await {
+        Ok(turn) => crate::place::holding(turn, next.run(req)).await,
+        Err(lookups::NoTurn) => {
+            limits.refuse_of(&tenant, "no turn at the tenant's admin share came", &req)
+        }
+    }
+}
+
 /// The session cookie of a request ([`sent_session`]).
 enum SentSession {
     /// The request has none.
@@ -2547,8 +2595,12 @@ async fn look_up(
         return Ok(None);
     }
     let found = match how {
-        LookUp::Touch => oidc.sessions.touch(sha256(&sent.id), now).await,
-        LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), now).await,
+        LookUp::Touch => {
+            oidc.sessions
+                .touch(sha256(&sent.id), sent.asks(), now)
+                .await
+        }
+        LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), sent.asks(), now).await,
     };
     let whose = |s: &ConsoleSession| oidc.sign_ins.session_account(&s.issuer, &s.subject);
     match found.map(|s| s.filter(|s| whose(s) == sent.account)) {

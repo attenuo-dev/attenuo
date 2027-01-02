@@ -51,7 +51,7 @@ use crate::state::AppState;
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with [`handlers`].
 /// `caps` as [`routes_to`] takes it.
 pub(crate) fn routes(state: &Arc<AppState>, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
-    routes_to(handlers(state), caps)
+    routes_to(handlers(state), caps, None)
 }
 
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with `handlers`, a
@@ -66,7 +66,14 @@ pub(crate) fn routes(state: &Arc<AppState>, caps: Option<&Arc<Limits>>) -> Route
 /// The two revoke routes take no place of the admin share here or on the main listener. Their
 /// handlers take one inside the gate ([`crate::limits::revoke_place`]), so `handlers` must carry
 /// that layer on both.
-pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
+///
+/// The console passes `console`, its sign-in: requests with its session cookie take turns by
+/// account in front of the share ([`crate::console_oidc::admin_turn`]).
+pub(crate) fn routes_to(
+    handlers: Router,
+    caps: Option<&Arc<Limits>>,
+    console: Option<crate::console_oidc::Ctx>,
+) -> Router<Arc<AppState>> {
     let inner = Inner::Handlers(handlers);
     let to = |inner: &Inner| {
         let inner = inner.clone();
@@ -108,6 +115,13 @@ pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<
         Some(limits) => routes.route_layer(axum::middleware::from_fn_with_state(
             Arc::clone(limits),
             crate::limits::admin_place,
+        )),
+        None => routes,
+    };
+    let routes = match console {
+        Some(ctx) => routes.route_layer(axum::middleware::from_fn_with_state(
+            ctx,
+            crate::console_oidc::admin_turn,
         )),
         None => routes,
     };
