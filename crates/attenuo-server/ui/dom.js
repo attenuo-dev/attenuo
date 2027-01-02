@@ -329,6 +329,7 @@ export const REASONS = {
   upstream_auth_refused: 'The upstream MCP server refused the credentials attenuo sends to it (HTTP 401 or 407); the agent token was not the cause.',
   upstream_user_not_eligible: 'The upstream takes the credential of each user, and this user can have none there: another identity provider, or a claim is missing. Nothing was sent.',
   upstream_user_refused: 'The broker gave this user no credential for the upstream: unknown there, not linked, or blocked. Nothing was sent.',
+  upstream_sign_in_required: 'The user has to sign in before requests of theirs can be sent to the upstream. Nothing was sent.',
   upstream_credential_unavailable: 'The credential of the user for the upstream could not be had. Nothing was sent.',
   signer_unavailable: 'The external signer gave no usable signature, so nothing was signed.',
   tool_not_listed: 'The upstream never listed this tool and the catalog does not know it.',

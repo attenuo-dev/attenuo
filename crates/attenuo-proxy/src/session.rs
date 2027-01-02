@@ -95,6 +95,8 @@ struct Entry {
     last_seen: Instant,
     /// This entry's key in [`Inner::by_age`].
     seq: u64,
+    /// The client of the session opens URLs for its user ([`SessionRegistry::opens_urls`]).
+    opens_urls: bool,
     /// The places this binding holds in the registry's pools, given back when the entry is
     /// dropped. `None` for a registry with no pool.
     _place: Option<SessionPlace>,
@@ -359,7 +361,14 @@ struct Inner {
 }
 
 impl Inner {
-    fn insert(&mut self, k: Key, owner: SessionOwner, now: Instant, place: Option<SessionPlace>) {
+    fn insert(
+        &mut self,
+        k: Key,
+        owner: SessionOwner,
+        opens_urls: bool,
+        now: Instant,
+        place: Option<SessionPlace>,
+    ) {
         self.remove(&k);
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -374,6 +383,7 @@ impl Inner {
                 owner,
                 last_seen: now,
                 seq,
+                opens_urls,
                 _place: place,
             },
         );
@@ -540,13 +550,28 @@ impl SessionRegistry {
         owner: &SessionOwner,
         now: Instant,
     ) -> (BindOutcome, Option<FullAt>) {
+        self.bind_client(server, session_id, owner, false, now)
+    }
+
+    /// [`SessionRegistry::bind_at`] for a session whose client said at `initialize` whether it
+    /// opens URLs for its user. That is kept with the binding and goes with it. When the owner
+    /// binds the same id again, the later word counts.
+    pub fn bind_client(
+        &self,
+        server: &str,
+        session_id: &str,
+        owner: &SessionOwner,
+        opens_urls: bool,
+        now: Instant,
+    ) -> (BindOutcome, Option<FullAt>) {
         let k = key(server, session_id);
         let mut inner = self.lock();
         inner.purge_expired(now, self.ttl);
-        if let Some(e) = inner.entries.get(&k) {
+        if let Some(e) = inner.entries.get_mut(&k) {
             if &e.owner != owner {
                 return (BindOutcome::Taken, None);
             }
+            e.opens_urls = opens_urls;
             inner.touch(&k, now);
             return (BindOutcome::Bound, None);
         }
@@ -564,8 +589,23 @@ impl SessionRegistry {
             },
             None => None,
         };
-        inner.insert(k, owner.clone(), now, place);
+        inner.insert(k, owner.clone(), opens_urls, now, place);
         (BindOutcome::Bound, None)
+    }
+
+    /// Did the client that opened session `session_id` at upstream `server` say that it opens
+    /// URLs for its user ([`SessionRegistry::bind_client`])? `false` for an id that is not
+    /// bound to `owner`, or whose binding has expired.
+    pub fn opens_urls(
+        &self,
+        server: &str,
+        session_id: &str,
+        owner: &SessionOwner,
+        now: Instant,
+    ) -> bool {
+        let inner = self.lock();
+        let entry = inner.entries.get(&key(server, session_id));
+        entry.is_some_and(|e| e.opens_urls && &e.owner == owner && !self.expired(e, now))
     }
 
     /// Drop every binding idle past the TTL, giving back its places in the pools
@@ -754,6 +794,51 @@ mod tests {
         let inner = reg.lock();
         let counted: usize = inner.per_principal.values().sum();
         assert_eq!(counted, inner.entries.len());
+    }
+
+    /// What the client said at `initialize` is read for its owner only, and goes with the
+    /// binding: when it is removed, when it expires, and when the id is bound anew.
+    #[test]
+    fn whether_the_client_opens_urls_is_kept_with_the_binding() {
+        let r = SessionRegistry::new(Duration::from_secs(10), 10);
+        let (alice, bob) = (owner("alice", "la"), owner("bob", "lb"));
+        let t0 = Instant::now();
+        let bind = |sid, opens| {
+            assert_eq!(
+                r.bind_client("u", sid, &alice, opens, t0).0,
+                BindOutcome::Bound
+            )
+        };
+        bind("yes", true);
+        bind("no", false);
+        assert!(r.opens_urls("u", "yes", &alice, t0));
+        assert!(!r.opens_urls("u", "no", &alice, t0));
+        assert!(!r.opens_urls("u", "never", &alice, t0));
+        assert!(!r.opens_urls("v", "yes", &alice, t0), "at another upstream");
+        assert!(!r.opens_urls("u", "yes", &bob, t0), "for another owner");
+        assert_eq!(r.check("u", "yes", &alice, t0), SessionCheck::Owned);
+        assert!(r.opens_urls("u", "yes", &alice, t0), "a use keeps it");
+        let ended = t0 + Duration::from_secs(10);
+        assert!(!r.opens_urls("u", "yes", &alice, ended), "expired");
+
+        bind("yes", false);
+        assert!(
+            !r.opens_urls("u", "yes", &alice, t0),
+            "the later word counts"
+        );
+        bind("yes", true);
+        r.remove("u", "yes");
+        assert!(!r.opens_urls("u", "yes", &alice, t0));
+        assert_eq!(r.bind("u", "yes", &alice, t0), BindOutcome::Bound);
+        assert!(!r.opens_urls("u", "yes", &alice, t0), "bound anew");
+
+        // A registry that takes its places from a pool keeps it too.
+        let r = SessionRegistry::new(Duration::from_secs(10), 10).with_pool(SessionPool::new(2));
+        for (sid, opens) in [("yes", true), ("no", false)] {
+            let bound = r.bind_client("u", sid, &alice, opens, t0).0;
+            assert_eq!(bound, BindOutcome::Bound);
+            assert_eq!(r.opens_urls("u", sid, &alice, t0), opens, "{sid}");
+        }
     }
 
     /// `remove_if_owned` removes only a binding still held by the owner named, at the

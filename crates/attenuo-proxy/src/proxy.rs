@@ -33,7 +33,7 @@ use crate::jsonrpc::{
     self, approval_required_response, attenuo_error, denied_response, denied_response_with, id_of,
     is_passthrough_method, is_request, method_of, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
     CODE_PARSE_ERROR, CODE_TOO_MANY, CODE_UNAUTHORIZED, CODE_UNAVAILABLE, CODE_UNKNOWN_SERVER,
-    CODE_UPSTREAM,
+    CODE_UPSTREAM, CODE_URL_ELICITATION_REQUIRED,
 };
 use crate::label::{
     chain_names_too_long, client_envelope_problem, is_labelled_method, label_stream,
@@ -50,7 +50,7 @@ use crate::session::{
 };
 use crate::stage::Stage;
 use crate::traceparent::{otel_int, TraceParent, OTEL_TARGET, TRACEPARENT_HEADER};
-use crate::user_credential::UserCredentialError;
+use crate::user_credential::{SignIn, UserCredentialError};
 use upstream::{Caller, ConfiguredCredential, Sender, Upstream};
 use upstream_requests::UpstreamRequests;
 
@@ -164,6 +164,11 @@ pub const REASON_UPSTREAM_REQUEST_REFUSED: &str = "upstream_request_refused";
 /// user's own credential, from a run whose user its source does not serve
 /// ([`crate::UserCredentialSource::user_key`], ADR-0046).
 pub const REASON_UPSTREAM_USER_NOT_ELIGIBLE: &str = "upstream_user_not_eligible";
+
+/// Reason code (JSON-RPC `-32042` or `-32005`, audit `deny`) of a request to an upstream the
+/// user has to sign in for first ([`crate::UserCredentialError::SignInRequired`], ADR-0046
+/// section 8).
+pub const REASON_UPSTREAM_SIGN_IN_REQUIRED: &str = "upstream_sign_in_required";
 
 /// Reason code (HTTP 502) when the broker does not give the user a credential for the
 /// upstream ([`crate::UserCredentialError::UserRefused`]). Nothing was sent to the upstream.
@@ -698,16 +703,20 @@ fn goes_direct(url: &str, has_credential: bool) -> bool {
         // Not a URL: no request can be sent, so no proxy can see one.
         return true;
     };
+    is_loopback(&parsed) || (has_credential && parsed.scheme() != "https")
+}
+
+/// Is the host of `url` a loopback one: `localhost`, `127.0.0.0/8` or `[::1]`?
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
     // The parser lowercases domain names and prints IPv6 addresses in brackets.
-    let loopback = parsed.host_str().is_some_and(|host| {
+    url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
-    });
-    loopback || (has_credential && parsed.scheme() != "https")
+    })
 }
 
 /// Bind `config.listen` and serve the proxy until the task is cancelled.
@@ -1352,16 +1361,7 @@ async fn credential_gate(
             None => REASON_UPSTREAM_USER_NOT_ELIGIBLE,
         }
     };
-    let mut call = ToolCall::new(server, format!("http.{method}"), serde_json::json!({}))
-        .with_dpop_bound(who.dpop_bound)
-        .with_cert_bound(who.cert_bound);
-    if let Some(sid) = session_id {
-        call = call.with_session(session_tag(sid));
-    }
-    let id = state
-        .authorizer
-        .record_rejection(chain, &call, reason, now)
-        .await;
+    let id = record_refused_request(state, who, server, method, session_id, reason, now).await;
     if reason == REASON_CAPABILITY_DENIED {
         tracing::warn!(
             server = ?server,
@@ -1381,6 +1381,130 @@ async fn credential_gate(
     let mut resp = json_response(StatusCode::FORBIDDEN, &body);
     add_decision_header(&mut resp, &[id]);
     Err(resp)
+}
+
+/// The `deny` record of a request refused whole, for `reason`, before anything of it was
+/// decided: tool `http.<METHOD>`. Its id.
+async fn record_refused_request(
+    state: &AppState,
+    who: &Authenticated,
+    server: &str,
+    method: &Method,
+    session_id: Option<&str>,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Uuid {
+    let mut call = ToolCall::new(server, format!("http.{method}"), serde_json::json!({}))
+        .with_dpop_bound(who.dpop_bound)
+        .with_cert_bound(who.cert_bound);
+    if let Some(sid) = session_id {
+        call = call.with_session(session_tag(sid));
+    }
+    state
+        .authorizer
+        .record_rejection(&who.chain, &call, reason, now)
+        .await
+}
+
+/// The question before the decision (ADR-0046 section 8): the sign-in that the user of `caller`
+/// needs before a request can be sent, and the id of the `deny` record written for it. `None`
+/// when none is needed, when the source cannot tell, and when the chain's leases are not live:
+/// the request then goes on, and gets the answer of its lease.
+async fn sign_in_gate(
+    state: &AppState,
+    caller: &Caller,
+    who: &Authenticated,
+    server: &str,
+    method: &Method,
+    session_id: Option<&str>,
+) -> Option<(SignIn, Uuid)> {
+    let sign_in = caller.sign_in_needed().await?;
+    let now = state.clock.now_utc();
+    state.authorizer.check_active(&who.chain, now).await.ok()?;
+    let reason = REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    let id = record_refused_request(state, who, server, method, session_id, reason, now).await;
+    warn_sign_in(&state.logs, server, "before the decision");
+    Some((sign_in, id))
+}
+
+/// The log line of a request that waits for a sign-in of its user, bounded per upstream and
+/// `found`: when the proxy learned of it. It names nobody, and holds no address or id.
+fn warn_sign_in(logs: &LogWindow, server: &str, found: &'static str) {
+    bounded_warn!(
+        logs.admit(&format!("sign_in\0{server}\0{found}")),
+        server = ?server,
+        reason = REASON_UPSTREAM_SIGN_IN_REQUIRED,
+        found,
+        "the user has to sign in before requests of theirs can be sent to the upstream"
+    );
+}
+
+/// The error with `id` that says the user has to sign in (ADR-0046 section 8). For a client that
+/// opens URLs (`opens_urls`), and a sign-in with a page, it is MCP's
+/// `URLElicitationRequiredError`. For any other it is a plain error with the address, when there
+/// is one, in `data.url` and in the message. `decision_id` is that of the `deny` record written
+/// for the request.
+fn sign_in_error(
+    id: Value,
+    sign_in: &SignIn,
+    opens_urls: bool,
+    decision_id: Option<Uuid>,
+) -> Value {
+    let mut data = serde_json::json!({ "reason": REASON_UPSTREAM_SIGN_IN_REQUIRED });
+    if let Some(decision_id) = decision_id {
+        data["decision_id"] = Value::String(decision_id.to_string());
+    }
+    let mut message = "attenuo: sign-in required".to_owned();
+    let number = match sign_in.page() {
+        Some((url, elicitation_id)) if opens_urls => {
+            data["elicitations"] = serde_json::json!([{
+                "mode": "url",
+                "elicitationId": elicitation_id,
+                "url": url,
+                "message": sign_in.text(),
+            }]);
+            CODE_URL_ELICITATION_REQUIRED
+        }
+        page => {
+            message = format!("{message}: {}", sign_in.text());
+            if let Some((url, _)) = page {
+                message = format!("{message} Open {url}");
+                data["url"] = Value::String(url.to_owned());
+            }
+            CODE_UPSTREAM
+        }
+    };
+    let reason = REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    attenuo_error(id, number, reason, message, Some(data))
+}
+
+/// `403` with [`sign_in_error`], for a request whose client sent nothing that can have an
+/// answer: a `GET`, a `DELETE`, or a `POST` with notifications only.
+fn sign_in_refusal(sign_in: &SignIn, record: Option<Uuid>, decision_ids: &[Uuid]) -> Response {
+    let body = sign_in_error(Value::Null, sign_in, false, record);
+    let mut resp = json_response(StatusCode::FORBIDDEN, &body);
+    add_decision_header(&mut resp, decision_ids);
+    resp
+}
+
+/// Does the client of a `POST` open URLs for its user? What the `initialize` request it sends
+/// says, else what the one that opened its session said ([`SessionRegistry::opens_urls`]).
+fn client_opens_urls(
+    state: &AppState,
+    server: &str,
+    chain: &DelegationChain,
+    session_id: Option<&str>,
+    timing: &PostTiming,
+) -> bool {
+    if timing.initialize {
+        return timing.opens_urls;
+    }
+    session_id
+        .zip(SessionOwner::of(chain))
+        .is_some_and(|(sid, owner)| {
+            let now = state.clock.now();
+            state.sessions.opens_urls(server, sid, &owner, now)
+        })
 }
 
 /// Does every hop of `chain` hold a capability for `server` ([`CapabilitySet::names_server`])?
@@ -1414,7 +1538,8 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 /// binding is given up for it. In both refusals the session the upstream just created is
 /// deleted there ([`delete_upstream_session`], with the request's `protocol_version`), so
 /// refused attempts leave nothing open. `sender` sent the request `response` answers; `None`
-/// when none was sent, and then no session was opened.
+/// when none was sent, and then no session was opened. `opens_urls` is what the `initialize`
+/// request said of its client; it is kept with the binding ([`SessionRegistry::bind_client`]).
 #[allow(clippy::too_many_arguments)]
 async fn adopt_session(
     state: &AppState,
@@ -1423,6 +1548,7 @@ async fn adopt_session(
     owner: Option<&SessionOwner>,
     requested: Option<&str>,
     opens_session: bool,
+    opens_urls: bool,
     deadline: Option<tokio::time::Instant>,
     protocol_version: Option<&HeaderValue>,
     response: &mut Response,
@@ -1451,7 +1577,10 @@ async fn adopt_session(
         return;
     }
     let outcome = match owner {
-        Some(o) => state.sessions.bind_at(server, &sid, o, state.clock.now()),
+        Some(o) => {
+            let now = state.clock.now();
+            state.sessions.bind_client(server, &sid, o, opens_urls, now)
+        }
         None => (BindOutcome::Taken, None),
     };
     let (outcome, full_at) = outcome;
@@ -1673,7 +1802,8 @@ async fn delete_upstream_session(
         .timeout(UPSTREAM_DELETE_TIMEOUT);
     let sent = req.send().await;
     if let Ok(resp) = &sent {
-        sender.answered(resp.status());
+        // No agent waits for this answer, so nobody is told to sign in.
+        let _ = sender.answered(resp.status());
     }
     match sent {
         Ok(resp) if resp.status().is_success() => {
@@ -2044,10 +2174,19 @@ async fn passthrough_request(
                 Ok(o) => o,
                 Err(resp) => return resp,
             };
+        let id = session_id.as_deref();
+        if let Some((sign_in, record)) =
+            sign_in_gate(&state, &caller, &who, &server, &method, id).await
+        {
+            return sign_in_refusal(&sign_in, Some(record), &[record]);
+        }
         // Before the check below, as it may take seconds (ADR-0046 section 4). Without it
-        // nothing is sent, and a `DELETE` leaves the binding, so the client can try again.
+        // nothing is sent, and a `DELETE` leaves the binding, so the client can try again. A
+        // sign-in in its place is shown after the check only: a run that was revoked gets the
+        // answer of its lease.
         let sender = match caller.sender().await {
-            Ok((sender, _)) => sender,
+            Ok((sender, _)) => Ok(sender),
+            Err(e @ UserCredentialError::SignInRequired(_)) => Err(e),
             Err(e) => return user_credential_failed(&state.logs, &server, e, &[]),
         };
         // The lease check above ran before the client-paced body read, the session gate and the
@@ -2059,6 +2198,10 @@ async fn passthrough_request(
                 record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, at).await;
             return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
         }
+        let sender = match sender {
+            Ok(sender) => sender,
+            Err(e) => return user_credential_failed(&state.logs, &server, e, &[]),
+        };
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
@@ -2089,9 +2232,10 @@ async fn passthrough_request(
         if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
             state.sessions.remove_if_owned(&server, sid, o);
         }
-        if let Ok(resp) = &sent {
-            sender.answered(resp.status());
-        }
+        let sign_in = match &sent {
+            Ok(resp) => sender.answered(resp.status()),
+            Err(_) => None,
+        };
         let mut response = match sent {
             Ok(resp) if sender.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
@@ -2103,6 +2247,10 @@ async fn passthrough_request(
             // unread, and the upstream's session left as it is (a `DELETE` did not end it,
             // though the proxy's binding of it is released).
             Ok(resp) if refuses_proxy_auth(resp.status()) => {
+                if let Some(sign_in) = sign_in {
+                    warn_sign_in(&state.logs, &server, "refused by the upstream");
+                    return sign_in_refusal(&sign_in, None, &[]);
+                }
                 return upstream_auth_refused(&upstream, &server, resp.status(), &chain, &[]);
             }
             // A body of an upstream with a credential is read whole and searched (ADR-0030),
@@ -2191,6 +2339,7 @@ async fn passthrough_request(
             &server,
             owner.as_ref(),
             session_id.as_deref(),
+            false,
             false,
             None,
             version.as_ref(),
@@ -2375,7 +2524,9 @@ fn upstream_error(failure: UpstreamFailure) -> Response {
 
 /// The answer to a request whose user's credential for `server` could not be had (ADR-0046
 /// section 5): nothing was sent to the upstream. `502` `-32005` when trying again does not help,
-/// `503` with `Retry-After` when it may. Never a `401`: the agent's attenuo token is fine.
+/// `503` with `Retry-After` when it may, and `403` when the user has to sign in and the request
+/// can have no answer of its own ([`sign_in_refusal`]). Never a `401`: the agent's attenuo token
+/// is fine.
 /// `decision_ids` are those of the request's calls. The log line is bounded per upstream and
 /// reason; the source logs the cause.
 fn user_credential_failed(
@@ -2384,7 +2535,11 @@ fn user_credential_failed(
     error: UserCredentialError,
     decision_ids: &[Uuid],
 ) -> Response {
-    let (reason, retry_after, message) = match error {
+    let (reason, retry_after, message) = match &error {
+        UserCredentialError::SignInRequired(sign_in) => {
+            warn_sign_in(logs, server, "with the credential");
+            return sign_in_refusal(sign_in, None, decision_ids);
+        }
         UserCredentialError::UserRefused => (
             REASON_UPSTREAM_USER_REFUSED,
             None,
@@ -2399,14 +2554,14 @@ fn user_credential_failed(
             retry_after_seconds,
         } => (
             REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE,
-            Some(retry_after_seconds),
+            Some(*retry_after_seconds),
             "attenuo: the user's credential for the upstream cannot be had now; retry later",
         ),
         UserCredentialError::SignerUnavailable {
             retry_after_seconds,
         } => (
             REASON_SIGNER_UNAVAILABLE,
-            Some(retry_after_seconds),
+            Some(*retry_after_seconds),
             "attenuo: the signer is unavailable; retry later",
         ),
     };
@@ -2564,6 +2719,9 @@ struct PostTiming {
     /// The body is one `initialize` request: its answer may assign a session
     /// ([`adopt_session`]).
     initialize: bool,
+    /// Its client said there that it opens URLs for its user
+    /// ([`upstream_requests::client_opens_urls`]).
+    opens_urls: bool,
     /// The upstream round trip, up to its response headers.
     upstream: Option<Duration>,
     /// When the upstream's response headers arrived.
@@ -2707,6 +2865,7 @@ async fn post_request(
             owner.as_ref(),
             session_id.as_deref(),
             timing.initialize,
+            timing.opens_urls,
             timing.deadline,
             version.as_ref(),
             &mut response,
@@ -2773,6 +2932,8 @@ async fn handle_post_inner(
         && messages
             .first()
             .is_some_and(|m| is_request(m) && method_of(m) == Some("initialize"));
+    // Read here, as the screening removes the member for some upstreams.
+    timing.opens_urls = timing.initialize && upstream_requests::client_opens_urls(&messages[0]);
     if is_batch && messages.is_empty() {
         let body = attenuo_error(
             Value::Null,
@@ -2915,6 +3076,28 @@ async fn handle_post_inner(
             return json_response(StatusCode::BAD_REQUEST, &reply);
         }
     }
+    // Whether the user has to sign in first (ADR-0046 section 8). Then nothing is decided, and
+    // dropping the hold releases the ids awaited. Asked only when there is something to decide.
+    if caller.has_sign_in() && !messages.is_empty() && lease_refused.is_none() {
+        let post = &Method::POST;
+        if let Some((sign_in, record)) =
+            sign_in_gate(state, caller, who, server, post, session_id).await
+        {
+            let opens_urls = client_opens_urls(state, server, chain, session_id, timing);
+            let errors = messages
+                .iter()
+                .filter(|m| asks(m))
+                .map(|m| sign_in_error(id_of(m), &sign_in, opens_urls, Some(record)));
+            screened.replies.extend(errors);
+            if screened.replies.is_empty() {
+                return sign_in_refusal(&sign_in, Some(record), &[record]);
+            }
+            screened.decision_ids.push(record);
+            return local_answer(screened, is_batch, session_id);
+        }
+        // The answer may have taken a while: a lease check from before it is not the last one.
+        screened.recheck |= screened.lease_check.is_some();
+    }
     for msg in messages {
         // An allowed call before this message was re-checked before it was screened.
         screened.recheck |= !screened.allowed.is_empty();
@@ -2941,6 +3124,17 @@ async fn handle_post_inner(
                 sender = Some(ready);
                 screened.recheck |= waited;
             }
+            Err(UserCredentialError::SignInRequired(sign_in)) => {
+                // The leases first, as before a send: a run revoked meanwhile gets the answer
+                // of its lease below, and no page.
+                recheck_before_forward(state, who, server, session_id, &mut screened).await;
+                if !screened.forward.is_empty() {
+                    let stops = stop_for_sign_in(state, chain, &mut screened).await;
+                    warn_sign_in(&state.logs, server, "with the credential");
+                    let opens = client_opens_urls(state, server, chain, session_id, timing);
+                    return not_forwarded(screened, &sign_in, opens, &stops, is_batch, session_id);
+                }
+            }
             Err(e) => {
                 return user_credential_failed(&state.logs, server, e, &screened.decision_ids)
             }
@@ -2965,18 +3159,7 @@ async fn handle_post_inner(
 
     // Nothing left to forward: answer locally.
     let Some(sender) = sender.filter(|_| !screened.forward.is_empty()) else {
-        let body = if is_batch {
-            Value::Array(screened.replies)
-        } else {
-            screened.replies.pop().unwrap_or(Value::Null)
-        };
-        let mut resp = json_response(StatusCode::OK, &body);
-        if let Some(sid) = session_id.and_then(|s| HeaderValue::from_str(s).ok()) {
-            resp.headers_mut()
-                .insert(HeaderName::from_static(HEADER_MCP_SESSION_ID), sid);
-        }
-        add_decision_header(&mut resp, &screened.decision_ids);
-        return resp;
+        return local_answer(screened, is_batch, session_id);
     };
 
     // Forward exactly what was screened, re-encoded. The original bytes are never sent: JSON
@@ -3069,7 +3252,7 @@ async fn handle_post_inner(
             return resp;
         }
     };
-    sender.answered(resp.status());
+    let sign_in = sender.answered(resp.status());
     if sender.echoes_secret_in_headers(resp.headers()) {
         // Withheld. The upstream got the requests and may still answer them on the listen
         // stream, so their entries are left behind, as after any other failure.
@@ -3080,6 +3263,13 @@ async fn handle_post_inner(
         // behind, as on a transport failure: an upstream that answered `401` here could still
         // send their answers on the listen stream, and there they must be labelled and
         // filtered like any late answer (fail safe).
+        if let Some(sign_in) = sign_in {
+            // The calls were sent, so their allow stands with no follow-up.
+            warn_sign_in(&state.logs, server, "refused by the upstream");
+            let opens_urls = client_opens_urls(state, server, chain, session_id, timing);
+            let none = HashMap::new();
+            return not_forwarded(screened, &sign_in, opens_urls, &none, is_batch, session_id);
+        }
         return upstream_auth_refused(
             sender.upstream(),
             server,
@@ -3282,6 +3472,81 @@ async fn handle_post_inner(
     }
     .instrument(response_span)
     .await
+}
+
+/// The proxy's own replies to a `POST` of which nothing is sent, or whose sending gave nothing to
+/// relay: `200` with the reply, or an array of them for a batch, the session id of the request,
+/// and the decision ids.
+fn local_answer(mut screened: Screened, is_batch: bool, session_id: Option<&str>) -> Response {
+    let body = if is_batch {
+        Value::Array(screened.replies)
+    } else {
+        screened.replies.pop().unwrap_or(Value::Null)
+    };
+    let mut resp = json_response(StatusCode::OK, &body);
+    if let Some(sid) = session_id.and_then(|s| HeaderValue::from_str(s).ok()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_MCP_SESSION_ID), sid);
+    }
+    add_decision_header(&mut resp, &screened.decision_ids);
+    resp
+}
+
+/// The follow-up `deny` record of each allowed call that is not sent because the source asked
+/// for a sign-in in place of a credential ([`Authorizer::stop_allowed`]). Its id takes the place
+/// of the allow's in the answer, as after a failed lease check. The ids, by the place of the
+/// call in [`Screened::forward`]. A message that was not decided gets no record.
+async fn stop_for_sign_in(
+    state: &AppState,
+    chain: &DelegationChain,
+    screened: &mut Screened,
+) -> HashMap<usize, Uuid> {
+    let allowed = std::mem::take(&mut screened.allowed);
+    if allowed.is_empty() {
+        return HashMap::new();
+    }
+    let calls: Vec<(ToolCall, Uuid)> = allowed
+        .iter()
+        .map(|a| (a.call.clone(), screened.decision_ids[a.decision_at]))
+        .collect();
+    let reason = REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    let why = "the user has to sign in for the upstream first";
+    let now = state.clock.now_utc();
+    let stops = state
+        .authorizer
+        .stop_allowed(chain, &calls, reason, why, now)
+        .await;
+    let stopped = allowed.iter().zip(stops);
+    stopped
+        .map(|(a, stop)| {
+            screened.decision_ids[a.decision_at] = stop.decision_id;
+            (a.forward_at, stop.decision_id)
+        })
+        .collect()
+}
+
+/// The answer to a `POST` whose messages to forward need a sign-in of the user: the replies the
+/// proxy has already, and [`sign_in_error`] for each request among those messages. `records` are
+/// the follow-up records of [`stop_for_sign_in`]. `403` when there is nothing to answer.
+fn not_forwarded(
+    mut screened: Screened,
+    sign_in: &SignIn,
+    opens_urls: bool,
+    records: &HashMap<usize, Uuid>,
+    is_batch: bool,
+    session_id: Option<&str>,
+) -> Response {
+    let errors = screened
+        .forward
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| asks(m))
+        .map(|(i, m)| sign_in_error(id_of(m), sign_in, opens_urls, records.get(&i).copied()));
+    screened.replies.extend(errors);
+    if screened.replies.is_empty() {
+        return sign_in_refusal(sign_in, None, &screened.decision_ids);
+    }
+    local_answer(screened, is_batch, session_id)
 }
 
 /// `400` [`REASON_BATCH_TOO_LARGE`] for a batch of `len` messages, more than
@@ -3681,12 +3946,12 @@ fn needs_recheck(state: &AppState, screened: &Screened) -> bool {
 /// last check is behind it ([`needs_recheck`]). The chain (one for the whole request) is
 /// checked again: through [`Authorizer::recheck_allowed`] when the request carries allowed
 /// calls, which records a follow-up for each when the chain is dead, else through
-/// [`Authorizer::check_active`]. If the chain is no longer live, nothing of the request is
-/// forwarded: each allowed call gets the denial of a lease refusal, with the id of the record
-/// that stops it in place of its allow's; the undecided messages are refused as
-/// [`lease_live`] refuses them, under one lease refusal record ([`record_lease_refusal`]),
-/// requests with the `-32001` reply and notifications dropped. What the calls would have
-/// answered is no longer awaited, and no list answer is expected.
+/// [`Authorizer::check_active`]. While the chain is live, `out` stays as it is. If it is no
+/// longer live, nothing of the request is forwarded: each allowed call gets the denial of a lease
+/// refusal, with the id of the record that stops it in place of its allow's; the undecided
+/// messages are refused as [`lease_live`] refuses them, under one lease refusal record
+/// ([`record_lease_refusal`]), requests with the `-32001` reply and notifications dropped. What
+/// the calls would have answered is no longer awaited, and no list answer is expected.
 async fn recheck_before_forward(
     state: &AppState,
     who: &Authenticated,
@@ -3711,7 +3976,10 @@ async fn recheck_before_forward(
             .recheck_allowed(&who.chain, &calls, now)
             .await
         {
-            Ok(()) => return,
+            Ok(()) => {
+                out.allowed = allowed;
+                return;
+            }
             Err(stops) => {
                 let reason = stops
                     .first()

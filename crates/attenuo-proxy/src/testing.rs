@@ -1356,6 +1356,28 @@ impl StaticAuthorizer {
     }
 }
 
+impl StaticAuthorizer {
+    /// A denial per call with its own record that names the allow, as the server's authorizer
+    /// answers.
+    fn record_stops(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, uuid::Uuid)],
+        reason: &str,
+    ) -> Vec<AuthDecision> {
+        let stop = |(call, allow): &(ToolCall, uuid::Uuid)| {
+            let now = OffsetDateTime::now_utc();
+            let deny = attenuo_core::Decision::Deny;
+            let mut record = DecisionRecord::new(now, deny, reason, chain, call, vec![]);
+            record.decision_id = Some(*allow);
+            let decision = AuthDecision::deny(reason, record.id);
+            self.decisions.lock().expect("decisions mutex").push(record);
+            decision
+        };
+        allowed.iter().map(stop).collect()
+    }
+}
+
 #[async_trait]
 impl Authorizer for StaticAuthorizer {
     async fn authenticate(
@@ -1408,34 +1430,18 @@ impl Authorizer for StaticAuthorizer {
         {
             return Err(Vec::new());
         }
-        // A denial per call with its own record that names the allow, as the server's
-        // authorizer answers.
-        let mut stops = Vec::with_capacity(allowed.len());
-        for (call, allow) in allowed {
-            let mut record = DecisionRecord::new(
-                OffsetDateTime::now_utc(),
-                attenuo_core::Decision::Deny,
-                reason,
-                chain,
-                call,
-                vec![],
-            );
-            record.decision_id = Some(*allow);
-            stops.push(AuthDecision {
-                decision: attenuo_core::Decision::Deny,
-                reason: reason.into(),
-                decision_id: record.id,
-                approval: None,
-                limit: None,
-                untrusted_args: None,
-                untrusted_args_left_out: 0,
-                index_incomplete: false,
-                usage: None,
-                declined: None,
-            });
-            self.decisions.lock().expect("decisions mutex").push(record);
-        }
-        Err(stops)
+        Err(self.record_stops(chain, allowed, reason))
+    }
+
+    async fn stop_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, uuid::Uuid)],
+        reason: &'static str,
+        _why: &'static str,
+        _now: OffsetDateTime,
+    ) -> Vec<AuthDecision> {
+        self.record_stops(chain, allowed, reason)
     }
 
     async fn authorize(
