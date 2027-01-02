@@ -3,7 +3,7 @@ name: CI
 # Where each check runs (docs/research/ci-minutes-2026-11-05.md has the numbers):
 # - every pull request: everything below except the macOS tests, the nightly fuzz build and
 #   the docker compose demo (those two run on a pull request that changes their files); a pull
-#   request that only touches documentation (see the `changes` job) runs only the link check,
+#   request that only touches documentation (see the `changes` job) runs the docs job (links and script tests),
 #   the getting-started check when it changes that guide, and the HSM tests (`test-pkcs11`) when
 #   it changes the deploying guide, whose commands they run.
 # - every push to main: the same, plus the nightly fuzz build and the docker compose demo, and
@@ -1004,8 +1004,15 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test proxy benchmark comparisons on fixtures
-        run: python3 scripts/test_compare_bench.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Test the repository's Python scripts
+        run: |
+          python3 -m venv "$RUNNER_TEMP/script-tests"
+          "$RUNNER_TEMP/script-tests/bin/python" -m pip install \
+            --require-hashes --only-binary :all: -r scripts/tests-requirements.txt
+          "$RUNNER_TEMP/script-tests/bin/python" -m pytest -q scripts/
       - name: Check relative links in Markdown
         run: python3 scripts/check-links.py
       - name: Check public hygiene of the tracked tree
@@ -1014,8 +1021,6 @@ jobs:
         run: python3 scripts/check-upgrading.py
       - name: Check that ci.yml builds the release targets as release.yml does
         run: python3 scripts/check-release-build.py
-      - name: Check what the release workflows cache and compare before an upload
-        run: python3 scripts/test_release_workflows.py
       - name: Test benchmark report publication without running a benchmark
         run: bash scripts/test-bench-e2e.sh
       - name: Check Prometheus rules and alert scenarios

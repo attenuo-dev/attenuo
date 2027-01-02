@@ -35,6 +35,15 @@ python3 scripts/check-public-hygiene.py
 python3 scripts/check-upgrading.py
 ```
 
+**Python helper scripts** (Linux, Python 3.12 with venv, Git and Bash). The
+`docs` job runs these tests on every pull request. From the repository root:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes --only-binary :all: -r scripts/tests-requirements.txt
+.venv/bin/python -m pytest -q scripts/
+```
+
 **One Rust library** (the toolchain in `rust-toolchain.toml`). Replace
 `attenuo-core` with your library's package name. Drop `--lib` to include the
 package's integration tests and doctests.
