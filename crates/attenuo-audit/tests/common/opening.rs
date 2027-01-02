@@ -354,6 +354,37 @@ where
     }
 }
 
+/// A chain grows while its head is opened for a caller, and the keys of what came after cannot be
+/// had. The caller has its checkpoint, and the chain waits for the keys of the rest, up to the next
+/// boundary. A checkpoint is owed every fourth entry: none before the caller asks.
+pub fn a_caller_is_answered_when_its_part_is_signed<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    for t in encrypted() {
+        let head = s.append(&t, record(0), PLAIN).unwrap().seq;
+        assert_eq!(head, KEYS + 1, "{t}");
+        let sealer = s.sealing.sealer(&t);
+        let (grows, chain, service) = (
+            Sealed {
+                log: s.log.clone(),
+                sealing: s.sealing.clone(),
+            },
+            t.clone(),
+            sealer.clone(),
+        );
+        sealer.after_open(move || {
+            service.hang(true);
+            grows.append(&chain, record(1), PLAIN).unwrap();
+        });
+        assert_eq!(s.checkpoint(&t).unwrap().seq, head, "{t}");
+        assert_eq!(s.checkpoints(&t).last(), Some(&head), "{t}");
+        sealer.hang(false);
+        assert_eq!(signed_again(s, &t), head + 1, "{t}");
+        s.verifies(&t);
+    }
+}
+
 /// A handle that is not given its sealing yet signs over no sealed entry. Once it has it, it
 /// signs without being asked: at the boundary it missed, every fourth entry, or past it.
 pub fn a_signer_waits_for_its_sealing<L>(s: &Sealed<L>, next: impl Fn() -> L)

@@ -195,6 +195,96 @@ async fn mcp_a_token_of_one_tenant_is_refused_at_another() {
     assert_eq!(fake.recorded_requests().len(), 3);
 }
 
+/// The tenants and the default tenant wait for policy work in one line, and the work of a
+/// request that goes leaves it. Without tenancy there is no line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tenants_share_one_line_of_turns() {
+    use crate::authz::turns::Asker;
+    use attenuo_audit::AuditSink as _;
+    let mut f = fixture_at("http://127.0.0.1:9/mcp");
+    f.config.limits.max_decisions_at_once = Some(1);
+    f.edit_tenant("alpha", |t| {
+        let tool = "[policy.catalog.github.read_file]\nreadonly = true\n";
+        t.replace(
+            "unknown_tools = \"allow\"\n",
+            &format!("unknown_tools = \"allow\"\n{tool}"),
+        )
+    });
+    let (app, state) = f.server();
+    let default = tenant(&state, "default").await;
+    let turns = Arc::clone(default.pipeline.turns().expect("a line"));
+    for name in ["alpha", "beta"] {
+        let of = tenant(&state, name).await;
+        assert!(Arc::ptr_eq(of.pipeline.turns().unwrap(), &turns), "{name}");
+    }
+
+    let first = attenuo_core::TenantId::default_tenant();
+    let busy = turns.take(&first, None, &Asker::default()).unwrap();
+    let (done, is_done) = std::sync::mpsc::channel();
+    let asked = Arc::clone(&state);
+    let request = tokio::spawn(async move {
+        asked
+            .blocking(move |s| {
+                let of = s.tenants().default_tenant();
+                done.send(of.pipeline.in_turn(None, || ()).is_some())
+                    .unwrap();
+            })
+            .await;
+    });
+    let waits = async {
+        while turns.waiting() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let end = std::time::Duration::from_secs(60);
+    tokio::time::timeout(end, waits).await.expect("it waits");
+    request.abort();
+    let ran = tokio::task::spawn_blocking(move || is_done.recv()).await;
+    assert!(!ran.unwrap().unwrap(), "the turn was still taken");
+    drop(busy);
+
+    // An action search whose request goes leaves no record of a search that nobody made.
+    let of = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &of);
+    let search = || {
+        let (app, root) = (app.clone(), root.clone());
+        async move {
+            let body = json!({"subject": {"type": "agent", "id": ""},
+                              "resource": {"type": "mcp_server", "id": "github"}});
+            let path = "/t/alpha/access/v1/search/action";
+            mcp(&app, "POST", path, Some(&root), None, &[], Some(body)).await
+        }
+    };
+    let searches = || {
+        let log = of.stores.audit.range(1, 1000).unwrap();
+        let kind = attenuo_core::RecordKind::Search;
+        log.iter().filter(|e| e.record.kind == kind).count()
+    };
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let busy = turns.take(&alpha, None, &Asker::default()).unwrap();
+    let request = tokio::spawn(search());
+    for (waiting, then) in [(1, "abort"), (0, "go on")] {
+        let waits = async {
+            while turns.waiting() != waiting {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(end, waits).await.expect(then);
+        request.abort();
+    }
+    drop(busy);
+    let answered = search().await;
+    assert_eq!(answered.status, StatusCode::OK, "{:?}", answered.body);
+    assert_eq!(searches(), 1);
+
+    let off = Fixture::new();
+    let mut plain = off.config.clone();
+    plain.tenancy = None;
+    plain.admin.operators.clear();
+    let (_app, state) = crate::build(&plain).unwrap();
+    assert!(state.tenants().default_tenant().pipeline.turns().is_none());
+}
+
 /// A's MCP session id is unknown at B and at the default tenant, and the default tenant's and
 /// B's are unknown at A (`404 session_unknown`); A's token with A's session at the default
 /// tenant's endpoint is `401`. At A, A's session goes on.
@@ -1759,6 +1849,83 @@ async fn a_full_mcp_rate_table_of_one_tenant_refuses_no_other_tenant() {
     }
 }
 
+/// A tenant whose long request bodies take all of its room gets `overloaded` for one more, at its
+/// proxy and its AuthZEN routes, and its short bodies are read. Another tenant and the default
+/// one read long bodies beside it. `[limits] max_body_values` binds at a tenant's routes too, and
+/// `long_body_rooms` gives it more places.
+#[tokio::test]
+async fn a_tenant_at_its_room_for_long_bodies_leaves_others_theirs() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = upstream(&fake).await;
+    let mut f = fixture_at(&up.url("/mcp"));
+    f.config.limits.max_body_values = 1_000;
+    f.config.limits.long_body_rooms = 2;
+    let (app, state) = f.server();
+    let largest = attenuo_proxy::request_body::BodyLimits {
+        bytes: f.config.proxy.max_request_body_bytes,
+        values: 1_000,
+    }
+    .largest();
+    let room = state.body_rooms.known_of(Some("alpha"));
+    let medium = largest / crate::body_rooms::MEDIUM_IN_LARGE;
+    let medium = (0..2 * crate::body_rooms::KNOWN.medium.tenant).map(|_| medium);
+    let held: Vec<_> = (medium.chain([largest]).enumerate())
+        .map(|(i, units)| {
+            let run = format!("run {i}");
+            let caller = attenuo_proxy::BodyCaller {
+                run: &run,
+                agent: None,
+            };
+            room.take(caller, units).unwrap()
+        })
+        .collect();
+
+    let long = |mut body: Value| {
+        body["pad"] = json!("a".repeat(200_000));
+        body
+    };
+    let many = |mut body: Value| {
+        body["pad"] = json!(vec![0; 1_000]);
+        body
+    };
+    for (tenant_id, prefix) in [("alpha", "/t/alpha"), ("beta", "/t/beta"), ("default", "")] {
+        let full = tenant_id == "alpha";
+        let (token, _) = mint_root(&state, tenant(&state, tenant_id).await.as_ref());
+        let at_proxy = async |body: Value| {
+            let path = format!("{prefix}/mcp/github");
+            mcp(&app, "POST", &path, Some(&token), None, &[], Some(body)).await
+        };
+        let at_authzen = async |body: Value| {
+            let path = format!("{prefix}/access/v1/evaluation");
+            let auth = bearer(&token);
+            send(&app, "POST", &path, &[("authorization", &auth)], Some(body)).await
+        };
+        let r = at_proxy(long(initialize())).await;
+        if full {
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+            assert_eq!(r.code(), "overloaded", "{:?}", r.body);
+            assert_eq!(r.headers["retry-after"], "1");
+        } else {
+            assert_eq!(r.status, StatusCode::OK, "{tenant_id}: {:?}", r.body);
+        }
+        let r = at_authzen(long(authzen_body("read_file"))).await;
+        let want = match full {
+            true => StatusCode::SERVICE_UNAVAILABLE,
+            false => StatusCode::OK,
+        };
+        assert_eq!(r.status, want, "{tenant_id}: {}", r.json());
+
+        let r = at_proxy(initialize()).await;
+        assert_eq!(r.status, StatusCode::OK, "{tenant_id}: {:?}", r.body);
+        let r = at_proxy(many(initialize())).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", r.body);
+        let r = at_authzen(many(authzen_body("read_file"))).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.json());
+    }
+    drop(held);
+    assert_eq!(state.body_rooms.held(), (0, 0));
+}
+
 /// GET (the listen stream) and DELETE with a session id of another tenant are unknown there:
 /// A's at B and at the default tenant, and the default tenant's at A (`404 session_unknown`),
 /// and nothing goes upstream, so neither session ends. A's and the default tenant's sessions
@@ -1936,7 +2103,7 @@ async fn a_request_past_the_in_force_check_is_not_decided_on_the_old_state() {
     gone.record_result(
         &attenuo_core::ResultCall::of(&chain, &call),
         allowed.decision_id,
-        &json!({"content": [{"type": "text", "text": "ok"}]}),
+        &Arc::new(json!({"content": [{"type": "text", "text": "ok"}]})),
         false,
         now,
     )
@@ -3203,6 +3370,8 @@ async fn a_quiet_tenants_expired_sessions_are_swept_within_one_run() {
     assert_eq!(shares.held(), (0, 16));
 }
 
+#[path = "connect_tests.rs"]
+mod connect_tests;
 #[path = "user_exchange_tests.rs"]
 mod user_exchange_tests;
 

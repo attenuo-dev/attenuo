@@ -79,12 +79,16 @@
 //!
 //! # Where the cookies are read
 //!
-//! Only here, and only on the console listener: [`console_auth`] (the console's admin routes,
-//! in place of [`crate::routes::admin::require_admin`]), [`callback`] (the login cookie and
+//! Only here, and only on the console listener, the session cookie in one function
+//! (`sent_session`): [`console_auth`] (the console's admin routes,
+//! in place of [`crate::routes::admin::require_admin`]), `admin_turn` (in front of a tenant's
+//! admin routes), [`callback`] (the login cookie and
 //! [`BROWSER_COOKIE`]) and [`logout`]. The main and admin listeners never read a cookie.
 //!
-//! The look-up of a session takes a turn first (`lookups`); a request that gets none is
-//! `503 overloaded`.
+//! A session cookie carries an HMAC (`sign_in_cookie`). One that no server with this issuer key
+//! and these settings made, or whose time has passed, is answered as one of no session, without
+//! the store. The look-up of another takes a turn first (`lookups`); a request that gets none
+//! is `503 overloaded`.
 //!
 //! # A request with the session cookie ([`console_auth`])
 //!
@@ -119,7 +123,6 @@
 //! mappings only ([`roles`]).
 
 pub(crate) mod lookups;
-mod places;
 pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
@@ -145,8 +148,11 @@ use crate::error::ApiError;
 use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
 use crate::metrics::{ConsoleLookup, Metrics};
+use crate::oidc_client::places::{
+    self, Group, Held, Lane, LaneLimits, NoPlace, Place, RefusedCodes, UnderWay,
+};
 use crate::oidc_client::{
-    b64, clear_cookie, cookie, cookie_bytes, idp_warn_at, random32, set_cookie, sha256, OidcClient,
+    b64, clear_cookie, cookie, idp_warn_at, random32, set_cookie, sha256, Flow, OidcClient,
     ProviderFault, Registration,
 };
 use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OPERATOR_NAME};
@@ -158,11 +164,10 @@ use attenuo_audit::{
     ConsoleLimits, ConsoleSession, ConsoleSessionStore, ConsoleSignIn, JoinSettings, StepUp,
 };
 use attenuo_core::display_text::is_invisible;
-use places::{Group, Held, Lane, LaneLimits, NoPlace, Place, RefusedCodes, UnderWay};
 pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 pub use sign_in_cookie::SignInKey;
-use sign_in_cookie::{Account, SignInCookies, SignInStart, SignInValues, StepUpOf};
+use sign_in_cookie::{Account, SessionCookie, SignInCookies, SignInStart, SignInValues, StepUpOf};
 
 /// The cookie that keeps a sign-in in progress in the browser that started it.
 pub const LOGIN_COOKIE: &str = "__Host-attenuo-login";
@@ -329,7 +334,7 @@ pub struct ConsoleOidc {
     /// `[[admin_ui.oidc.roles]]` in force: from the config at start, swapped by
     /// `POST /admin/operators/reload`.
     roles: std::sync::RwLock<Arc<Vec<ConsoleRoleMapping>>>,
-    /// Makes and opens the login cookies.
+    /// Makes and opens the cookies of sign-ins, browsers and sessions.
     sign_ins: SignInCookies,
     /// The places of the callbacks that ask the provider, in turns by client address.
     places: Arc<Lane>,
@@ -403,24 +408,26 @@ impl ConsoleOidc {
         let places = Lane::new(
             LaneLimits {
                 places: CALLBACK_PLACES,
-                per_second: section.sign_in_calls_per_second,
+                per_second: Some(section.sign_in_calls_per_second),
                 burst: CALLBACK_BURST,
                 room: MAX_WAITING_CALLBACKS,
+                wait: places::WAIT,
                 per_key: CALLBACK_PLACES,
                 tenants: CALLBACK_PLACES,
             },
-            metrics.sign_in_callbacks(false).clone(),
+            Some(metrics.sign_in_callbacks(false).clone()),
         );
         let kept = Lane::new(
             LaneLimits {
                 places: KEPT_PLACES,
-                per_second: 1,
+                per_second: Some(1),
                 burst: KEPT_BURST,
                 room: MAX_WAITING_KNOWN,
+                wait: places::WAIT,
                 per_key: KEPT_PLACES_PER_ACCOUNT,
                 tenants: KEPT_PLACES_OF_TENANTS,
             },
-            metrics.sign_in_callbacks(true).clone(),
+            Some(metrics.sign_in_callbacks(true).clone()),
         );
         tracing::warn!(
             issuer = %section.issuer,
@@ -433,7 +440,7 @@ impl ConsoleOidc {
             section: section.clone(),
             checked,
             client: Arc::new(OidcClient::new(
-                "console sign-in",
+                Flow::Console,
                 &IDP_LOG,
                 Registration {
                     issuer: section.issuer.clone(),
@@ -909,7 +916,10 @@ impl From<SessionStoreError> for Refusal {
 impl From<ProviderFault> for Refusal {
     fn from(e: ProviderFault) -> Self {
         match e {
-            ProviderFault::Unavailable | ProviderFault::AskLess(_) => Refusal::IdpUnavailable,
+            // The console's client refuses nobody who waits for the discovery document.
+            ProviderFault::Unavailable
+            | ProviderFault::TooManyWaiting
+            | ProviderFault::AskLess(_) => Refusal::IdpUnavailable,
             ProviderFault::CodeRefused | ProviderFault::ClientRefused => Refusal::CodeRefused,
         }
     }
@@ -1096,7 +1106,7 @@ fn warn_unverified_email(
 /// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters and
 /// characters that do not show ([`is_invisible`]) removed, at most [`MAX_OPERATOR_NAME`]
 /// characters.
-fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
+pub(crate) fn display_of(claims: &Map<String, Value>, sub: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .filter(|&c| !c.is_control() && !is_invisible(c))
@@ -1279,7 +1289,7 @@ fn append_standing(
 /// its end: it is a task of its own, under the scope and the span of the request and with its
 /// place ([`crate::place`]), so it goes on when the request's handler is dropped (the client went
 /// away). A panic of it is the caller's.
-async fn to_the_end<T: Send + 'static>(
+pub(crate) async fn to_the_end<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
     let scope = crate::cluster::Scope::current();
@@ -1374,7 +1384,7 @@ async fn begin_sign_in(ctx: &Ctx, step_up: Option<StepUpOf>) -> Result<(String, 
 pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
     let (_, session, roles) =
-        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
+        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false, None).await {
             Ok(s) => s,
             Err(refused) => return refused.answer,
         };
@@ -1488,22 +1498,7 @@ async fn finish_login(
         .or_else(|| known_browser(oidc, headers, ctx.state.now()))
         .filter(|account| !oidc.refused_codes.too_many(&account.tag));
     let place = match known {
-        Some(account) => {
-            let group = if account.tenants_only {
-                Group::Tenants
-            } else {
-                Group::Main
-            };
-            let place = oidc.kept.place(group, &hex::encode(account.tag)).await;
-            // Codes of the account were refused while this one waited: it comes back as unknown.
-            place.and_then(|place| {
-                if oidc.refused_codes.too_many(&account.tag) {
-                    drop(place);
-                    return Err(NoPlace::now());
-                }
-                Ok(place)
-            })
-        }
+        Some(account) => kept_place(oidc, &account).await,
         None => oidc.places.place(Group::Main, client).await,
     };
     let place = match place {
@@ -1567,10 +1562,34 @@ async fn ask_and_finish(
     finish_verified(ctx, sign_in, step_up, &verified?, &values.nonce, now).await
 }
 
-/// The provider refused a code that came with the kept place of `known`.
+/// A kept place for a callback of `account`.
+async fn kept_place(oidc: &ConsoleOidc, account: &Account) -> Result<Place, NoPlace> {
+    let group = if account.tenants_only {
+        Group::Tenants
+    } else {
+        Group::Main
+    };
+    let place = oidc.kept.place(group, &kept_name(account)).await?;
+    // The account became unknown while this one went into the room, or just after it was given
+    // the place: it comes back.
+    if oidc.refused_codes.too_many(&account.tag) {
+        return Err(NoPlace::now());
+    }
+    Ok(place)
+}
+
+/// The name of an account at the kept places.
+fn kept_name(account: &Account) -> String {
+    hex::encode(account.tag)
+}
+
+/// The provider refused a code that came with the kept place of `known`. With the last one that
+/// an account may have, those of the account that wait for a kept place are sent away.
 fn code_refused(oidc: &ConsoleOidc, known: Option<Account>) {
     let Some(account) = known else { return };
     if oidc.refused_codes.refused(&account.tag) {
+        // Those of the account that wait would get a place only to be refused.
+        oidc.kept.send_away(&kept_name(&account));
         tracing::warn!(
             account = %hex::encode(account.tag),
             "console sign-in: the provider refused {} codes in a row from browsers or sessions \
@@ -1623,7 +1642,9 @@ async fn ask_provider(
             // The kept places go on: their few calls are what the provider should get then.
             ProviderFault::AskLess(pause) => oidc.places.pause(*pause),
             ProviderFault::CodeRefused => code_refused(oidc, known),
-            ProviderFault::ClientRefused | ProviderFault::Unavailable => {}
+            ProviderFault::ClientRefused
+            | ProviderFault::Unavailable
+            | ProviderFault::TooManyWaiting => {}
         })?;
     if let Some(account) = known {
         oidc.refused_codes.taken(&account.tag);
@@ -1753,6 +1774,14 @@ async fn finish_verified(
         client_id: Some(oidc.section.client_id.clone()),
     };
     let who = identity_of(&session, role);
+    let cookie = oidc.sign_ins.session(&SessionCookie {
+        id,
+        ends_at: session.expires_at,
+        account: oidc
+            .sign_ins
+            .session_account(&session.issuer, &session.subject),
+        waits_with_tenants: tenant_only,
+    });
     // With the mark of the sign-in, in one transaction: a second callback, or a revocation since
     // the start, makes no session.
     let ended = match oidc
@@ -1824,8 +1853,12 @@ async fn finish_verified(
     let account = oidc
         .sign_ins
         .account(&verified.issuer, &verified.subject, tenant_only);
+    let in_session = oidc
+        .sign_ins
+        .session_account(&verified.issuer, &verified.subject);
     tracing::info!(
         account = %hex::encode(account.tag),
+        session_account = %hex::encode(in_session),
         issuer = %verified.issuer,
         sub = ?verified.subject,
         display = ?who.name,
@@ -1839,7 +1872,7 @@ async fn finish_verified(
         header::LOCATION,
         HeaderValue::from_str(&oidc.checked.ui_path).map_err(|_| Refusal::Store)?,
     );
-    h.append(header::SET_COOKIE, session_cookie(&b64(&id)));
+    h.append(header::SET_COOKIE, session_cookie(&cookie));
     h.append(
         header::SET_COOKIE,
         browser_cookie(&oidc.sign_ins.browser(account, day_of(now_s))),
@@ -1856,7 +1889,15 @@ static IDP_LOG: attenuo_core::log_limit::LogLimit =
 /// pace of whoever opens the sign-in page: a warn line a minute per kind and issuer, with the
 /// count left out, and the rest at debug ([`idp_warn_at`]).
 fn idp_warn(what: &'static str, issuer: &str, detail: &dyn std::fmt::Debug, message: &'static str) {
-    idp_warn_at(&IDP_LOG, Instant::now(), what, issuer, detail, message);
+    idp_warn_at(
+        &Flow::Console,
+        &IDP_LOG,
+        Instant::now(),
+        what,
+        issuer,
+        detail,
+        message,
+    );
 }
 
 /// Is an ID token's `auth_time` ahead of the server's clock (`now`, in seconds) by more than
@@ -2098,7 +2139,8 @@ pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
     let parts = request_parts(&req);
     let headers = parts.0.clone();
-    let (id, who, account) = match session_of(&ctx.state, &ctx.oidc, parts, now, false).await {
+    let (id, who, account) = match session_of(&ctx.state, &ctx.oidc, parts, now, false, None).await
+    {
         Ok((id, session, roles)) => (
             id,
             identity_of(&session, roles.highest().unwrap_or(AdminRole::Viewer)),
@@ -2171,7 +2213,7 @@ fn request_parts(req: &Request) -> (HeaderMap, bool, bool) {
 struct Refused {
     /// What the request is answered.
     answer: Response,
-    /// The session id (the cookie's 32 bytes) when there is such a session and only its sealed
+    /// The session id (32 bytes of the cookie) when there is such a session and only its sealed
     /// values stand in the way: they cannot be opened, for now or at all. The `Origin` and JSON
     /// rules have passed then and the CSRF token was not checked. Every use of the session is
     /// answered with `answer`; [`logout`] needs nothing that is sealed.
@@ -2205,7 +2247,7 @@ fn roles_now(
     Ok(roles)
 }
 
-/// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its
+/// The session the request's cookie names, with the session id (32 bytes of the cookie) and its
 /// roles under the settings in force ([`roles_now`]), after the Origin and JSON
 /// rules for its method and, unless `csrf_later`, the CSRF rule ([`check_csrf`]); or the
 /// refusal (boxed: a `Response` is large).
@@ -2215,6 +2257,7 @@ async fn session_of(
     (headers, read, whoami): (HeaderMap, bool, bool),
     now: i64,
     csrf_later: bool,
+    found: Option<([u8; 32], ConsoleSession)>,
 ) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Refused>> {
     let headers = &headers;
     let refuse = |e: ApiError| Box::<Refused>::from(e.into_response());
@@ -2234,24 +2277,31 @@ async fn session_of(
             return Err(refuse(crate::admin_ui::not_json()));
         }
     }
-    let id = cookie(headers, SESSION_COOKIE).and_then(cookie_bytes);
-    let found = match id {
-        Some(id) => match looked_up(state, oidc.sessions.touch(sha256(&id), now).await) {
-            Ok(s) => s.map(|s| (id, s)),
-            Err(e) => {
-                let sealed = matches!(
-                    e,
-                    SessionStoreError::KeysUnavailable(_)
-                        | SessionStoreError::KeysWithdrawn(_)
-                        | SessionStoreError::Unreadable(_)
-                );
-                return Err(Box::new(Refused {
-                    answer: Refusal::from(e).into_api().into_response(),
-                    unopened: sealed.then_some(id),
-                }));
-            }
-        },
-        None => None,
+    // One found just now need not be looked up again, unless its use is to be written down.
+    let limits = oidc.sessions.limits();
+    let found =
+        found.filter(|(_, s)| !limits.session_ended(s, now) && !limits.touch_due(s.last_seen, now));
+    let found = match found {
+        Some(found) => Ok(Some(found)),
+        None => {
+            let sent = sent_session(oidc, headers);
+            look_up(state, oidc, &sent, LookUp::Touch, now).await
+        }
+    };
+    let found = match found {
+        Ok(found) => found,
+        Err((id, e)) => {
+            let sealed = matches!(
+                e,
+                SessionStoreError::KeysUnavailable(_)
+                    | SessionStoreError::KeysWithdrawn(_)
+                    | SessionStoreError::Unreadable(_)
+            );
+            return Err(Box::new(Refused {
+                answer: Refusal::from(e).into_api().into_response(),
+                unopened: sealed.then_some(id),
+            }));
+        }
     };
     // A session of another provider or client id ends. So does one with no role anywhere, from
     // the kept claims and the mappings in force.
@@ -2378,7 +2428,8 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         req.extensions_mut().insert(ConsoleAuth::Token);
         return next.run(req).await;
     }
-    if cookie(req.headers(), SESSION_COOKIE).is_none() {
+    let sent = sent_session(&ctx.oidc, req.headers());
+    if matches!(sent, SentSession::Nothing) {
         // As the admin API answers a request with no credential.
         return match authenticate_bearer(&ctx.state, req.headers(), req.extensions(), None) {
             Err(resp) => *resp,
@@ -2392,18 +2443,17 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // else is wrong with the request (`Origin`, content type, CSRF token). Only a session that
     // reaches the tenant gets those rules' answers, and only then is the session touched. No
     // handler runs before every check below has passed.
-    if let Some(cookie_id) = other_tenant_cookie(&req) {
-        let found = match cookie_id {
-            Some(id) => looked_up(&ctx.state, ctx.oidc.sessions.peek(sha256(&id), now).await),
-            None => Ok(None),
+    // [`admin_turn`] has done it already for a request that took a turn there.
+    let before = req.extensions_mut().remove::<FoundSession>();
+    let mut found = None;
+    if before.is_none() && under_other_tenant(&req) {
+        let (tenant, _) = crate::tenant::RoutedTenant::of_request(req.extensions());
+        let route = req.extensions().get::<MatchedPath>();
+        let kind = crate::operators::route_scope(req.method(), route.map(MatchedPath::as_str));
+        found = match reaching(&ctx, &sent, &tenant, kind, now).await {
+            Ok(session) => Some(session),
+            Err(refused) => return *refused,
         };
-        // Said before anything is known of the session, so the same for every cookie.
-        if found == Err(SessionStoreError::Overloaded) {
-            return Refusal::Overloaded.into_api().into_response();
-        }
-        if !reaches_routed_tenant(&ctx, &req, found) {
-            return crate::tenancy::routes::tenant_unknown().into_response();
-        }
     }
     // A look-up may have waited for its turn, so the clock is read again after each.
     let now = ctx.state.now().unix_timestamp();
@@ -2412,9 +2462,12 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // The CSRF token is checked after the scope: a session that does not reach the tenant of
     // the path answers as a tenant that does not exist, with or without the token. Nothing
     // runs for the request before both checks pass.
-    let (id, session, roles) = match session_of(&ctx.state, &ctx.oidc, parts, now, true).await {
-        Ok(s) => s,
-        Err(refused) => return refused.answer,
+    let (id, session, roles) = match before {
+        Some(FoundSession(found)) => Arc::unwrap_or_clone(found),
+        None => match session_of(&ctx.state, &ctx.oidc, parts, now, true, found).await {
+            Ok(s) => s,
+            Err(refused) => return refused.answer,
+        },
     };
     let now = ctx.state.now().unix_timestamp();
     // The identity for this route and the tenant of its path (the default without a prefix),
@@ -2465,66 +2518,229 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     next.run(req).await
 }
 
-/// Under the prefix of a tenant other than the default: `Some` with the session id the cookie
-/// names (`None` when it is not a well-formed one). `None` without a prefix or under the
-/// default tenant's, which the rest of [`console_auth`] answers as before.
-fn other_tenant_cookie(req: &Request) -> Option<Option<[u8; 32]>> {
+/// Whether the request is under the prefix of a tenant other than the default. The rest of
+/// [`console_auth`] answers one without a prefix or under the default tenant's.
+fn under_other_tenant(req: &Request) -> bool {
     let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
-    if !prefixed || tenant.is_default() {
-        return None;
-    }
-    Some(cookie(req.headers(), SESSION_COOKIE).and_then(cookie_bytes))
+    prefixed && !tenant.is_default()
 }
 
-/// Count what the look-up of a cookie's session found.
-fn looked_up(
-    state: &AppState,
-    found: Result<Option<ConsoleSession>, SessionStoreError>,
-) -> Result<Option<ConsoleSession>, SessionStoreError> {
-    state.metrics.console_session_lookup(match &found {
-        Ok(Some(_)) => ConsoleLookup::Live,
-        Ok(None) => ConsoleLookup::None,
-        Err(SessionStoreError::Overloaded) => ConsoleLookup::Overloaded,
-        Err(_) => ConsoleLookup::Failed,
+/// In the extensions of a request that took a turn at a tenant's admin share: its session, with
+/// the session's id and roles, found before the turn and the place ([`admin_turn`]).
+#[derive(Clone)]
+struct FoundSession(Arc<([u8; 32], ConsoleSession, SessionRoles)>);
+
+/// What was found before this request waited for the state of its tenant counts no more:
+/// [`console_auth`] looks the session up again.
+pub(crate) fn look_up_again(req: &mut Request) {
+    req.extensions_mut().remove::<FoundSession>();
+}
+
+/// Middleware of the tenants' admin routes on the console, in front of
+/// [`crate::limits::admin_place`]. For a request with a session cookie that this server made it
+/// first looks up whether the session reaches the tenant of the path: one that does not is
+/// answered here and takes nothing of the tenant. Then the request waits for its account's turn
+/// at the tenant's admin share, so one account does not fill it. Then it takes the place, with
+/// its session in its extensions for [`console_auth`]. Any other request, and a revoke, which
+/// takes its place later, pass at once. This layer is outside of that one, so who waits for a
+/// look-up or a turn holds no place.
+///
+/// A session may be revoked, or lose its role, while its request waits. So it is looked up again
+/// after a wait for the turn, before the place is taken, and after a wait for the tenant's state
+/// ([`look_up_again`]). One more look-up writes its use down when that is due.
+///
+/// The turn is held as the place is, until the handler and its blocking work are over. Which
+/// kind of account it is plays no part here: the cookie's mark is for the look-ups alone.
+pub(crate) async fn admin_turn(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response {
+    let limits = &ctx.state.limits;
+    let sent = if req.headers().contains_key(header::AUTHORIZATION)
+        || crate::limits::is_tenant_revoke(&req)
+    {
+        SentSession::Nothing
+    } else {
+        sent_session(&ctx.oidc, req.headers())
+    };
+    let SentSession::Session(SessionCookie { account, .. }) = sent else {
+        return next.run(req).await;
+    };
+    let turns = crate::tenancy::routes::split(req.uri().path()).and_then(|(segment, _)| {
+        let new = |places| ctx.oidc.sessions.lookups().at_admin_share(places);
+        Some((segment.to_owned(), limits.console_turns(segment, new)?))
     });
-    found
+    let Some((tenant, turns)) = turns else {
+        return next.run(req).await;
+    };
+    let Ok(id) = attenuo_core::TenantId::parse(&tenant) else {
+        return next.run(req).await;
+    };
+    // The template without the tenant's prefix, as the tenant's own router has it.
+    let route = req.extensions().get::<MatchedPath>();
+    let route = route.and_then(|r| r.as_str().strip_prefix("/t/{tenant}"));
+    let kind = crate::operators::route_scope(req.method(), route);
+    let now = ctx.state.now().unix_timestamp();
+    let found = match reaching(&ctx, &sent, &id, kind, now).await {
+        Ok(session) => session,
+        Err(refused) => return *refused,
+    };
+    let asks = lookups::Asks {
+        account,
+        of_tenants: false,
+    };
+    let (turn, waited) = crate::place::waited(turns.turn(asks)).await;
+    let Ok(turn) = turn else {
+        return limits.refuse_of(&tenant, "no turn at the tenant's admin share came", &req);
+    };
+    crate::place::holding(turn, async {
+        let mut found = found;
+        if waited {
+            let now = ctx.state.now().unix_timestamp();
+            found = match reaching(&ctx, &sent, &id, kind, now).await {
+                Ok(session) => session,
+                Err(refused) => return *refused,
+            };
+        }
+        let now = ctx.state.now().unix_timestamp();
+        let parts = request_parts(&req);
+        match session_of(&ctx.state, &ctx.oidc, parts, now, true, Some(found)).await {
+            Ok(found) => {
+                req.extensions_mut().insert(FoundSession(Arc::new(found)));
+            }
+            Err(refused) => return refused.answer,
+        }
+        next.run(req).await
+    })
+    .await
 }
 
-/// Whether `found`, the session of `req`'s cookie read without a write
-/// ([`sessions::Sessions::peek`]), reaches the tenant of `req`'s path. False for no live
-/// session, a session of another provider or client id or with no role ([`roles_now`]), a session
-/// whose identity for this route the scope check refuses, and a store fault (fail closed: the
-/// tenant answers as unknown, and nothing was written).
-fn reaches_routed_tenant(
-    ctx: &Ctx,
-    req: &Request,
-    found: Result<Option<ConsoleSession>, SessionStoreError>,
-) -> bool {
-    let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
-    let session = match found {
-        Ok(Some(s)) => s,
-        Ok(None) => return false,
+/// The session cookie of a request ([`sent_session`]).
+enum SentSession {
+    /// The request has none.
+    Nothing,
+    /// It is none that a server with this key and these settings made.
+    Foreign,
+    /// What it says.
+    Session(SessionCookie),
+}
+
+/// The session cookie of a request with these headers. The one place that reads it.
+fn sent_session(oidc: &ConsoleOidc, headers: &HeaderMap) -> SentSession {
+    match cookie(headers, SESSION_COOKIE) {
+        None => SentSession::Nothing,
+        Some(value) => match oidc.sign_ins.open_session(value) {
+            Some(session) => SentSession::Session(session),
+            None => SentSession::Foreign,
+        },
+    }
+}
+
+/// How [`look_up`] asks the store.
+#[derive(Clone, Copy)]
+enum LookUp {
+    /// A use of the session, which moves its idle end.
+    Touch,
+    /// A read that writes nothing.
+    Peek,
+}
+
+/// The live session of a cookie, with its id, counted by what was found. The store is asked only
+/// for a cookie that a server with this key and these settings made and whose time has not
+/// passed; then the store alone says whether the session lives, and the account it has for it
+/// must be the one in the cookie. An error comes with the id that was looked up.
+async fn look_up(
+    state: &AppState,
+    oidc: &ConsoleOidc,
+    sent: &SentSession,
+    how: LookUp,
+    now: i64,
+) -> Result<Option<([u8; 32], ConsoleSession)>, ([u8; 32], SessionStoreError)> {
+    let count = |found| state.metrics.console_session_lookup(found);
+    let sent = match sent {
+        SentSession::Session(sent) => sent,
+        SentSession::Foreign => {
+            count(ConsoleLookup::Foreign);
+            return Ok(None);
+        }
+        SentSession::Nothing => return Ok(None),
+    };
+    if now >= sent.ends_at {
+        count(ConsoleLookup::None);
+        return Ok(None);
+    }
+    let found = match how {
+        LookUp::Touch => {
+            oidc.sessions
+                .touch(sha256(&sent.id), sent.asks(), now)
+                .await
+        }
+        LookUp::Peek => oidc.sessions.peek(sha256(&sent.id), sent.asks(), now).await,
+    };
+    let whose = |s: &ConsoleSession| oidc.sign_ins.session_account(&s.issuer, &s.subject);
+    match found.map(|s| s.filter(|s| whose(s) == sent.account)) {
+        Ok(Some(session)) => {
+            count(ConsoleLookup::Live);
+            Ok(Some((sent.id, session)))
+        }
+        Ok(None) => {
+            count(ConsoleLookup::None);
+            Ok(None)
+        }
         Err(e) => {
+            count(match e {
+                SessionStoreError::Overloaded => ConsoleLookup::Overloaded,
+                _ => ConsoleLookup::Failed,
+            });
+            Err((sent.id, e))
+        }
+    }
+}
+
+/// The session of a request whose cookie says `sent`, with its id, when it reaches `tenant` at a
+/// route of `kind`: from a read that writes nothing ([`sessions::Sessions::peek`]).
+///
+/// # Errors
+///
+/// The answer to the request. No live session, one of another provider or client id or with no
+/// role ([`roles_now`]), one whose identity for this route the scope check refuses, and a store
+/// fault (fail closed) get the answer of a tenant that does not exist. A look-up that got no
+/// turn is overloaded: said before anything is known of the session, so the same for every
+/// cookie that this server made.
+async fn reaching(
+    ctx: &Ctx,
+    sent: &SentSession,
+    tenant: &attenuo_core::TenantId,
+    kind: crate::operators::ScopeKind,
+    now: i64,
+) -> Result<([u8; 32], ConsoleSession), Box<Response>> {
+    let unknown = || {
+        Err(Box::new(
+            crate::tenancy::routes::tenant_unknown().into_response(),
+        ))
+    };
+    let (id, session) = match look_up(&ctx.state, &ctx.oidc, sent, LookUp::Peek, now).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return unknown(),
+        Err((_, SessionStoreError::Overloaded)) => {
+            return Err(Box::new(Refusal::Overloaded.into_api().into_response()));
+        }
+        Err((_, e)) => {
             tracing::error!(error = %e, "console: the session store failed on a tenant route");
-            return false;
+            return unknown();
         }
     };
     let Ok(roles) = roles_now(&ctx.state, &ctx.oidc, &session) else {
-        return false;
+        return unknown();
     };
-    let kind = crate::operators::route_scope(
-        req.method(),
-        req.extensions()
-            .get::<MatchedPath>()
-            .map(MatchedPath::as_str),
-    );
     let term = ctx.state.leadership.serving();
     let at = ctx.state.now();
-    let identity =
-        roles::identity_for(&session, &roles, kind, &tenant, prefixed, true, |who, t| {
-            ctx.state.admin_access.live(who, t, at, term)
-        });
-    check_scope(&ctx.state, &identity, req).is_ok()
+    let granted = |who: &AdminIdentity, t: &attenuo_core::TenantId| {
+        ctx.state.admin_access.live(who, t, at, term)
+    };
+    let who = roles::identity_for(&session, &roles, kind, tenant, true, true, granted);
+    if crate::operators::reaches(&who, kind, tenant, true, true, granted) {
+        Ok((id, session))
+    } else {
+        unknown()
+    }
 }
 
 /// Whether a request with `method` to the route template `route` and the query `query` needs
@@ -2884,10 +3100,35 @@ mod idp_log_tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let (a, b) = ("https://a.example", "https://b.example");
         tracing::subscriber::with_default(sub, || {
-            idp_warn_at(&limit, at(0), "discovery", a, &"down", "discovery failed");
-            idp_warn_at(&limit, at(1), "discovery", a, &"down", "discovery failed");
-            idp_warn_at(&limit, at(2), "discovery", b, &"down", "discovery failed");
             idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(0),
+                "discovery",
+                a,
+                &"down",
+                "discovery failed",
+            );
+            idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(1),
+                "discovery",
+                a,
+                &"down",
+                "discovery failed",
+            );
+            idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(2),
+                "discovery",
+                b,
+                &"down",
+                "discovery failed",
+            );
+            idp_warn_at(
+                &Flow::Console,
                 &limit,
                 at(3),
                 "token_endpoint",
@@ -2895,7 +3136,15 @@ mod idp_log_tests {
                 &"down",
                 "token endpoint failed",
             );
-            idp_warn_at(&limit, at(60), "discovery", a, &"down", "discovery failed");
+            idp_warn_at(
+                &Flow::Console,
+                &limit,
+                at(60),
+                "discovery",
+                a,
+                &"down",
+                "discovery failed",
+            );
         });
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
@@ -2914,6 +3163,18 @@ mod idp_log_tests {
 #[cfg(test)]
 mod leeway_tests {
     use super::*;
+
+    /// One more than may wait for the provider's discovery document gets the answer for a provider
+    /// that cannot be reached.
+    #[test]
+    fn a_full_queue_is_answered_as_a_provider_that_is_away() {
+        for fault in [ProviderFault::Unavailable, ProviderFault::TooManyWaiting] {
+            let refusal = Refusal::from(fault);
+            assert_eq!(refusal.code(), "console_idp_unavailable");
+            let status = refusal.into_api().status;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 
     /// A fixed clock, a minute after the step-up started.
     const STARTED: i64 = 1_800_000_000;

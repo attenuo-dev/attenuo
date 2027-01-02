@@ -417,7 +417,7 @@ impl Trust {
     }
 
     fn verifies(&self, kid: &str, context: &str, payload: &[u8], signature: &str) -> bool {
-        let mut d = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut d = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         for part in [
             kid.as_bytes(),
             context.as_bytes(),
@@ -2613,6 +2613,50 @@ pub(super) fn named_kids(
     }
     other.retain(|k| !verified.contains_key(k));
     Ok((verified, other))
+}
+
+/// Whether a prune anchor of the default chain names `kid`, verified or not. The anchors have
+/// no floor, as in [`named_kids`].
+pub(super) fn anchor_names(tx: &mut Tx<'_>, kid: &str) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM audit_anchors WHERE kid = $1)",
+            &[&kid],
+        )?,
+        0,
+    )
+}
+
+/// Whether a checkpoint of the default chain at or past `floor` names `kid`, verified or not:
+/// the rows [`named_kids`] walks.
+pub(super) fn checkpoint_names(tx: &mut Tx<'_>, kid: &str, floor: i64) -> Result<bool, AuditError> {
+    get(
+        &tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM checkpoints WHERE kid = $1 AND seq >= $2)",
+            &[&kid, &floor],
+        )?,
+        0,
+    )
+}
+
+/// The tenants, of all that `tx` may read or `tenant` alone, with a checkpoint or a prune
+/// anchor in their chain that names `kid`, verified or not. As [`tenant_named_kids`], with no
+/// floor: a prune of such a chain deletes the checkpoints below it.
+pub(super) fn chains_naming(
+    tx: &mut Tx<'_>,
+    tenant: Option<&TenantId>,
+    kid: &str,
+) -> Result<Vec<String>, AuditError> {
+    let t = tenant.map(TenantId::as_str);
+    tx.query(
+        "SELECT tenant FROM tenant_checkpoints WHERE kid = $1 AND ($2::text IS NULL OR tenant = $2) \
+         UNION SELECT tenant FROM tenant_audit_anchors \
+         WHERE kid = $1 AND ($2::text IS NULL OR tenant = $2)",
+        &[&kid, &t],
+    )?
+    .iter()
+    .map(|r| get(r, 0))
+    .collect()
 }
 
 /// The first seq a read returns is past this: the trusted anchor's `through_seq`, or 0.

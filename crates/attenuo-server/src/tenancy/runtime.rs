@@ -42,7 +42,8 @@
 //! the digest of those bytes must be the spec's (`crate::tenancy::spec::read_checked`): the
 //! build then reads those bytes only (`crate::tenancy::files`), so a file changed after the
 //! tenants reload checked it is never served. Changed files fail the build until a tenants
-//! reload checks them.
+//! reload checks them. The same files at another place (a mounted volume written again) are taken
+//! there, and the spec stays as it is: each build looks for them anew.
 //!
 //! **Holds.** The pipeline takes the tenant's holds from the registry
 //! (`crate::tenant::TenantRegistry::quarantine_of`), which keeps them for the process's
@@ -208,7 +209,7 @@ fn build_checked(
 
     // Every client of the tenant is made under the egress rule.
     let egress = tenancy.egress().clone();
-    let (idps, wags, actor_trust, client_rules, clients, user_exchange) =
+    let (idps, wags, actor_trust, client_rules, clients, user_exchange, connect) =
         crate::idp::jwks::with_egress(&egress, name, || -> anyhow::Result<_> {
             let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
             // Empty: a tenant file cannot hold `[[wag_issuers]]` yet (`spec::as_config`). Built
@@ -222,6 +223,19 @@ fn build_checked(
                 .with_clock(state.clock.clone());
             let (clients, _warnings) = client_rules.check(&c.agents, &c.peps, now)?;
             let user_exchange = user_exchange(state, spec, &c, &shared)?;
+            let connect = match &state.connect {
+                Some(shared) => {
+                    let prefix = format!("/t/{name}");
+                    let logins = Arc::clone(&spec.user_connection);
+                    let pages =
+                        crate::connect::Pages::from_config(&c, &spec.id, &prefix, shared, logins)?;
+                    // This build may have made the tenant's place among the sessions, which has
+                    // no settings of the tools in force yet.
+                    state.tenants().follow_connect_sessions(&shared.sessions);
+                    pages
+                }
+                None => None,
+            };
             Ok((
                 idps,
                 wags,
@@ -229,9 +243,10 @@ fn build_checked(
                 client_rules,
                 clients,
                 user_exchange,
+                connect,
             ))
         })?;
-    // Every key source and token broker of the tenant is asked under its egress rule, bound to it: one made
+    // Every key source, token broker and sign-in of the tenant is asked under its egress rule, bound to it: one made
     // outside `with_egress` (on another thread, or lazily later) would be the platform's,
     // with no egress rule, so the build fails rather than serve it.
     all_bound_to(
@@ -241,7 +256,8 @@ fn build_checked(
             .chain(wags.bound_to())
             .chain(actor_trust.bound_to())
             .chain(clients.bound_to())
-            .chain(user_exchange.iter().flat_map(|source| source.bound_to())),
+            .chain(user_exchange.iter().flat_map(|source| source.bound_to()))
+            .chain(connect.iter().flat_map(|pages| pages.bound_to())),
     )?;
     set_aside_stale_states(state, name, &clients);
 
@@ -255,6 +271,7 @@ fn build_checked(
         crate::authz::Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
             .with_recorded(stores.recorded.clone())
             .with_tenant(spec.id.clone())
+            .with_turns(default.pipeline.turns().cloned())
             .with_nul_free_rejections(state.leadership.has_lease())
             .with_metrics(state.metrics.clone())
             .with_approval_ttl(c.approvals.ttl())
@@ -306,6 +323,7 @@ fn build_checked(
             .and_then(crate::tenancy::workers::TenantWorkers::lease_notifier),
         upstream_credentials,
         user_exchange,
+        connect,
     }))
 }
 

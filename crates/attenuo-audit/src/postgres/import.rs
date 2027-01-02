@@ -58,7 +58,8 @@
 //! for the anchors' insert only, and on again right after, in [`with_trigger_off`], the one
 //! place that does it; the same for the anchors of each tenant's own chain
 //! (`tenant_audit_anchors_insert`, one chain's insert at a time), and the same for forget
-//! markers past 1 (`encryption_forget_changes`; `import/keys.rs` says why). `ALTER TABLE` is
+//! markers past 1 (`encryption_forget_changes`) and for the connections of users
+//! (`user_connections_changes`; `import/keys.rs` says why of both). `ALTER TABLE` is
 //! transactional in Postgres: if anything fails before the commit, the rollback undoes the
 //! `DISABLE` too, and the commit is reached only after every trigger was checked enabled
 //! again. The anchors were verified on the source
@@ -71,6 +72,12 @@
 //! the tokens a key signed keep verifying after the move, a withdrawn key stays withdrawn, and
 //! the certificates the audit records name stay readable. A row whose certificate says
 //! something else than its columns is refused (`bad_value`).
+//!
+//! **The key history** (`key_history`) is copied whole, the platform's too: it says from when on
+//! a key signed the log or the tokens, which the first server on the copy cannot find out again.
+//! Its rows keep a null epoch, since no leader wrote them. A row whose `kid` is not the digest of
+//! its public key, an event this build does not know and a gap in the numbers are refused
+//! (`bad_value`).
 //!
 //! **Not copied.** The console's sessions ([`NOT_COPIED_TABLES`]): operators sign in again.
 //! Their accounts and groups are copied, with the change counter, so that a person who was
@@ -99,10 +106,10 @@ use crate::prune::StoredAnchor;
 use crate::sqlite::import_source::Source;
 use crate::store_copy::digest::{Digester, TableDigest, Value};
 use crate::store_copy::{
-    format_check, refuse, row_check, TableSpec, Ty, ANCHORS, AUDIT, BUDGET_META, CHAIN_META,
-    CHAIN_TABLES, CHECKPOINTS, ENCRYPTION_SPECS, ENCRYPTION_TABLES, NOT_COPIED_TABLES,
+    format_check, refuse, row_check, HistoryOrder, TableSpec, Ty, ANCHORS, AUDIT, BUDGET_META,
+    CHAIN_META, CHAIN_TABLES, CHECKPOINTS, ENCRYPTION_SPECS, ENCRYPTION_TABLES, NOT_COPIED_TABLES,
     POSTGRES_ONLY, TABLES, TENANT_ANCHORS, TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS,
-    TENANT_NAMES,
+    TENANT_NAMES, USER_CONNECTIONS,
 };
 
 mod chains;
@@ -447,8 +454,9 @@ const NOT_COPIED: &[&str] = &[
 
 /// For a backup whose access an operator had kept: no server ends it in the target.
 const BACKUP_KEPT: &str = "the mark of a backup: an operator had its access kept (`attenuo \
-     audit restore-mark --keep-access`), so its leases were copied as they are. A lease revoked \
-     after the backup was taken is live in the target";
+     audit restore-mark --keep-access`), so its leases, and the sign-ins of users at tools if it \
+     has any, were copied as they are. One that was ended after the backup was taken is live in \
+     the target";
 
 /// For a dry run on any other backup: what a real import answers.
 const BACKUP_REHEARSED: &str = "the mark of a backup: only a dry run takes this file. Without \
@@ -631,6 +639,7 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM used_credentials) THEN 'used_credentials' END, \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
      CASE WHEN EXISTS (SELECT 1 FROM delegated_keys) THEN 'delegated_keys' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM key_history) THEN 'key_history' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_used_sign_ins) THEN 'console_used_sign_ins' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
@@ -648,7 +657,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_keys) THEN 'encryption_keys' END, \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_state) THEN 'encryption_state' END, \
      CASE WHEN EXISTS (SELECT 1 FROM encryption_forget) THEN 'encryption_forget' END, \
-     CASE WHEN EXISTS (SELECT 1 FROM encryption_replaced) THEN 'encryption_replaced' END \
+     CASE WHEN EXISTS (SELECT 1 FROM encryption_replaced) THEN 'encryption_replaced' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM user_connections) THEN 'user_connections' END \
      ], NULL)::text[]";
 
 /// The rows the migration made, as it made them: the head at genesis, no leader ever, the
@@ -807,9 +817,14 @@ fn prescan(
     last_signed: Option<u64>,
     now: OffsetDateTime,
 ) -> Result<(), ImportError> {
+    let mut history = HistoryOrder::default();
     for spec in TABLES.iter().chain([&AUDIT]) {
         source.rows(spec, |values| {
             row_check(spec, &values, head_seq)?;
+            history.row(spec, &values)?;
+            if spec.name == USER_CONNECTIONS.name {
+                keys::connection_check(&values)?;
+            }
             if spec.name == AUDIT.name {
                 tail_check(&values, last_signed, now)?;
                 format_check(&values, source.min_reader_version)?;
@@ -1434,9 +1449,11 @@ fn copy(
 
         // The lease-store tables, then the identity sequences past the values copied.
         for spec in TABLES.iter().skip(1) {
-            digests.push(copy_table(
-                source, spec, &mut tx, rows, &mut bytes, budget, head_seq,
-            )?);
+            digests.push(if spec.name == USER_CONNECTIONS.name {
+                keys::copy_connections(source, spec, &mut tx, rows, &mut bytes, budget)?
+            } else {
+                copy_table(source, spec, &mut tx, rows, &mut bytes, budget, head_seq)?
+            });
         }
         let positions: Option<i64> = tx
             .query_one("SELECT max(position) FROM approvals", &[])
@@ -1459,6 +1476,16 @@ fn copy(
             tx.execute(
                 "SELECT setval(pg_get_serial_sequence('notice_outbox', 'id'), $1, true)",
                 &[&id],
+            )?;
+        }
+        let last: Option<i64> = tx
+            .query_one("SELECT max(position) FROM user_connections", &[])
+            .and_then(|r| get(&r, 0))?;
+        let last = last.max(source.connections_sequence);
+        if let Some(position) = last.filter(|&p| p >= 1 && !options.dry_run) {
+            tx.execute(
+                "SELECT setval(pg_get_serial_sequence('user_connections', 'position'), $1, true)",
+                &[&position],
             )?;
         }
         if let Some(v) = &source.dpop_max_iat {
@@ -1657,6 +1684,8 @@ enum GuardOff {
     TenantAnchors,
     /// `encryption_forget_changes`, for the forget markers past 1 (`import/keys.rs`).
     Forget,
+    /// `user_connections_changes`, for the connections of users (`import/keys.rs`).
+    Connections,
 }
 
 impl GuardOff {
@@ -1687,6 +1716,14 @@ impl GuardOff {
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
                  WHERE t.tgrelid = to_regclass('encryption_forget') \
                  AND t.tgname = 'encryption_forget_changes' AND t.tgenabled IN ('O', 'A'))",
+            ],
+            Self::Connections => [
+                "user_connections_changes",
+                "ALTER TABLE user_connections DISABLE TRIGGER user_connections_changes",
+                "ALTER TABLE user_connections ENABLE TRIGGER user_connections_changes",
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
+                 WHERE t.tgrelid = to_regclass('user_connections') \
+                 AND t.tgname = 'user_connections_changes' AND t.tgenabled IN ('O', 'A'))",
             ],
         }
     }

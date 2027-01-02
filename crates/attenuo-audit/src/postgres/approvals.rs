@@ -25,12 +25,12 @@ macro_rules! approval_columns {
     () => {
         "id, chain_id, lease, call_hash, server, tool, arguments, labels, decision_id, chain, \
          created_at, expires_at, state, approver_subject, approver_method, decided_at, \
-         consumed_by, jkt, untrusted_args, x5t_s256"
+         consumed_by, jkt, untrusted_args, x5t_s256, index_incomplete, args_left_out"
     };
 }
 
 /// How many columns `approval_columns!` names: the index of a column selected after them.
-const APPROVAL_COLUMN_COUNT: usize = 20;
+const APPROVAL_COLUMN_COUNT: usize = 22;
 
 fn approval_from_row(r: &Row) -> Result<ApprovalRow, AuditError> {
     let text = |i: usize| -> Result<String, AuditError> { get(r, i) };
@@ -48,6 +48,8 @@ fn approval_from_row(r: &Row) -> Result<ApprovalRow, AuditError> {
         consumed_by: opt(16)?,
         jkt: opt(17)?,
         x5t_s256: opt(19)?,
+        index_incomplete: get(r, 20)?,
+        untrusted_args_left_out: u64::try_from(get::<i64>(r, 21)?).unwrap_or(0),
         cells: ApprovalCells {
             call_hash: text(3)?,
             server: text(4)?,
@@ -482,9 +484,9 @@ fn create_in(
     tx.execute(
         "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
          labels, decision_id, chain, created_at, expires_at, state, jkt, \
-         untrusted_args, x5t_s256, tenant) \
+         untrusted_args, x5t_s256, tenant, index_incomplete, args_left_out) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-         $17)",
+         $17, $18, $19)",
         &[
             &stored.id,
             &stored.chain_id.0,
@@ -503,6 +505,8 @@ fn create_in(
             &cells.untrusted_args,
             &stored.x5t_s256,
             &t,
+            &stored.index_incomplete,
+            &i64::try_from(stored.untrusted_args_left_out).unwrap_or(i64::MAX),
         ],
     )?;
     Ok(Created::New(Box::new(stored)))

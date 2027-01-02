@@ -231,6 +231,10 @@ pub struct TenantState {
     /// than the default keeps them in the registry ([`TenantRegistry::user_tokens_of`]), so that
     /// they outlive it.
     pub(crate) user_exchange: Option<Arc<crate::user_exchange::UserExchange>>,
+    /// The pages on which the tenant's users sign in at their tools (ADR-0046 section 8); `None`
+    /// when they are off. The sessions are kept beside the states ([`AppState::connect`]), so
+    /// that they outlive this one.
+    pub(crate) connect: Option<Arc<crate::connect::Pages>>,
     /// What the tenant's routes start with: empty for the default tenant, whose routes have no
     /// prefix, and `/t/<name>` for any other (ADR-0039 section 3). Every URL a handler
     /// compares with what a client signed (a DPoP proof's `htu`) or names in a document is
@@ -271,6 +275,7 @@ pub(crate) struct TenantParts {
     pub(crate) lease_notifier: Option<Arc<crate::notify::LeaseNotifier>>,
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
     pub(crate) user_exchange: Option<Arc<crate::user_exchange::UserExchange>>,
+    pub(crate) connect: Option<Arc<crate::connect::Pages>>,
 }
 
 impl TenantState {
@@ -312,6 +317,7 @@ impl TenantState {
             lease_notifier: p.lease_notifier,
             upstream_credentials: p.upstream_credentials,
             user_exchange: p.user_exchange,
+            connect: p.connect,
         }
     }
 
@@ -679,11 +685,16 @@ impl TenantRegistry {
     }
 
     /// Whether `state`, built for `name` from its spec and keys entry in force, has the guard,
-    /// the notifiers and export sinks and the place of its users' tokens that are in force too.
+    /// the notifiers and export sinks, the place of its users' tokens and that of the sessions of
+    /// its connect pages that are in force too.
     fn has_what_is_in_force(&self, name: &str, state: &TenantState) -> bool {
         same_guard(&state.pipeline.policy_snapshot(), &self.guard())
             && crate::tenancy::workers::same_workers(state, self.workers_of(name))
             && crate::tenancy::user_tokens::UserTokens::are_those_of(state)
+            && state
+                .connect
+                .as_ref()
+                .is_none_or(|p| !p.place().is_closed())
     }
 
     /// Whether the tenant `name` is served from `b` now, or would be had its build not failed.
@@ -844,6 +855,32 @@ impl TenantRegistry {
         metrics: &crate::metrics::Metrics,
     ) -> crate::tenancy::user_tokens::Closed {
         self.user_tokens.follow(|| self.of_one_moment(), metrics)
+    }
+
+    /// Bring the sessions of the connect pages in line with the tenants in force now
+    /// ([`crate::connect::Sessions::follow`]). A tenant that is about to get its keys back is
+    /// served, as for the users' tokens.
+    pub(crate) fn follow_connect_sessions(&self, sessions: &crate::connect::Sessions) {
+        sessions.follow(|| {
+            let now = self.of_one_moment();
+            move |name: &str| {
+                if name == DEFAULT_TENANT {
+                    let pages = self.default.connect.as_ref();
+                    return Some(pages.map(|p| p.in_force()).unwrap_or_default());
+                }
+                let served = has_routes(&now.tenants, &now.keyring, name).is_some()
+                    || (now.giving_keys && crate::tenancy::serves(&now.tenants, name));
+                let spec = now.tenants.entries.get(name)?.spec.as_ref();
+                let spec = spec.filter(|_| served)?;
+                Some(crate::connect::InForce {
+                    sign_ins: crate::connect::settings_of(
+                        spec.file.connect.as_ref(),
+                        &spec.file.idps,
+                    ),
+                    tools: Arc::clone(&spec.user_connection),
+                })
+            }
+        });
     }
 
     /// The tenants and the keyring in force, and whether keys were being put in force while that
@@ -1321,6 +1358,11 @@ mod tests {
         "telemetry.rs",
         "idp/intake.rs",
         "authz/authorizer.rs",
+        "connect/mod.rs",
+        "connect/signed_in.rs",
+        "connect/disconnect.rs",
+        "connect/flow.rs",
+        "connect/records.rs",
     ];
 
     /// Modules that serve or call handlers but are platform code, and so may reach the

@@ -27,7 +27,7 @@ use attenuo_core::log_limit::LogLimit;
 use attenuo_core::DelegationChain;
 use attenuo_proxy::user_credential::UserCredentialSourceError;
 use attenuo_proxy::{
-    CredentialKey, CredentialKind, CredentialUser, Obtained, ProxyConfig, SearchList,
+    CredentialKey, CredentialKind, CredentialUser, Obtained, ProxyConfig, SearchList, SignIn,
     UserCredential, UserCredentialError, UserCredentialSource,
 };
 use attenuo_token::{SignerErrorKind, TokenError};
@@ -224,8 +224,10 @@ impl UserCredentialSource for UserExchange {
         self.memory.to_search_for(user)
     }
 
-    fn refused(&self, credential: &UserCredential) {
+    /// No sign-in helps: the next request gets a new token from the broker.
+    fn refused(&self, credential: &UserCredential) -> Option<SignIn> {
         self.memory.refused(credential);
+        None
     }
 }
 

@@ -781,13 +781,21 @@ struct EndOfFile(std::path::PathBuf);
 #[cfg(unix)]
 impl Drop for EndOfFile {
     fn drop(&mut self) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // An error when none waits.
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-            .open(&self.0);
+        crate::test_end_fifo_reads(&self.0);
     }
+}
+
+/// A test that has put a file back where its FIFO was does not wait for a reader of it.
+#[cfg(unix)]
+#[test]
+fn ending_the_reads_of_a_file_that_is_no_fifo_returns_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "put back").unwrap();
+    let start = std::time::Instant::now();
+    crate::test_end_fifo_reads(&file);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "put back");
 }
 
 /// Reports that run again and again behind a file that does not answer (a FIFO with no writer:

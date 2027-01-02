@@ -147,6 +147,12 @@ pub fn approval_json(a: &Approval, now: OffsetDateTime) -> Value {
     if !a.untrusted_args.is_empty() {
         v["untrusted_args"] = crate::authz::untrusted_args_json(&a.untrusted_args);
     }
+    if a.untrusted_args_left_out > 0 {
+        v["untrusted_args_left_out"] = json!(a.untrusted_args_left_out);
+    }
+    if a.index_incomplete {
+        v["index_incomplete"] = json!(true);
+    }
     v
 }
 
@@ -834,6 +840,8 @@ mod tests {
             arguments: json!({}),
             labels: Vec::new(),
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             decision_id: "d".into(),
             chain: DelegationChain {
                 originating_user: OriginatingUser {
@@ -880,6 +888,20 @@ mod tests {
             .unwrap()
             .get("approval_token")
             .map(|t| t.as_str().unwrap().to_owned())
+    }
+
+    /// What an approval does not name is in its JSON only when there is some.
+    #[test]
+    fn an_approval_says_what_it_does_not_name() {
+        let mut a = granted("a");
+        let v = approval_json(&a, a.created_at);
+        assert!(v.get("index_incomplete").is_none(), "{v}");
+        assert!(v.get("untrusted_args_left_out").is_none(), "{v}");
+        a.index_incomplete = true;
+        a.untrusted_args_left_out = 2;
+        let v = approval_json(&a, a.created_at);
+        assert_eq!(v["index_incomplete"], true);
+        assert_eq!(v["untrusted_args_left_out"], 2);
     }
 
     /// A token that ends before its approval says when, so that the reader does not take the
@@ -1022,8 +1044,10 @@ mod tests {
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n",
         )
         .unwrap();
-        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        // Reachable from another host by its `public_url`, so the start wants a strong token
+        // and `serve_on_main_listener`.
         cfg.admin.token = Some("0123456789abcdef0123456789abcdef".into());
+        cfg.admin.serve_on_main_listener = true;
         cfg.tenancy = Some(crate::config::TenancySection {
             enabled: true,
             directory: Some(tenants),

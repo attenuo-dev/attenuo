@@ -72,6 +72,8 @@ fn approval(n: u32, chain_id: &str, lease: &str) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{n}"),
         chain: chain("alice", (chain_id, lease)),
         created_at: t0(),

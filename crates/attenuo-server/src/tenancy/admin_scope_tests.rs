@@ -110,7 +110,7 @@ impl Fixture {
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
              [issuer]\nissuer = \"{PUBLIC}\"\n\
-             [admin]\ntoken = \"{}\"\n{}",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n{}",
             legacy(),
             sections("default", &default_policy.display().to_string(), false)
         ))
@@ -227,7 +227,7 @@ impl Fixture {
              [issuer]\nissuer = \"{PUBLIC}\"\naudience = \"attenuo-test\"\n\
              private_key_pem_path = {key:?}\n\
              [audit]\nsqlite_path = {store:?}\n\
-             [admin]\ntoken = \"{}\"\n{}",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n{}",
             legacy(),
             sections("default", &default_policy.display().to_string(), false),
             key = key_path.display().to_string(),
@@ -1989,7 +1989,7 @@ fn a_tenant_has_at_most_32_operators() {
     assert!(delta.spec.is_none());
     let reason = delta.last_error.as_deref().unwrap();
     assert!(
-        reason.contains("[[operators]] holds 33 entries; a tenant may have at most 32"),
+        reason.contains("[[operators]] has 33 entries; at most 32 are allowed"),
         "{reason}"
     );
 }
@@ -2235,7 +2235,7 @@ fn platform_config_file(
     let mut text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
          [issuer]\nissuer = \"{PUBLIC}\"\nprivate_key_pem_path = {:?}\n\
-         [admin]\ntoken = \"{}\"\n{}",
+         [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n{}",
         key.display().to_string(),
         legacy(),
         sections("default", &default_policy.display().to_string(), false)
@@ -4535,8 +4535,7 @@ async fn a_platform_reload_whose_term_ended_in_line_reads_nothing() {
         let (status, body) = tokio::time::timeout(in_time, sent).await.unwrap().unwrap();
         let files_read = state.reload_reads.unended(&file);
         // Ends the read there may be, so that the test can end.
-        let mut both = std::fs::OpenOptions::new();
-        drop(both.read(true).write(true).open(&config).unwrap());
+        crate::test_end_fifo_reads(&config);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
         assert_eq!(body["code"], "not_leader", "{path}: {body}");
         let read = (files_read, keys_read.load(Ordering::SeqCst));
@@ -5425,6 +5424,7 @@ async fn a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up() {
 /// admin route.
 fn three_listeners(f: &mut Fixture, private: bool) -> ([axum::Router; 3], Arc<AppState>) {
     f.config.admin.listen = private.then(|| "127.0.0.1:0".parse().unwrap());
+    f.config.admin.serve_on_main_listener = !private;
     f.config.admin_ui.allow_write = true;
     let (app, state) = f.server();
     let admin = crate::admin_router(Arc::clone(&state));
@@ -5637,6 +5637,7 @@ async fn without_tenancy_no_listener_has_an_admin_share() {
         f.config.tenancy = None;
         f.config.admin.operators.clear();
         f.config.admin.listen = private.then(|| "127.0.0.1:0".parse().unwrap());
+        f.config.admin.serve_on_main_listener = !private;
         let state = Arc::new(AppState::from_config(&f.config).unwrap());
         let main = f.router(&state);
         let admin = crate::admin_router(Arc::clone(&state));
@@ -5740,6 +5741,7 @@ async fn root_mint_is_the_default_tenants_only() {
     const MINT: &str = "/admin/root-token";
     let mut f = Fixture::new();
     f.config.dev.allow_root_mint = true;
+    f.config.dev.allow_root_mint_off_loopback = true;
     let (app, state) = f.server();
     let body = json!({
         "subject": "user-1",

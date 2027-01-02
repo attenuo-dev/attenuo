@@ -336,8 +336,11 @@ async fn a_credential_made_for_another_user_is_not_sent() {
         fn to_search_for(&self, user: &attenuo_proxy::CredentialUser) -> attenuo_proxy::SearchList {
             self.0.to_search_for(user)
         }
-        fn refused(&self, credential: &attenuo_proxy::UserCredential) {
-            self.0.refused(credential);
+        fn refused(
+            &self,
+            credential: &attenuo_proxy::UserCredential,
+        ) -> Option<attenuo_proxy::SignIn> {
+            self.0.refused(credential)
         }
     }
 
@@ -577,7 +580,7 @@ fn failures() -> [(
     i64,
     &'static str,
     Option<&'static str>,
-); 4] {
+); 5] {
     use UserCredentialError as E;
     [
         (E::UserRefused, 502, -32005, "upstream_user_refused", None),
@@ -606,6 +609,15 @@ fn failures() -> [(
             "signer_unavailable",
             Some("1"),
         ),
+        (
+            E::KeysUnavailable {
+                retry_after_seconds: 5,
+            },
+            503,
+            -32006,
+            "encryption_key_unavailable",
+            Some("5"),
+        ),
     ]
 }
 
@@ -617,7 +629,7 @@ async fn a_source_that_fails_sends_nothing_and_keeps_no_id() {
     s.initialize().await;
     for (error, status, code, reason, retry_after) in failures() {
         s.source.expire_all();
-        s.source.fail(Some(error));
+        s.source.fail(Some(error.clone()));
         let before = s.upstream.seen().len();
         let answer = s.post(Some(SESSION), &call(7, "read_it")).await;
         assert_eq!(answer.status.as_u16(), status, "{error:?}");
@@ -715,7 +727,7 @@ async fn a_source_that_fails_keeps_the_charge_and_the_approval_used() {
     let failures = failures().map(|(error, _, _, reason, _)| (Some(error), reason));
     for (error, reason) in failures.into_iter().chain([(None, "upstream_unreachable")]) {
         let source = MemorySource::new(ISSUER);
-        source.fail(error);
+        source.fail(error.clone());
         let url = error.map_or_else(|| down.clone(), |_| task.url("/mcp"));
         let config = ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -1111,6 +1123,38 @@ async fn a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not(
     assert!(s.denies().is_empty(), "{:?}", s.denies());
 }
 
+/// A credential that is withdrawn before its time ends the listen streams that were opened with
+/// it, at the next look and in the same way, and no other stream.
+#[tokio::test]
+async fn a_listen_stream_ends_when_its_credential_is_withdrawn() {
+    let s = setup().await;
+    let withdrawn = s.request(Method::GET, None).send().await.unwrap();
+    let first = s.source.tokens().pop().unwrap();
+    s.source.expire_all();
+    let mut other = s.request(Method::GET, None).send().await.unwrap();
+    assert_eq!(s.source.tokens().len(), 2);
+    s.upstream.event(&note("before"));
+    let (text, ended) = {
+        let mut withdrawn = withdrawn;
+        let chunk = tokio::time::timeout(PATIENCE, withdrawn.chunk()).await;
+        assert!(chunk.unwrap().unwrap().is_some(), "the stream is open");
+        s.source.withdraw(&first);
+        read_stream(withdrawn, |_| false).await
+    };
+    assert!(ended, "{text}");
+    assert_eq!(text, "", "an event at the end");
+    let causes = s.authorizer.stream_ends();
+    assert_eq!(causes, [StreamEndCause::UpstreamCredentialExpired]);
+    s.upstream.event(&note("after"));
+    let mut text = String::new();
+    while !text.contains("after") {
+        let chunk = tokio::time::timeout(PATIENCE, other.chunk()).await;
+        let chunk = chunk.unwrap().unwrap().expect("the other stream is open");
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(s.denies().is_empty(), "{:?}", s.denies());
+}
+
 /// The end of a listen stream is that of the credential it was opened with, though the source had
 /// a newer one, which lives longer, before the upstream answered.
 #[tokio::test]
@@ -1195,17 +1239,22 @@ async fn a_source_with_a_shared_credential_or_for_no_upstream_is_an_error() {
     assert!(upstream.seen().is_empty() && source.asked().is_empty());
 }
 
-/// An entry of `kind = "user_exchange"` is mounted with a source for its name and URL and with
-/// nothing else: not with a shared credential beside the source, not without one, and not at
-/// another URL.
+/// An entry of `kind = "user_exchange"` or `"user_connection"` is mounted with a source for its
+/// name and URL and with nothing else: not with a shared credential beside the source, not
+/// without one, and not at another URL.
 #[tokio::test]
-async fn an_entry_of_kind_user_exchange_is_mounted_with_its_source_only() {
+async fn an_entry_of_a_kind_per_user_is_mounted_with_its_source_only() {
+    for kind in [CredentialKind::UserExchange, CredentialKind::UserConnection] {
+        is_mounted_with_its_source_only(kind).await;
+    }
+}
+
+async fn is_mounted_with_its_source_only(kind: CredentialKind) {
     let upstream = Upstream::default();
     let task = upstream.spawn().await;
     let url = task.url("/mcp");
     let source = MemorySource::new(ISSUER);
-    let entry = UpstreamConfig::new(JIRA, &url)
-        .with_credential(CredentialConfig::new(CredentialKind::UserExchange));
+    let entry = UpstreamConfig::new(JIRA, &url).with_credential(CredentialConfig::new(kind));
     assert!(entry.takes_user_credentials());
     assert!(!UpstreamConfig::new(JIRA, &url).takes_user_credentials());
     let alone = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), vec![entry]);

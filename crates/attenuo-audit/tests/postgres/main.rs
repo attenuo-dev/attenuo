@@ -29,6 +29,8 @@
 mod common;
 #[path = "../logs/mod.rs"]
 mod logs;
+#[path = "../common/newer.rs"]
+mod newer;
 
 mod audit;
 mod audit_age;
@@ -52,12 +54,14 @@ mod fault_matrix;
 mod import;
 mod import_chains;
 mod import_keys;
+mod key_history;
 mod keys_together;
 mod lock_facts;
 mod locks;
 mod many_chains;
 mod migrate_tenant;
 mod names;
+mod newer_records;
 mod notify_tenant;
 mod owed_to_sink;
 mod privileges;
@@ -77,6 +81,7 @@ mod tenant_import;
 mod tenant_keep;
 mod tenant_reads;
 mod tenant_ship;
+mod user_connections;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

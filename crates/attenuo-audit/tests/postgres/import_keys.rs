@@ -18,17 +18,18 @@ use attenuo_audit::sealed_log::{
 };
 use attenuo_audit::{
     enable_encryption_record, AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions,
-    EncryptionState, KeyCheck, KeyRefusal, KeyRow, KeyRowsIn, PostgresAudit, PostgresConfig,
-    PostgresLeaseStore, SealingFault, SetValuesSealed, SqliteAudit, SqliteLeaseStore,
-    SEALED_READER_VERSION,
+    EncryptionState, KeyCheck, KeyHistoryIn, KeyRefusal, KeyRow, KeyRowsIn, PostgresAudit,
+    PostgresConfig, PostgresLeaseStore, SealingFault, SetValuesSealed, SqliteAudit,
+    SqliteLeaseStore, SEALED_READER_VERSION,
 };
 use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId};
 
 use crate::audit::{keys, now};
+use crate::common::connections::{insert_sql, refused as refused_forms};
 use crate::common::enabling::HMAC_KEYS;
 use crate::common::record;
 use crate::common::sealed::revocation;
-use crate::import::{populated, refused, setup, Target};
+use crate::import::{history_rows, populated, refused, setup, Target};
 use crate::import_chains::{changed, enabled_store, unconstrained, Keys};
 use crate::tenant_import::checkpoint_wal;
 
@@ -156,6 +157,11 @@ fn sealed_store_after(dir: tempfile::TempDir, before: impl Fn(&SqliteAudit)) -> 
     }
 }
 
+/// The id of the connection `n` of a test.
+fn connection_id(n: u32) -> String {
+    format!("{n:032x}")
+}
+
 /// Seal the three run-limit keys of the file under `dek`, as the end of the step that turns
 /// encryption on does.
 fn seal_run_limit_keys(path: &Path, dek: &SealingDek) {
@@ -180,6 +186,48 @@ fn seal_run_limit_keys(path: &Path, dek: &SealingDek) {
 }
 
 impl Sealed {
+    /// The insert of the connection `n` of `tenant` at `position`, at version 1, with sealed
+    /// values under the tenant's data key and `changes` in place of its own.
+    fn connection(
+        &self,
+        tenant: &TenantId,
+        n: u32,
+        position: i64,
+        changes: &[(&str, &str)],
+    ) -> String {
+        let id = connection_id(n);
+        let row_key = [KeyPart::Text(&id)];
+        let sealed = |column| {
+            let cell = Cell {
+                tenant: tenant.as_str(),
+                table: "user_connections",
+                column,
+                row_key: &row_key,
+            };
+            let dek = &self.sealing.sealer(tenant).keys().dek;
+            format!("'{}'", dek.seal_value(&cell, b"{}").unwrap().to_json())
+        };
+        let (user, token) = (sealed("user_info"), sealed("credential"));
+        let (of, tag) = (format!("'{tenant}'"), format!("'t1:{id}'"));
+        let id = format!("'{id}'");
+        let mut row = changes.to_vec();
+        for own in [
+            ("tenant", of.as_str()),
+            ("id", &id),
+            ("user_tag", &tag),
+            ("user_info", &user),
+            ("credential", &token),
+        ] {
+            if !row.iter().any(|(column, _)| *column == own.0) {
+                row.push(own);
+            }
+        }
+        let insert = insert_sql(&row)
+            .replace("(tenant,", "(position, tenant,")
+            .replace("VALUES (", &format!("VALUES ({position}, "));
+        format!("{insert};")
+    }
+
     fn import(
         &self,
         from: &Path,
@@ -198,7 +246,8 @@ impl Sealed {
 
 /// A tenant with keys of its own goes over with the default tenant's: each key is asked for
 /// under its tenant, the entries are the source's and open under the same keys, and the forget
-/// markers keep their numbers, with their trigger on again.
+/// markers keep their numbers, with their trigger on again. The key history of each tenant and
+/// of the platform goes over too, in the clear as it is.
 #[test]
 fn the_keys_of_every_tenant_go_over_with_the_chains() {
     copy_every_tenant("the_keys_of_every_tenant_go_over_with_the_chains", None);
@@ -227,7 +276,25 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
     let Some((config, _, dir)) = setup(test) else {
         return;
     };
-    let source = sealed_store(dir);
+    // The store of the other import tests has rows of the default tenant and of the platform.
+    let source = sealed_store_after(dir, |log| {
+        history_rows(log, &acme());
+    });
+    // Connections of two tenants between each other: one as a sign-in left it, one with a newer
+    // credential and one that needs a sign-in. SQLite gave numbers after the last of them.
+    let default = TenantId::default_tenant();
+    let needed = [
+        ("state", "'sign_in_needed'"),
+        ("credential", "NULL"),
+        ("version", "3"),
+    ];
+    let connected = [
+        source.connection(&acme(), 1, 5, &needed),
+        source.connection(&default, 2, 3, &[("version", "2")]),
+        source.connection(&acme(), 3, 2, &[]),
+        "UPDATE sqlite_sequence SET seq = 9 WHERE name = 'user_connections'".into(),
+    ];
+    let from_path = changed(&source.path, "connected.db", &connected.concat());
     let target = Target::new(&config);
     let mut login = target.config.clone();
     login.session_role = role.map(str::to_owned);
@@ -242,7 +309,7 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
         });
     let start = Instant::now();
     let report = source
-        .import(&source.path, &login, kek.clone(), options)
+        .import(&from_path, &login, kek.clone(), options)
         .expect("the import");
     let told = told.lock().unwrap();
     assert_eq!(told.len(), 1, "{told:?}");
@@ -277,6 +344,7 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
         "beta 1,gone 3"
     );
     assert_eq!(target.triggers_off(), 0, "a trigger is off");
+    connections_went_over(&target, &report);
     let past_one = target.batch(
         "SELECT set_config('attenuo.tenant', 'other', true); \
          INSERT INTO encryption_forget (tenant, generation) VALUES ('other', 2)",
@@ -301,6 +369,13 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
     let stored: String = c.query_row(names, [], |r| r.get(0)).unwrap();
     assert_eq!(copied, stored, "the sealed run-limit keys, as stored");
     assert_eq!(rows.run_limit_keys().sealed_under(), ["dek-1"]);
+    let mut history = report.tables.iter().filter(|t| t.table == "key_history");
+    assert_eq!(history.next().map(|t| t.rows), Some(9));
+    for t in [TenantId::default_tenant(), acme(), TenantId::platform()] {
+        let copied = pg.key_history(&t).unwrap();
+        assert_eq!(copied, sqlite.key_history(&t).unwrap(), "{t}");
+        assert_eq!(copied.len(), 3, "{t}");
+    }
     for t in [TenantId::default_tenant(), acme()] {
         let read = |log: &dyn AuditLog, chains: &dyn AuditChainsIn| -> Vec<AuditEntry> {
             if t.is_default() {
@@ -335,6 +410,178 @@ fn copy_every_tenant(test: &str, role: Option<&str>) {
         }
         assert_eq!(rows.key_rows(&t).unwrap(), from.key_rows(&t).unwrap());
     }
+}
+
+/// The connections of the source of [`copy_every_tenant`] are there as they were, with their
+/// numbers. A later sign-in has a higher one than any the source ever gave, and begins at version
+/// 1 as before.
+fn connections_went_over(target: &Target, report: &ImportReport) {
+    let counted = report.tables.iter().find(|t| t.table == "user_connections");
+    assert_eq!(counted.expect("in the report").rows, 3);
+    let rows =
+        "SELECT string_agg(concat_ws(' ', position, tenant, ltrim(id, '0'), state, version, \
+                (credential IS NULL)::text), ', ' ORDER BY position) FROM user_connections";
+    assert_eq!(
+        target.text(rows),
+        "2 acme 3 connected 1 false, 3 default 2 connected 2 false, \
+         5 acme 1 sign_in_needed 3 true"
+    );
+    let insert = |version: &str| {
+        let row = insert_sql(&[("version", version)]);
+        target.batch(&format!(
+            "SELECT set_config('attenuo.tenant', 'acme', true); {row}"
+        ))
+    };
+    insert("1").expect_err("the id of the first is taken");
+    let late = insert("2").expect_err("a new one past version 1");
+    assert!(late.to_string().contains("at version 1"), "{late}");
+    target
+        .batch(&format!(
+            "SELECT set_config('attenuo.tenant', 'acme', true); {}",
+            insert_sql(&[
+                ("id", "repeat('a', 32)"),
+                ("user_tag", "'t1:' || repeat('a', 32)")
+            ])
+        ))
+        .unwrap();
+    let last = "SELECT max(position)::text FROM user_connections WHERE id = repeat('a', 32)";
+    assert!(target.text(last).parse::<i64>().unwrap() > 9);
+}
+
+/// A connection of a user is looked at as every sealed value is, and in every form that the
+/// Postgres table asks for, before a write: a key without a row, a clear value or one without its
+/// tag, a form that is not the table's, and two rows of one key.
+#[test]
+fn the_connections_of_users_are_checked_before_a_write() {
+    let Some((config, _, dir)) = setup("the_connections_of_users_are_checked_before_a_write")
+    else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let target = Target::new(&config);
+    // Of a file made by hand, whose table holds what SQLite would have refused.
+    let try_copy = |sql: &str| {
+        let sql = format!("{} {sql}", unconstrained("user_connections"));
+        let path = changed(&source.path, "connections.db", &sql);
+        let kek = Arc::new(Asked::default());
+        let dry = ImportOptions::default().dry_run(true);
+        let r = source.import(&path, &target.config, kek.clone(), dry);
+        assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+        // Neither a row nor a number is taken: a sequence does not go back with a transaction.
+        let left = "SELECT is_called::text || (SELECT count(*) FROM user_connections) \
+                    FROM user_connections_position_seq";
+        assert_eq!(target.text(left), "false0");
+        assert!(r.is_ok() || kek.of.lock().unwrap().is_empty(), "{r:?}");
+        r
+    };
+    let row = |changes: &[(&str, &str)]| source.connection(&acme(), 1, 1, changes);
+    let good = try_copy(&row(&[])).expect("a good one");
+    let counted = good.tables.iter().find(|t| t.table == "user_connections");
+    assert_eq!(counted.unwrap().rows, 1);
+    for (column, value) in [
+        ("version", "2"),
+        ("updated_at", "'2026-12-10T00:00:00+15:59'"),
+    ] {
+        try_copy(&row(&[(column, value)])).unwrap_or_else(|e| panic!("{column} {value}: {e}"));
+    }
+
+    let of_no_row = row(&[]).replace("dek-1", "dek-9");
+    let why = refused(try_copy(&of_no_row), "key_row_missing");
+    assert!(why.contains("user_connections.user_info"), "{why}");
+    assert!(why.contains("`dek-9` of tenant acme"), "{why}");
+    // `acme` has clear rows that are still read, and none of them is here.
+    let clear = refused(try_copy(&row(&[("credential", "'a-token'")])), "bad_value");
+    assert!(clear.contains("user_connections.credential"), "{clear}");
+    assert!(!clear.contains("a-token"), "{clear}");
+    for (column, value) in refused_forms() {
+        // One past version 1 is a connection that changed.
+        if (column, value.as_str()) == ("version", "2") {
+            continue;
+        }
+        let why = refused(try_copy(&row(&[(column, &value)])), "bad_value");
+        assert!(why.contains("user_connections"), "{column} {value}: {why}");
+    }
+    let [long, longer] = [8193, 65537].map(|n| format!("'{}'", "x".repeat(n)));
+    for (changes, says) in [
+        (vec![("credential", "NULL")], "does not fit its state"),
+        (
+            vec![("state", "'sign_in_needed'")],
+            "does not fit its state",
+        ),
+        (vec![("state", "'gone'")], "an unknown state"),
+        (vec![("version", "0")], "a version below 1"),
+        (vec![("provider", "'a b'")], "a provider"),
+        (vec![("id", "'A'")], "an id"),
+        (
+            vec![("created_at", "'2026-02-30T00:00:00Z'")],
+            "in created_at",
+        ),
+        (vec![("updated_at", "'2026-12-10'")], "in updated_at"),
+        (vec![("user_info", &long)], "a user_info of more than 8192"),
+        (
+            vec![("credential", &longer)],
+            "a credential of more than 65536",
+        ),
+    ] {
+        let why = refused(try_copy(&row(&changes)), "bad_value");
+        assert!(why.contains(says), "{changes:?}: {why}");
+        assert!(why.contains("\"acme\""), "{why}");
+    }
+    let before_the_first = source.connection(&acme(), 1, 0, &[]);
+    let why = refused(try_copy(&before_the_first), "bad_value");
+    assert!(why.contains("a position below 1"), "{why}");
+
+    // Another one of the user at the provider, of the id, and at the place.
+    let first = row(&[]);
+    let tag = format!("'t1:{}'", connection_id(1));
+    let id = format!("'{}'", connection_id(1));
+    for (second, key) in [
+        (
+            source.connection(&acme(), 2, 2, &[("user_tag", &tag)]),
+            "(tenant, user_tag, provider)",
+        ),
+        (
+            source.connection(&acme(), 2, 2, &[("id", &id)]),
+            "(tenant, id)",
+        ),
+        (source.connection(&acme(), 2, 1, &[]), "(tenant, position)"),
+    ] {
+        let why = refused(try_copy(&format!("{first} {second}")), "bad_value");
+        assert!(why.contains(key), "{why}");
+        // In two tenants they are two.
+        let default = TenantId::default_tenant();
+        let theirs = second.replace("'acme'", &format!("'{default}'"));
+        let r = try_copy(&format!("{first} {theirs}"));
+        assert!(r.is_ok(), "{key}: {r:?}");
+    }
+}
+
+/// A file with a connection of a user and no row of a key is one with sealed content: without a
+/// key service it is refused as such, and with one for the key that is not there.
+#[test]
+fn a_connection_alone_is_sealed_content() {
+    let Some((config, issuer, dir)) = setup("a_connection_alone_is_sealed_content") else {
+        return;
+    };
+    let clear = populated(dir.path(), &issuer, 30, 0);
+    let source = sealed_store(tempfile::tempdir().unwrap());
+    let target = Target::new(&config);
+    let connection = source.connection(&TenantId::default_tenant(), 1, 1, &[]);
+    let path = changed(&clear, "alone.db", &connection);
+    let import = |options: ImportOptions| {
+        let options = options.reading_for_tests(SEALED_READER_VERSION);
+        import_sqlite(&path, &target.config, &keys(&issuer), options)
+    };
+    refused(
+        import(ImportOptions::default()),
+        "encryption_not_configured",
+    );
+    let kek = Arc::new(Asked::default());
+    let r = import(ImportOptions::default().key_check(kek.clone()));
+    let why = refused(r, "key_row_missing");
+    assert!(why.contains("user_connections"), "{why}");
+    assert!(kek.of.lock().unwrap().is_empty());
+    assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
 }
 
 /// A file where turning encryption on began and did not end is refused, before a key is asked
@@ -672,7 +919,10 @@ fn a_row_more_in_a_table_of_the_keys_fails_the_copy() {
     };
     let source = sealed_store(dir);
     let target = Arc::new(Target::new(&config));
+    let connection = insert_sql(&[("tenant", "'planted'")]);
+    let connection = connection.replace("INSERT INTO user_connections ", "");
     for (table, row) in [
+        ("user_connections", connection.as_str()),
         (
             "encryption_keys",
             "(tenant, dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \

@@ -128,6 +128,7 @@ use axum::response::{IntoResponse, Response};
 use http_body::{Body as _, Frame, SizeHint};
 
 use crate::config::LimitsSection;
+use crate::console_oidc::lookups::AccountTurns;
 use crate::error::ApiError;
 use crate::metrics::{Metrics, RateLimitCause, RateLimitedBy, TimeoutKind};
 
@@ -142,6 +143,9 @@ pub(crate) const OVERLOADED: &str = "overloaded";
 
 /// The detail of an `overloaded` answer: it names no tenant and no count.
 pub(crate) const OVERLOADED_DETAIL: &str = "the server is handling too many requests; retry later";
+/// `detail` of the same refusal of a long body ([`crate::body_rooms`]).
+pub(crate) const OVERLOADED_BODY_DETAIL: &str =
+    "other long request bodies are in progress; retry later";
 /// `error_description` of a request over a deadline.
 pub(crate) const REQUEST_TIMEOUT: &str = "request_timeout";
 /// `error` and `error_description` of a rate-limited request.
@@ -365,6 +369,9 @@ pub(crate) struct TenantShare {
     /// How many requests to the tenant's revoke routes may wait for its state to be built
     /// ([`revokes_waiting`], whatever the caps), taken by [`Limits::revoke_waits`].
     revokes_waiting: Arc<Permits>,
+    /// The turns by account in front of `admin`, for requests with the cookie of a console
+    /// session; made when the first comes, and again when the share has another size.
+    console: Mutex<Option<AccountTurns>>,
     /// The keys each of the tenant's rate tables tracks.
     rate_keys: std::sync::atomic::AtomicUsize,
     /// Whether the platform serves the tenant now. A share no longer served is kept only
@@ -391,6 +398,7 @@ impl TenantShare {
             admin: Arc::new(Permits::new(admin_share(max_in_flight as u64))),
             revoke: Arc::new(Permits::new(REVOKE_PLACES)),
             revokes_waiting: Arc::new(Permits::new(revokes_waiting)),
+            console: Mutex::default(),
             rate_keys: std::sync::atomic::AtomicUsize::new(rate_keys),
             served: std::sync::atomic::AtomicBool::new(true),
         }
@@ -402,6 +410,7 @@ impl TenantShare {
             admin: Arc::new(Permits::new(admin_share(caps.max_in_flight))),
             revoke: Arc::new(Permits::new(REVOKE_PLACES)),
             revokes_waiting: Arc::new(Permits::new(revokes_waiting)),
+            console: Mutex::default(),
             rate_keys: std::sync::atomic::AtomicUsize::new(to_usize(caps.rate_limit_max_keys)),
             served: std::sync::atomic::AtomicBool::new(true),
         }
@@ -987,6 +996,27 @@ impl Limits {
         self.metrics.tenant_request_shed(tenant);
         tracing::debug!(tenant, "request refused: {why}");
         overloaded(req)
+    }
+
+    /// The turns by account at the admin share of `segment`, a tenant served now, for a share of
+    /// the size it has; `new` makes them. Who waits while the size changes keeps its turn of
+    /// before, and the share itself ([`Permits`]) holds the number.
+    pub(crate) fn console_turns(
+        &self,
+        segment: &str,
+        new: impl FnOnce(usize) -> AccountTurns,
+    ) -> Option<AccountTurns> {
+        self.with_share(segment, |share| {
+            let size = share.admin.size_now();
+            let mut turns = share
+                .console
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*turns {
+                Some(t) if t.places() == size => t.clone(),
+                _ => turns.insert(new(size)).clone(),
+            }
+        })
     }
 
     /// Tests: how many places of `tenant`'s admin share are in use, and its size.
@@ -1933,10 +1963,13 @@ pub(crate) async fn deadlines(
         Body::new(body)
     };
     let req = Request::from_parts(parts, body);
+    // A place to keep what the request takes later ([`crate::place::keep`]), on a listener
+    // without an in-flight cap too.
+    let answer = crate::place::holding((), next.run(req));
     if !bounded {
-        return next.run(req).await;
+        return answer.await;
     }
-    match tokio::time::timeout(limits.request_timeout, next.run(req)).await {
+    match tokio::time::timeout(limits.request_timeout, answer).await {
         Ok(resp) => resp,
         Err(_) => {
             limits.metrics.request_timed_out(TimeoutKind::Handler);
@@ -2681,8 +2714,9 @@ mod tests {
             .route(
                 "/body",
                 post(
-                    |crate::routes::extract::UncheckedBody(b): crate::routes::extract::UncheckedBody| async move {
-                        b.len().to_string()
+                    |b: Result<Bytes, axum::extract::rejection::BytesRejection>| async move {
+                        b.map(|b| b.len().to_string())
+                            .map_err(crate::routes::extract::body_rejection)
                     },
                 ),
             )
@@ -2714,6 +2748,20 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// A request has a place to keep what it takes on a listener with the deadlines alone, as the
+    /// admin listener and the console are for their platform routes.
+    #[tokio::test]
+    async fn a_request_has_a_place_without_a_cap() {
+        let (limits, _) = limits(|_| {});
+        let held = || async { crate::place::current().is_some().to_string() };
+        let app = axum::Router::new()
+            .route("/place", axum::routing::get(held))
+            .layer(axum::middleware::from_fn_with_state(limits, deadlines));
+        let answer = send(&app, "GET", "/place").await;
+        let text = axum::body::to_bytes(answer.into_body(), 100).await.unwrap();
+        assert_eq!(text, "true");
     }
 
     /// SR-109: a full peer table does not refuse agents. Requests that authenticate an agent
@@ -3120,6 +3168,28 @@ mod tests {
             assert_eq!(r.await.unwrap().status(), StatusCode::OK);
         }
         assert_eq!(global.available_permits(), 8);
+    }
+
+    /// The turns at a tenant's admin share are one set while the share has its size, and a new
+    /// one when it has another. A tenant that is not served has none.
+    #[test]
+    fn the_turns_at_an_admin_share_follow_its_size() {
+        let (l, _) = limits(|l| l.max_in_flight = 512);
+        let of = |tenant: &str| {
+            let base = AccountTurns::new(1);
+            let turns = l.console_turns(tenant, |places| base.at_admin_share(places));
+            turns.map(|t| (t.places(), t.free().0, t))
+        };
+        l.serve_shares(&[("alpha".to_owned(), caps(64, 10))]);
+        let (places, _, turns) = of("alpha").unwrap();
+        assert_eq!(places, 8);
+        let held = turns.take_all(false);
+        assert_eq!(of("alpha").unwrap().1, 0, "the same turns");
+        l.serve_shares(&[("alpha".to_owned(), caps(128, 10))]);
+        let (places, free, _) = of("alpha").unwrap();
+        assert_eq!((places, free), (16, 16));
+        drop(held);
+        assert!(of("beta").is_none());
     }
 
     /// A tenant's admin routes have their own small share: with them all running, the next

@@ -18,6 +18,7 @@ use attenuo_token::{MayAct, UserKeyClaim};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod connect;
 mod console_oidc;
 mod console_scim;
 mod gcp_kms;
@@ -28,11 +29,17 @@ mod store;
 mod tenancy;
 mod token_brokers;
 mod token_signing;
+mod upstream_providers;
 
 pub use attenuo_encryption::section::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
     DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEFAULT_MAX_UNWRAPS_PER_REQUEST, DEK_MAX_AGE_RANGE,
     INDEX_KEY_MAX_AGE_RANGE, MAX_UNWRAPS_PER_REQUEST_RANGE, MIN_CACHED_KEYS,
+};
+pub use connect::UserConnections;
+pub(crate) use connect::MAX_SIGN_INS as MAX_CONNECT_SIGN_INS;
+pub use connect::{
+    ConnectSection, ConnectSignIn, DEFAULT_MAX_CONNECTION_DAYS, MAX_CONNECTION_DAYS_RANGE,
 };
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
@@ -58,7 +65,8 @@ pub use tenancy::{
     TenantVaultKey, Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_MAX_POLICY_CHECKS,
     DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES, MAX_POLICY_CHECKS,
 };
-pub(crate) use token_brokers::check_exchange_keys;
+pub(crate) use token_brokers::MAX_BROKERS as MAX_TOKEN_BROKERS;
+pub(crate) use token_brokers::{check_exchange_keys, exchanges};
 pub use token_brokers::{
     BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
     MAX_CACHE_SECONDS_RANGE,
@@ -67,6 +75,10 @@ pub use token_signing::{
     DelegatedKeyTimes, TokenSigning, TokenSigningKeys, DEFAULT_DELEGATED_KEY_LIFETIME,
     DEFAULT_PUBLISH_AHEAD, DELEGATED_KEY_LIFETIME_RANGE, MIN_PUBLISH_AHEAD,
 };
+pub(crate) use upstream_providers::{
+    check_connection_keys, MAX_PROVIDERS as MAX_UPSTREAM_PROVIDERS,
+};
+pub use upstream_providers::{UpstreamProvider, UpstreamProviderKind};
 
 /// Environment variable that names the config file when `--config` is not given.
 pub const CONFIG_ENV: &str = "ATTENUO_CONFIG";
@@ -121,7 +133,7 @@ pub fn is_placeholder_client_secret(secret_sha256: &str) -> bool {
 
 /// The `[[agents]]` and `[[peps]]` entries whose `secret_sha256` is the digest of a published
 /// example secret ([`is_placeholder_client_secret`]), in file order, each as its section and
-/// its id (escaped).
+/// its id (escaped, and at most 200 characters of it).
 pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) -> Vec<String> {
     [("[[agents]]", agents), ("[[peps]]", peps)]
         .into_iter()
@@ -132,7 +144,7 @@ pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) 
                         .as_deref()
                         .is_some_and(is_placeholder_client_secret)
                 })
-                .map(move |a| format!("{section} `{}`", a.id.escape_debug()))
+                .map(move |a| format!("{section} `{}`", crate::clientauth::shown(&a.id)))
         })
         .collect()
 }
@@ -146,15 +158,21 @@ pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) 
 /// # Errors
 ///
 /// When such an entry exists and `exposure` is `Some`. The message names the entries, never a
-/// digest.
+/// digest. It and the warning name at most 16 of them, and count the others.
 pub(crate) fn check_client_secrets(
     agents: &[AgentConfig],
     peps: &[AgentConfig],
     exposure: Option<&Exposure>,
 ) -> anyhow::Result<Option<String>> {
-    let found = placeholder_client_secrets(agents, peps);
+    const NAMED: usize = 16;
+    let mut found = placeholder_client_secrets(agents, peps);
     if found.is_empty() {
         return Ok(None);
+    }
+    let more = found.len().saturating_sub(NAMED);
+    if more > 0 {
+        found.truncate(NAMED);
+        found.push(format!("{more} more"));
     }
     let problem = format!(
         "{}: secret_sha256 is the digest of a published example secret",
@@ -175,6 +193,10 @@ pub(crate) fn check_client_secrets(
 
 /// The key of the admin API's own listener, as an [`Exposure`] names it.
 const ADMIN_LISTEN: &str = "[admin] listen";
+/// The key of the main listener, as an [`Exposure`] names it.
+const SERVER_LISTEN: &str = "[server] listen";
+/// The key of the public URL, as an [`Exposure`] names it.
+const PUBLIC_URL: &str = "[server] public_url";
 /// The key of the console listener, as an [`Exposure`] names it.
 const ADMIN_UI_LISTEN: &str = "[admin_ui] listen";
 /// The key of the console's address in a browser, as an [`Exposure`] names it.
@@ -242,6 +264,17 @@ pub struct Config {
     /// the section digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_brokers: Vec<TokenBroker>,
+    /// `[connect]`: the pages on which users sign in once at each tool (ADR-0046 section 8).
+    /// Absent by default, and then nothing changes; any `[connect]` section is refused at start
+    /// until a later release accepts it. Never serialized when absent, so the section digests of
+    /// a config without it are as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectSection>,
+    /// `[[upstream_providers]]`: the tools at which users sign in on those pages. See
+    /// [`UpstreamProvider`]. Refused at start as [`connect`](Self::connect), and never serialized
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_providers: Vec<UpstreamProvider>,
     /// Agents (OAuth clients) that may present user credentials at `POST /token`. When empty,
     /// every IdP intake request is rejected with `invalid_client`.
     #[serde(default)]
@@ -317,6 +350,11 @@ pub struct Config {
     /// from it, and refuses with 409 `reload_unavailable` when there is none.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+    /// Whether the settings of a sign-in at a tool are accepted. Not a key of the file, and
+    /// nothing but a test can say yes.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub user_connections: UserConnections,
 }
 
 /// `[authzen]`
@@ -2888,20 +2926,22 @@ pub struct AdminSection {
     pub token: Option<String>,
     /// Serve the admin API (`/admin/*`) on a listener of its own at this address, and not on
     /// `[server] listen` (S-1). Unset by default: the admin API is then served on the main
-    /// listener, which the server accepts only when `[server] listen` is a loopback address or
-    /// [`serve_on_main_listener`](Self::serve_on_main_listener) is set. With `listen` set, the
+    /// listener, which the server accepts only when `[server] listen` and the host of `[server]
+    /// public_url`, when it is set, are loopback, or with
+    /// [`serve_on_main_listener`](Self::serve_on_main_listener). With `listen` set, the
     /// main listener answers `/admin/*` as it answers any unknown path. The listener has the
     /// same admin bearer, request logging and shutdown as the main one; `/healthz` and
     /// `/readyz` stay on the main listener. Suggested: `127.0.0.1:9102`.
     #[serde(default)]
     pub listen: Option<SocketAddr>,
-    /// Serve the admin API on `[server] listen` although that address is not loopback. Default
-    /// `false`: without `listen` and without this, the server refuses to start off loopback, so
-    /// that revoke, reload, approve, export and the dev root mint are not reachable on the port
-    /// agents use unless an operator said so. Set it only when something in front of the
-    /// server keeps `/admin/*` away from agents and the internet (a reverse proxy that does not
-    /// forward `/admin/`, or a demo container that binds `0.0.0.0` behind a loopback-only
-    /// published port); a warning is logged at startup. Cannot be combined with `listen`.
+    /// Serve the admin API on `[server] listen` although that address, or the host of `[server]
+    /// public_url`, is not loopback. Default `false`: without `listen` and without this, the
+    /// server then refuses to start, so that revoke, reload, approve, export and the dev root
+    /// mint are not reachable on the port agents use unless an operator said so. Set it only
+    /// when something in front of the server keeps `/admin/*` away from agents and the internet
+    /// (a reverse proxy that does not forward `/admin/`, or a demo container that binds
+    /// `0.0.0.0` behind a loopback-only published port); a warning is logged at startup. Cannot
+    /// be combined with `listen`.
     #[serde(default)]
     pub serve_on_main_listener: bool,
     /// `[[admin.operators]]`: named admin credentials with a role (ADR-0016), next to
@@ -3002,27 +3042,27 @@ mod rfc3339_option {
 }
 
 impl AdminSection {
-    /// Where the admin API is served: `listen` when set, else `server_listen`.
-    pub fn api_listen(&self, server_listen: SocketAddr) -> SocketAddr {
-        self.listen.unwrap_or(server_listen)
-    }
-
     /// Whether `/admin/*` is mounted on the main listener (`listen` unset).
     pub fn on_main_listener(&self) -> bool {
         self.listen.is_none()
     }
 
-    /// Startup check (S-1): the admin API is served off a loopback `[server] listen` only with
+    /// Startup check (S-1): the admin API is served on a main listener that is reached from
+    /// another host (`exposure`, what [`Config::admin_api_exposed`] finds) only with
     /// `serve_on_main_listener = true`; `listen` and `serve_on_main_listener` exclude each
     /// other, and `listen` must differ from `server_listen`. Logs the startup warnings.
     ///
     /// # Errors
     ///
-    /// When `listen` is unset, `server_listen` is not loopback and `serve_on_main_listener` is
-    /// not set; when both `listen` and `serve_on_main_listener` are set; or when `listen` is
+    /// When `listen` is unset, there is an `exposure` and `serve_on_main_listener` is not set;
+    /// when both `listen` and `serve_on_main_listener` are set; or when `listen` is
     /// `server_listen` (a fixed port, not 0).
-    pub fn check_listen(&self, server_listen: SocketAddr) -> anyhow::Result<()> {
-        match self.listen {
+    pub(crate) fn check_listen(
+        &self,
+        server_listen: SocketAddr,
+        exposure: Option<&Exposure>,
+    ) -> anyhow::Result<()> {
+        let exposure = match self.listen {
             Some(listen) => {
                 if self.serve_on_main_listener {
                     anyhow::bail!(
@@ -3044,23 +3084,26 @@ impl AdminSection {
                          to the hosts operators use"
                     );
                 }
-                Ok(())
+                return Ok(());
             }
-            None if server_listen.ip().is_loopback() => Ok(()),
-            None if self.serve_on_main_listener => {
+            None => exposure,
+        };
+        match exposure {
+            None => Ok(()),
+            Some(exposure) if self.serve_on_main_listener => {
                 tracing::warn!(
                     listen = %server_listen,
                     "!!! [admin] serve_on_main_listener = true: /admin/* (revoke, reload, \
-                     approve, export) is served on [server] listen, which is not loopback. \
-                     Keep /admin/ away from agents and the internet in front of the server, or \
-                     set [admin] listen. !!!"
+                     approve, export) is served on [server] listen, and {exposure} is not \
+                     loopback. Keep /admin/ away from agents and the internet in front of the \
+                     server, or set [admin] listen. !!!"
                 );
                 Ok(())
             }
-            None => anyhow::bail!(
-                "[server] listen = {server_listen} is not a loopback address and the admin API \
-                 (/admin/*: revoke, reload, approve, export) would be served on it, next to the \
-                 agent-facing routes. Set [admin] listen to an address of its own (for example \
+            Some(exposure) => anyhow::bail!(
+                "{exposure} is not loopback, and the admin API (/admin/*: revoke, reload, \
+                 approve, export) would be served on [server] listen, next to the agent-facing \
+                 routes. Set [admin] listen to an address of its own (for example \
                  127.0.0.1:9102) and point the CLI's --server, or the SDKs' AdminClient, at it \
                  for admin commands. To keep the admin API on the main listener (only when \
                  something in front of the server keeps /admin/ away from agents), set [admin] \
@@ -3076,30 +3119,30 @@ impl AdminSection {
 pub struct DevSection {
     /// Mount `POST /admin/root-token`, which mints hop-0 tokens for a user nobody verified.
     /// Default `false`; when `true` the server logs a warning at startup, and refuses to start
-    /// when the admin API's listener (`[admin] listen` when set, else `[server] listen`) is not
-    /// a loopback address (S-3) unless
+    /// when the admin API's listener (`[admin] listen` when set, else the main one, whose
+    /// `[server] public_url` counts as well) is reached from another host (S-3), unless
     /// [`allow_root_mint_off_loopback`](Self::allow_root_mint_off_loopback) is also set.
     #[serde(default)]
     pub allow_root_mint: bool,
-    /// Demo containers only: accept `allow_root_mint` although the admin API's listener is not
-    /// a loopback address. Meant for a container that must bind `0.0.0.0` inside its own network
-    /// namespace while the host publishes the port on loopback only (the docker-compose demo).
-    /// Never set it in a deployment. Default `false`.
+    /// Demo containers only: accept `allow_root_mint` although the admin API's listener is
+    /// reached from another host. Meant for a container that must bind `0.0.0.0` inside its own
+    /// network namespace while the host publishes the port on loopback only (the docker-compose
+    /// demo). Never set it in a deployment. Default `false`.
     #[serde(default)]
     pub allow_root_mint_off_loopback: bool,
 }
 
 impl DevSection {
-    /// Startup check (S-3): the dev root mint is refused when `listen` (the listener the admin
-    /// API, and so the route, is mounted on: `[admin] listen` when set, else `[server] listen`,
-    /// see [`AdminSection::api_listen`]) is not a loopback address, unless
-    /// `allow_root_mint_off_loopback` is set. Logs the startup warnings.
+    /// Startup check (S-3): the dev root mint is refused when the listener the admin API, and
+    /// so the route, is mounted on is reached from another host (`exposure`, what
+    /// [`Config::admin_api_exposed`] finds), unless `allow_root_mint_off_loopback` is set. Logs
+    /// the startup warnings.
     ///
     /// # Errors
     ///
-    /// When `allow_root_mint` is set, `listen` is not loopback and
-    /// `allow_root_mint_off_loopback` is not set.
-    pub fn check(&self, listen: SocketAddr) -> anyhow::Result<()> {
+    /// When `allow_root_mint` is set, there is an `exposure` and `allow_root_mint_off_loopback`
+    /// is not set.
+    pub(crate) fn check(&self, exposure: Option<&Exposure>) -> anyhow::Result<()> {
         if !self.allow_root_mint {
             if self.allow_root_mint_off_loopback {
                 tracing::warn!(
@@ -3109,23 +3152,22 @@ impl DevSection {
             }
             return Ok(());
         }
-        if !listen.ip().is_loopback() {
+        if let Some(exposure) = exposure {
             if !self.allow_root_mint_off_loopback {
                 anyhow::bail!(
-                    "[dev] allow_root_mint = true and the admin API's listener ({listen}: \
-                     [admin] listen when set, else [server] listen) is not a loopback address. \
-                     POST /admin/root-token mints root tokens for users nobody \
-                     has verified, so it is refused off loopback. Mint root tokens from an OIDC \
-                     ID token or ID-JAG instead ([[idps]]), or bind that listener to 127.0.0.1 \
-                     for local development. (A demo container that binds 0.0.0.0 behind a \
-                     loopback-only published port may set [dev] \
+                    "[dev] allow_root_mint = true and {exposure} is not loopback, which says \
+                     that another host reaches the admin API's listener. POST \
+                     /admin/root-token mints root tokens for users nobody has verified, so it \
+                     is refused there. Mint root tokens from an OIDC ID token or ID-JAG instead \
+                     ([[idps]]), or, for local development, keep that setting or an [admin] \
+                     listen of its own on loopback. (A demo container that binds 0.0.0.0 \
+                     behind a loopback-only published port may set [dev] \
                      allow_root_mint_off_loopback = true; never in a deployment.)"
                 );
             }
             tracing::warn!(
-                %listen,
                 "!!! [dev] allow_root_mint_off_loopback = true: the unverified root mint is \
-                 served on a listener that is not loopback. Demo containers only. !!!"
+                 served although {exposure} is not loopback. Demo containers only. !!!"
             );
         }
         tracing::warn!(
@@ -3647,6 +3689,9 @@ impl ProxySection {
 ///   blocking pool has ended, and a fetch of keys, of a SPIFFE bundle or of a user's token
 ///   that it started: a streamed MCP answer (SSE, the `GET` listen stream) stops counting
 ///   once its headers are sent.
+/// - `max_body_values` bounds the JSON values of one request body on every listener but the
+///   identity provider's, before it is parsed (`413`), and with them what all long bodies hold
+///   together (`503`, `crate::body_rooms`), of which there is `long_body_rooms` times as much.
 /// - `header_read_timeout_seconds` bounds the wait for a request's headers on every listener,
 ///   the idle time of a kept-alive connection included; past it the connection is closed.
 /// - `request_body_timeout_seconds` bounds the read of a request body, from the moment its
@@ -3673,6 +3718,29 @@ pub struct LimitsSection {
     /// 0 turns the cap off. Default 1024, at most 1000000.
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: u64,
+    /// Most JSON values, the keys of objects included, in one request body; more gets `413`
+    /// `request_too_large` before the body is parsed. The room that all long bodies share, and
+    /// with it the memory of the server, is a multiple of it
+    /// (`crate::body_rooms`). Default 100000, between 1000 and 1000000.
+    #[serde(default = "default_max_body_values")]
+    pub max_body_values: u64,
+    /// How many times the places of `crate::body_rooms` the long bodies have: in the whole
+    /// server, for all tenants together and, those of medium size, for one tenant. The memory
+    /// they take together grows with it. Default 1, between 1 and 64.
+    #[serde(default = "default_long_body_rooms")]
+    pub long_body_rooms: u64,
+    /// With `[tenancy]` on: how many pieces of policy work run at once (evaluations of the
+    /// policy, and the digests and fingerprints of results), and one more for each tenant that
+    /// has none running. When all turns are taken the next one goes round the tenants that
+    /// wait, one each. Unset (the default): twice the cores the process may use, at least 4. Between 1 and 4096. Without tenancy
+    /// it has no effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_decisions_at_once: Option<u64>,
+    /// With `[tenancy]` on: how long, in seconds, a call waits for its turn and for the calls of
+    /// its run before it, both together. Past it the call is denied with the reason
+    /// `decision_wait_exceeded`. Default 10, between 1 and 60.
+    #[serde(default = "default_decision_wait_seconds")]
+    pub decision_wait_seconds: u64,
     /// How long, in seconds, a connection may take to send a request's headers, or stay idle
     /// between requests. Default 30, between 1 and 300.
     #[serde(default = "default_header_read_timeout_seconds")]
@@ -3743,6 +3811,17 @@ pub struct LimitsSection {
 
 /// Default `[limits] max_in_flight`.
 pub const DEFAULT_MAX_IN_FLIGHT: u64 = 1_024;
+/// Default `[limits] max_body_values`: a table of 5,000 rows and 9 named columns fits.
+pub const DEFAULT_MAX_BODY_VALUES: u64 =
+    attenuo_proxy::request_body::DEFAULT_MAX_BODY_VALUES as u64;
+/// Smallest `[limits] max_body_values`.
+pub const MIN_BODY_VALUES: u64 = 1_000;
+/// Default `[limits] long_body_rooms`.
+pub const DEFAULT_LONG_BODY_ROOMS: u64 = 1;
+/// Largest `[limits] long_body_rooms`.
+pub const MAX_LONG_BODY_ROOMS: u64 = 64;
+/// Default `[limits] decision_wait_seconds`.
+pub const DEFAULT_DECISION_WAIT_SECONDS: u64 = 10;
 /// Default `[limits] header_read_timeout_seconds` (hyper's own default).
 pub const DEFAULT_HEADER_READ_TIMEOUT_SECONDS: u64 = 30;
 /// Default `[limits] request_body_timeout_seconds`.
@@ -3773,6 +3852,18 @@ pub const MAX_LIMITS_COUNT: u64 = 1_000_000;
 
 fn default_max_in_flight() -> u64 {
     DEFAULT_MAX_IN_FLIGHT
+}
+
+fn default_max_body_values() -> u64 {
+    DEFAULT_MAX_BODY_VALUES
+}
+
+fn default_long_body_rooms() -> u64 {
+    DEFAULT_LONG_BODY_ROOMS
+}
+
+fn default_decision_wait_seconds() -> u64 {
+    DEFAULT_DECISION_WAIT_SECONDS
 }
 
 fn default_header_read_timeout_seconds() -> u64 {
@@ -3811,6 +3902,10 @@ impl Default for LimitsSection {
     fn default() -> Self {
         Self {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_body_values: DEFAULT_MAX_BODY_VALUES,
+            long_body_rooms: DEFAULT_LONG_BODY_ROOMS,
+            max_decisions_at_once: None,
+            decision_wait_seconds: DEFAULT_DECISION_WAIT_SECONDS,
             header_read_timeout_seconds: DEFAULT_HEADER_READ_TIMEOUT_SECONDS,
             request_body_timeout_seconds: DEFAULT_REQUEST_BODY_TIMEOUT_SECONDS,
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -3828,16 +3923,47 @@ impl Default for LimitsSection {
 }
 
 impl LimitsSection {
+    /// The line of turns for policy work with tenancy on (`max_decisions_at_once`).
+    pub(crate) fn turns(&self) -> std::sync::Arc<crate::authz::turns::Turns> {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let places = self.max_decisions_at_once.map_or((2 * cores).max(4), |n| {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        });
+        let wait = std::time::Duration::from_secs(self.decision_wait_seconds);
+        crate::authz::turns::Turns::new(places, wait)
+    }
+
     /// Check every key's range. Called at startup.
     ///
     /// # Errors
     ///
-    /// When a timeout is outside its range (`header_read_timeout_seconds` 1 to 300, the other
-    /// two 1 to 3600), `max_in_flight` or a rate is over 1000000, or `rate_limit_max_keys` is
-    /// outside 100 to 1000000; the message names the first.
+    /// When a timeout is outside its range (`header_read_timeout_seconds` 1 to 300,
+    /// `decision_wait_seconds` 1 to 60, the other two 1 to 3600), `max_decisions_at_once` is
+    /// outside 1 to 4096, `max_in_flight` or a rate is over 1000000, `rate_limit_max_keys` is
+    /// outside 100 to 1000000, `max_body_values` is outside 1000 to 1000000, or
+    /// `long_body_rooms` outside 1 to 64; the message names the first.
     pub fn check(&self) -> anyhow::Result<()> {
         for (name, value, min, max) in [
             ("max_in_flight", self.max_in_flight, 0, MAX_LIMITS_COUNT),
+            (
+                "max_body_values",
+                self.max_body_values,
+                MIN_BODY_VALUES,
+                MAX_LIMITS_COUNT,
+            ),
+            (
+                "long_body_rooms",
+                self.long_body_rooms,
+                1,
+                MAX_LONG_BODY_ROOMS,
+            ),
+            (
+                "max_decisions_at_once",
+                self.max_decisions_at_once.unwrap_or(1),
+                1,
+                4_096,
+            ),
+            ("decision_wait_seconds", self.decision_wait_seconds, 1, 60),
             (
                 "header_read_timeout_seconds",
                 self.header_read_timeout_seconds,
@@ -3964,7 +4090,7 @@ pub struct IdpConfig {
     /// Per-agent client id at this IdP: agent id to the `aud` its ID tokens carry. An ID
     /// token is accepted only from the agent whose entry its `aud` names, and `azp` must name
     /// it too when `aud` lists several values (SR-37). An agent without an entry must have a
-    /// client id equal to its agent id; the server warns at startup for each such agent.
+    /// client id equal to its agent id; the server warns at startup when there are such agents.
     #[serde(default)]
     pub client_ids: BTreeMap<String, String>,
     /// For a multi-tenant issuer (one `iss` for several tenants): the tenant whose users this
@@ -4339,7 +4465,7 @@ pub enum SpiffeBundleProfile {
 }
 
 /// `[[agents]]` and `[[peps]]` `tls_client_crl_stale` and `tls_client_crl_missing`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientCrlRule {
     /// Accept the certificate.
@@ -5191,11 +5317,35 @@ impl Config {
         self.exposures().next()
     }
 
+    /// Startup checks of where the admin API is served ([`AdminSection::check_listen`]) and of
+    /// the dev root mint, a route of it ([`DevSection::check`]).
+    ///
+    /// # Errors
+    ///
+    /// As those two.
+    pub(crate) fn check_admin_api(&self) -> anyhow::Result<()> {
+        let exposure = self.admin_api_exposed();
+        self.admin
+            .check_listen(self.server.listen, exposure.as_ref())?;
+        self.dev.check(exposure.as_ref())
+    }
+
     /// [`exposed`](Self::exposed) without the admin listeners and the console's address, where
     /// neither `/token` nor the approval route (`POST /approvals/{id}`) is served.
     pub(crate) fn clients_exposed(&self) -> Option<Exposure> {
         self.exposures()
             .find(|e| !matches!(e.key, ADMIN_LISTEN | ADMIN_UI_LISTEN | ADMIN_UI_REDIRECT))
+    }
+
+    /// [`exposed`](Self::exposed) for the listener the admin API is served on: its own address
+    /// with `[admin] listen`, else that of the main listener or a `public_url`, which names what
+    /// is in front of the main listener. The console has checks of its own.
+    pub(crate) fn admin_api_exposed(&self) -> Option<Exposure> {
+        let on_main = self.admin.on_main_listener();
+        self.exposures().find(|e| match e.key {
+            SERVER_LISTEN | PUBLIC_URL => on_main,
+            key => key == ADMIN_LISTEN,
+        })
     }
 
     /// Every setting that says the server is reached from another host: a listener of the API, of
@@ -5225,10 +5375,10 @@ impl Config {
             .as_ref()
             .filter(|_| self.admin_ui.enabled);
         let urls = [
-            ("[server] public_url", public_url),
+            (PUBLIC_URL, public_url),
             (ADMIN_UI_REDIRECT, sign_in.map(|o| o.redirect_uri.as_str())),
         ];
-        std::iter::once(("[server] listen", self.server.listen))
+        std::iter::once((SERVER_LISTEN, self.server.listen))
             .chain(admin)
             .chain(console)
             .chain(forwarded)
@@ -6196,6 +6346,10 @@ mod tests {
             (1_024, 30, 30, 60)
         );
         assert_eq!(
+            (l.max_decisions_at_once, l.decision_wait_seconds),
+            (None, 10)
+        );
+        assert_eq!(
             (
                 l.token_requests_per_minute,
                 l.token_unauthenticated_requests_per_minute,
@@ -6226,6 +6380,44 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("admin_failed_auth_per_minute"));
+    }
+
+    /// The turns for policy work: both keys have a range, and the turns are those of the key or
+    /// else twice the cores, never under four.
+    #[test]
+    fn the_turns_for_policy_work_follow_their_keys() {
+        let limits = |text: &str| Config::from_toml(text).unwrap().limits;
+        for (key, good, bad) in [
+            ("max_decisions_at_once", [1, 4_096], [0, 4_097]),
+            ("decision_wait_seconds", [1, 60], [0, 61]),
+        ] {
+            for n in good {
+                limits(&format!("[limits]\n{key} = {n}\n")).check().unwrap();
+            }
+            for n in bad {
+                let e = limits(&format!("[limits]\n{key} = {n}\n")).check();
+                assert!(e.unwrap_err().to_string().contains(key), "{key} = {n}");
+            }
+        }
+        let set = limits("[limits]\nmax_decisions_at_once = 3\ndecision_wait_seconds = 7\n");
+        let turns = set.turns();
+        assert_eq!((turns.free(), turns.wait().as_secs()), (3, 7));
+        let cores = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(limits("").turns().free(), (2 * cores).max(4));
+    }
+
+    /// A thread for each request that may wait for its turn, with tenancy on alone.
+    #[test]
+    fn the_threads_for_blocking_work_follow_the_requests_at_once() {
+        let threads = |text: &str| crate::blocking_threads(&Config::from_toml(text).unwrap());
+        assert_eq!(threads(""), 512);
+        assert_eq!(threads("[limits]\nmax_in_flight = 5000\n"), 512);
+        let on = "[tenancy]\nenabled = true\ndirectory = \"/t\"\nkeys_directory = \"/k\"\n";
+        assert_eq!(threads(on), 1_536);
+        for (n, want) in [(1, 513), (9_488, 10_000), (9_489, 10_000), (0, 10_000)] {
+            let text = format!("{on}[limits]\nmax_in_flight = {n}\n");
+            assert_eq!(threads(&text), want, "{n}");
+        }
     }
 
     /// The section digests an agents reload compares: the example (every section in use)
@@ -7197,6 +7389,41 @@ mod tests {
         }
     }
 
+    /// However many entries hold a published secret, and however long their ids are, the
+    /// warning and the refusal name 16 of them, each by 200 characters, and count the others.
+    #[test]
+    fn a_warning_about_published_client_secrets_is_short() {
+        let text = include_str!("../../../config/example.toml");
+        let mut cfg = Config::from_toml(text).unwrap();
+        let coder = cfg.agents[0].clone();
+        cfg.agents = (0..20)
+            .map(|i| AgentConfig {
+                id: format!("{i}-{}", "x".repeat(100_000)),
+                ..coder.clone()
+            })
+            .collect();
+        let warnings = [
+            check_client_secrets(&cfg.agents, &[], None)
+                .unwrap()
+                .unwrap(),
+            {
+                cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+                secrets_check(&cfg).unwrap_err().to_string()
+            },
+        ];
+        for why in warnings {
+            assert!(why.len() < 5_000, "{}", why.len());
+            assert!(why.contains("[[agents]] `15-xxx"), "{why}");
+            assert!(!why.contains("[[agents]] `16-xxx"), "{why}");
+            assert!(
+                why.contains("xx\u{2026}`, 4 more: secret_sha256 is"),
+                "{why}"
+            );
+        }
+        let few = check_client_secrets(&cfg.agents[..16], &[], None);
+        assert!(!few.unwrap().unwrap().contains(" more"));
+    }
+
     /// The placeholder the off-loopback demo configs hold where the coder's digest goes.
     const CODER_DIGEST_PLACEHOLDER: &str = "@CODER_SECRET_SHA256@";
 
@@ -7829,82 +8056,133 @@ mod tests {
         }
     }
 
-    /// S-1: off a loopback `[server] listen`, the admin API needs a listener of its own or the
-    /// explicit `serve_on_main_listener`; on loopback nothing changes. The two keys exclude each
-    /// other, and the admin listener cannot be the main one.
+    /// A config with these listeners and, when given, this `public_url`.
+    fn served(main: &str, own: Option<&str>, public_url: Option<&str>) -> Config {
+        let mut cfg = Config::default();
+        cfg.server.listen = main.parse().unwrap();
+        cfg.server.public_url = public_url.map(Into::into);
+        cfg.admin.listen = own.map(|a| a.parse().unwrap());
+        cfg
+    }
+
+    /// A server off loopback, and one on loopback with a `public_url` in front of it: what each
+    /// refusal names.
+    const REACHED: [(&str, Option<&str>, &str); 5] = [
+        ("0.0.0.0:8080", None, "[server] listen = 0.0.0.0:8080"),
+        ("10.1.2.3:8080", None, "[server] listen = 10.1.2.3:8080"),
+        ("[::]:8080", None, "[server] listen = [::]:8080"),
+        (
+            "127.0.0.1:8080",
+            Some("https://attenuo.example.com"),
+            "[server] public_url = \"https://attenuo.example.com\"",
+        ),
+        (
+            "[::1]:8080",
+            Some("https://10.0.0.5:8443/a"),
+            "[server] public_url = \"https://10.0.0.5:8443/a\"",
+        ),
+    ];
+
+    /// A server that only its own host reaches.
+    const LOCAL: [(&str, Option<&str>); 4] = [
+        ("127.0.0.1:8080", None),
+        ("[::1]:8080", None),
+        ("127.0.0.1:8080", Some("http://localhost:8080")),
+        ("127.0.0.1:8080", Some("https://127.0.0.1:8443")),
+    ];
+
+    /// Every shipped config: the loopback ones start as they are, the container ones through
+    /// the keys they set (the chart sets those of `kind-config.toml` in the environment).
+    const SHIPPED: [&str; 9] = [
+        include_str!("../../../examples/github-leak-demo/config.toml"),
+        include_str!("../../../examples/multi-hop-demo/config.toml"),
+        include_str!("../../../examples/idp-exchange-demo/config.toml"),
+        include_str!("../../../examples/spend-limit-demo/config.toml"),
+        include_str!("../../../examples/wag-demo/config.toml"),
+        include_str!("../../../examples/github-leak-demo/config.docker.toml"),
+        include_str!("../../../config/example.toml"),
+        include_str!("../../../deploy/compose-ha/attenuo.toml"),
+        include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
+    ];
+
+    /// S-1: on a main listener that another host reaches, by its own address or through what
+    /// `public_url` names, the admin API needs a listener of its own or the explicit
+    /// `serve_on_main_listener`; on loopback nothing changes. The two keys exclude each other,
+    /// and the admin listener cannot be the main one.
     #[test]
     fn admin_api_off_loopback_needs_its_own_listener_or_the_opt_in_s1() {
-        let addr = |a: &str| a.parse::<SocketAddr>().unwrap();
-        let admin = |listen: Option<&str>, on_main: bool| AdminSection {
-            token: None,
-            listen: listen.map(addr),
-            serve_on_main_listener: on_main,
-            operators: Vec::new(),
-        };
-        // Loopback, nothing configured: on the main listener, as before.
-        for main in ["127.0.0.1:8080", "[::1]:8080"] {
-            let a = admin(None, false);
-            a.check_listen(addr(main)).unwrap();
-            assert!(a.on_main_listener());
-            assert_eq!(a.api_listen(addr(main)), addr(main));
-            admin(None, true).check_listen(addr(main)).unwrap();
+        // Loopback, nothing configured: on the main listener.
+        for (main, url) in LOCAL {
+            let mut cfg = served(main, None, url);
+            cfg.check_admin_api().unwrap();
+            assert!(cfg.admin.on_main_listener());
+            cfg.admin.serve_on_main_listener = true;
+            cfg.check_admin_api().unwrap();
         }
-        for main in ["0.0.0.0:8080", "10.1.2.3:8080", "[::]:8080"] {
-            let err = admin(None, false)
-                .check_listen(addr(main))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("not a loopback address"), "{err}");
-            assert!(err.contains("[admin] listen"), "{err}");
+        for (main, url, named) in REACHED {
+            let mut cfg = served(main, None, url);
+            let err = cfg.check_admin_api().unwrap_err().to_string();
+            assert!(err.contains(&format!("{named} is not loopback")), "{err}");
+            assert!(err.contains("Set [admin] listen"), "{err}");
             assert!(err.contains("serve_on_main_listener = true"), "{err}");
-            admin(None, true).check_listen(addr(main)).unwrap();
+            cfg.admin.serve_on_main_listener = true;
+            cfg.check_admin_api().unwrap();
             for own in ["127.0.0.1:9102", "10.0.0.7:9102", "0.0.0.0:9102"] {
-                let a = admin(Some(own), false);
-                a.check_listen(addr(main)).unwrap();
-                assert!(!a.on_main_listener());
-                assert_eq!(a.api_listen(addr(main)), addr(own));
-                let err = admin(Some(own), true)
-                    .check_listen(addr(main))
-                    .unwrap_err()
-                    .to_string();
+                let mut cfg = served(main, Some(own), url);
+                cfg.check_admin_api().unwrap();
+                assert!(!cfg.admin.on_main_listener());
+                cfg.admin.serve_on_main_listener = true;
+                let err = cfg.check_admin_api().unwrap_err().to_string();
                 assert!(err.contains("contradict"), "{err}");
             }
         }
-        let err = admin(Some("127.0.0.1:8080"), false)
-            .check_listen(addr("127.0.0.1:8080"))
+        let err = served("127.0.0.1:8080", Some("127.0.0.1:8080"), None)
+            .check_admin_api()
             .unwrap_err()
             .to_string();
         assert!(err.contains("port of its own"), "{err}");
         // Port 0 (tests): two different ports once bound.
-        admin(Some("127.0.0.1:0"), false)
-            .check_listen(addr("127.0.0.1:0"))
+        served("127.0.0.1:0", Some("127.0.0.1:0"), None)
+            .check_admin_api()
             .unwrap();
         // From TOML: absent by default, both keys read.
         let cfg = Config::from_toml("").unwrap();
         assert_eq!(cfg.admin.listen, None);
         assert!(!cfg.admin.serve_on_main_listener);
-        let cfg = Config::from_toml(
-            "[server]\nlisten = \"0.0.0.0:8080\"\n\n[admin]\nlisten = \"127.0.0.1:9102\"\n",
-        )
-        .unwrap();
-        assert_eq!(cfg.admin.listen, Some(addr("127.0.0.1:9102")));
-        cfg.admin.check_listen(cfg.server.listen).unwrap();
-        let cfg = Config::from_toml(
-            "[server]\nlisten = \"0.0.0.0:8080\"\n\n[admin]\nserve_on_main_listener = true\n",
-        )
-        .unwrap();
-        cfg.admin.check_listen(cfg.server.listen).unwrap();
-        // Every shipped config still starts: the loopback ones as they are, the docker demo
-        // through the opt-in (its port is published on the host's loopback only).
-        for text in [
-            include_str!("../../../examples/github-leak-demo/config.toml"),
-            include_str!("../../../examples/multi-hop-demo/config.toml"),
-            include_str!("../../../examples/github-leak-demo/config.docker.toml"),
-            include_str!("../../../config/example.toml"),
+        for key in [
+            "listen = \"127.0.0.1:9102\"",
+            "serve_on_main_listener = true",
         ] {
-            let cfg = Config::from_toml(text).unwrap();
-            cfg.admin.check_listen(cfg.server.listen).unwrap();
+            let toml = format!("[server]\nlisten = \"0.0.0.0:8080\"\n\n[admin]\n{key}\n");
+            Config::from_toml(&toml).unwrap().check_admin_api().unwrap();
         }
+        for text in SHIPPED {
+            Config::from_toml(text).unwrap().check_admin_api().unwrap();
+        }
+    }
+
+    /// The listener with the forwarded certificates and the console's addresses do not serve
+    /// the admin API of the main listener, so they ask for neither of its keys.
+    #[test]
+    fn listeners_without_the_admin_api_do_not_count_for_it() {
+        let far: SocketAddr = "10.0.0.5:9103".parse().unwrap();
+        let mut cfg = served("127.0.0.1:8080", None, Some("https://localhost:8443"));
+        cfg.dev.allow_root_mint = true;
+        cfg.server.forwarded_client_cert = Some(ForwardedClientCertSection {
+            listen: far,
+            trusted_peers: vec!["10.0.3.0/24".into()],
+        });
+        cfg.check_admin_api().unwrap();
+        cfg.server.forwarded_client_cert = None;
+        cfg.admin_ui = Config::from_toml(
+            "[admin_ui]\nenabled = true\n[admin_ui.oidc]\nissuer = \"https://idp.example\"\n\
+             client_id = \"console\"\nredirect_uri = \"https://a.example/admin/ui/callback\"\n",
+        )
+        .unwrap()
+        .admin_ui;
+        cfg.admin_ui.listen = far;
+        assert!(cfg.exposed().is_some());
+        cfg.check_admin_api().unwrap();
     }
 
     /// SR-15 with S-1: an `[admin] listen` off loopback is exposure, as `[server] listen` is.
@@ -7921,47 +8199,45 @@ mod tests {
         cfg.check_admin_token().unwrap();
     }
 
-    /// S-3: the dev root mint is refused when `[server] listen` is not loopback, unless the
-    /// demo-only `allow_root_mint_off_loopback` is set.
+    /// S-3: the dev root mint is refused when another host reaches the listener that has it, by
+    /// that listener's address or through what `public_url` names, unless the demo-only
+    /// `allow_root_mint_off_loopback` is set.
     #[test]
     fn dev_root_mint_is_refused_off_loopback_s3() {
-        let dev = |mint: bool, off: bool| DevSection {
-            allow_root_mint: mint,
-            allow_root_mint_off_loopback: off,
+        let check = |cfg: &Config, mint: bool, off: bool| {
+            let mut cfg = cfg.clone();
+            // What the check of the admin API itself asks for is not what is tested here.
+            cfg.admin.serve_on_main_listener = cfg.admin.on_main_listener();
+            cfg.dev.allow_root_mint = mint;
+            cfg.dev.allow_root_mint_off_loopback = off;
+            cfg.check_admin_api().map_err(|e| e.to_string())
         };
-        let addr = |a: &str| a.parse::<SocketAddr>().unwrap();
-        for listen in ["0.0.0.0:8080", "10.1.2.3:8080", "[::]:8080"] {
-            let err = dev(true, false)
-                .check(addr(listen))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("not a loopback address"), "{err}");
+        let refused = |cfg: &Config, named: &str| {
+            let err = check(cfg, true, false).unwrap_err();
+            assert!(err.contains("[dev] allow_root_mint = true"), "{err}");
+            assert!(err.contains(&format!("{named} is not loopback")), "{err}");
             assert!(err.contains("allow_root_mint_off_loopback"), "{err}");
-            dev(true, true).check(addr(listen)).unwrap();
-            dev(false, false).check(addr(listen)).unwrap();
-            dev(false, true).check(addr(listen)).unwrap();
+            for (mint, off) in [(true, true), (false, false), (false, true)] {
+                check(cfg, mint, off).unwrap();
+            }
+        };
+        for (main, url, named) in REACHED {
+            refused(&served(main, None, url), named);
+            // With a listener of its own only that address counts.
+            check(&served(main, Some("127.0.0.1:9102"), url), true, false).unwrap();
+            let own = served(main, Some("10.0.0.7:9102"), url);
+            refused(&own, "[admin] listen = 10.0.0.7:9102");
         }
-        for listen in ["127.0.0.1:8080", "[::1]:8080"] {
-            dev(true, false).check(addr(listen)).unwrap();
+        for (main, url) in LOCAL {
+            check(&served(main, None, url), true, false).unwrap();
+            let own = served(main, Some("0.0.0.0:9102"), url);
+            refused(&own, "[admin] listen = 0.0.0.0:9102");
         }
-        // Through the whole config: the same refusal, from TOML.
-        let mut cfg = Config::from_toml(
-            "[server]\nlisten = \"0.0.0.0:8080\"\n\n[dev]\nallow_root_mint = true\n",
-        )
-        .unwrap();
-        assert!(cfg.dev.check(cfg.server.listen).is_err());
-        cfg.server.listen = addr("127.0.0.1:8080");
-        cfg.dev.check(cfg.server.listen).unwrap();
         // Every shipped config that turns the mint on still loads: the loopback demos as they
         // are, the docker variant through the demo-only opt-in.
-        for text in [
-            include_str!("../../../examples/github-leak-demo/config.toml"),
-            include_str!("../../../examples/multi-hop-demo/config.toml"),
-            include_str!("../../../examples/github-leak-demo/config.docker.toml"),
-            include_str!("../../../config/example.toml"),
-        ] {
+        for text in SHIPPED {
             let cfg = Config::from_toml(text).unwrap();
-            cfg.dev.check(cfg.server.listen).unwrap();
+            cfg.check_admin_api().unwrap();
             cfg.server.check_public_url().unwrap();
         }
         let docker = Config::from_toml(include_str!(

@@ -6,8 +6,8 @@
 //!
 //! [`Sessions`] is the handle the routes use: the store, the bounds of this server
 //! ([`attenuo_audit::ConsoleLimits`]), and each call run on the blocking pool, as every store
-//! call of the server is. A look-up for the cookie of a request ([`Sessions::touch`],
-//! [`Sessions::peek`]) first gets a turn (`lookups`); the calls that finish what a request began
+//! call of the server is. A look-up for the cookie of a request (`Sessions::touch`,
+//! `Sessions::peek`) first gets a turn (`lookups`); the calls that finish what a request began
 //! do not wait for one. What the store keeps, and why no value in it lets anyone act as an
 //! operator, is in [`attenuo_audit::console`].
 
@@ -22,7 +22,7 @@ use attenuo_audit::{
 };
 use serde_json::{Map, Value};
 
-use super::lookups::{Lookups, NoTurn, Turn, AT_ONCE};
+use super::lookups::{AccountTurns, Asks, NoTurn, Turn, AT_ONCE};
 
 /// How long the counters read from the store are the ones a sign-in starts at.
 const COUNTERS_STAND: Duration = Duration::from_secs(1);
@@ -126,7 +126,7 @@ pub struct Sessions {
     /// the stored accounts. `None` without the section: no account is looked up.
     accounts: Option<UnknownAccounts>,
     /// The turns of the look-ups that a request's cookie causes.
-    lookups: Lookups,
+    lookups: AccountTurns,
     /// Tests: the call (`"finish"` or `"step_up"`) whose next success is answered as a store
     /// fault, as a commit whose outcome Postgres could not report would be.
     #[cfg(test)]
@@ -158,7 +158,7 @@ impl Sessions {
             store,
             limits,
             accounts: None,
-            lookups: Lookups::new(AT_ONCE),
+            lookups: AccountTurns::new(AT_ONCE),
             #[cfg(test)]
             fail_after_commit: Arc::default(),
             counters: Arc::default(),
@@ -176,14 +176,13 @@ impl Sessions {
     #[must_use]
     pub(crate) fn with_lookups(self, at_once: usize) -> Self {
         Self {
-            lookups: Lookups::new(at_once),
+            lookups: AccountTurns::new(at_once),
             ..self
         }
     }
 
-    /// Tests: the turns of the look-ups.
-    #[cfg(test)]
-    pub(crate) fn lookups(&self) -> &Lookups {
+    /// The turns of the look-ups.
+    pub(crate) fn lookups(&self) -> &AccountTurns {
         &self.lookups
     }
 
@@ -218,10 +217,11 @@ impl Sessions {
         &self.limits
     }
 
-    /// A look-up for the cookie of a request: [`run`](Self::run) with a turn. `f` is given the
+    /// A look-up for the cookie of a request: [`run`](Self::run) with a turn of `asks`. `f` is given the
     /// time too, which is `now` and as many seconds as the look-up waited for its turn.
     async fn look_up<R: Send + 'static>(
         &self,
+        asks: Asks,
         now: i64,
         f: impl FnOnce(&dyn ConsoleSessionStore, &ConsoleLimits, i64) -> Result<R, AuditError>
             + Send
@@ -230,7 +230,7 @@ impl Sessions {
         let asked = tokio::time::Instant::now();
         let turn = self
             .lookups
-            .turn()
+            .turn(asks)
             .await
             .map_err(|NoTurn| SessionStoreError::Overloaded)?;
         let now = now.saturating_add(i64::try_from(asked.elapsed().as_secs()).unwrap_or(i64::MAX));
@@ -362,12 +362,13 @@ impl Sessions {
     /// # Errors
     ///
     /// [`SessionStoreError::Overloaded`]; [`SessionStoreError::Store`].
-    pub async fn touch(
+    pub(crate) async fn touch(
         &self,
         id_sha256: [u8; 32],
+        asks: Asks,
         now: i64,
     ) -> Result<Option<ConsoleSession>, SessionStoreError> {
-        self.look_up(now, move |s, l, now| {
+        self.look_up(asks, now, move |s, l, now| {
             s.console_touch_session(&id_sha256, l, now)
         })
         .await
@@ -394,12 +395,13 @@ impl Sessions {
     /// # Errors
     ///
     /// [`SessionStoreError::Overloaded`]; [`SessionStoreError::Store`].
-    pub async fn peek(
+    pub(crate) async fn peek(
         &self,
         id_sha256: [u8; 32],
+        asks: Asks,
         now: i64,
     ) -> Result<Option<ConsoleSession>, SessionStoreError> {
-        self.look_up(now, move |s, l, now| {
+        self.look_up(asks, now, move |s, l, now| {
             s.console_peek_session(&id_sha256, l, now)
         })
         .await
@@ -571,6 +573,14 @@ fn rule_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look-up of some account.
+    fn asks() -> Asks {
+        Asks {
+            account: [1; 16],
+            of_tenants: false,
+        }
+    }
     use serde_json::json;
 
     fn sessions(max_sessions: usize) -> Sessions {
@@ -666,10 +676,15 @@ mod tests {
         let at_store = Arc::new(std::sync::Mutex::new((0_usize, 0_usize)));
         let three = Arc::new(std::sync::Barrier::new(3));
         let mut asked = Vec::new();
-        for _ in 0..39 {
+        for n in 0..39 {
+            // Each is another account's: one account has a share of the turns only.
+            let asks = Asks {
+                account: [n; 16],
+                of_tenants: n % 2 == 0,
+            };
             let (s, at_store, three) = (s.clone(), at_store.clone(), three.clone());
             asked.push(tokio::spawn(async move {
-                s.look_up(0, move |_, _, _| {
+                s.look_up(asks, 0, move |_, _, _| {
                     {
                         let mut n = at_store.lock().unwrap();
                         n.0 += 1;
@@ -698,7 +713,7 @@ mod tests {
         let request = tokio::spawn({
             let s = s.clone();
             async move {
-                s.look_up(0, move |_, _, _| {
+                s.look_up(asks(), 0, move |_, _, _| {
                     started.send(()).unwrap();
                     let _ = held.recv();
                     Ok(())
@@ -711,7 +726,7 @@ mod tests {
         assert!(request.await.unwrap_err().is_cancelled());
         assert_eq!(s.lookups().free().0, 0, "the store call still runs");
         go_on.send(()).unwrap();
-        s.peek([1; 32], 1_800_000_000).await.unwrap();
+        s.peek([1; 32], asks(), 1_800_000_000).await.unwrap();
         while s.lookups().free().0 == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
@@ -728,13 +743,19 @@ mod tests {
         let id = session.id_sha256;
         s.finish(state, session, now, false).await.unwrap();
         assert!(s.touch_written(id, now).await.unwrap().is_some());
-        assert_eq!(s.touch(id, now).await, Err(SessionStoreError::Overloaded));
-        assert_eq!(s.peek(id, now).await, Err(SessionStoreError::Overloaded));
+        assert_eq!(
+            s.touch(id, asks(), now).await,
+            Err(SessionStoreError::Overloaded)
+        );
+        assert_eq!(
+            s.peek(id, asks(), now).await,
+            Err(SessionStoreError::Overloaded)
+        );
         s.delete(id).await.unwrap();
         assert_eq!(s.live(now).await.unwrap(), 0);
         drop(taken);
-        assert_eq!(s.touch(id, now).await, Ok(None));
-        assert_eq!(s.peek(id, now).await, Ok(None));
+        assert_eq!(s.touch(id, asks(), now).await, Ok(None));
+        assert_eq!(s.peek(id, asks(), now).await, Ok(None));
     }
 
     /// The time a look-up waits for its turn counts: a session that ended meanwhile has ended.
@@ -747,15 +768,15 @@ mod tests {
         s.finish(state, session, now, false).await.unwrap();
         // The last second of its idle time, which is 900 seconds.
         let last = now + 899;
-        assert!(s.peek(id, last).await.unwrap().is_some());
+        assert!(s.peek(id, asks(), last).await.unwrap().is_some());
         let taken = s.lookups().take_all(false);
         let waiting = [true, false].map(|touch| {
             let s = s.clone();
             tokio::spawn(async move {
                 if touch {
-                    s.touch(id, last).await
+                    s.touch(id, asks(), last).await
                 } else {
-                    s.peek(id, last).await
+                    s.peek(id, asks(), last).await
                 }
             })
         });

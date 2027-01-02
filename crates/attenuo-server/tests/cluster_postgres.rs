@@ -294,7 +294,9 @@ impl Db {
         Ok(Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         })
     }
 
@@ -329,7 +331,9 @@ impl Db {
         Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -3741,7 +3745,7 @@ async fn a_sign_in_ends_on_the_next_leader() {
         ))
     };
     let (on_a, on_b) = (console_of(&a).await.unwrap(), console_of(&b).await.unwrap());
-    let browser = reqwest::Client::builder()
+    let browser = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -3807,7 +3811,7 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
     ))
     .await
     .unwrap();
-    let browser = reqwest::Client::builder()
+    let browser = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -6501,6 +6505,9 @@ async fn a_new_leader_keeps_the_old_keys_for_the_audit_log_only() {
     assert!(out.is_some(), "c has a lease");
     assert_eq!(c.try_tick().await, Ok(Role::Standby));
 
+    // Any standby whose timer runs takes a lease that ran out, and looks at its files only
+    // then: `c`, whose files nobody accepted, does not take it before `b`.
+    c.state().leadership.pause_ticks(true);
     let _stalled = a.stall();
     accept_files(&b).await;
     db.run_out();
@@ -8233,7 +8240,9 @@ impl Db {
         Node {
             main: spawn_router(main).await.unwrap(),
             state: Some(state),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 

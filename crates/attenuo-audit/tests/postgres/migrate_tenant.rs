@@ -4,12 +4,13 @@
 //! on a populated schema at version 10, again after migrations 11 to the current one, and must
 //! not change. The rows there before become the default tenant's. Migration 13 (row-level
 //! security) changes the catalogue only: it is checked the same way from version 12, and
-//! migration 14 (the tenants' audit chains: new tables only) from version 13.
+//! migration 14 (the tenants' audit chains: new tables only) from version 13. Migration 30 (what
+//! a run's span index does not hold) is checked from version 29, with the values it gives.
 //!
 //! CI runs this on Postgres 17 (the `test-postgres` job's `17-alpine` image); the version the
 //! test ran on is printed. Postgres 11 and later keep a constant default in the catalog.
 
-use attenuo_audit::{Fence, PostgresLeaseStore};
+use attenuo_audit::{Fence, PostgresLeaseStore, RunState};
 
 use crate::{base, drop_schema, fresh};
 
@@ -385,4 +386,69 @@ fn migration_15_gives_the_pending_records_their_tenant_and_rewrites_nothing() {
     let dropper = PostgresLeaseStore::open(&config, &Fence::new()).unwrap();
     drop_schema(&dropper, &config);
     drop_schema(&admin, &admin_config);
+}
+
+/// Migration 30 on a schema at version 29 with a run and an approval: nothing is known of what
+/// the run's span index holds, so the run is marked, and the approval shows what it did. No
+/// table is rewritten, and a run that starts later is not marked.
+#[test]
+fn migration_30_marks_every_run_there_is_and_rewrites_no_table() {
+    let Some(base) = base("migration_30_marks_every_run_there_is_and_rewrites_no_table") else {
+        return;
+    };
+    let schema = crate::Schema::new(base.clone());
+    let mut config = base;
+    config.schema = fresh("pgleftout");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 29).unwrap();
+    assert_eq!(at.version, 29);
+    let s = &config.schema;
+    let admin = &schema.admin;
+    admin
+        .execute_batch(&format!(
+            "INSERT INTO {s}.leases (id, expires_at) VALUES ('old', '2030-01-01T00:00:00Z'), \
+             ('new', '2030-01-01T00:00:00Z');
+             INSERT INTO {s}.run_labels (chain_id, source, decision_id, seq, at) \
+             SELECT 'old', 'web/' || i, 'd', i, '2026-01-01T00:00:00Z' \
+             FROM generate_series(1, 200) AS i;
+             INSERT INTO {s}.approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
+             labels, decision_id, chain, created_at, expires_at, state) VALUES \
+             ('a', 'old', 'old', 'h', 'mail', 'send', '{{}}', '[]', 'd', '{{}}', \
+             '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 'expired')"
+        ))
+        .unwrap();
+    let text = |q: String| admin.with_raw_tx(|tx| tx.value_text(&q)).unwrap();
+    let files = || {
+        text(format!(
+            "SELECT pg_relation_filenode('{s}.run_labels'::regclass) || ' ' || \
+             pg_relation_filenode('{s}.approvals'::regclass)"
+        ))
+    };
+    let before = files();
+    PostgresLeaseStore::migrate(&config).unwrap();
+    assert_eq!(files(), before, "no table is rewritten");
+    assert_eq!(
+        text(format!(
+            "SELECT count(*) || ' ' || bool_and(left_out) FROM {s}.run_labels"
+        )),
+        "200 true"
+    );
+    assert_eq!(
+        text(format!(
+            "SELECT index_incomplete || ' ' || args_left_out FROM {s}.approvals"
+        )),
+        "false 0"
+    );
+    let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
+    let store = PostgresLeaseStore::open(&config, &fence).unwrap();
+    let new = attenuo_core::LeaseId::new("new");
+    let label = attenuo_audit::RunLabel {
+        source: "web/fetch".into(),
+        decision_id: "d".into(),
+        seq: 1,
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        left_out: false,
+    };
+    store.add_label(&new, &label).unwrap();
+    assert_eq!(store.labels(&new).unwrap(), [label]);
+    drop_schema(admin, &config);
 }

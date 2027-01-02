@@ -21,14 +21,19 @@ pub enum SealingFault {
     /// another cell, a tag that does not match, a clear value where only sealed ones may be, a
     /// sealed value with no key to open it, or a key that does not match its commitment.
     Refused,
+    /// The tenant has no customer-held keys, and what was asked for is stored only sealed: a
+    /// user's connection ([`UserConnectionsIn`](crate::UserConnectionsIn)). Nothing was written.
+    /// It takes an `[encryption]` section, not a later try.
+    NotConfigured,
 }
 
 impl SealingFault {
-    /// Whether a key cannot be used, whatever it is for ([`AuditError::is_key_unusable`]).
+    /// Whether a key cannot be used, whatever it is for ([`AuditError::is_key_unusable`]). A
+    /// tenant with no keys has none that could come back.
     pub(crate) fn is_unusable(self) -> bool {
         match self {
             Self::Unavailable | Self::Withdrawn | Self::KeyRefused => true,
-            Self::Refused => false,
+            Self::Refused | Self::NotConfigured => false,
         }
     }
 }
@@ -40,6 +45,7 @@ impl std::fmt::Display for SealingFault {
             Self::Withdrawn => "the key was withdrawn",
             Self::KeyRefused => "the key service refuses the key",
             Self::Refused => "refused",
+            Self::NotConfigured => "no customer-held keys",
         })
     }
 }
@@ -420,6 +426,31 @@ pub enum AuditError {
         #[source]
         error: Box<AuditError>,
     },
+    /// A call deleted stored connections of users, or may have, and then failed: what it deleted
+    /// stays deleted, and the same call is to be made again. Either not all were deleted
+    /// ([`delete_user_connections`](crate::UserConnectionsIn::delete_user_connections)): others
+    /// may be there. Or a sign-in replaced the user's older one, and was then taken back itself
+    /// ([`put_user_connection`](crate::UserConnectionsIn::put_user_connection)). Or the answer to
+    /// the commit of a deletion did not arrive, so that the connections may be gone, or may not.
+    /// The caller records it in each case, also when `deleted` names none.
+    #[error(
+        "a change of a user's connections did not finish ({} deleted, which stays so{}): {error}",
+        deleted.len(),
+        left.map_or_else(String::new, |n| format!(
+            "; {n} of the tenant are there whose user could not be told"
+        ))
+    )]
+    ConnectionsDeletedInPart {
+        /// Which are known to have been deleted, for the caller to record. A step whose commit
+        /// was not confirmed is not in it, so an empty one does not say that none was deleted.
+        deleted: Vec<crate::DeletedConnection>,
+        /// How many connections of the tenant were looked at and stay, since it cannot be told
+        /// whose they are: they may be the user's. `None` when it did not come to that.
+        left: Option<usize>,
+        /// The failure.
+        #[source]
+        error: Box<AuditError>,
+    },
 }
 
 impl AuditError {
@@ -434,7 +465,7 @@ impl AuditError {
     /// Whether a key of a sealed value cannot be used now ([`SealingFault::Unavailable`]), was
     /// withdrawn ([`SealingFault::Withdrawn`]) or is refused by the key service
     /// ([`SealingFault::KeyRefused`]), whatever the value is. A value that is itself refused is
-    /// not that.
+    /// not that, nor is a tenant that has no keys ([`SealingFault::NotConfigured`]).
     pub fn is_key_unusable(&self) -> bool {
         matches!(self, AuditError::Sealing { kind, .. } if kind.is_unusable())
     }
@@ -575,6 +606,23 @@ impl<T> From<std::sync::PoisonError<T>> for AuditError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key that cannot be used is one of a tenant that has keys. A tenant that has none gets
+    /// them by a change of the configuration, not by a call made again.
+    #[test]
+    fn a_tenant_without_keys_has_no_unusable_key() {
+        for (kind, unusable) in [
+            (SealingFault::Unavailable, true),
+            (SealingFault::Withdrawn, true),
+            (SealingFault::KeyRefused, true),
+            (SealingFault::Refused, false),
+            (SealingFault::NotConfigured, false),
+        ] {
+            let detail = String::new();
+            let e = AuditError::Sealing { kind, detail };
+            assert_eq!(e.is_key_unusable(), unusable, "{kind:?}");
+        }
+    }
 
     /// Only an answer that the transaction was taken back, or that it never began, says that
     /// nothing was written.

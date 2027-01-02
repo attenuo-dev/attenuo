@@ -63,9 +63,7 @@ attenuo-encryption = { workspace = true }
 attenuo-proxy = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-# The seal of the login cookie (`src/console_oidc/sign_in_cookie.rs`), and in the tests the
-# signatures and RSA keys made without `jsonwebtoken`. The version rustls already uses.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+aws-lc-rs = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
@@ -76,7 +74,6 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "server", "http1", "client-legacy"] }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
-ring = { workspace = true }
 # `[server.tls]`: the main listener's TLS (`src/tls.rs`, `src/listen.rs`). The versions
 # reqwest already brings in; the provider is attenuo-tls's.
 rustls = { workspace = true }
@@ -94,6 +91,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+toml_parser = { workspace = true }
 # `limit` bounds the connections the sink's lanes open at once (`src/sink.rs`).
 tower = { workspace = true, features = ["limit", "util"] }
 tower-http = { workspace = true }
@@ -120,9 +118,6 @@ rustix = { workspace = true, features = ["process"] }
 cryptoki = { workspace = true, optional = true }
 
 [dev-dependencies]
-# A plain `reqwest::Client` in a test, with the provider the client brings itself; attenuo's own
-# clients are made with attenuo-tls's.
-reqwest = { workspace = true, features = ["rustls-tls"] }
 criterion = { workspace = true }
 # `SqliteLeaseStore::write_turns`, for the write count of the `allowed_call` bench and tests.
 attenuo-audit = { workspace = true, features = ["testing"] }
@@ -160,6 +155,10 @@ harness = false
 [[bench]]
 name = "token_cache"
 harness = false
+
+[[example]]
+name = "connect_pages"
+required-features = ["testing"]
 
 [[example]]
 name = "console_tenants"

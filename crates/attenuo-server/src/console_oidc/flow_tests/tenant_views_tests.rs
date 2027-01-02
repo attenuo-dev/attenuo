@@ -36,6 +36,27 @@ pub(super) async fn start(alpha_token: &str) -> H {
     start_with(alpha_token, None).await
 }
 
+/// Take the console role of `alpha` out of its file, and reload the tenants.
+pub(super) async fn take_alphas_role_away(h: &H) {
+    let file = h
+        .dir
+        .path()
+        .join("tenants/alpha")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let start = text.find("[[console_roles]]").unwrap();
+    let end = text[start..].find("[[operators]]").unwrap() + start;
+    std::fs::write(&file, format!("{}{}", &text[..start], &text[end..])).unwrap();
+    let r = client()
+        .post(h.admin.url("/admin/tenants/reload"))
+        .bearer_auth(ADMIN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{:?}", r.text().await);
+}
+
 /// [`start`], with `[admin_ui.scim]` accepted when it is given.
 async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSection>) -> H {
     let dir = tempfile::tempdir().unwrap();
@@ -106,6 +127,8 @@ async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSe
     std::fs::create_dir_all(keys.join("nokey").join("signing.pem")).unwrap();
     let mut with = cfg.clone();
     with.server.public_url = Some("https://attenuo.example".into());
+    with.admin.serve_on_main_listener = true;
+    with.dev.allow_root_mint_off_loopback = true;
     with.tenancy = Some(crate::config::TenancySection {
         enabled: true,
         directory: Some(tenants),
@@ -539,7 +562,7 @@ async fn with_tenancy_off_the_console_has_no_tenant_views() {
 
 /// The session id of a session cookie's value, as the store keys it.
 fn session_key(cookie: &str) -> [u8; 32] {
-    super::super::sha256(&super::super::cookie_bytes(cookie).expect("a session cookie"))
+    super::super::sha256(&session_id(cookie))
 }
 
 /// Unprefixed `whoami` takes its top-level role and its scope from one place: the platform's
@@ -673,15 +696,12 @@ async fn a_tenant_the_session_does_not_reach_answers_as_unknown_before_any_write
     });
     let session = h.sign_in().await;
     let csrf = h.csrf(&session).await;
-    let made_up = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(super::super::random32())
-    };
+    let made_up = h.made_cookie(super::super::random32());
     let now = || h.state.now().unix_timestamp();
     let before = h
         .oidc
         .sessions
-        .peek(session_key(&session), now())
+        .peek(session_key(&session), ANYONE, now())
         .await
         .unwrap()
         .unwrap();
@@ -847,7 +867,7 @@ async fn a_tenant_the_session_does_not_reach_answers_as_unknown_before_any_write
     let after = h
         .oidc
         .sessions
-        .peek(session_key(&session), now())
+        .peek(session_key(&session), ANYONE, now())
         .await
         .unwrap()
         .unwrap();
@@ -1114,26 +1134,16 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
     let (st, who) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(who["roles"]["tenants"][0]["tenant"], "alpha", "{who}");
-    let file = h
-        .dir
-        .path()
-        .join("tenants/alpha")
-        .join(crate::tenancy::spec::TENANT_FILE);
-    let text = std::fs::read_to_string(&file).unwrap();
-    let start = text.find("[[console_roles]]").unwrap();
-    let end = text[start..].find("[[operators]]").unwrap() + start;
-    std::fs::write(&file, format!("{}{}", &text[..start], &text[end..])).unwrap();
-    let r = client()
-        .post(h.admin.url("/admin/tenants/reload"))
-        .bearer_auth(ADMIN)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "{:?}", r.text().await);
+    take_alphas_role_away(&h).await;
     let key = session_key(&session);
     let now = h.state.now().unix_timestamp();
-    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_some());
+    assert!(h
+        .oidc
+        .sessions
+        .peek(key, ANYONE, now)
+        .await
+        .unwrap()
+        .is_some());
     // Under a tenant's prefix, a session with no role anywhere answers as an unknown tenant,
     // and that request writes nothing: the session is still there.
     let r = h
@@ -1143,11 +1153,23 @@ async fn only_a_served_tenants_mappings_give_a_role_and_a_reload_can_end_a_sessi
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(r.json::<Value>().await.unwrap()["code"], "tenant_unknown");
-    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_some());
+    assert!(h
+        .oidc
+        .sessions
+        .peek(key, ANYONE, now)
+        .await
+        .unwrap()
+        .is_some());
     let (st, who) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{who}");
     assert_eq!(who["code"], "console_session_invalid");
-    assert!(h.oidc.sessions.peek(key, now).await.unwrap().is_none());
+    assert!(h
+        .oidc
+        .sessions
+        .peek(key, ANYONE, now)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// An operators reload that would give the identity provider the token of a tenant's operator
@@ -1416,9 +1438,8 @@ async fn the_providers_token_is_no_tenant_operators_token() {
     }
 }
 
-/// The browser cookie and the login cookie of a step-up say that an account has all its roles
-/// from tenants, which bounds their kept places; one with a role on the platform is not among
-/// them.
+/// The browser cookie, the session cookie and the login cookie of a step-up say that an account
+/// has all its roles from tenants; one with a role on the platform is not among them.
 #[tokio::test]
 async fn the_cookies_say_whose_roles_are_all_from_tenants() {
     let h = start(&"c".repeat(64)).await;
@@ -1446,6 +1467,9 @@ async fn the_cookies_say_whose_roles_are_all_from_tenants() {
             let (start, _) = h.oidc.sign_ins.open(&up.login_cookie).unwrap();
             let of_step_up = start.step_up.unwrap().account;
             assert_eq!(of_step_up.tag, account.tag);
+            let of_session = h.oidc.sign_ins.open_session(&session).unwrap();
+            assert_eq!(of_session.waits_with_tenants, account.tenants_only);
+            assert_eq!(of_session.asks().of_tenants, account.tenants_only);
             (account.tenants_only, of_step_up.tenants_only)
         }
     };

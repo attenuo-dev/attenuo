@@ -1653,7 +1653,7 @@ mod tests {
     /// and the connect layer reach them with URLs the target check would refuse first).
     fn client(e: &Egress, url: &str) -> reqwest::Client {
         bound(e, &[url])
-            .apply(reqwest::Client::builder())
+            .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
             .build()
             .unwrap()
     }
@@ -2369,10 +2369,20 @@ mod tests {
         a.check_url("https://127.0.0.1/").unwrap();
     }
 
-    /// A listener on `addr` that answers every request with `response` and counts the TCP
-    /// connections it accepts.
-    async fn listener_at(addr: SocketAddr, response: &'static str) -> Arc<AtomicUsize> {
-        counting(tokio::net::TcpListener::bind(addr).await.unwrap(), response)
+    /// Two listeners at one port: on 127.0.0.2, and on 127.0.0.1. The system gives a port
+    /// that is free on the first address; another test of this process may hold the same
+    /// number on the second, so this asks again until both are free.
+    async fn listeners_at_one_port() -> (tokio::net::TcpListener, tokio::net::TcpListener) {
+        for _ in 0..100 {
+            let other = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let port = other.local_addr().unwrap().port();
+            match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
+                Ok(own) => return (other, own),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("127.0.0.1:{port} cannot be bound: {e}"),
+            }
+        }
+        panic!("no port was free on both 127.0.0.2 and 127.0.0.1");
     }
 
     /// `l`, answering every request with `response` and counting the connections it accepts.
@@ -2433,7 +2443,10 @@ mod tests {
             let checked = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap();
-            let c = checked.apply(reqwest::Client::builder()).build().unwrap();
+            let c = checked
+                .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
+                .build()
+                .unwrap();
             let err = c.get(&url).send().await.unwrap_err();
             let why = chain(&err);
             assert!(
@@ -2712,11 +2725,11 @@ mod tests {
         }
         // Another listener on 127.0.0.2, and the own one on 127.0.0.1 at the same port: the
         // URL's port is one, and only the address tells them apart.
-        let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let (l, own_listener) = listeners_at_one_port().await;
         let other = l.local_addr().unwrap();
         let port = other.port();
         let other_hits = counting(l, OK);
-        let own_hits = listener_at(SocketAddr::from(([127, 0, 0, 1], port)), OK).await;
+        let own_hits = counting(own_listener, OK);
         let own_ip = IpAddr::from([127, 0, 0, 1]);
         let own = OwnListeners::new([SocketAddr::new(own_ip, port)]);
         let url = format!("http://flip.test:{port}/");
@@ -2732,7 +2745,10 @@ mod tests {
             let c = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap()
-                .apply(reqwest::Client::builder().pool_max_idle_per_host(0))
+                .apply(
+                    attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                        .pool_max_idle_per_host(0),
+                )
                 .build()
                 .unwrap();
             let before = other_hits.load(Ordering::SeqCst);
@@ -2792,7 +2808,7 @@ mod tests {
             let r = e
                 .for_urls("t", [&reqwest::Url::parse(&url).unwrap()])
                 .unwrap()
-                .apply(reqwest::Client::builder())
+                .apply(attenuo_tls::http_client_builder(attenuo_tls::Peer::Other))
                 .build()
                 .unwrap()
                 .post(&url)

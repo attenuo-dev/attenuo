@@ -15,9 +15,19 @@ const ISSUER: &str = "https://id.example/realms/main";
 /// The value of a session cookie: the bytes 0 to 31 in base64url.
 const SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 fn client(issuer: &str) -> Arc<OidcClient> {
+    client_of(Flow::Console, issuer)
+}
+
+/// A client of the connect pages of `tenant`.
+fn pages_client(tenant: &str, issuer: &str) -> Arc<OidcClient> {
+    let tenant = tenant.into();
+    client_of(Flow::Connect { tenant }, issuer)
+}
+
+fn client_of(flow: Flow, issuer: &str) -> Arc<OidcClient> {
     static LOG: LogLimit = LogLimit::new(Duration::from_secs(60));
     Arc::new(OidcClient::new(
-        "console sign-in",
+        flow,
         &LOG,
         Registration {
             issuer: issuer.into(),
@@ -35,6 +45,8 @@ fn endpoints(base: &str) -> Discovery {
         authorization_endpoint: format!("{base}/authorize"),
         token_endpoint: format!("{base}/token"),
         end_session_endpoint: None,
+        names_itself: false,
+        pairwise_only: false,
     }
 }
 
@@ -43,7 +55,7 @@ fn endpoints(base: &str) -> Discovery {
 /// was worked out apart from this code.
 #[test]
 fn the_csrf_token_of_a_session_is_fixed() {
-    let id = cookie_bytes(SECRET).unwrap();
+    let id = URL_SAFE_NO_PAD.decode(SECRET).unwrap().try_into().unwrap();
     assert_eq!(
         csrf_token_of(&id),
         "zWLZwtRb7ECxIPctYO8CI3mjNJz4ad5c8VCxZ2LGwYw"
@@ -473,4 +485,125 @@ fn the_pause_an_answer_asks_for() {
     ] {
         assert_eq!(of(status, after), want, "{status} {after:?}");
     }
+}
+
+/// On the connect pages 32 wait for the discovery document, and one more is refused at once. A
+/// place is free again when the one who waits goes away, when the document is there, and when the
+/// fetch failed. An answer that is there takes none. The console's client refuses nobody.
+#[tokio::test]
+async fn only_so_many_wait_for_the_discovery_document_of_the_pages() {
+    let (idp, _running) = Provider::start().await;
+    let held = idp.hold();
+    let issuer = idp.issuer.lock().unwrap().clone();
+    let ask = |c: &Arc<OidcClient>| {
+        let one = |_| {
+            let c = c.clone();
+            tokio::spawn(async move { c.discovery().await.map(|_| ()) })
+        };
+        (0..40).map(one).collect::<Vec<_>>()
+    };
+    for broken in [false, true] {
+        idp.broken.store(broken, Ordering::SeqCst);
+        let c = pages_client("acme", &issuer);
+        let free = || c.waiting.as_ref().unwrap().available_permits();
+        let before = idp.fetches();
+        for round in ["go away", "wait", "another fetch"] {
+            let all = ask(&c);
+            // The provider does not answer yet.
+            let refused = async {
+                while all.iter().filter(|a| a.is_finished()).count() < 8 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                idp.reached(before + 1).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                all.iter().filter(|a| a.is_finished()).count()
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(20), refused).await;
+            assert_eq!(refused, Ok(8), "broken: {broken}, {round}");
+            if round == "go away" {
+                all.iter().for_each(|a| a.abort());
+                for one in all {
+                    let _ = one.await;
+                }
+                assert_eq!(free(), DISCOVERY_WAITING);
+                continue;
+            }
+            held.add_permits(1);
+            let (mut waited, mut turned_away) = (0, 0);
+            for one in all {
+                match one.await.unwrap() {
+                    Err(ProviderFault::TooManyWaiting) => turned_away += 1,
+                    answer => {
+                        let want = if broken {
+                            Err(ProviderFault::Unavailable)
+                        } else {
+                            Ok(())
+                        };
+                        assert_eq!(answer, want);
+                        waited += 1;
+                    }
+                }
+            }
+            assert_eq!((waited, turned_away), (32, 8), "broken: {broken}, {round}");
+            assert_eq!(free(), DISCOVERY_WAITING);
+            let waiting = c.waiting.as_ref().unwrap();
+            let places = (0..DISCOVERY_WAITING).map(|_| waiting.try_acquire().unwrap());
+            let places: Vec<_> = places.collect();
+            assert_eq!(c.discovery().await.is_err(), broken);
+            drop(places);
+            age_last_fetch(&c, Duration::from_secs(300));
+        }
+        assert_eq!(idp.fetches() - before, 2, "broken: {broken}");
+    }
+    idp.broken.store(false, Ordering::SeqCst);
+    let c = idp.client();
+    let all = ask(&c);
+    held.add_permits(1);
+    for one in all {
+        assert_eq!(one.await.unwrap(), Ok(()));
+    }
+}
+
+/// A client made under a tenant's egress rule asks for the discovery document only where the rule
+/// lets it: a literal address, which no resolver sees, is refused before a request.
+#[tokio::test]
+async fn the_discovery_address_is_under_the_egress_rule() {
+    use crate::tenancy::egress::{Egress, EgressAllow};
+    let (idp, _running) = Provider::start().await;
+    for (allowed, asked) in [("idp.example", 0), ("127.0.0.1/32", 1)] {
+        let egress = Egress::new(EgressAllow::parse(&[allowed.to_owned()]).unwrap());
+        let c = jwks::with_egress(&egress, "acme", || idp.client());
+        assert_eq!(c.bound_to(), Some("acme"));
+        assert_eq!(c.discovery().await.is_ok(), asked == 1, "{allowed}");
+        assert_eq!(idp.fetches(), asked, "{allowed}");
+    }
+}
+
+/// The lines of the pages have a target of their own and name the tenant. Two tenants with one
+/// provider do not take lines from each other, and nor do two providers of one tenant.
+#[tokio::test]
+async fn the_lines_of_the_pages_name_the_tenant() {
+    let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
+    let _guard = tracing::subscriber::set_default(logged.subscriber());
+    let refused = attenuo_proxy::testing::refused_addr();
+    let (nobody, second) = (refused.url("/first"), refused.url("/second"));
+    for (tenant, issuer) in [
+        ("alpha", &nobody),
+        ("beta", &nobody),
+        ("alpha", &nobody),
+        ("alpha", &second),
+    ] {
+        let c = pages_client(tenant, issuer);
+        assert_eq!(c.discovery().await, Err(ProviderFault::Unavailable));
+    }
+    let message = "sign-in on the connect pages: the provider's discovery failed";
+    let lines = logged.lines(message);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let want = [("alpha", &nobody), ("beta", &nobody), ("alpha", &second)];
+    for (line, (tenant, issuer)) in lines.iter().zip(want) {
+        assert!(line.contains(" WARN attenuo_server::connect: "), "{line}");
+        assert!(line.contains(&format!("tenant={tenant} ")), "{line}");
+        assert!(line.contains(&format!("issuer={issuer:?} ")), "{line}");
+    }
+    assert_eq!(logged.lines("console").len(), 0);
 }

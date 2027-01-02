@@ -1247,6 +1247,7 @@ async fn a_tenant_url_outside_egress_or_at_an_own_listener_refuses_the_load() {
         for section in ["approvals", "leases", "export"] {
             let mut f = fixture();
             f.config.admin.listen = Some(admin);
+            f.config.admin.serve_on_main_listener = false;
             match section {
                 "approvals" => tenant_notify(&f, "alpha", Some(&url), None),
                 "leases" => tenant_notify(&f, "alpha", None, Some(&url)),
@@ -1315,6 +1316,7 @@ async fn a_tenant_url_that_resolves_to_an_own_listener_is_never_sent_a_request()
     });
     let mut f = fixture();
     f.config.admin.listen = Some(admin);
+    f.config.admin.serve_on_main_listener = false;
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("hook.test".into());
     }
@@ -1453,6 +1455,7 @@ async fn an_own_listener_sees_no_connection_from_a_tenant_client() {
     });
     let mut f = fixture();
     f.config.admin.listen = Some(admin);
+    f.config.admin.serve_on_main_listener = false;
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("hook.test".into());
     }

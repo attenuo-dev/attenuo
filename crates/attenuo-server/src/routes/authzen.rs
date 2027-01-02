@@ -55,20 +55,24 @@ use attenuo_audit::LeaseRegistry;
 use attenuo_core::{DelegationChain, TenantId, ToolCall};
 use attenuo_policy::authzen::{self, EvaluationRequest, EvaluationResponse};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::extract::{Body, UncheckedBody};
+use super::extract::unknown_caller;
 use super::parse_json;
-use crate::authz::{stop_replaced, TENANT_CHANGED};
+use crate::authz::{stop_replaced, stop_replaced_kept, KeptCall, TENANT_CHANGED};
+use crate::body_rooms::Caller;
 use crate::client_cert::ClientCertificate;
 use crate::clientauth;
 use crate::error::{ApiError, REASON_INVALID_TOKEN, REASON_MISSING_TOKEN};
 use crate::state::AppState;
-use crate::tenant::{TenantCtx, TenantState};
+use crate::tenant::{RoutedTenant, TenantCtx, TenantState};
+
+const EVALUATION_PATH: &str = "/access/v1/evaluation";
+const EVALUATIONS_PATH: &str = "/access/v1/evaluations";
 
 /// Error code when a body chain does not match what this server issued: the reason a token whose
 /// chain does not is denied with.
@@ -116,21 +120,21 @@ pub(crate) fn chain_and_call(
 pub async fn evaluation(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    UncheckedBody(body): UncheckedBody,
+    req: Request,
 ) -> Result<Json<EvaluationResponse>, Response> {
     // Token checks, lease lookups and the audit append all touch SQLite; keep them off the
     // async workers.
     in_two_steps(
         state,
         tenant,
-        headers,
-        cert(&extensions),
-        body,
-        evaluate_bearer,
+        req,
+        Route {
+            path: EVALUATION_PATH,
+            batch: false,
+            check_tenant: false,
+        },
+        read_evaluation,
         evaluate,
-        false,
     )
     .await
 }
@@ -141,14 +145,19 @@ fn cert(extensions: &axum::http::Extensions) -> Option<ClientCertificate> {
     extensions.get::<ClientCertificate>().cloned()
 }
 
-/// The first step of an AuthZEN request: what it read, and the bearer, checked.
-type FirstStep<P> = fn(
-    &AppState,
-    &TenantState,
-    &HeaderMap,
-    Option<&ClientCertificate>,
-    &Bytes,
-) -> Result<(P, Option<Bearer>), ApiError>;
+/// What is different between the AuthZEN routes before the decision.
+struct Route {
+    /// The path, for the DPoP proof of the bearer.
+    path: &'static str,
+    /// Whether the body can hold `evaluations`.
+    batch: bool,
+    /// Whether a tenant that was reloaded while the body was read is answered here
+    /// ([`crate::tenancy::require_in_force`]), and not by the decision.
+    check_tenant: bool,
+}
+
+/// The first step of an AuthZEN request: what it read of the body.
+type FirstStep<P> = fn(&AppState, &Bytes) -> Result<P, ApiError>;
 /// The second step: the PEP's authentication and the decision.
 type SecondStep<P, R> = fn(
     &AppState,
@@ -171,41 +180,76 @@ impl Asker {
     }
 }
 
-/// Run an AuthZEN request on the blocking pool in two steps around the fetch of a PEP's
-/// `jwks_url` keys, which is async: `first` parses the request and checks the bearer; only
-/// once it has passed are the keys of the PEP the request's assertion names fetched
-/// ([`PepKeys::fetch`]), and `second` authenticates the PEP and decides. So a request with a
-/// bad bearer, or with none while `[authzen] allow_unsigned_chain` is off, makes no fetch.
+/// Run an AuthZEN request on the blocking pool, in steps around what is async.
+///
+/// The bearer is checked first, before any of the body is read. A request with a bad bearer, or
+/// with none while `[authzen] allow_unsigned_chain` is off, gets its `401` then: nobody looks at
+/// its body (a short one is thrown away, [`super::extract::read_off`]), and it makes no fetch.
+/// With a bearer, a long body takes its room as the run's ([`crate::body_rooms`]). With an
+/// unsigned chain the PEP's credentials can be in the body, so it is read as one of a caller not
+/// known yet.
+///
+/// Then `first` parses the body, the keys of the PEP that the request's assertion names are
+/// fetched ([`PepKeys::fetch`]), and `second` authenticates the PEP and decides.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
-#[allow(clippy::too_many_arguments)]
 async fn in_two_steps<P, R>(
     state: Arc<AppState>,
     tenant: TenantCtx,
-    headers: HeaderMap,
-    cert: Option<ClientCertificate>,
-    body: Bytes,
+    req: Request,
+    route: Route,
     first: FirstStep<P>,
     second: SecondStep<P, R>,
-    batch: bool,
 ) -> Result<Json<R>, Response>
 where
     P: Send + 'static,
     R: Send + 'static,
 {
     let refused = |e: ApiError| with_challenge(e.into_response());
-    let (h, b, c, t) = (headers.clone(), body.clone(), cert.clone(), tenant.clone());
-    let (prepared, bearer) = state
-        .blocking(move |s| first(s, &t, &h, c.as_ref(), &b))
+    let (parts, body) = req.into_parts();
+    let (headers, cert) = (parts.headers, cert(&parts.extensions));
+    let (h, c, t) = (headers.clone(), cert.clone(), tenant.clone());
+    let bearer = state
+        .blocking(move |s| {
+            let bearer = bearer_auth(s, &t, &h, c.as_ref(), route.path)?;
+            caller_may_authenticate(s, bearer.as_ref())?;
+            Ok(bearer)
+        })
+        .await;
+    let bearer = match bearer {
+        Ok(bearer) => bearer,
+        Err(e) => {
+            super::extract::read_off(&headers, body).await;
+            return Err(refused(e));
+        }
+    };
+    let caller = match &bearer {
+        Some(b) => Caller::Known {
+            run: attenuo_core::chain_id_of(&b.chain).unwrap_or_default(),
+            agent: b.chain.current_agent().map(|a| a.0.clone()),
+        },
+        None => unknown_caller(&parts.extensions),
+    };
+    let body = super::extract::read(&state, &headers, &parts.extensions, body, &caller)
         .await
         .map_err(refused)?;
-    // Between the bearer check and the decision there can now be a key fetch for an
-    // assertion and, for a certificate in a key set, up to
-    // `clientauth::MAX_CERTIFICATE_LOOKUPS` lookups (each at most 5 seconds). That is safe: the bearer's signature and expiry were checked in `first`, and
-    // the decision in `second` looks up the chain's leases and their expiry again, as of its
-    // own time (a lease never outlives its token).
-    let wanted = bearer.is_some() || state.authzen_allow_unsigned_chain;
-    let peps = PepKeys::fetch(&state, &tenant, &headers, &body, wanted, batch, cert).await;
+    if route.check_tenant {
+        if let Some(RoutedTenant(tenant)) = parts.extensions.get::<RoutedTenant>() {
+            crate::tenancy::require_in_force(&state, tenant).map_err(refused)?;
+        }
+    }
+    let b = body.clone();
+    let prepared = state
+        .blocking(move |s| first(s, &b))
+        .await
+        .map_err(refused)?;
+    // Between the bearer check and the decision there are the read of the body, as long as it
+    // may take to arrive, and there can be a key fetch for an assertion and, for a certificate
+    // in a key set, up to `clientauth::MAX_CERTIFICATE_LOOKUPS` lookups (each at most 5
+    // seconds). That is safe: the bearer's signature and expiry were checked before, and the
+    // decision in `second` looks up the chain's leases and their expiry again, as of its own
+    // time (a lease never outlives its token).
+    let peps = PepKeys::fetch(&state, &tenant, &headers, &body, route.batch, cert).await;
     // Dropped with this future.
     let waits = Arc::new(());
     let asker = Asker(Arc::downgrade(&waits));
@@ -217,7 +261,7 @@ where
 }
 
 /// Without a bearer, only a PEP with an unsigned chain may call, under `[authzen]
-/// allow_unsigned_chain`: refused before the PEP's credentials are looked at otherwise. The
+/// allow_unsigned_chain`: refused before its body is read otherwise. The
 /// refusal is the one [`admit`] gives.
 fn caller_may_authenticate(state: &AppState, bearer: Option<&Bearer>) -> Result<(), ApiError> {
     if bearer.is_none() && !state.authzen_allow_unsigned_chain {
@@ -259,24 +303,24 @@ fn missing_bearer() -> ApiError {
 pub async fn evaluations(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    UncheckedBody(body): UncheckedBody,
+    req: Request,
 ) -> Result<Json<Value>, Response> {
     in_two_steps(
         state,
         tenant,
-        headers,
-        cert(&extensions),
-        body,
-        batch_bearer,
+        req,
+        Route {
+            path: EVALUATIONS_PATH,
+            batch: true,
+            check_tenant: false,
+        },
+        read_batch,
         evaluate_batch,
-        true,
     )
     .await
 }
 
-/// What [`batch_bearer`] read from a batch request: the body without `evaluations` and
+/// What [`read_batch`] read from a batch request: the body without `evaluations` and
 /// `options`, the entries, and the semantic (`None` for a request without entries, which is a
 /// single evaluation).
 struct Batch {
@@ -288,14 +332,8 @@ struct Batch {
 /// Error code when a batch carries more evaluations than `[authzen] max_batch`.
 pub const BATCH_TOO_LARGE: &str = "batch_too_large";
 
-/// The first step of a batch: parse it, check its size and semantic, and check the bearer.
-fn batch_bearer(
-    state: &AppState,
-    tenant: &TenantState,
-    headers: &HeaderMap,
-    cert: Option<&ClientCertificate>,
-    body: &Bytes,
-) -> Result<(Batch, Option<Bearer>), ApiError> {
+/// The first step of a batch: parse it, and check its size and semantic.
+fn read_batch(state: &AppState, body: &Bytes) -> Result<Batch, ApiError> {
     let mut raw: Value = parse_json(body)?;
     let Some(obj) = raw.as_object_mut() else {
         return Err(ApiError::bad_request(
@@ -317,15 +355,11 @@ fn batch_bearer(
         // AuthZEN 1.0 section 7.1: without `evaluations` (absent or empty) the request behaves
         // as a single Access Evaluation request, and so does its answer.
         obj.remove("options");
-        let bearer = bearer_auth(state, tenant, headers, cert, "/access/v1/evaluations")?;
-        return Ok((
-            Batch {
-                raw,
-                items,
-                semantic: None,
-            },
-            bearer,
-        ));
+        return Ok(Batch {
+            raw,
+            items,
+            semantic: None,
+        });
     }
     // Refuse before any evaluation runs, so an oversized batch writes nothing to the audit log.
     if items.len() > state.authzen_max_batch {
@@ -340,15 +374,11 @@ fn batch_bearer(
     }
     let semantic = Semantic::from_options(obj.get("options"))?;
     obj.remove("options");
-    let bearer = bearer_auth(state, tenant, headers, cert, "/access/v1/evaluations")?;
-    Ok((
-        Batch {
-            raw,
-            items,
-            semantic: Some(semantic),
-        },
-        bearer,
-    ))
+    Ok(Batch {
+        raw,
+        items,
+        semantic: Some(semantic),
+    })
 }
 
 fn evaluate_batch(
@@ -368,7 +398,6 @@ fn evaluate_batch(
         items,
         semantic,
     } = batch;
-    caller_may_authenticate(state, bearer.as_ref())?;
     let Some(semantic) = semantic else {
         let pep = pep_assertion(
             state,
@@ -448,6 +477,7 @@ fn evaluate_batch(
             Ok((r, allow)) => {
                 let decision = r.decision;
                 if let Some(a) = allow {
+                    let a = a.keep(&kept);
                     kept.push((results.len(), a));
                 }
                 results.push(serde_json::to_value(r).map_err(ApiError::internal)?);
@@ -474,20 +504,14 @@ fn evaluate_batch(
         // The tenant's state too: an entry allowed on a state that is no longer in force is
         // answered with its stop, never `true`.
         if !crate::tenancy::in_force(state, tenant) {
-            let stop = stop_replaced(&tenant.pipeline, &a.chain, &a.call, a.decision_id, now);
-            let r = answer(state, &a.call, stop, a.pep_authenticated);
+            let stop = stop_replaced_kept(&tenant.pipeline, &a.chain, &a.call, now);
+            let r = answer(state, a.call.call(), stop, a.pep_authenticated);
             results[i] = serde_json::to_value(r).map_err(ApiError::internal)?;
             continue;
         }
-        if let Err(mut stops) =
-            tenant
-                .pipeline
-                .recheck_allowed(&a.chain, &[(a.call.clone(), a.decision_id)], now)
-        {
-            if let Some(stop) = stops.pop() {
-                let r = answer(state, &a.call, stop, a.pep_authenticated);
-                results[i] = serde_json::to_value(r).map_err(ApiError::internal)?;
-            }
+        if let Err(stop) = tenant.pipeline.recheck_kept(&a.chain, &a.call, now) {
+            let r = answer(state, a.call.call(), *stop, a.pep_authenticated);
+            results[i] = serde_json::to_value(r).map_err(ApiError::internal)?;
         }
     }
     Ok(json!({ "evaluations": results }))
@@ -564,24 +588,24 @@ pub const SEARCH_AUDIT_TOOL: &str = "authzen.search";
 pub async fn search_action(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    Body(body): Body,
+    req: Request,
 ) -> Result<Json<Value>, Response> {
     in_two_steps(
         state,
         tenant,
-        headers,
-        cert(&extensions),
-        body,
-        search_bearer,
+        req,
+        Route {
+            path: SEARCH_ACTION_PATH,
+            batch: false,
+            check_tenant: true,
+        },
+        read_search,
         search_actions,
-        false,
     )
     .await
 }
 
-/// What [`search_bearer`] read from a search request: the body, with the server as its
+/// What [`read_search`] read from a search request: the body, with the server as its
 /// `action`, the page and the server.
 struct Search {
     raw: Value,
@@ -698,14 +722,8 @@ fn search_server(resource: Option<&Value>) -> Result<String, ApiError> {
     Ok(server.to_string())
 }
 
-/// The first step of a search: parse it, read its page and server, and check the bearer.
-fn search_bearer(
-    state: &AppState,
-    tenant: &TenantState,
-    headers: &HeaderMap,
-    cert: Option<&ClientCertificate>,
-    body: &Bytes,
-) -> Result<(Search, Option<Bearer>), ApiError> {
+/// The first step of a search: parse it, and read its page and server.
+fn read_search(state: &AppState, body: &Bytes) -> Result<Search, ApiError> {
     let mut raw: Value = parse_json(body)?;
     let Some(obj) = raw.as_object_mut() else {
         return Err(ApiError::bad_request(
@@ -728,8 +746,7 @@ fn search_bearer(
         "action".into(),
         json!({ "name": "", "properties": { "server": server } }),
     );
-    let bearer = bearer_auth(state, tenant, headers, cert, SEARCH_ACTION_PATH)?;
-    Ok((Search { raw, page, server }, bearer))
+    Ok(Search { raw, page, server })
 }
 
 fn search_actions(
@@ -747,7 +764,6 @@ fn search_actions(
         page,
         server,
     } = search;
-    caller_may_authenticate(state, bearer.as_ref())?;
     let pep = pep_assertion(
         state,
         tenant.id(),
@@ -819,7 +835,10 @@ fn search_actions(
     let window = &candidates[start..end];
     let allowed = tenant
         .pipeline
-        .would_allow(&engine, &a.chain, &a.call, window, a.now);
+        .would_allow(&engine, &a.chain, &a.call, window, a.now)
+        // The request went while this waited for its turn: nobody is answered, and no record
+        // says that every tool was looked at.
+        .ok_or_else(crate::error::overloaded)?;
     let results: Vec<Value> = window
         .iter()
         .zip(allowed)
@@ -974,17 +993,9 @@ fn authorization(headers: &HeaderMap) -> Result<Option<(String, &str)>, ApiError
     }
 }
 
-/// The first step of an evaluation: parse it and check the bearer.
-fn evaluate_bearer(
-    state: &AppState,
-    tenant: &TenantState,
-    headers: &HeaderMap,
-    cert: Option<&ClientCertificate>,
-    body: &Bytes,
-) -> Result<(Value, Option<Bearer>), ApiError> {
-    let value = parse_json(body)?;
-    let bearer = bearer_auth(state, tenant, headers, cert, "/access/v1/evaluation")?;
-    Ok((value, bearer))
+/// The first step of an evaluation: parse it.
+fn read_evaluation(_: &AppState, body: &Bytes) -> Result<Value, ApiError> {
+    parse_json(body)
 }
 
 fn evaluate(
@@ -997,7 +1008,6 @@ fn evaluate(
     _: &Asker,
 ) -> Result<EvaluationResponse, ApiError> {
     let clients = &peps.clients;
-    caller_may_authenticate(state, bearer.as_ref())?;
     let pep = pep_assertion(
         state,
         tenant.id(),
@@ -1123,13 +1133,13 @@ impl ConnCert {
 }
 
 impl PepKeys {
-    /// The lists in force, and the key of the body's assertion, fetched only when `wanted`.
+    /// The lists in force, and the key of the body's assertion. Only for a caller that may
+    /// authenticate ([`caller_may_authenticate`]).
     async fn fetch(
         state: &AppState,
         tenant: &TenantState,
         headers: &HeaderMap,
         body: &Bytes,
-        wanted: bool,
         batch: bool,
         cert: Option<ClientCertificate>,
     ) -> Self {
@@ -1139,7 +1149,7 @@ impl PepKeys {
         // `client_assertion` (the only place it may be), `pep_id`, `pep_secret` and
         // `evaluations` are read from it. A body that does not parse is refused later, by the
         // check that parses it.
-        let top = (wanted && (clients.peps.fetches_keys() || clients.peps.fetches_certificates()))
+        let top = (clients.peps.fetches_keys() || clients.peps.fetches_certificates())
             .then(|| serde_json::from_slice::<Map<String, Value>>(body).ok())
             .flatten();
         let assertion = top
@@ -1529,12 +1539,35 @@ fn evaluate_value(
 }
 
 /// An allowed evaluation of a batch, kept for the re-check before the batch is answered
-/// (ADR-0037 section 11).
+/// (ADR-0037 section 11): not the call's arguments, and one chain for all entries under the
+/// same one, so what a batch keeps does not grow with its defaults times its entries.
 struct KeptAllow {
+    chain: Arc<DelegationChain>,
+    call: KeptCall,
+    pep_authenticated: bool,
+}
+
+/// An allowed evaluation as it was decided.
+struct Allowed {
     chain: DelegationChain,
     call: ToolCall,
     decision_id: uuid::Uuid,
     pep_authenticated: bool,
+}
+
+impl Allowed {
+    /// What is kept of it beside `kept`, the entries of its batch kept before.
+    fn keep(self, kept: &[(usize, KeptAllow)]) -> KeptAllow {
+        let chain = kept
+            .iter()
+            .find(|(_, k)| *k.chain == self.chain)
+            .map_or_else(|| Arc::new(self.chain), |(_, k)| Arc::clone(&k.chain));
+        KeptAllow {
+            chain,
+            call: KeptCall::new(self.call, self.decision_id),
+            pep_authenticated: self.pep_authenticated,
+        }
+    }
 }
 
 /// [`evaluate_value`], also returning what the re-check of an allowed evaluation needs.
@@ -1548,7 +1581,7 @@ fn evaluate_kept(
     bearer: Option<&Bearer>,
     pep_by_assertion: Option<&str>,
     raw: Value,
-) -> Result<(EvaluationResponse, Option<KeptAllow>), ApiError> {
+) -> Result<(EvaluationResponse, Option<Allowed>), ApiError> {
     let Admitted {
         req,
         chain: chain_value,
@@ -1615,13 +1648,15 @@ fn evaluate_kept(
     if d.is_allow() && !crate::tenancy::in_force(state, tenant) {
         d = stop_replaced(&tenant.pipeline, &chain_value, &call, d.decision_id, now);
     }
-    let kept = d.is_allow().then(|| KeptAllow {
+    let allowed = d.is_allow().then_some(d.decision_id);
+    let answer = answer(state, &call, d, pep_authenticated);
+    let allowed = allowed.map(|decision_id| Allowed {
         chain: chain_value,
-        call: call.clone(),
-        decision_id: d.decision_id,
+        call,
+        decision_id,
         pep_authenticated,
     });
-    Ok((answer(state, &call, d, pep_authenticated), kept))
+    Ok((answer, allowed))
 }
 
 /// `decision: false` for a call refused with `reason` before the pipeline, its deny record
@@ -1711,6 +1746,14 @@ fn answer(
     if !d.untrusted_args.is_empty() {
         context["untrusted_args"] = crate::authz::untrusted_args_json(&d.untrusted_args);
     }
+    if d.untrusted_args_left_out > 0 {
+        context["untrusted_args_left_out"] = json!(d.untrusted_args_left_out);
+    }
+    // Only when true. Its absence does not say that the index is complete: this server may not
+    // have seen a result of the run at all.
+    if d.index_incomplete {
+        context["index_incomplete"] = json!(true);
+    }
     EvaluationResponse {
         decision: allow,
         context: Some(context),
@@ -1759,6 +1802,10 @@ pub(crate) fn attach_chain(
 }
 
 #[cfg(test)]
+#[path = "../authzen_cost_tests.rs"]
+mod cost_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -1783,7 +1830,7 @@ mod tests {
     async fn a_batch_whose_caller_has_gone_goes_no_further() {
         let (state, tenant) = server();
         let (headers, body) = (HeaderMap::new(), Bytes::from_static(b"{}"));
-        let peps = PepKeys::fetch(&state, &tenant, &headers, &body, true, true, None).await;
+        let peps = PepKeys::fetch(&state, &tenant, &headers, &body, true, None).await;
         let waits = Arc::new(());
         let asker = Asker(Arc::downgrade(&waits));
         let batch = || Batch {
@@ -1808,18 +1855,20 @@ mod tests {
     async fn the_second_step_learns_that_its_caller_has_gone() {
         static SEEN: AtomicU8 = AtomicU8::new(0);
         let (state, tenant) = server();
-        let first: FirstStep<()> = |_, _, _, _, _| Ok(((), None));
+        let first: FirstStep<()> = |_, _| Ok(());
         let ask = |second: SecondStep<(), bool>| {
             let (state, tenant) = (state.clone(), tenant.clone());
             in_two_steps(
                 state,
                 tenant,
-                HeaderMap::new(),
-                None,
-                Bytes::from_static(b"{}"),
+                Request::new(axum::body::Body::from("{}")),
+                Route {
+                    path: EVALUATIONS_PATH,
+                    batch: true,
+                    check_tenant: false,
+                },
                 first,
                 second,
-                true,
             )
         };
         let gone = ask(|_, _, _, (), _, _, asker| Ok(asker.has_gone())).await;

@@ -678,6 +678,17 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
         "agents call MCP servers through attenuo at its public URL",
     ),
     (
+        "/connect",
+        "the browsers of the users open the connect pages at the public URL",
+    ),
+    ("/connect/sign-in", "as /connect"),
+    ("/connect/signed-in/{name}", "as /connect"),
+    ("/connect/to/{provider}", "as /connect"),
+    ("/connect/callback/{provider}", "as /connect"),
+    ("/connect/disconnect/{provider}", "as /connect"),
+    ("/connect/sign-out", "as /connect"),
+    ("/connect/style.css", "as /connect"),
+    (
         "/approvals/{id}",
         "the approver opens the approval link, which names the public URL",
     ),
@@ -724,6 +735,35 @@ pub(crate) const SERVED_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/access/v1/search/action",
         "as /access/v1/search/action, for the tenant",
+    ),
+    ("/t/{tenant}/connect", "as /connect, for the tenant"),
+    (
+        "/t/{tenant}/connect/sign-in",
+        "as /connect/sign-in, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/signed-in/{name}",
+        "as /connect/signed-in/{name}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/to/{provider}",
+        "as /connect/to/{provider}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/callback/{provider}",
+        "as /connect/callback/{provider}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/disconnect/{provider}",
+        "as /connect/disconnect/{provider}, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/sign-out",
+        "as /connect/sign-out, for the tenant",
+    ),
+    (
+        "/t/{tenant}/connect/style.css",
+        "as /connect/style.css, for the tenant",
     ),
     (
         "/t/{tenant}/approvals/{id}",

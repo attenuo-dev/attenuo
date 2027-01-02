@@ -387,8 +387,10 @@ pub(crate) fn overloaded() -> ApiError {
 /// | `Sealing` of kind `Withdrawn` (the key service refuses the tenant's own keys) | 410 | `encryption_key_withdrawn`, a fixed detail; at the token routes 503 `encryption_key_unavailable` (`ApiError::of_token_request`) |
 /// | `Sealing` of kind `KeyRefused` (the key service refuses one key, whose row may be damaged) | 500 | `server_error`, no detail |
 /// | `Sealing` of kind `Refused` | 500 | `server_error`, no detail |
+/// | `Sealing` of kind `NotConfigured` (a tenant without keys, asked for what is stored only sealed; no route asks yet) | 500 | `server_error`, no detail |
 /// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is a fixed one |
 /// | `SessionsEndedInPart` (the end of an account's console sessions failed after it began) | as the error it holds | as that error; its one route has a detail of its own (`crate::console_oidc`) |
+/// | `ConnectionsDeletedInPart` (a sign-in, or the deletion of a user's stored connections, failed after it deleted some; no route calls either yet) | as the error it holds | as that error |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -558,7 +560,9 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 }
                 answer
             }
-            E::SessionsEndedInPart { error, .. } => ApiError::from(*error),
+            E::SessionsEndedInPart { error, .. } | E::ConnectionsDeletedInPart { error, .. } => {
+                ApiError::from(*error)
+            }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -1332,6 +1336,18 @@ mod tests {
                     detail: "index key `ix-7`".into(),
                 }),
             },
+            E::ConnectionsDeletedInPart {
+                deleted: vec![attenuo_audit::DeletedConnection {
+                    id: "0".repeat(32),
+                    provider: "github".into(),
+                    state: attenuo_audit::ConnectionState::Connected,
+                }],
+                left: Some(2),
+                error: Box::new(E::Sealing {
+                    kind: attenuo_audit::SealingFault::Refused,
+                    detail: "index key `ix-7`".into(),
+                }),
+            },
         ]
     }
 
@@ -1537,6 +1553,8 @@ mod tests {
                 E::RevokedInPart { .. } => (40, true),
                 // As the error it holds.
                 E::SessionsEndedInPart { .. } => (41, true),
+                // As the error it holds.
+                E::ConnectionsDeletedInPart { .. } => (42, true),
             }
         }
         let all = one_of_each_audit_error();

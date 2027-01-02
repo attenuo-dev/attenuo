@@ -52,6 +52,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("idps.id_jag_ceiling.scopes", None),
     ("wag_issuers.scopes", None),
     ("root_grants.attributes", None),
+    ("upstream_providers.extra_authorize_params", None),
 ];
 
 /// Keys whose value has a shape of its own that the page explains in prose, not keys of a
@@ -289,6 +290,37 @@ broker = "corp"
 audience = "github-mcp"
 resource = "https://github-mcp.example"
 scope = "repo.read"
+provider = "tracker"
+
+[connect]
+enabled = true
+max_connection_days = 180
+
+[[connect.sign_in]]
+name = "company"
+idp = "https://idp.example"
+client_id = "attenuo-connect"
+client_secret_path = "/run/secrets/connect-client-secret"
+scopes = ["openid", "profile"]
+
+[[upstream_providers]]
+name = "tracker"
+kind = "oauth"
+client_id = "attenuo-at-tracker"
+client_secret_path = "/run/secrets/tracker-client-secret"
+client_auth = "client_secret_post"
+authorize_url = "https://tracker.example/authorize"
+token_url = "https://tracker.example/token"
+revoke_url = "https://tracker.example/revoke"
+base_url = "https://github.internal"
+issuer = "https://tracker.example"
+iss_required = true
+resource = "https://tracker.example/mcp"
+scopes = ["read"]
+extra_authorize_params = { prompt = "consent" }
+pkce = true
+ca_pem_path = "tracker-ca.pem"
+allow_non_expiring = false
 
 [[token_brokers]]
 name = "corp"
@@ -441,6 +473,9 @@ max_policy_checks = 5000000
 max_sessions = 1000
 dropped_audit_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
 reuse_names = [{ name = "beta", confirm = "0000000000000000000000000000000000000000000000000000000000000000" }]
+
+[limits]
+max_decisions_at_once = 8
 
 [tenancy.overrides.acme]
 max_in_flight = 32

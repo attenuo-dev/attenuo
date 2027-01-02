@@ -52,6 +52,10 @@ const NO_RAW_KEY_ROWS_IN_MEMORY: &str = "an in-memory SQLite lease store is its 
 const NO_SECOND_HANDLE_IN_MEMORY: &str = "an in-memory SQLite database belongs to its one \
                                           connection: no second handle reaches it";
 
+const NO_SEALING: &str = "MemoryLeaseStore seals nothing, and a user's connection is stored only \
+                          sealed: it keeps none, which \
+                          user_connections_a_store_without_keys_keeps_none runs on it";
+
 /// Every case a backend skips, with the reason.
 pub const SKIPS: &[Skip] = &[
     Skip {
@@ -476,6 +480,126 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "key_history_the_log_names_the_keys_of_what_it_retains",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_the_chains_of_the_tenants_count_as_signing_kids_counts_them",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_the_edges_of_a_prune_name_their_keys",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_a_history_past_its_bound_is_an_error",
+        reason: NO_RAW_KEY_ROWS,
+    },
+    Skip {
+        backend: "memory",
+        case: "key_history_a_history_changed_behind_the_store_is_an_error",
+        reason: NO_RAW_KEY_ROWS,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_sign_in_is_kept_and_read_back",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_the_widest_values_are_kept",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_change_takes_the_version",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_nothing_is_changed_once_a_sign_in_is_needed",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_each_tenant_provider_and_user_is_its_own",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_users_connections_are_deleted_at_every_provider",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_providers_connections_are_deleted_in_steps",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_users_own_list_has_each_provider_once",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_list_goes_page_by_page",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_the_platform_and_unknown_forms_are_refused",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_second_handle_sees_them",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_of_two_changes_of_one_version_one_is_made",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_two_sign_ins_at_the_same_time_leave_one",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "memory",
+        case: "user_connections_a_deletion_beside_sign_ins_leaves_a_whole_one_or_none",
+        reason: NO_SEALING,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_a_second_handle_sees_them",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_of_two_changes_of_one_version_one_is_made",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_two_sign_ins_at_the_same_time_leave_one",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "user_connections_a_deletion_beside_sign_ins_leaves_a_whole_one_or_none",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
@@ -502,6 +626,16 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "sqlite-memory",
         case: "delegated_keys_a_row_that_does_not_check_is_a_store_error",
+        reason: NO_RAW_KEY_ROWS_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "key_history_a_history_past_its_bound_is_an_error",
+        reason: NO_RAW_KEY_ROWS_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "key_history_a_history_changed_behind_the_store_is_an_error",
         reason: NO_RAW_KEY_ROWS_IN_MEMORY,
     },
     Skip {
@@ -659,15 +793,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 87),
+            ("memory", 107),
             ("sqlite", 3),
-            ("sqlite-memory", 17),
+            ("sqlite-memory", 23),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 107);
+    assert_eq!(SKIPS.len(), 133);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

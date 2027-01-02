@@ -438,8 +438,8 @@ fn a_call_looks_up_no_more_than_the_bound_sr91() {
         assert!(named.iter().all(|u| u.seq.is_none()), "{name}");
 
         // Cedar sees every one of them.
-        let run = p.run_labels(&c);
-        let taint = p.arg_taint(&p.policy_snapshot(), &c, &call, &run.session);
+        let mut run = p.run_labels(&c);
+        let taint = p.arg_taint(&p.policy_snapshot(), &c, &call, &mut run.session);
         let probes = super::pipeline::arg_probes(&call, &Default::default());
         assert_eq!(probes.too_large.len(), too_large, "{name}");
         for arg in &probes.too_large {
@@ -499,8 +499,8 @@ fn a_value_shared_by_arguments_is_one_probe_for_each_owner_sr91() {
         "subject": "hello there",
     }));
     let probes = super::pipeline::arg_probes(&call, &pinned_arguments(&c, &call));
-    let per_value = fingerprints(&json!("mallory@evil.example")).len();
-    let subject = fingerprints(&json!("hello there")).len();
+    let per_value = fingerprints(&json!("mallory@evil.example")).list.len();
+    let subject = fingerprints(&json!("hello there")).list.len();
     assert_eq!(probes.fingerprinted, vec!["bcc", "subject", "to"]);
     assert_eq!(probes.pairs, 2 * per_value + subject);
     assert_eq!(probes.probes.len(), per_value + subject, "{probes:?}");
@@ -819,4 +819,42 @@ fn an_upstream_message_is_trusted_only_by_a_method_entry() {
             "{other}"
         );
     }
+}
+
+/// The texts of a call's arguments are made ready to be compared on a turn, so no more calls than
+/// there are turns hold theirs at once. A short call needs none, and neither does one of a server
+/// with tenancy, which has the line of its tenants for it.
+#[test]
+fn the_arguments_of_a_long_call_wait_for_a_turn() {
+    let turns = crate::cpu_turn::turns();
+    let held: Vec<_> = (0..turns.most()).map(|_| turns.take()).collect();
+    let run = |bytes: usize, tenancy: bool| {
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let leases = Arc::new(MemoryLeaseStore::new());
+            let p = pipeline_with(leases.clone(), Arc::new(MemoryAudit::new()), POLICY);
+            let line = super::turns::Turns::new(1, std::time::Duration::ZERO);
+            let p = p.with_turns(tenancy.then_some(line));
+            let c = chain(leases.as_ref(), OffsetDateTime::now_utc());
+            let text = "a word ".repeat(bytes / 7 + 1);
+            let args = json!({"in": [{"name": text[..bytes - 4]}]});
+            let call = ToolCall::new("mail", "send", args);
+            let mut session = attenuo_policy::SessionLabels {
+                tainted: true,
+                ..Default::default()
+            };
+            p.arg_taint(&p.policy_snapshot(), &c, &call, &mut session);
+            ended.send(()).unwrap();
+        });
+        end
+    };
+    let wait = std::time::Duration::from_secs(30);
+    let short = super::pipeline::SHORT_TEXTS;
+    assert_eq!(run(short, false).recv_timeout(wait), Ok(()));
+    assert_eq!(run(short + 1, true).recv_timeout(wait), Ok(()));
+    let long = run(short + 1, false);
+    let soon = std::time::Duration::from_millis(200);
+    assert!(long.recv_timeout(soon).is_err(), "ran without a turn");
+    drop(held);
+    assert_eq!(long.recv_timeout(wait), Ok(()));
 }

@@ -24,9 +24,10 @@ use time::OffsetDateTime;
 
 use super::FORWARD_RESPONSE_HEADERS;
 use crate::credential::UpstreamCredential;
+use crate::guard::EndsWhen;
 use crate::log_window::{bounded_error, LogWindow};
 use crate::user_credential::{
-    CredentialKey, SearchList, UserCredential, UserCredentialError, UserCredentialSource,
+    CredentialKey, SearchList, SignIn, UserCredential, UserCredentialError, UserCredentialSource,
 };
 
 /// One mounted upstream: where it is, the credential its requests carry, the client that sends
@@ -140,6 +141,23 @@ impl Caller {
         &self.upstream
     }
 
+    /// Can the source of this caller's credentials have its users sign in
+    /// ([`UserCredentialSource::has_sign_in`])? `false` without a source.
+    pub(super) fn has_sign_in(&self) -> bool {
+        matches!(&self.access, Access::User { source, .. } if source.has_sign_in())
+    }
+
+    /// The sign-in this caller's user needs before a request can be sent, when the source says
+    /// so ([`UserCredentialSource::sign_in_needed`]).
+    pub(super) async fn sign_in_needed(&self) -> Option<SignIn> {
+        match &self.access {
+            Access::User { source, key } if source.has_sign_in() => {
+                sign_in_of(key, source.sign_in_needed(key).await?, &self.upstream)
+            }
+            _ => None,
+        }
+    }
+
     /// The sender of this caller's requests, and whether the caller waited for its credential:
     /// always `false` for a shared credential or none, which are at hand. For a user's own the
     /// source is asked, and it counts as a wait when the source says so or did not answer at
@@ -148,14 +166,24 @@ impl Caller {
     /// # Errors
     ///
     /// The source's [`UserCredentialError`], and [`UserCredentialError::BrokerUnusable`] when
-    /// its answer is a credential for another key: that one is not sent.
+    /// its answer is a credential for another key or a sign-in of another user: the one is not
+    /// sent, and the other not shown.
     pub(super) async fn sender(&self) -> Result<(Sender, bool), UserCredentialError> {
         let (sent, waited) = match &self.access {
             Access::Nothing => (Sent::Nothing, false),
             Access::Shared(c) => (Sent::Shared(c.clone()), false),
             Access::User { source, key } => {
                 let (answer, was_pending) = noting_wait(source.credential(key)).await;
-                let (credential, said_waited) = answer?.into_parts();
+                let (credential, said_waited) = match answer {
+                    Ok(obtained) => obtained.into_parts(),
+                    Err(UserCredentialError::SignInRequired(sign_in)) => {
+                        return Err(sign_in_of(key, sign_in, &self.upstream).map_or(
+                            UserCredentialError::BrokerUnusable,
+                            UserCredentialError::SignInRequired,
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                };
                 let credential = made_for(key, credential, &self.upstream)
                     .ok_or(UserCredentialError::BrokerUnusable)?;
                 let source = source.clone();
@@ -204,6 +232,23 @@ fn made_for(
         server = ?upstream.name,
         "the credential source answered with a credential made for another user, agent list or \
          upstream URL; it is not sent"
+    );
+    None
+}
+
+/// `sign_in`, when it was made for exactly the user of `key` at this upstream. Any other is a
+/// fault of the source, and its link does not reach the agent. Logged as in [`made_for`].
+fn sign_in_of(key: &CredentialKey, sign_in: SignIn, upstream: &Upstream) -> Option<SignIn> {
+    if sign_in.user() == key.user() {
+        return Some(sign_in);
+    }
+    bounded_error!(
+        upstream
+            .logs
+            .admit(&format!("sign_in_of_another_user\0{}", upstream.name)),
+        server = ?upstream.name,
+        "the credential source answered with the sign-in of another user or upstream URL; it is \
+         not shown"
     );
     None
 }
@@ -277,12 +322,16 @@ impl Sender {
     }
 
     /// The upstream answered a request of this sender with `status`. When it refuses the
-    /// credential ([`super::refuses_proxy_auth`]), the source is told which one.
-    pub(super) fn answered(&self, status: StatusCode) {
-        if let Sent::User { source, credential } = &self.sent {
-            if super::refuses_proxy_auth(status) {
-                source.refused(credential);
-            }
+    /// credential ([`super::refuses_proxy_auth`]), the source is told which one, and may
+    /// answer that the user has to sign in again ([`UserCredentialSource::refused`]).
+    pub(super) fn answered(&self, status: StatusCode) -> Option<SignIn> {
+        match &self.sent {
+            Sent::User { source, credential } if super::refuses_proxy_auth(status) => sign_in_of(
+                credential.key(),
+                source.refused(credential)?,
+                &self.upstream,
+            ),
+            _ => None,
         }
     }
 
@@ -291,6 +340,19 @@ impl Sender {
     pub(super) fn stream_end(&self) -> Option<OffsetDateTime> {
         match &self.sent {
             Sent::User { credential, .. } => credential.stream_end(),
+            Sent::Nothing | Sent::Shared(_) => None,
+        }
+    }
+
+    /// Asks the source whether the credential of a stream opened by this sender was withdrawn
+    /// ([`UserCredentialSource::is_still_good`]).
+    pub(super) fn stream_ends_when(&self) -> Option<EndsWhen> {
+        match &self.sent {
+            Sent::User { source, credential } => {
+                let (source, credential) = (source.clone(), credential.clone());
+                let ended = move || !source.is_still_good(&credential);
+                Some(EndsWhen(Arc::new(ended)))
+            }
             Sent::Nothing | Sent::Shared(_) => None,
         }
     }
@@ -372,7 +434,9 @@ mod tests {
     const URL: &str = "https://u.example/mcp";
 
     fn upstream(name: &str, url: &str, credential: ConfiguredCredential) -> Arc<Upstream> {
-        let client = reqwest::Client::new();
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let logs = Arc::new(LogWindow::new(attenuo_core::clock::system_clock()));
         let upstream = Upstream::new(name.into(), url.into(), credential, client, logs);
         Arc::new(upstream)
@@ -449,6 +513,8 @@ mod tests {
         credential: std::sync::Mutex<Option<UserCredential>>,
         pending: usize,
         says_waited: bool,
+        /// What it answers in place of the credential.
+        sign_in: std::sync::Mutex<Option<SignIn>>,
     }
 
     impl Fixed {
@@ -457,6 +523,7 @@ mod tests {
                 credential: std::sync::Mutex::default(),
                 pending,
                 says_waited,
+                sign_in: std::sync::Mutex::default(),
             })
         }
 
@@ -477,7 +544,16 @@ mod tests {
         fn user_key<'c>(&self, _upstream: &str, chain: &'c DelegationChain) -> Option<&'c str> {
             Some(&chain.originating_user.subject)
         }
+        fn has_sign_in(&self) -> bool {
+            true
+        }
+        async fn sign_in_needed(&self, _key: &CredentialKey) -> Option<SignIn> {
+            self.sign_in.lock().unwrap().clone()
+        }
         async fn credential(&self, key: &CredentialKey) -> Result<Obtained, UserCredentialError> {
+            if let Some(sign_in) = self.sign_in.lock().unwrap().clone() {
+                return Err(UserCredentialError::SignInRequired(sign_in));
+            }
             for _ in 0..self.pending {
                 tokio::task::yield_now().await;
             }
@@ -494,7 +570,9 @@ mod tests {
         fn to_search_for(&self, _user: &CredentialUser) -> SearchList {
             SearchList::default()
         }
-        fn refused(&self, _credential: &UserCredential) {}
+        fn refused(&self, _credential: &UserCredential) -> Option<SignIn> {
+            self.sign_in.lock().unwrap().clone()
+        }
     }
 
     /// Only a credential made for the caller's own key becomes a sender: not one of another
@@ -534,6 +612,44 @@ mod tests {
         }
         source.give(&alice(), "u", URL);
         assert!(caller.sender().await.is_ok());
+    }
+
+    /// Only a sign-in made for the caller's own user at this upstream is passed on, by each of
+    /// the three ways a source can give one. Another agent of the same user gets it too.
+    #[tokio::test]
+    async fn a_sign_in_made_for_another_user_is_not_shown() {
+        let source = Fixed::new(0, false);
+        let up = upstream("u", URL, ConfiguredCredential::PerUser(source.clone()));
+        let caller = up.for_caller(&alice()).unwrap();
+        source.give(&alice(), "u", URL);
+        let (sender, _) = caller.sender().await.unwrap();
+
+        let mut other_issuer = alice();
+        other_issuer.originating_user.issuer = "https://other-idp.test".into();
+        let caps = || [Capability::new("*", "*")];
+        for (chain, name, url, shown) in [
+            (alice(), "u", URL, true),
+            (test_chain("alice", "coder", caps()), "u", URL, true),
+            (test_chain("bob", "planner", caps()), "u", URL, false),
+            (other_issuer, "u", URL, false),
+            (alice(), "v", URL, false),
+            (alice(), "u", "https://elsewhere.example/mcp", false),
+        ] {
+            let key = CredentialKey::of(source.as_ref(), name, url, &chain).unwrap();
+            let sign_in = SignIn::new(key.user(), "Sign in.").unwrap();
+            *source.sign_in.lock().unwrap() = Some(sign_in.clone());
+            let expected = shown.then(|| sign_in.clone());
+            assert_eq!(caller.sign_in_needed().await, expected, "{key:?}");
+            assert_eq!(sender.answered(StatusCode::UNAUTHORIZED), expected);
+            assert_eq!(sender.answered(StatusCode::OK), None);
+            let error = caller.sender().await.map(|_| ()).unwrap_err();
+            let expected = if shown {
+                UserCredentialError::SignInRequired(sign_in)
+            } else {
+                UserCredentialError::BrokerUnusable
+            };
+            assert_eq!(error, expected);
+        }
     }
 
     /// The caller waited when the source says so, and also when it did not answer at once

@@ -32,16 +32,18 @@
 //! that may be served under a tenant.
 //!
 //! **Places.** A call takes a place of the tenant's admin share before its caller is known, on
-//! every listener. The two revoke routes do not: once the gate has let the caller in, a revoke
-//! takes one of the places kept for the tenant's revokes, or else one of the admin share
-//! ([`crate::limits::revoke_place`]).
+//! every listener. Only a session on the console is looked up before. On the console and on
+//! `[admin] listen`, a method that the route does not serve takes none. The two revoke routes
+//! take none here either: once the gate has let the caller in, a revoke takes one of the places
+//! kept for the tenant's revokes, or else one of the admin share ([`crate::limits::revoke_place`]).
 //!
 //! [`require_admin`]: crate::routes::admin::require_admin
 
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::routing::{get, post};
+use axum::middleware::from_fn_with_state;
+use axum::routing::{get, post, MethodRouter};
 use axum::Router;
 
 use super::routes::{dispatch, Inner};
@@ -51,7 +53,7 @@ use crate::state::AppState;
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with [`handlers`].
 /// `caps` as [`routes_to`] takes it.
 pub(crate) fn routes(state: &Arc<AppState>, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
-    routes_to(handlers(state), caps)
+    routes_to(handlers(state), caps, None)
 }
 
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with `handlers`, a
@@ -66,7 +68,14 @@ pub(crate) fn routes(state: &Arc<AppState>, caps: Option<&Arc<Limits>>) -> Route
 /// The two revoke routes take no place of the admin share here or on the main listener. Their
 /// handlers take one inside the gate ([`crate::limits::revoke_place`]), so `handlers` must carry
 /// that layer on both.
-pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<Arc<AppState>> {
+///
+/// The console passes `console`, its sign-in: requests with its session cookie are looked up and
+/// take turns by account in front of the share ([`crate::console_oidc::admin_turn`]).
+pub(crate) fn routes_to(
+    handlers: Router,
+    caps: Option<&Arc<Limits>>,
+    console: Option<crate::console_oidc::Ctx>,
+) -> Router<Arc<AppState>> {
     let inner = Inner::Handlers(handlers);
     let to = |inner: &Inner| {
         let inner = inner.clone();
@@ -75,43 +84,80 @@ pub(crate) fn routes_to(handlers: Router, caps: Option<&Arc<Limits>>) -> Router<
             async move { dispatch(state, inner, req).await }
         }
     };
-    let routes = Router::new()
-        .route("/t/{tenant}/admin/whoami", get(to(&inner)))
-        .route("/t/{tenant}/admin/readyz", get(to(&inner)))
-        .route("/t/{tenant}/admin/leases/revoke", post(to(&inner)))
-        .route("/t/{tenant}/admin/leases/{lease_id}", get(to(&inner)))
+    // On the methods that a route serves, and not on its answer to any other, which is the same
+    // for every segment.
+    let placed = |methods: MethodRouter<Arc<AppState>>| {
+        let methods = match caps {
+            Some(limits) => methods.route_layer(from_fn_with_state(
+                Arc::clone(limits),
+                crate::limits::admin_place,
+            )),
+            None => methods,
+        };
+        match &console {
+            Some(ctx) => methods.route_layer(from_fn_with_state(
+                ctx.clone(),
+                crate::console_oidc::admin_turn,
+            )),
+            None => methods,
+        }
+    };
+    Router::new()
+        .route("/t/{tenant}/admin/whoami", placed(get(to(&inner))))
+        .route("/t/{tenant}/admin/readyz", placed(get(to(&inner))))
+        .route("/t/{tenant}/admin/leases/revoke", placed(post(to(&inner))))
+        .route(
+            "/t/{tenant}/admin/leases/{lease_id}",
+            placed(get(to(&inner))),
+        )
         .route(
             "/t/{tenant}/admin/leases/{lease_id}/revoke",
-            post(to(&inner)),
+            placed(post(to(&inner))),
         )
-        .route("/t/{tenant}/admin/leases/{lease_id}/tree", get(to(&inner)))
-        .route("/t/{tenant}/admin/budgets/refund", post(to(&inner)))
-        .route("/t/{tenant}/admin/audit", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/verify", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/entries/{seq}", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/records/{id}", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/checkpoints", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/checkpoint", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/export", get(to(&inner)))
-        .route("/t/{tenant}/admin/audit/export/sinks", get(to(&inner)))
-        .route("/t/{tenant}/admin/encryption/keys", get(to(&inner)))
-        .route("/t/{tenant}/admin/policies", get(to(&inner)))
-        .route("/t/{tenant}/admin/policies/evaluate", post(to(&inner)))
-        .route("/t/{tenant}/admin/policies/reload", post(to(&inner)))
-        .route("/t/{tenant}/admin/keys/reload", post(to(&inner)))
-        .route("/t/{tenant}/admin/approvals", get(to(&inner)))
+        .route(
+            "/t/{tenant}/admin/leases/{lease_id}/tree",
+            placed(get(to(&inner))),
+        )
+        .route("/t/{tenant}/admin/budgets/refund", placed(post(to(&inner))))
+        .route("/t/{tenant}/admin/audit", placed(get(to(&inner))))
+        .route("/t/{tenant}/admin/audit/verify", placed(get(to(&inner))))
+        .route(
+            "/t/{tenant}/admin/audit/entries/{seq}",
+            placed(get(to(&inner))),
+        )
+        .route(
+            "/t/{tenant}/admin/audit/records/{id}",
+            placed(get(to(&inner))),
+        )
+        .route(
+            "/t/{tenant}/admin/audit/checkpoints",
+            placed(get(to(&inner))),
+        )
+        .route(
+            "/t/{tenant}/admin/audit/checkpoint",
+            placed(get(to(&inner))),
+        )
+        .route("/t/{tenant}/admin/audit/export", placed(get(to(&inner))))
+        .route(
+            "/t/{tenant}/admin/audit/export/sinks",
+            placed(get(to(&inner))),
+        )
+        .route("/t/{tenant}/admin/encryption/keys", placed(get(to(&inner))))
+        .route("/t/{tenant}/admin/policies", placed(get(to(&inner))))
+        .route(
+            "/t/{tenant}/admin/policies/evaluate",
+            placed(post(to(&inner))),
+        )
+        .route(
+            "/t/{tenant}/admin/policies/reload",
+            placed(post(to(&inner))),
+        )
+        .route("/t/{tenant}/admin/keys/reload", placed(post(to(&inner))))
+        .route("/t/{tenant}/admin/approvals", placed(get(to(&inner))))
         .route(
             "/t/{tenant}/admin/approvals/{id}",
-            get(to(&inner)).post(to(&inner)),
-        );
-    let routes = match caps {
-        Some(limits) => routes.route_layer(axum::middleware::from_fn_with_state(
-            Arc::clone(limits),
-            crate::limits::admin_place,
-        )),
-        None => routes,
-    };
-    routes
+            placed(get(to(&inner)).post(to(&inner))),
+        )
         // The admin headers on every answer, the dispatch's `404 tenant_unknown` for an
         // unknown tenant included: an out-of-scope answer (which `require_admin` gives inside,
         // with these headers) is then the same, headers and all, as an unknown tenant's.

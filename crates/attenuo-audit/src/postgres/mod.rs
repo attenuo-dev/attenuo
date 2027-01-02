@@ -139,6 +139,24 @@ macro_rules! delegation_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of the table of the key history
+/// ([`crate::key_history`]), so that the one list makes both [`HISTORY_TENANT_TABLES`] and the
+/// row-level security statements of its migration.
+macro_rules! history_tenant_tables {
+    ($then:ident) => {
+        $then!("key_history")
+    };
+}
+
+/// Calls the macro `$then` with the name of the table of the connections of users (ADR-0046
+/// section 8), so that the one list makes both [`CONNECTION_TENANT_TABLES`] and the row-level
+/// security statements of its migration.
+macro_rules! connection_tenant_tables {
+    ($then:ident) => {
+        $then!("user_connections")
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -159,6 +177,7 @@ mod enable_encryption;
 mod encryption_rows;
 mod export_cursor;
 pub(crate) mod import;
+mod key_history;
 mod key_records;
 mod key_rows;
 mod leases;
@@ -189,6 +208,7 @@ pub use tenant_import::{tenant_import_between_for_tests, tenant_import_within_fo
 mod tenant_retention;
 mod tls;
 mod trust;
+mod user_connections;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -931,14 +951,32 @@ pub(crate) const TENANT_TABLES_23: &[&str] = &TABLES_23;
 /// The table of what a rewrap replaced, with a `tenant` column.
 pub(crate) const REPLACED_TENANT_TABLES: &[&str] = replaced_tenant_tables!(table_names);
 
-const ALL_TENANT_TABLES: [&str; TENANT_TABLES_23.len() + REPLACED_TENANT_TABLES.len()] =
+const TABLES_28: [&str; TENANT_TABLES_23.len() + REPLACED_TENANT_TABLES.len()] =
     joined(TENANT_TABLES_23, REPLACED_TENANT_TABLES);
+
+/// [`TENANT_TABLES`] as the migration of the replaced keys leaves them.
+pub(crate) const TENANT_TABLES_28: &[&str] = &TABLES_28;
+
+/// The table of the key history (`history_tenant_tables`).
+pub(crate) const HISTORY_TENANT_TABLES: &[&str] = history_tenant_tables!(table_names);
+
+const TABLES_31: [&str; TENANT_TABLES_28.len() + HISTORY_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_28, HISTORY_TENANT_TABLES);
+
+/// [`TENANT_TABLES`] as the migration of the key history leaves them.
+pub(crate) const TENANT_TABLES_31: &[&str] = &TABLES_31;
+
+/// The table of the connections of users, with a `tenant` column.
+pub(crate) const CONNECTION_TENANT_TABLES: &[&str] = connection_tenant_tables!(table_names);
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_31.len() + CONNECTION_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_31, CONNECTION_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
 /// tenants' audit chains from schema 14, the pending records from schema 15, the notices and
 /// the tenants' export cursors from schema 17, the tables of encryption keys from schema 21,
-/// then the delegated token keys and the replaced keys).
+/// then the delegated token keys, the replaced keys, the key history and the connections of users).
 /// The start-up check refuses a schema where one of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
@@ -1250,9 +1288,9 @@ pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the
 /// attempt.
 fn jitter(attempt: u32) -> Duration {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 1];
-    let _ = ring::rand::SystemRandom::new().fill(&mut b);
+    let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut b);
     Duration::from_millis((5 + u64::from(b[0]) * 20 / 255) * u64::from(attempt))
 }
 
@@ -1676,6 +1714,8 @@ struct TestCounters {
     after_fenced_read: Hook,
     /// The fault the next write transaction's `COMMIT` meets (`fail_next_write_commit`).
     write_commit_fault: std::sync::Mutex<Option<log::CommitFault>>,
+    /// [`with_connection_page`](PostgresLeaseStore::with_connection_page).
+    connection_page: Option<usize>,
     /// Run once in the next write transaction, after its statements, before its admission
     /// check and its `COMMIT`.
     before_write_commit: Hook,
@@ -2073,6 +2113,15 @@ impl PostgresLeaseStore {
     #[doc(hidden)]
     pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
         self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
+    /// Tests: how many connections a deletion of a user's reads at a time when it has to open
+    /// them ([`crate::sealed_connections`]).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_connection_page(mut self, rows: usize) -> Self {
+        self.counters.connection_page = Some(rows);
         self
     }
 
@@ -2692,8 +2741,8 @@ impl PostgresLeaseStore {
     /// (no pooler runs in the tests); the session settings compared by `check_session` are a
     /// second net, since a transaction-mode pooler drops startup options.
     fn check_backend_kept(&self) -> Result<(), AuditError> {
-        use ring::rand::SecureRandom;
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::rand::SecureRandom;
+        let random = aws_lc_rs::rand::SystemRandom::new();
         let deadline = Deadline::after(self.io_timeout());
         let mut first = self.pool.get()?;
         // Outside the pool, so that a pool of one connection can run the check.

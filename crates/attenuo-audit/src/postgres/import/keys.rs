@@ -75,6 +75,15 @@
 //! checked here, the digest is read back, and every trigger is checked on before the commit.
 //! The marker must keep its number: a node that compares it to the one it last saw would miss a
 //! shred if it went back.
+//!
+//! **The connections of users** (`user_connections`) are sealed values like the others, so check 2
+//! covers them, and they are copied with the other tables of values. A row keeps its id, its
+//! version and its `position`, and the sequence of Postgres goes on after the last number SQLite
+//! gave: a later sign-in has a higher one than every connection that was copied.
+//! `user_connections_guard` lets a row begin only as a sign-in makes it, connected and at version
+//! 1, and these have a life behind them. So its trigger is off for their insert, as for the
+//! forget markers. What it would check else, the times, [`connection_check`] checks before
+//! anything is written, with every form the table's `CHECK`s ask for.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -93,7 +102,10 @@ use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState};
 use crate::sealed_log::{DEK_CREATED_TOOL, KEY_RECORD_TOOLS};
 use crate::sqlite::import_source::{key_tenant, Source};
 use crate::store_copy::digest::{Digester, TableDigest, Value};
-use crate::store_copy::{refuse, ImportError, TableSpec, ENCRYPTION_SPECS, TABLES};
+use crate::store_copy::{
+    refuse, ImportError, TableSpec, ENCRYPTION_SPECS, TABLES, USER_CONNECTIONS,
+};
+use crate::user_connections::{check_provider, valid_connection_id, ConnectionState};
 
 const KEYS: &TableSpec = &ENCRYPTION_SPECS[0];
 const STATE: &TableSpec = &ENCRYPTION_SPECS[1];
@@ -638,6 +650,77 @@ pub(super) fn copy(
     }
     digests.push(digest.finish());
     Ok(digests)
+}
+
+/// Whether a row of `user_connections`, its values in the order of its spec, has the forms that
+/// the Postgres table takes, but for those of a sealed value and of a tag, which [`check`] judges
+/// ([`values_of`]). Its tenant was checked when the source was opened.
+pub(super) fn connection_check(values: &[Value]) -> Result<(), ImportError> {
+    let at = |column: &str| {
+        let i = USER_CONNECTIONS
+            .columns
+            .iter()
+            .position(|(c, _)| *c == column);
+        &values[i.expect("a column of the spec")]
+    };
+    let id = text(at("id"));
+    let refused = |what: &str| {
+        let id: String = id.chars().take(64).collect();
+        let why = format!("the connection {id:?} has {what}, which the Postgres store refuses");
+        Err(bad(USER_CONNECTIONS.name, text(at("tenant")), why))
+    };
+    if !valid_connection_id(id) {
+        return refused("an id that is not 32 lowercase hex digits");
+    }
+    if check_provider(text(at("provider"))).is_err() {
+        return refused("a provider that is not named as one can be");
+    }
+    for (column, most) in [("user_info", 8192), ("credential", 65536)] {
+        if text(at(column)).len() > most {
+            return refused(&format!("a {column} of more than {most} bytes"));
+        }
+    }
+    let connected = match ConnectionState::parse(text(at("state"))) {
+        Ok(state) => state == ConnectionState::Connected,
+        Err(_) => return refused("an unknown state"),
+    };
+    if connected == (*at("credential") == Value::Null) {
+        return refused("a credential that does not fit its state");
+    }
+    for column in ["version", "position"] {
+        if !matches!(at(column), Value::Int(1..)) {
+            return refused(&format!("a {column} below 1"));
+        }
+    }
+    for column in ["created_at", "updated_at"] {
+        if stored_time(text(at(column))).is_none() {
+            return refused(&format!(
+                "a time in {column} that is not one the stores keep"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copy the connections of users, `spec` in [`TABLES`], with the guard off that lets a row begin
+/// at version 1 only (module docs). Without a row no trigger is touched.
+pub(super) fn copy_connections(
+    source: &Source,
+    spec: &'static TableSpec,
+    tx: &mut Tx<'_>,
+    max_rows: usize,
+    bytes: &mut u64,
+    budget: Duration,
+) -> Result<TableDigest, ImportError> {
+    if source.count(spec)? == 0 {
+        return copy_table(source, spec, tx, max_rows, bytes, budget, 0);
+    }
+    let mut digest = None;
+    with_trigger_off(tx, budget, GuardOff::Connections, |tx| {
+        digest = Some(copy_table(source, spec, tx, max_rows, bytes, budget, 0)?);
+        Ok(())
+    })?;
+    Ok(digest.expect("the copy ended with its digest"))
 }
 
 /// Insert forget markers, each in its tenant's scope.

@@ -321,8 +321,9 @@ fn the_writes_are_durable_and_whole() {
     );
 }
 
-/// The migration on a schema of the version before that holds rows: one new table, empty, with
-/// its index, and no other table rewritten; a build of the version before does not run on it.
+/// The migration on a schema of version 22 that holds rows: one new table, empty, with its
+/// index, and no table of that version rewritten, by it or by the steps after it; a build of the
+/// version before does not run on it.
 #[test]
 fn the_migration_adds_one_table_and_rewrites_none() {
     let Some(base) = base("the_migration_adds_one_table_and_rewrites_none") else {
@@ -354,7 +355,8 @@ fn the_migration_adds_one_table_and_rewrites_none() {
                      ORDER BY c.relname) FROM pg_class c WHERE c.relkind = 'r' \
                      AND c.relnamespace = '{s}'::regnamespace \
                      AND c.relname NOT IN ('delegated_keys', 'cluster_in_force_entries', \
-                     'encryption_replaced', 'console_used_sign_ins', 'console_logins')"
+                     'encryption_replaced', 'console_used_sign_ins', 'console_logins', \
+                     'key_history', 'user_connections')"
                 ))
             })
             .unwrap()

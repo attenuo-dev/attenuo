@@ -58,6 +58,8 @@ const TABLES: &[&str] = &[
     "encryption_replaced",
     "delegated_keys",
     "sink_notes",
+    "key_history",
+    "user_connections",
 ];
 
 /// Tables that hold no `tenant` column on purpose, and so are not in [`TABLES`]: `(table, why)`.
@@ -119,6 +121,11 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
         "attenuo-audit/src/sqlite/restored.rs",
         "DELETE FROM budget_charges WHERE kind IN (?1, ?2, ?3)",
         "the same: what a revocation deletes, for the leases of every tenant",
+    ),
+    (
+        "attenuo-audit/src/sqlite/restored.rs",
+        "DELETE FROM user_connections",
+        "the same start: it ends the sign-ins of every tenant's users at tools",
     ),
     (
         "attenuo-audit/src/sqlite/approvals.rs",
@@ -354,6 +361,12 @@ const PG_NO_TENANT: &[(&str, &str, &str)] = &[
         "SELECT max(position) FROM approvals",
         "`attenuo store import`: the identity of `approvals.position` set past the largest \
          position copied; positions are numbered across every tenant",
+    ),
+    (
+        "attenuo-audit/src/postgres/import.rs",
+        "SELECT max(position) FROM user_connections",
+        "`attenuo store import`: the identity of `user_connections.position` set past the \
+         largest position copied; one identity numbers the sign-ins of every tenant",
     ),
     (
         "attenuo-audit/src/postgres/tls.rs",
@@ -664,6 +677,15 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "`attenuo store import`: its transactions check that the target is empty and read the \
          copy back for its digest, every tenant's rows; it writes each tenant's rows under \
          that tenant's setting, which platform scope does not replace",
+    ),
+    (
+        "attenuo-audit/src/postgres/key_history.rs",
+        "platform_snapshot",
+        1,
+        "whether a retained checkpoint or an anchor names a key, for the default tenant: over \
+         every chain without a key of its own, as the store's signing kids are counted, read \
+         with no fence because a standby asks at start-up too; the rows are read through \
+         `trust.rs` only",
     ),
     (
         "attenuo-audit/src/postgres/key_rows.rs",

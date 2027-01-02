@@ -35,7 +35,7 @@ use crate::tenancy::paths::{ReadFile, WrittenPlace};
 /// A tenant's files by canonical path, as read once for a build.
 #[derive(Default)]
 pub(crate) struct CheckedFiles {
-    files: BTreeMap<PathBuf, ReadFile>,
+    files: BTreeMap<PathBuf, Arc<ReadFile>>,
     written: BTreeMap<PathBuf, Arc<WrittenFile>>,
 }
 
@@ -63,7 +63,40 @@ pub(crate) struct DirState {
 impl CheckedFiles {
     /// Keep `file` as the file at `canonical`.
     pub(crate) fn insert(&mut self, canonical: PathBuf, file: ReadFile) {
-        self.files.insert(canonical, file);
+        self.files.insert(canonical, Arc::new(file));
+    }
+
+    /// Whether the file at `canonical` may be read as a secret file, by the owner and mode of the
+    /// handle its bytes came from ([`crate::tls::check_key_mode_of`]).
+    ///
+    /// # Errors
+    ///
+    /// Why not.
+    pub(crate) fn may_be_secret(&self, canonical: &Path) -> Result<(), String> {
+        let file = self.files.get(canonical).ok_or("the file was not read")?;
+        crate::tls::check_key_mode_of(file.uid, file.mode)
+    }
+
+    /// These files under other places: of each pair of `places`, the file at the first is kept as
+    /// the one at the second. The files the server writes stay as they are. `None` when a file is
+    /// not among these, or two would be at one place: they could differ in owner and mode, and one
+    /// of the two would then stand for both.
+    pub(crate) fn placed<'a>(
+        self,
+        places: impl Iterator<Item = (&'a Path, &'a Path)>,
+    ) -> Option<Self> {
+        let mut files: BTreeMap<PathBuf, Arc<ReadFile>> = BTreeMap::new();
+        for (at, place) in places {
+            let file = self.files.get(at)?;
+            let before = files.insert(place.to_owned(), Arc::clone(file));
+            if before.is_some_and(|before| !Arc::ptr_eq(&before, file)) {
+                return None;
+            }
+        }
+        Some(Self {
+            files,
+            written: self.written,
+        })
     }
 
     /// Keep `file` as the file at `canonical` that the server writes.
@@ -248,6 +281,26 @@ mod tests {
         });
     }
 
+    /// A file may be a secret's by its owner as well as by its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_is_judged_by_its_owner_too() {
+        let me = rustix::process::geteuid().as_raw();
+        let mut files = CheckedFiles::default();
+        for (name, uid, mode) in [
+            ("mine", me, 0o100_600),
+            ("theirs", me + 1, 0o100_600),
+            ("open", me, 0o100_604),
+        ] {
+            files.insert_bytes(PathBuf::from(name), b"a secret value", uid, mode);
+        }
+        let may = |name: &str| files.may_be_secret(Path::new(name));
+        assert_eq!(may("mine"), Ok(()));
+        assert!(may("theirs").unwrap_err().contains("is owned by uid"));
+        assert!(may("open").unwrap_err().contains("mode 0604"));
+        assert!(may("another").is_err());
+    }
+
     /// The modules a tenant's build (and a tenants reload's checks) reach, and how many lines
     /// with a direct call that reaches a file ([`CALLS`]) each has outside its tests, with why
     /// none is a tenant's file reached around the checked readers. A new one fails here: route it
@@ -283,6 +336,14 @@ mod tests {
         ),
         ("upstream_credentials.rs", 0, ""),
         ("config/token_brokers.rs", 0, ""),
+        ("config/connect.rs", 0, ""),
+        ("config/upstream_providers.rs", 0, ""),
+        ("connect/mod.rs", 0, ""),
+        ("connect/signed_in.rs", 0, ""),
+        ("connect/sessions.rs", 0, ""),
+        ("user_connection/settings.rs", 0, ""),
+        ("upstream_provider/mod.rs", 0, ""),
+        ("oidc_client/mod.rs", 0, ""),
         ("user_exchange/source.rs", 0, ""),
         ("user_exchange/settings.rs", 0, ""),
         ("user_exchange/broker.rs", 0, ""),

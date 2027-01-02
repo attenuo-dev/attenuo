@@ -155,6 +155,7 @@ impl Db {
                 return AppState::from_config_on_postgres(&cfg, clock, &pg, leader).map(Arc::new);
             }
             cfg.server.public_url = Some("https://attenuo.example".into());
+            cfg.admin.serve_on_main_listener = true;
             let storage = crate::state::Storage::Postgres {
                 config: Box::new(pg),
                 leader,
@@ -490,8 +491,12 @@ async fn a_takeover_with_the_same_settings_ends_no_session() {
     db.assert_kept(1, false, 1);
     let sessions = b.state().console_oidc().unwrap().sessions().clone();
     let now = b.state().now().unix_timestamp();
+    let asks = crate::console_oidc::lookups::Asks {
+        account: [7; 16],
+        of_tenants: false,
+    };
     let kept = b
-        .as_leader(async { sessions.peek([7; 32], now).await })
+        .as_leader(async { sessions.peek([7; 32], asks, now).await })
         .await
         .unwrap();
     assert_eq!(kept.unwrap().external_id.as_deref(), Some(ALICE));

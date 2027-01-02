@@ -21,7 +21,7 @@ The full list of known gaps is at the end of [design/server.md](../design/server
 
 Go through this before pointing anything real at the server.
 
-- [ ] `[dev] allow_root_mint` is `false` or absent. With it on, anyone holding the admin token can mint a root token for any user. When the admin API's listener (`[admin] listen`, else `[server] listen`) is not loopback the server refuses to start with it; `[dev] allow_root_mint_off_loopback` exists only for the docker-compose demo and must not appear in your config.
+- [ ] `[dev] allow_root_mint` is `false` or absent. With it on, anyone holding the admin token can mint a root token for any user. When another host reaches the admin API's listener (`[admin] listen`, else `[server] listen` or the host of `[server] public_url`, is not loopback) the server refuses to start with it; `[dev] allow_root_mint_off_loopback` exists only for the docker-compose demo and must not appear in your config.
 - [ ] Root tokens come from a real identity provider: `[[idps]]`, `[[agents]]`, `[[root_grants]]`. See [Identity providers](identity-providers.md). An entry with `[idps.id_jag_ceiling]` also has `credentials = ["id-jag"]`, or an agent that can present the issuer's ID tokens gets past the ceiling (the server warns at start).
 - [ ] Each person who operates the server has an `[[admin.operators]]` entry of their own with the least role they need (`attenuo admin operator new --name <name> --role viewer|operator|admin`), so the audit log names who acted; see [admin operators](#admin-operators). If you keep `[admin] token` (or `ATTENUO_ADMIN_TOKEN`, which overrides it), it is a long random value that is not in any example, not in version control and not shared with agents. Generate it with `openssl rand -hex 32`. When the server is [reachable from another host](../reference/config.md#what-counts-as-reachable-from-another-host), also through a proxy, it refuses to start with no admin credential at all, or with an `[admin] token` shorter than 32 bytes or a known placeholder. The server cannot tell whether a token was leaked.
 - [ ] Every agent that receives a token is an `[[agents]]` entry with its own secret or, to keep no shared secret on the server, its own public key (`jwks`, or `jwks_url` for keys the agent publishes itself, [`private_key_jwt`](identity-providers.md#a-key-instead-of-a-secret)): token exchanges authenticate as their `actor` (`[token] require_actor_auth`, on by default). Each secret is a new random value (`openssl rand -hex 32`), not one from `config/example.toml` or a demo: a server that is [reachable from another host](../reference/config.md#what-counts-as-reachable-from-another-host) refuses the published ones, at start and on an agents reload.
@@ -53,7 +53,7 @@ The routes fall into three groups:
 | `/admin/*` | Operators only |
 | `GET /healthz` | Your health checker |
 
-Without `[admin] listen`, `/admin` is on the same listener as everything else. On `127.0.0.1` that is fine for local use. Off loopback the admin tokens would be the only thing between the agents' network and "revoke any lease, reload policy, read the audit log", so the server refuses to start that way. Give the admin API a listener of its own:
+Without `[admin] listen`, `/admin` is on the same listener as everything else. On `127.0.0.1` that is fine for local use. When other hosts reach that listener, by its own address or through a proxy or a tunnel that `[server] public_url` names, the admin tokens would be the only thing between the agents' network and "revoke any lease, reload policy, read the audit log", so the server refuses to start that way. Give the admin API a listener of its own:
 
 ```toml
 [server]
@@ -67,7 +67,7 @@ listen = "127.0.0.1:9102"
 
 Operators then reach it on the host or over an SSH tunnel (`ssh -L 9102:127.0.0.1:9102 host`), and point the CLI's admin requests at it with `--admin-server` or `ATTENUO_ADMIN_SERVER` (`export ATTENUO_ADMIN_SERVER=http://127.0.0.1:9102`, then `attenuo lease revoke ...`), or the SDKs' `AdminClient("http://127.0.0.1:9102", token)`. The CLI sends only `/admin/*` there; everything else (`token exchange`, `call`, `tools`, `health`, the JWKS) keeps going to `--server`, the main URL, so there is no URL to switch between commands. On a private operator network, `listen` can be that interface's address; the admin token must then be a strong one, as for any listener off loopback. The admin console (`[admin_ui]`) has its own listener and is not affected.
 
-If something in front of the server already keeps `/admin/` away from agents (the reverse proxy below, or a container whose port is published on the host's loopback only), `[admin] serve_on_main_listener = true` keeps the admin API on the main listener off loopback; the server logs a warning at startup. Prefer `[admin] listen`: it holds even when the proxy is bypassed.
+If something in front of the server already keeps `/admin/` away from agents (the reverse proxy below, or a container whose port is published on the host's loopback only), `[admin] serve_on_main_listener = true` keeps the admin API on the main listener all the same; the server logs a warning at startup. Prefer `[admin] listen`: it holds even when the proxy is bypassed.
 
 Two other exposure points to think about:
 
@@ -94,9 +94,9 @@ attenuo.example.com {
 }
 ```
 
-This hides `/admin` from the public name for a server that serves it on the main listener (loopback, or `serve_on_main_listener`). Operators reach it on `127.0.0.1:8080` directly. With `[admin] listen` the block is not needed, and harmless.
+Behind such a proxy `[server] public_url` is its `https://` URL, so the server asks for one of the two keys above although it listens on `127.0.0.1`. With `[admin] listen` (the better choice) the `/admin/*` block is not needed, and harmless. With `serve_on_main_listener = true` the block is what hides `/admin` from the public name, and operators reach it on `127.0.0.1:8080` directly. With tenancy on, the same listener serves each tenant's `/t/<tenant>/admin/*` too, so hide that as well, with `@admin path_regexp ^/(t/[^/]+/)?admin/` in place of the `@admin` line above. A `path` with `/t/*/admin/*` is not enough: a `*` there stops at the next `/`.
 
-For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block. Untested.
+For nginx, the equivalent pieces are `proxy_pass http://127.0.0.1:8080;`, `proxy_buffering off;`, `proxy_http_version 1.1;` and a `location /admin/ { return 404; }` block (with tenancy on also `location ~ ^/t/[^/]+/admin/ { return 404; }`). Untested.
 
 attenuo builds the AuthZEN discovery document from `[server] public_url`, which is required whenever `listen` is not a loopback address, so a forged `Host` header cannot put another host's URLs into a document a shared cache might keep. Only on a loopback listener without `public_url` does it fall back to `Host`, and then it accepts only `localhost`, `127.0.0.1` or `[::1]` (with an optional port) and answers 400 `invalid_host` to anything else. It does not use `X-Forwarded-*` headers. The OAuth discovery documents and the `resource_metadata` of the proxy's 401 answers have no fallback: they are built from `public_url` only, and are off without it.
 
@@ -261,6 +261,10 @@ When TLS ends at a reverse proxy, attenuo never sees the client's certificate. `
 listen = "127.0.0.1:8080"
 public_url = "https://attenuo.example.com"
 
+[admin]
+# The admin API needs a listener of its own behind a public name (see above).
+listen = "127.0.0.1:9102"
+
 [server.forwarded_client_cert]
 # Plain HTTP. Bind it where only the proxy can reach it.
 listen = "127.0.0.1:8444"
@@ -384,6 +388,7 @@ nginx exposes the certificate as URL-encoded PEM (`$ssl_client_escaped_cert`), n
 attenuo is an inline, fail-closed decision point: when it is down or swamped, every agent's calls fail. Denial of service is still outside the [threat model](../spec/threat-model.md), but `[limits]` ([reference](../reference/config.md#limits)) gives one process some basic protection, all of it in-process and per server (one replica):
 
 - **In-flight cap.** `max_in_flight` (default 1024) requests are handled at once on the main listener; the next gets `503` `overloaded` with `Retry-After: 1` at once instead of waiting in a queue. `/healthz` and `/readyz` are never refused, so a busy server is not restarted for being busy. A streamed MCP answer stops counting once its headers are sent. The admin listener (`[admin] listen`) is not counted, which keeps revocation reachable while the main listener sheds. With tenancy on (experimental) the same holds for a revoke inside a tenant: each tenant has two places kept for its revokes, one set for all listeners, but on the main listener a revoke needs a place of `max_in_flight` too.
+- **Long request bodies.** `max_body_values` (default 100,000) is the most JSON values one body may have; more is `413`. Long bodies share a room, and one that finds none is `503` `overloaded`: at the default limits, by calculation, the bodies of the requests whose handlers run take at most about 3.2 GiB of memory ([the numbers](../reference/config.md#long-request-bodies)). If your agents send large tables, raise it and give the process more memory; if the process has little memory, lower it. If many of them send long bodies at the same time and get `503`, raise `long_body_rooms` (default 1): each step is about 2 GiB more.
 - **Deadlines.** Headers must arrive within `header_read_timeout_seconds` (30), which also closes idle kept-alive connections; bodies within `request_body_timeout_seconds` (30, else `408`); every answer except `/mcp/{server}` (a tenant's `/t/{tenant}/mcp/{server}` too) and `/admin/*` within `request_timeout_seconds` (60, else `503`). The proxy keeps its own upstream deadlines (`[proxy] upstream_connect_timeout_seconds`, `upstream_response_timeout_seconds`), and its streams stay open for as long as their leases are live.
 - **Rate limits per caller, off by default.** `mcp_requests_per_minute` per run, `authzen_search_requests_per_minute` (AuthZEN action search) per run and `token_requests_per_minute` per authenticated agent. Over the limit: `429` with `Retry-After`. Start at a few times the busiest legitimate rate and watch `requests_rate_limited_total`.
 - **Limits on failed sign-ins, on by default.** `token_unauthenticated_requests_per_minute` (default 1200) counts `POST /token` requests that authenticate no agent, and `admin_failed_auth_per_minute` (default 60) counts admin bearer tokens that are no admin credential, each per peer address. A request that signs in is never counted. Past either limit every such request from the address is `429` until its minute ends, a right credential's too, so a guess past the limit learns nothing. attenuo reads the TCP peer address, never `X-Forwarded-For`: behind a reverse proxy, a load balancer or a NAT every caller shares one address, and so one count. The defaults leave room for that, since only failures count; if many agents behind one address can fail at once (a secret rotated before the agents have it), raise the token limit, or set it to `0` and limit per client address at the proxy. The admin limit has no exemption for loopback: with a reverse proxy on the same host every caller is loopback. Put the admin API on a listener of its own (`[admin] listen`) so agents and the internet do not share its count (the [forwarding listener](#forwarded-client-certificates) has its own rule for the token limit).
@@ -487,7 +492,7 @@ Each replica reloads on its own, and a verifier that caches the JWKS may not see
    Reload every replica. The JWKS now lists both keys, old first. Wait until every cache has the new key (the JWKS cache time of your verifiers).
 2. Swap: point `private_key_pem_path` at the new key and set `previous_key_paths` to the old public key, as in step 2 above. Reload every replica. Tokens of either key verify everywhere.
 
-The reload swaps the signing key and the verifying keys in one step. Each request uses one set of keys from start to end. New tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key. Only the key settings are read from the file; other sections that differ are named in the answer as needing a restart. Three things keep the key the server started with until a restart, when they are on: the DPoP nonces (`[token] dpop_nonce`), the subject digests of `[telemetry]` and `[logging] redact_subjects`, and the cookies of console sign-ins in progress and known browsers (`[admin_ui.oidc]`). The reload names them under `kept_until_restart`.
+The reload swaps the signing key and the verifying keys in one step. Each request uses one set of keys from start to end. New tokens, approval tokens, audit checkpoints and prune anchors are signed with the new key. Only the key settings are read from the file; other sections that differ are named in the answer as needing a restart. Three things keep the key the server started with until a restart, when they are on: the DPoP nonces (`[token] dpop_nonce`), the subject digests of `[telemetry]` and `[logging] redact_subjects`, and the cookies of console sessions, sign-ins in progress and known browsers (`[admin_ui.oidc]`). The reload names them under `kept_until_restart`.
 
 An environment variable wins over the file at a reload, as at startup. While `ATTENUO__ISSUER__PRIVATE_KEY_PEM_PATH` is set, editing `private_key_pem_path` in the file does nothing; the reload warns about it. Change the file the variable names, or unset it and restart.
 
@@ -1232,14 +1237,15 @@ listen = "127.0.0.1:9100"
 |---|---|
 | `decisions_total{decision, reason}` | Allows and denies by reason code. A jump in one reason is the first sign of a misconfigured client, an expired lease population or a prompt-injected agent. |
 | `audit_append_errors_total` | Every one denied a call (`audit_error`). Should stay at 0. |
-| `requests_shed_total`, `requests_rate_limited_total{limit, cause}`, `request_timeouts_total{kind}` | `[limits]` at work: requests refused because `max_in_flight` were running, refused by a rate limit (`cause="table_full"` means `rate_limit_max_keys` is too small for the number of callers), and past a deadline. A steady rise in shed requests means the server is at capacity. |
+| `requests_shed_total`, `requests_rate_limited_total{limit, cause}`, `request_timeouts_total{kind}` | `[limits]` at work: requests refused because `max_in_flight` were running or because there was no room for a long body, refused by a rate limit (`cause="table_full"` means `rate_limit_max_keys` is too small for the number of callers), and past a deadline. A steady rise in shed requests means the server is at capacity. |
 | `client_auth_failures_total{kind, reason}`, `admin_auth_failures_total{reason}` | Failed sign-ins: `[[agents]]` and `[[peps]]` credentials refused, by the kind of credential, and admin bearer tokens refused. Each is also a warning in the log, at most once a minute per address (or per configured client), with the address, the client id (an unknown one cut short) and how many failures were left out since the last line. A steady rise from one address is someone guessing; a rise for one configured client is usually a stale secret or key. `requests_rate_limited_total{limit="token_unauthenticated"}` and `{limit="admin_failed_auth"}` show the limits refusing. |
 | `audit_append_shed_total{cause}` | Audit appends that failed fast instead of waiting for the writer: `timeout` (no answer within `[audit] append_timeout_seconds`, usually a stalled disk) or `queue_full`. Each denied a call with `audit_error`. Should stay at 0. |
 | `authorize_duration_seconds`, `proxy_stage_seconds{stage}` | Decision time and where it goes. |
 | `budget_exhausted_total{kind, at}`, `budget_charges_total{kind}`, `budget_refunds_total{source}` | Run limits (ADR-0010) being hit, spent and given back. `at="charge"` means two calls of one run raced for the last of a budget. |
 | `approvals_created_total`, `approvals_decided_total{outcome, by}`, `approvals_consumed_total{by}`, `approvals_expired_total` | The approval queue: created minus decided is what people still have to answer; expired attempts mean approvals answered too late. |
-| `results_recorded_total{label}`, `taint_matches_total{decision}` | Output labelling (ADR-0009): untrusted results coming in, and destructive calls that carry text copied from them. |
+| `results_recorded_total{label}`, `taint_matches_total{decision}`, `index_incomplete_decisions_total{decision}` | Output labelling (ADR-0009): untrusted results coming in, destructive calls that carry text copied from them, and decisions in runs that have read [more than the server indexed](writing-policies.md#when-a-run-has-read-more-than-the-server-indexed). |
 | `run_lock_wait_seconds` | Contention on the per-run lock (SR-55) between calls of one delegation run that has limits or keeps run usage. |
+| `turn_wait_seconds` | With tenancy on: how long policy work waits for its turn (`[limits] max_decisions_at_once`). Work waits only while other work of its own tenant runs, so a rise means that a tenant asks for more at once than its turns can do: one tenant with many calls is enough. |
 | `audit_checkpoint_last_timestamp_seconds`, `audit_wal_last_complete_timestamp_seconds`, `audit_wal_checkpoints_total{result}`, `audit_wal_backstops_total` | Signed checkpoints and the SQLite WAL checkpointer keeping up. |
 | `audit_sink_dropped_total`, `audit_sink_oldest_undelivered_timestamp_seconds` | Checkpoints not leaving the host. |
 | `audit_checkpoint_signer_failing`, `audit_unsigned_tail` | The checkpoint signer cannot sign (Vault down, say), and how many audit entries no checkpoint covers yet. The tail stays near `checkpoint_every` with a healthy signer; while the signer fails it grows, and at its bound the server refuses calls. Alert when `audit_checkpoint_signer_failing` is 1 for more than a minute. |
@@ -1296,10 +1302,74 @@ From the audit log (`GET /admin/audit`, `attenuo audit tail`):
 - Any `audit_error`, `lease_error` or `policy_error`. These are internal failures and every one denied a call.
 - Any `chain_not_issued`. The token's signature is good and its leases are live, but the lease store has another chain on record for them. The server records the chain before it hands out a token, so its own tokens do not get this answer. The reason means that the signing key was used somewhere else, or that the lease store was changed by something other than attenuo. The `warn` line `a chain is not the one this server issued for its leases` names the tenant, the run (`chain_id`), the hop and its lease; an action search and `GET /approvals/{id}` write that line and no `deny` record. If you cannot explain it, treat the key as known to someone else and follow the emergency steps at the end of [Key rotation](#key-rotation). An enforcement point that sends chains without a token gets a 403 with the same code, which says only that the chain it sent is not one this server issued.
 - `token.root` rows per user and agent. Root mints are the entry point of every chain.
-- `audit verify` on a schedule. It exits 2 on a broken chain or an invalid checkpoint, and 1 when it could not check (server unreachable, bad admin token).
+- `audit verify` on a schedule. It exits 2 on a broken chain or an invalid checkpoint, 3 when the log holds [records of a later version](../reference/cli.md#records-of-a-later-version) and nothing else is wrong, and 1 when it could not check (server unreachable, bad admin token). Alert on every status but 0.
 - The checkpoint `seq` should only grow. Compare each reading with the last.
 
 If you run a second system that needs to react to revocations, such as an AuthZEN PEP, it learns of a revocation when it asks. To tell it sooner, set [`[leases.notify]`](../reference/config.md#leasesnotify): the server then `POST`s a signed `lease.revoked` notice to a webhook after each revocation. Give it its own secret in `ATTENUO_LEASE_NOTIFY_SECRET`. The notice is a hint. It can be late or lost, so the PEP should still ask, or cache an allow only briefly. See [Revocation notices](../reference/authzen.md#revocation-notices).
+
+### Responding to an alert
+
+Map the example owners below to your own on-call rotation before enabling the
+rules. Route by alert name and the target's environment and cluster labels.
+The sample `runbook_url` links follow the main branch. For a pinned deployment,
+point them at the matching revision of this guide.
+
+Record the affected target, the UTC interval and any recent deployment or
+configuration change. Keep tokens, raw arguments and private keys out of incident
+tickets. Confirm scrapes still arrive before treating a quiet graph as recovery.
+
+#### AttenuoAuditAppendFailed
+
+The service operator should check `/readyz`, storage errors, free space and
+database connectivity on the affected node. An append failure can deny a call.
+Escalate persistent failures to the database operator. If verification fails,
+preserve the files and involve the security responder before any repair. Check
+that new entries appear, `attenuo audit verify` succeeds and the error counter
+stops increasing under traffic.
+
+#### AttenuoAuditSinkDropped
+
+The operator of the checkpoint destination should check delivery errors,
+credentials and the age of the oldest undelivered checkpoint. This counter
+tracks dropped queued checkpoints, not deleted audit rows. Escalate to the
+audit owner if the destination cannot confirm receipt. Check the queue drains,
+the drop counter stops growing and a newer checkpoint arrives off the host for
+each affected chain.
+
+#### AttenuoCheckpointStale
+
+The signing service operator should compare the signed sequence and timestamp
+with recent decisions on this target, the unsigned tail and
+`attenuo_audit_checkpoint_signer_failing`. Check access to the configured signer.
+If the log reports an inconsistent row, follow
+[the bad audit row procedure](#when-the-checkpoint-signer-finds-a-bad-audit-row)
+and involve the security responder. Confirm a new signed checkpoint verifies
+and the unsigned tail falls while decisions continue.
+
+#### AttenuoWalCheckpointStale
+
+The SQLite host operator should check disk latency, free space and long-running
+read transactions. Escalate to the storage owner if the WAL keeps growing or
+space runs low. Never remove a live WAL. Confirm the last complete checkpoint
+timestamp advances and WAL growth settles. This check concerns SQLite writes,
+separate from signing the audit log.
+
+#### AttenuoBudgetExhaustedSpike
+
+The calling application's owner should break down
+`attenuo_budget_exhausted_total` by `kind` and `at`, then compare retries and
+recent changes to delegation limits. Stop a retry loop at the caller. Escalate
+unexpected activity to the security responder before considering any limit
+increase. Check that the refusal rate returns to its usual range under
+comparable traffic and intended limits still hold.
+
+#### AttenuoRunLockWaitHigh
+
+The application owner should compare concurrency within a run with request
+latency and the rate of calls. Reduce unnecessary parallel work on that run.
+If unrelated runs slow down too, involve the service operator to check CPU
+and storage contention. Confirm the p99 wait falls below the configured
+threshold at comparable load.
 
 ## Upgrades
 
@@ -1360,7 +1430,10 @@ Rules that follow from this:
 - **Version 26** changes nothing in a SQLite file. It is a step of the experimental Postgres store: room for a second ceiling of an audit key that is dropped twice. A build that reads only version 25 refuses the file afterwards.
 - **Version 27** adds one empty table, `sink_notes`: for each audit chain and each `[audit.sink]` it was used with, the newest checkpoint that the sink took. No other table is read or changed, so the step takes the same time on a large file. On Postgres it changes nothing. A build that reads only version 26 refuses the file afterwards.
 - **Version 28** changes nothing in a SQLite file. It is a step of the experimental Postgres store: an empty table for the wrapped keys that a rotation of the customer's key replaces. A build that reads only version 27 refuses the file afterwards.
-- **Version 29** drops the table `console_logins`: a console sign-in in progress has no row any more, it is kept in the browser's login cookie ([ADR-0050](../decisions/0050-console-sign-in-without-a-stored-start.md)). It adds the empty table `console_used_sign_ins` (the SHA-256 of the `state` of each sign-in that was used, for 20 minutes) and the column `cancel_counter` on `console_scim_state`. Whoever is signing in to the console during the upgrade starts again; sessions go on. No other table is read or changed. A build that reads only version 28 refuses the file afterwards.
+- **Version 29** drops the table `console_logins`: a console sign-in in progress has no row any more, it is kept in the browser's login cookie ([ADR-0050](../decisions/0050-console-sign-in-without-a-stored-start.md)). It adds the empty table `console_used_sign_ins` (the SHA-256 of the `state` of each sign-in that was used, for 20 minutes) and the column `cancel_counter` on `console_scim_state`. Whoever is signing in to the console during the upgrade starts again. No other table is read or changed. A build that reads only version 28 refuses the file afterwards.
+- **Version 30** adds the column `left_out` to `run_labels` and the columns `index_incomplete` and `args_left_out` to `approvals`: whether a run has read [more than the server indexed](writing-policies.md#when-a-run-has-read-more-than-the-server-indexed), and what an approval shows of it. No row is rewritten. A run in progress during the upgrade counts as one that has. A build that reads only version 29 refuses the file afterwards.
+- **Version 31** adds one empty table, `key_history`, for the history of the signing keys: which key signed the audit log or the tokens, from when on, and where it was held. Triggers let a row only be added, one after the other. No server writes the table yet. No other table is read or changed, so the step takes the same time on a large file. A build that reads only version 30 refuses the file afterwards.
+- **Version 32** adds one empty table, `user_connections`, for the sign-ins of users at the tools behind attenuo ([ADR-0046](../decisions/0046-per-user-upstream-credentials.md) section 8), with indexes and with triggers that keep whose a row is. No server writes it yet. Once one does, the user and the token are stored only encrypted. No other table is read or changed, so the step takes the same time on a large file. A build that reads only version 31 refuses the file afterwards.
 - Several servers on one file are already ruled out by the lock, so a migration never races a running server.
 
 **Run limits need every server on 0.1.0 or later.** A `limits` block in a capability is an open field that older servers accept and ignore, so a token whose budget says "at most 2 payments" is unlimited when an older binary checks it (any build from `main` before run limits landed on 2026-10-24). Nothing fails and nothing is logged: the decision record of the old server simply has no `budget` member. Until every replica, and every external PEP that reads `limits`, runs 0.1.0 or later, do not rely on a limit for safety; use a Cedar `forbid` for the same call, or an approval, and add the limit on top. Check the mixed-version window with `attenuo audit tail --json`: a `decision` record for a limited capability without `budget` came from an old server. (The injection-suite runner probes for this before its limits arms and refuses to run them against an old server.)

@@ -10,6 +10,9 @@ use serde_json::Value;
 use super::*;
 use crate::config::{Config, TenancySection};
 
+#[path = "connect_settings_tests.rs"]
+mod connect_settings_tests;
+
 /// A tenants directory, a platform config with tenancy on over it, and helpers.
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -36,7 +39,7 @@ impl Fixture {
         std::fs::create_dir(&keys).unwrap();
         let mut config = Config::from_toml(&format!(
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{}\"\n",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n",
             admin_token()
         ))
         .unwrap();
@@ -1400,7 +1403,6 @@ async fn a_reload_refuses_a_published_example_secret_and_keeps_the_earlier_files
     for section in ["agents", "peps"] {
         let mut f = Fixture::new();
         f.config.server.listen = "0.0.0.0:0".parse().unwrap();
-        f.config.admin.serve_on_main_listener = true;
         full_tenant(&f, "acme");
         let (app, state) = server(&f);
         let spec = || {
@@ -1646,7 +1648,7 @@ async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
     let db = f.dir.with_file_name("audit.sqlite");
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-         [audit]\nsqlite_path = {:?}\n[admin]\ntoken = \"{}\"\n\
+         [audit]\nsqlite_path = {:?}\n[admin]\nserve_on_main_listener = true\ntoken = \"{}\"\n\
          [tenancy]\nenabled = true\ndirectory = {:?}\nkeys_directory = {:?}\n\
          egress_allow = [\"10.0.0.0/8\"]\n",
         db.display().to_string(),
@@ -1688,8 +1690,8 @@ async fn tenancy_on_in_a_config_file_starts_on_an_enabled_store() {
 
 /// A path in a tenant file is never followed through a link it wrote: what the loaded config
 /// holds is the canonical file that was checked, while its name is the one written. The same
-/// content at another place is the same file by its digest, and a build refuses it until the
-/// tenant is loaded again.
+/// content at another place is the same file by its digest: a build is given it under the place
+/// that was checked, until the tenant is loaded again. Another content there is refused.
 #[cfg(unix)]
 #[test]
 fn the_loaded_config_holds_the_checked_path() {
@@ -1705,8 +1707,16 @@ fn the_loaded_config_holds_the_checked_path() {
     f.file("acme", "other/policy.cedar", POLICY);
     std::fs::remove_file(f.root("acme").join("via")).unwrap();
     std::os::unix::fs::symlink(f.root("acme").join("other"), f.root("acme").join("via")).unwrap();
+    let files = spec::read_checked(&f.dir, &spec).unwrap();
+    crate::tenancy::files::with_checked(std::sync::Arc::new(files), || {
+        assert_eq!(crate::tenancy::files::read_to_string(p).unwrap(), POLICY);
+        let there = f.root("acme").join("other/policy.cedar");
+        assert!(crate::tenancy::files::read_to_string(&there).is_err());
+    });
+    f.file("acme", "other/policy.cedar", &format!("{POLICY}\n"));
     let why = spec::read_checked(&f.dir, &spec).err().unwrap().to_string();
-    assert!(why.contains("resolves elsewhere"), "{why}");
+    assert!(why.contains("not the files that were checked"), "{why}");
+    f.file("acme", "other/policy.cedar", POLICY);
     let again = f.load("acme").unwrap();
     assert_eq!(again.files, spec.files);
     assert!(!again.same_places(&spec));
@@ -2264,6 +2274,24 @@ pub(super) fn files_beside_the_policies() -> Vec<(String, String)> {
             ),
         ));
     }
+    all.push((
+        "[[connect.sign_in]] `company` client_secret_path".to_owned(),
+        "[[connect.sign_in]]\nname = \"company\"\nidp = \"https://idp.example.com\"\n\
+         client_id = \"attenuo\"\nclient_secret_path = \"{}\""
+            .to_owned(),
+    ));
+    for (key, other) in [
+        ("client_secret_path", ""),
+        ("ca_pem_path", "client_secret_path = \"other\"\n"),
+    ] {
+        all.push((
+            format!("[[upstream_providers]] `tracker` {key}"),
+            format!(
+                "[[upstream_providers]]\nname = \"tracker\"\nclient_id = \"attenuo\"\n\
+                 {other}{key} = \"{{}}\""
+            ),
+        ));
+    }
     for section in ["agents", "peps"] {
         for key in [
             "ca_pem_path",
@@ -2546,4 +2574,604 @@ fn a_start_warns_of_who_can_change_the_tenants_directory() {
             assert_eq!(super::others_can_change(owner, 0o1755, 7, above), others);
         }
     }
+}
+
+/// `n` `[[section]]` entries, each with an id or name of its own and what `more` adds.
+fn entries(section: &str, key: &str, n: usize, more: impl Fn(usize) -> String) -> String {
+    (0..n)
+        .map(|i| format!("[[{section}]]\n{key} = \"e{i:05}\"\n{}\n", more(i)))
+        .collect()
+}
+
+/// A tenant's file with a list over its bound is refused with the list and the bound, before a
+/// path it names is opened, and for the cluster report too. The other tenants load, and the
+/// same list in the platform's own config is not bounded.
+#[test]
+fn a_tenant_file_with_too_long_a_list_is_refused_and_the_others_load() {
+    let mut f = Fixture::new();
+    full_tenant(&f, "acme");
+    let missing = |_| "ca_pem_path = \"no-such-file.pem\"".to_owned();
+    f.write("globex", &entries("agents", "id", 10_001, missing));
+    let why = f.refused("globex");
+    assert!(
+        why.contains("[[agents]] has 10001 entries; at most 10000 are allowed"),
+        "{why}"
+    );
+    let id = attenuo_core::TenantId::parse("globex").unwrap();
+    let reported = spec::files_state(&f.dir, &id).unwrap_err();
+    assert!(reported.contains("at most 10000"), "{reported}");
+    f.load("acme").unwrap();
+
+    f.config.agents = (0..10_001)
+        .map(|i| crate::config::AgentConfig::with_secret_sha256(format!("e{i}"), hex64('a')))
+        .collect();
+    crate::clientauth::ClientRules::from_config(&f.config)
+        .check(&f.config.agents, &[], time::OffsetDateTime::now_utc())
+        .unwrap();
+    f.load("acme").unwrap();
+}
+
+/// A tenant whose file names a path, or an agent an id, of many megabytes is refused or warned
+/// about in few words: the reason keeps its start and its end, for a load, for the cluster report
+/// and for a build.
+#[test]
+fn a_reason_with_a_path_of_many_megabytes_is_short() {
+    let f = Fixture::new();
+    let long = "A".repeat(3 * 1024 * 1024);
+    f.write(
+        "acme",
+        &format!("[policy]\npolicies_path = \"../{long}\"\n"),
+    );
+    let starts = "tenant `acme`: [policy] policies_path `../AAAA";
+    let ends = "AAAA` holds `..`: a tenant file names only files inside its own directory";
+    let fits = |why: &str| {
+        assert!(why.len() < 1_200, "{} bytes", why.len());
+        assert!(why.starts_with(starts) && why.ends_with(ends), "{why}");
+        assert!(why.contains("characters left out"), "{why}");
+    };
+    fits(&f.refused("acme"));
+    fits(&f.load_here("acme").unwrap_err());
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    fits(&spec::files_state(&f.dir, &id).unwrap_err());
+
+    // A refusal by the checks of the sections, which name an entry by its id.
+    let twice = format!("[[agents]]\nid = \"{}\"\n", "b".repeat(1024 * 1024)).repeat(2);
+    f.write("acme", &twice);
+    let why = f.refused("acme");
+    assert!(why.len() < 1_200, "{} bytes", why.len());
+    assert!(why.contains("[[agents]]"), "{why}");
+
+    // A build finds another file than the one that was loaded.
+    full_tenant(&f, "beta");
+    let spec = f.load("beta").unwrap();
+    f.write(
+        "beta",
+        &format!("[policy]\npolicies_path = \"../{long}\"\n"),
+    );
+    let Err(e) = spec::read_checked(&f.dir, &spec) else {
+        panic!("the other file is taken");
+    };
+    assert!(e.to_string().len() < 1_200);
+}
+
+/// The files of one tenant have at most 64 MiB together, `tenant.toml` included: with more, no
+/// byte of the file that would pass it is read, for a load, for the cluster report and for a
+/// build. The files here are sparse, as a file of a tenant may be. Each is counted once,
+/// whatever number of keys name it, and the other tenants load.
+#[test]
+fn the_files_of_a_tenant_have_a_bound_together() {
+    use crate::tenancy::paths::AFTER_SIZE;
+    const MIB: u64 = 1024 * 1024;
+    let f = Fixture::new();
+    full_tenant(&f, "beta");
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let sized = |name: &str, len: u64| {
+        let file = std::fs::File::create(f.root("acme").join(name)).unwrap();
+        file.set_len(len).unwrap();
+    };
+    let agents = |files: &[&str]| -> String {
+        let of = |(i, name): (usize, &&str)| {
+            format!("[[agents]]\nid = \"a{i}\"\nca_pem_path = \"{name}\"\n")
+        };
+        files.iter().enumerate().map(of).collect()
+    };
+    let report = || spec::files_state(&f.dir, &id).map(|s| s.files.iter().count());
+    // How many files were opened and found small enough to read.
+    let read = |run: &dyn Fn()| {
+        let n = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&n);
+        AFTER_SIZE
+            .with(|h| *h.borrow_mut() = Some(Box::new(move || counted.set(counted.get() + 1))));
+        run();
+        AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+        n.get()
+    };
+    let too_much = "with it the tenant's files have more than 67108864 bytes together, which is \
+                    the most for tenant.toml and all the files it names";
+
+    // `tenant.toml` counts once, also where a key names it.
+    let toml = agents(&["a", "b", "c", "tenant.toml", "d"]);
+    f.write("acme", &toml);
+    for name in ["a", "b", "c"] {
+        sized(name, 16 * MIB);
+    }
+    sized("d", 16 * MIB - toml.len() as u64);
+    assert_eq!(report(), Ok(5));
+    // Its second read, the fifth of all, takes no more than the first one did.
+    let (path, calls) = (f.root("acme").join("tenant.toml"), std::cell::Cell::new(0));
+    AFTER_SIZE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_len(MIB).unwrap();
+            }
+        }));
+    });
+    let grown = report();
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    let changed = "tenant `acme`: tenant.toml changed while the tenant's files were read";
+    assert_eq!(grown, Err(changed.to_owned()));
+
+    // Room to the last byte: three files of 16 MiB, one of them named twice, and the rest.
+    let toml = agents(&["a", "b", "a", "c", "d"]);
+    f.write("acme", &toml);
+    for name in ["a", "b", "c"] {
+        sized(name, 16 * MIB);
+    }
+    let rest = 16 * MIB - toml.len() as u64;
+    sized("d", rest);
+    assert_eq!(report(), Ok(5));
+
+    // One byte more.
+    sized("d", rest + 1);
+    let want = format!("tenant `acme`: `d`: {too_much}");
+    let reads = read(&|| assert_eq!(report(), Err(want.clone())));
+    assert_eq!(reads, 4, "tenant.toml, a, b and c");
+    let reads = read(&|| assert_eq!(f.load_here("acme").unwrap_err(), want));
+    assert_eq!(reads, 4, "tenant.toml, a, b and c");
+    f.load("beta").unwrap();
+
+    // A file that grows once its size was taken is not read on.
+    sized("d", rest);
+    let (d, calls) = (f.root("acme").join("d"), std::cell::Cell::new(0));
+    AFTER_SIZE.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 5 {
+                let file = std::fs::File::options().write(true).open(&d).unwrap();
+                file.set_len(64 * MIB).unwrap();
+            }
+        }));
+    });
+    let grown = report();
+    AFTER_SIZE.with(|h| *h.borrow_mut() = None);
+    assert_eq!(
+        grown,
+        Err("tenant `acme`: `d` grew while it was read".to_owned())
+    );
+
+    // A file that the server writes counts for a load, which reads it.
+    let toml =
+        format!("{toml}[[agents]]\nid = \"s\"\ntls_client_spiffe_bundle_state_path = \"state\"\n");
+    f.write("acme", &toml);
+    sized("d", 16 * MIB - toml.len() as u64 - 10);
+    f.secret("acme", "state", "0123456789");
+    let why = f.load_here("acme").unwrap_err();
+    assert!(!why.contains(too_much), "{why}");
+    f.secret("acme", "state", "0123456789a");
+    let want = format!("tenant `acme`: `state`: {too_much}");
+    assert_eq!(f.load_here("acme").unwrap_err(), want);
+
+    // The build of a tenant that was loaded, whose files changed since.
+    let upstream = |name: &str| {
+        f.secret("beta", name, "upstream-credential-value\n");
+        format!(
+            "[[upstreams]]\nname = \"{name}\"\nurl = \"https://mcp.example.com/mcp\"\n\
+             [upstreams.credential]\nkind = \"bearer\"\nsecret_path = \"{name}\"\n"
+        )
+    };
+    let names = ["a", "b", "c", "d"];
+    f.write("beta", &names.map(upstream).concat());
+    let spec = f.load("beta").unwrap();
+    spec::read_checked(&f.dir, &spec).unwrap();
+    for name in names {
+        let mut file = std::fs::File::options();
+        let file = file.write(true).open(f.root("beta").join(name)).unwrap();
+        file.set_len(16 * MIB).unwrap();
+    }
+    match spec::read_checked(&f.dir, &spec) {
+        Err(spec::NotAsChecked::Refused(why)) => assert!(why.ends_with(too_much), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // Its `tenant.toml` has too long a list now: no path of it is followed.
+    let many = "[[agents]]\nid = \"a\"\nca_pem_path = \"no-such-file\"\n".repeat(10_001);
+    f.write("beta", &many);
+    match spec::read_checked(&f.dir, &spec) {
+        Err(spec::NotAsChecked::Refused(why)) => {
+            assert_eq!(
+                why,
+                "[[agents]] has 10001 entries; at most 10000 are allowed"
+            );
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// A file with the most entries of every list that is compared with another one loads in a few
+/// seconds, also in a build without optimisations. The bound is far above that, for a busy
+/// machine. That no list is walked once for each entry of another is for a test with longer
+/// ones: `clientauth::tests::a_long_list_of_clients_is_checked_and_searched_in_bounded_time`.
+#[test]
+fn the_longest_lists_of_a_tenant_file_load_in_bounded_time() {
+    let f = Fixture::new();
+    f.file("acme", "policy.cedar", POLICY);
+    let sha = |i| format!("secret_sha256 = \"{i:064x}\"");
+    for i in 0..1_024 {
+        f.secret("acme", &format!("s/{i}"), "upstream-credential-value\n");
+    }
+    let mut toml = String::from("[policy]\npolicies_path = \"policy.cedar\"\n");
+    toml += &entries("agents", "id", 10_000, sha);
+    toml += &entries("peps", "id", 10_000, |i| sha(i + 10_000));
+    toml += &entries("root_grants", "agent", 10_000, |_| {
+        "issuer = \"https://idp.example.com/0\"\ncapabilities = [\"github:*\"]".to_owned()
+    });
+    for i in 0..32 {
+        toml += &format!(
+            "[[idps]]\nissuer = \"https://idp.example.com/{i}\"\n\
+             jwks_url = \"https://idp.example.com/{i}/jwks\"\n[idps.client_ids]\n"
+        );
+        // The last agents, as many as the parts of the file allow.
+        for a in 8_600..10_000 {
+            toml += &format!("e{a:05} = \"c\"\n");
+        }
+    }
+    toml += &entries("upstreams", "name", 1_024, |i| {
+        format!(
+            "url = \"https://mcp.example.com/mcp\"\n[upstreams.credential]\n\
+             kind = \"bearer\"\nsecret_path = \"s/{i}\""
+        )
+    });
+    f.write("acme", &toml);
+    let started = std::time::Instant::now();
+    let spec = f.load("acme").unwrap();
+    let took = started.elapsed();
+    assert_eq!(spec.file.agents.len(), 10_000);
+    assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    eprintln!("loaded in {took:?}");
+}
+
+/// A `tenant.toml` of 4 MiB loads, one with a byte more is not read, and the refusal says how
+/// large it is: at a load, for the cluster report and when the tenant's state is built.
+#[test]
+fn a_tenant_toml_has_at_most_4_mib() {
+    let f = Fixture::new();
+    full_tenant(&f, "acme");
+    let toml = f.root("acme").join(spec::TENANT_FILE);
+    let text = std::fs::read_to_string(&toml).unwrap() + "\n# ";
+    let id = attenuo_core::TenantId::parse("acme").unwrap();
+    let of = |bytes: usize| {
+        std::fs::write(&toml, text.clone() + &"x".repeat(bytes - text.len())).unwrap();
+    };
+    of(4 * 1024 * 1024);
+    let loaded = f.load("acme").unwrap();
+    spec::files_state(&f.dir, &id).unwrap();
+    spec::read_checked(&f.dir, &loaded).map(drop).unwrap();
+
+    of(4 * 1024 * 1024 + 1);
+    let why = "tenant.toml is larger than 4194304 bytes (it has 4194305)";
+    assert!(f.refused("acme").ends_with(why), "{}", f.refused("acme"));
+    assert!(spec::files_state(&f.dir, &id)
+        .map(drop)
+        .unwrap_err()
+        .ends_with(why));
+    let now = spec::read_checked(&f.dir, &loaded).map(drop).unwrap_err();
+    assert!(now.to_string().contains(why), "{now}");
+}
+
+/// The tool catalog and the schema of a tenant's policies have the bound of `tenant.toml` too, and
+/// another file has the one of every file.
+#[test]
+fn the_catalog_and_the_schema_of_a_tenant_have_at_most_4_mib() {
+    let f = Fixture::new();
+    f.file("acme", "policy.cedar", POLICY);
+    for (key, name, text) in [
+        ("catalog_path", "tools.json", "{}".to_owned()),
+        (
+            "schema_path",
+            "s.cedarschema",
+            attenuo_policy::DEFAULT_SCHEMA.to_owned(),
+        ),
+    ] {
+        let of = |bytes: usize| {
+            let text = text.clone() + &" ".repeat(bytes - text.len());
+            f.file("acme", name, &text);
+        };
+        f.write(
+            "acme",
+            &format!("[policy]\npolicies_path = \"policy.cedar\"\n{key} = \"{name}\"\n"),
+        );
+        of(4 * 1024 * 1024);
+        f.load("acme").unwrap();
+        of(4 * 1024 * 1024 + 1);
+        let why = format!("`{name}` is larger than 4194304 bytes (it has 4194305)");
+        assert!(f.refused("acme").ends_with(&why), "{}", f.refused("acme"));
+    }
+}
+
+/// A path counts as long as the file it leads to has it, for each entry that names it.
+#[cfg(unix)]
+#[test]
+fn the_resolved_paths_of_a_tenant_have_a_bound_together() {
+    let f = Fixture::new();
+    let ca = rcgen::generate_simple_self_signed(["ca.test".to_owned()]).unwrap();
+    let deep = format!("{}/", "d".repeat(127)).repeat(8) + "ca.pem";
+    std::fs::create_dir_all(f.root("acme").join(&deep).parent().unwrap()).unwrap();
+    f.file("acme", &deep, &ca.cert.pem());
+    std::os::unix::fs::symlink(&deep, f.root("acme").join("ca")).unwrap();
+    let agents = |n: usize| {
+        entries("agents", "id", n, |i| {
+            format!("jwks_url = \"https://idp.example.com/{i}\"\nca_pem_path = \"ca\"")
+        })
+    };
+    assert_eq!(deep.len(), 1_030);
+    let most = 4 * 1024 * 1024 / deep.len();
+    f.write("acme", &agents(most));
+    f.load("acme").unwrap();
+    f.write("acme", &agents(most + 1));
+    let why = f.refused("acme");
+    let bytes = (most + 1) * deep.len();
+    assert!(
+        why.contains(&format!(
+            "tenant.toml names files whose paths, with links resolved, take {bytes} bytes up to \
+             [[agents]] `"
+        )) && why.ends_with("ca_pem_path; at most 4194304 are allowed for all of them"),
+        "{why}"
+    );
+}
+
+/// The entries that check CRLs the same way count once, however their paths are written.
+#[test]
+fn a_tenant_has_a_bounded_number_of_crl_settings() {
+    let mut f = Fixture::new();
+    f.config.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+        listen: "[::1]:18110".parse().unwrap(),
+        trusted_peers: vec!["127.0.0.1".into()],
+    });
+    for name in (0..32).map(|i| format!("{i}.crl")).chain(["ca.pem".into()]) {
+        f.file("acme", &name, "not read yet");
+    }
+    let list = |section: &str, n: usize, keys: &dyn Fn(usize) -> String| {
+        entries(section, "id", n, |i| {
+            format!("tls_client_ca_pem_path = \"ca.pem\"\n{}", keys(i))
+        })
+    };
+    // The file, then the two rules: 32 times 4.
+    let of = |i: usize| {
+        let rule = |bit: usize| ["refuse", "allow"][i / bit % 2];
+        format!(
+            "tls_client_crl_paths = [\"{}{}.crl\"]\ntls_client_crl_stale = \"{}\"\n\
+             tls_client_crl_missing = \"{}\"",
+            ["", "./"][i / 128 % 2],
+            i % 32,
+            rule(32),
+            rule(64)
+        )
+    };
+    let refused = |toml: String| {
+        f.write("acme", &toml);
+        f.refused("acme")
+    };
+    let over = "different sets of CRL settings";
+    let why = refused(list("agents", 1_000, &of));
+    assert!(!why.contains(over), "{why}");
+    let two = |_: usize| "tls_client_crl_paths = [\"0.crl\", \"1.crl\"]".to_owned();
+    let pep = list("peps", 1, &two).replace("id = \"e", "id = \"p");
+    let why = refused(list("agents", 128, &of) + &pep);
+    assert!(
+        why.ends_with(
+            "tenant.toml has 129 different sets of CRL settings (tls_client_ca_pem_path with the \
+             tls_client_crl_ keys of an entry); at most 128 are allowed"
+        ),
+        "{why}"
+    );
+    let why = refused(list("agents", 127, &of) + &pep);
+    assert!(!why.contains(over), "{why}");
+    // The rules that an entry leaves out are the ones it has: 32 files under both defaults, then
+    // as often under neither, and 64 pairs of files.
+    let plain = |i: usize| of(i).lines().next().unwrap().to_owned();
+    let without = |i: usize| match i {
+        0..32 => of(i),
+        32..64 => of(i + 64),
+        _ => format!(
+            "tls_client_crl_paths = [\"{}.crl\", \"{}.crl\"]",
+            i % 32,
+            (i + i / 32) % 32
+        ),
+    };
+    let same = list("peps", 32, &plain).replace("id = \"e", "id = \"p");
+    let why = refused(list("agents", 128, &without) + &same);
+    assert!(!why.contains(over), "{why}");
+    let why = refused(list("agents", 128, &without) + &pep.replace("1.crl", "9.crl"));
+    assert!(why.contains(over), "{why}");
+}
+
+/// What names a path in a refusal is made for each path, so it has no more of an id than an
+/// operator reads.
+#[test]
+fn the_name_of_a_path_field_is_short() {
+    let long = "i".repeat(1_000_000);
+    let file: spec::TenantFile = toml::from_str(&format!(
+        "[[agents]]\nid = \"{long}\"\ntls_client_crl_paths = [\"a\", \"b\"]\n\
+         ca_pem_path = \"c\"\n[[token_brokers]]\nname = \"{long}\"\n\
+         token_url = \"https://idp.example.com/t\"\ngrant = \"jwt_bearer\"\n\
+         assertion_audience = \"a\"\nidp = \"i\"\nclient_id = \"x\"\n\
+         client_auth = \"client_secret_basic\"\nclient_secret_path = \"s\"\n\
+         ca_pem_path = \"c\"\n[[audit.export]]\nname = \"{long}\"\nformat = \"webhook\"\n\
+         url = \"https://idp.example.com/e\"\nca_pem_path = \"c\"\n"
+    ))
+    .unwrap();
+    let marks = spec::path_marks_for_tests(&file);
+    assert_eq!(marks.len(), 5, "{}", marks.len());
+    assert!(marks.keys().all(|field| field.len() < 500));
+}
+
+/// The bound on the parts of a file holds wherever it is parsed, before it is: this one has more
+/// parts than are allowed and would not parse. The other tenants load, and the platform's own
+/// config is not counted.
+#[test]
+fn a_tenant_toml_is_counted_before_it_is_parsed() {
+    let mut f = Fixture::new();
+    full_tenant(&f, "acme");
+    full_tenant(&f, "globex");
+    let id = attenuo_core::TenantId::parse("globex").unwrap();
+    let loaded = f.load("globex").unwrap();
+    f.write("globex", &format!("a = [{}", "[],".repeat(100_000)));
+    let why = "tenant.toml has 200002 parts (each key, entry of a list and table is one); at most \
+               200000 are allowed";
+    assert!(
+        f.refused("globex").ends_with(why),
+        "{}",
+        f.refused("globex")
+    );
+    assert!(spec::files_state(&f.dir, &id)
+        .map(drop)
+        .unwrap_err()
+        .ends_with(why));
+    let now = spec::read_checked(&f.dir, &loaded).map(drop).unwrap_err();
+    assert!(now.to_string().contains(why), "{now}");
+    f.load("acme").unwrap();
+
+    let grant = |_| {
+        let tools = "\"github:read\",".repeat(250);
+        format!("issuer = \"https://idp.example.com\"\ncapabilities = [{tools}]")
+    };
+    let text = entries("root_grants", "agent", 1_000, grant);
+    let own: toml::Table = text.parse().unwrap();
+    assert!(crate::tenancy::bounds::check(&own).is_err());
+    f.config.root_grants = Config::from_toml(&text).unwrap().root_grants;
+    f.load("acme").unwrap();
+}
+
+/// 1,024 HTTP clients with a CA file of their own for one tenant and no more: the entries of a
+/// list that name one file, under any name, share its client, and another list has its own.
+#[test]
+fn a_tenant_has_a_bounded_number_of_clients_with_their_own_roots() {
+    let mut f = Fixture::new();
+    // For the entries with a TLS client certificate.
+    f.config.server.forwarded_client_cert = Some(crate::config::ForwardedClientCertSection {
+        listen: "[::1]:18110".parse().unwrap(),
+        trusted_peers: vec!["127.0.0.1".into()],
+    });
+    let ca = rcgen::generate_simple_self_signed(["ca.test".to_owned()]).unwrap();
+    for i in 0..600 {
+        f.file("acme", &format!("ca{i}.pem"), &ca.cert.pem());
+    }
+    let list = |section: &str, n: usize, file: &dyn Fn(usize) -> String| {
+        entries(section, "id", n, |i| {
+            format!(
+                "jwks_url = \"https://idp.example.com/{section}/{i}\"\nca_pem_path = \"{}\"",
+                file(i)
+            )
+        })
+    };
+    let made = |toml: &str| {
+        f.write("acme", toml);
+        let count = || crate::idp::jwks::CA_CLIENTS_MADE.with(std::cell::Cell::get);
+        let before = count();
+        f.load_here("acme").map(|_| count() - before)
+    };
+    let own = |i: usize| format!("ca{i}.pem");
+    let peps = |n| list("peps", n, &own).replace("id = \"e", "id = \"p");
+    assert_eq!(made(&(list("agents", 600, &own) + &peps(424))), Ok(1_024));
+    let why = made(&(list("agents", 600, &own) + &peps(425))).unwrap_err();
+    assert!(
+        why.ends_with(
+            "tenant.toml needs 1025 HTTP clients, one for each file that ca_pem_path, \
+             tls_client_spiffe_bundle_ca_pem_path and tls_client_spiffe_bundle_state_path name \
+             in a list, and one for each token broker, upstream provider, export sink and entry \
+             of [[connect.sign_in]] with a ca_pem_path; at most 1024 are allowed"
+        ),
+        "{why}"
+    );
+
+    // One file under three names.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("ca0.pem", f.root("acme").join("link.pem")).unwrap();
+    #[cfg(not(unix))]
+    f.file("acme", "link.pem", &ca.cert.pem());
+    let names = ["ca0.pem", "./ca0.pem", "link.pem"];
+    let one = |i: usize| names[i % 3].to_owned();
+    assert_eq!(made(&list("agents", 2_000, &one)), Ok(1));
+    let twice = |i: usize| format!("{}ca{}.pem", ["", "./"][i / 600], i % 600);
+    assert_eq!(made(&list("agents", 1_200, &twice)), Ok(600));
+
+    // A token broker, an upstream provider and an export sink have a client each, whatever file
+    // they name.
+    let sinks = |n| {
+        entries("audit.export", "name", n, |i| {
+            format!("format = \"webhook\"\nurl = \"https://idp.example.com/{i}\"\nca_pem_path = \"ca0.pem\"")
+        })
+    };
+    let broker = "[[token_brokers]]\nname = \"b\"\ngrant = \"jwt_bearer\"\n\
+                  token_url = \"https://idp.example.com/t\"\nassertion_audience = \"a\"\n\
+                  idp = \"i\"\nclient_id = \"x\"\nclient_auth = \"client_secret_basic\"\n\
+                  client_secret_path = \"ca1.pem\"\nca_pem_path = \"ca0.pem\"\n";
+    let keys = list("agents", 600, &own) + &peps(420);
+    let why =
+        made(&(keys.clone() + &sinks(3) + broker + &broker.replace("\"b\"", "\"c\""))).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+    let why = made(&(keys.clone() + &sinks(3) + broker)).unwrap_err();
+    assert!(!why.contains("HTTP clients"), "{why}");
+    let provider = "[[upstream_providers]]\nname = \"p\"\nclient_id = \"x\"\n\
+                    client_secret_path = \"ca1.pem\"\nca_pem_path = \"ca0.pem\"\n";
+    let why = made(&(keys + &sinks(3) + broker + provider)).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+
+    // The sign-in pages have a client for each CA file of their providers and one for each entry,
+    // apart from the one that the `[[idps]]` have
+    // (`the_pages_make_a_client_for_each_ca_file_and_one_for_each_entry`).
+    let pages = |n: usize| {
+        let idps = entries("idps", "issuer", n, |i| {
+            format!("ca_pem_path = \"{}\"", names[i % 2])
+        });
+        let idps = idps.replace("issuer = \"", "issuer = \"https://idp.example.com/");
+        let sign_ins = entries("connect.sign_in", "name", n, |i| {
+            format!("idp = \"https://idp.example.com/e{i:05}\"\nclient_id = \"c{i}\"\nclient_secret_path = \"ca1.pem\"")
+        });
+        format!("{idps}[connect]\nenabled = true\n{sign_ins}")
+    };
+    let keys = |n| list("agents", 600, &own) + &peps(n);
+    let why = made(&(keys(420) + &pages(3))).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+    let why = made(&(keys(419) + &pages(3))).unwrap_err();
+    assert!(!why.contains("HTTP clients"), "{why}");
+
+    // A state file that the server writes means a client of its own too.
+    let states = |n| {
+        entries("agents", "id", n, |i| {
+            format!("tls_client_spiffe_bundle_state_path = \"state{i}.json\"")
+        })
+    };
+    let why = made(&states(1_025)).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
+    let why = made(&states(1_024)).unwrap_err();
+    assert!(!why.contains("HTTP clients"), "{why}");
+    // And the CA file of a SPIFFE bundle endpoint: one for the entries that name it, also where
+    // the other list does, apart from the one that a key fetch has with the same file.
+    let bundles = |n, file: &dyn Fn(usize) -> String| {
+        entries("agents", "id", n, |i| {
+            format!(
+                "tls_client_auth_san_uri = \"spiffe://e{i}.example/a\"\n\
+                 tls_client_spiffe_bundle_url = \"https://idp.example.com/b{i}\"\n\
+                 tls_client_spiffe_bundle_ca_pem_path = \"{}\"",
+                file(i)
+            )
+        })
+    };
+    assert_eq!(made(&bundles(50, &one)), Ok(1));
+    assert_eq!(made(&bundles(50, &own)), Ok(50));
+    assert_eq!(made(&(bundles(50, &one) + &peps(1))), Ok(2));
+    let why = made(&(bundles(600, &own) + &peps(425))).unwrap_err();
+    assert!(why.contains("needs 1025 HTTP clients"), "{why}");
 }

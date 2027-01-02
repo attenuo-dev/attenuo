@@ -1,9 +1,11 @@
 #![allow(dead_code)]
 
 pub mod archives;
+pub mod connections;
 pub mod delegated;
 pub mod enabling;
 pub mod hang_watchdog;
+pub mod history;
 pub mod imported;
 pub mod opening;
 pub mod pruning;

@@ -482,8 +482,8 @@ fn plain_http_public_url_off_loopback_is_refused_at_startup_s9() {
 }
 
 /// S-3: the dev root mint stops the server off loopback unless the demo-only opt-in is set.
-/// What counts is the listener the admin API is on: the main one here (S-1 opt-in), a
-/// loopback `[admin] listen` at the end.
+/// What counts is the listener the admin API is on: the main one (S-1 opt-in), with what
+/// `public_url` names in front of it, or `[admin] listen`.
 #[test]
 fn dev_root_mint_off_loopback_is_refused_at_startup_s3() {
     let mut cfg = base_config();
@@ -503,8 +503,17 @@ fn dev_root_mint_off_loopback_is_refused_at_startup_s3() {
     assert!(err.to_string().contains("allow_root_mint"), "{err}");
     cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
     let _ = attenuo_server::build(&cfg).unwrap();
-    cfg.admin.listen = None;
+    // A main listener on loopback with a public URL in front of it counts as one off loopback.
     cfg.server.listen = "127.0.0.1:8080".parse().unwrap();
+    let _ = attenuo_server::build(&cfg).unwrap();
+    cfg.admin.listen = None;
+    cfg.admin.serve_on_main_listener = true;
+    let err = attenuo_server::build(&cfg).err().expect("must refuse");
+    let err = err.to_string();
+    assert!(err.contains("allow_root_mint"), "{err}");
+    assert!(err.contains("[server] public_url"), "{err}");
+    cfg.admin.serve_on_main_listener = false;
+    cfg.server.public_url = Some("http://localhost:8080".into());
     let _ = attenuo_server::build(&cfg).unwrap();
 }
 
@@ -521,6 +530,8 @@ async fn discovery(server: &Spawned, host: Option<&str>) -> reqwest::Response {
 async fn discovery_uses_public_url_and_ignores_host() {
     let mut cfg = base_config();
     cfg.server.public_url = Some("https://attenuo.example.com/".into());
+    // A public URL there asks for a place for the admin API (S-1).
+    cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
     let server = start(&cfg).await;
     let resp = discovery(&server, Some("attacker.example")).await;
     assert_eq!(resp.status(), StatusCode::OK);

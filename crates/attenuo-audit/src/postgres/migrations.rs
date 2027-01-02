@@ -27,10 +27,11 @@ use super::{get, Tx};
 use crate::console::SIGN_INS_SCHEMA;
 use crate::error::AuditError;
 use crate::key_rows::REPLACED_KEYS_SCHEMA;
+use crate::spans::LEFT_OUT_SCHEMA;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = SIGN_INS_SCHEMA;
+pub const POSTGRES_SCHEMA_VERSION: u32 = crate::user_connections::USER_CONNECTIONS_SCHEMA;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1913,6 +1914,15 @@ CREATE INDEX console_used_sign_ins_until_idx ON console_used_sign_ins (keep_unti
 ALTER TABLE console_scim_state
     ADD COLUMN cancel_counter BIGINT NOT NULL DEFAULT 0 CHECK (cancel_counter >= 0);";
 
+/// The step of [`LEFT_OUT_SCHEMA`], as SQLite's: whether the span index of a run may lack some of
+/// what its results held, true on every row there is, and what an approval shows of it. A
+/// constant default, so no row is rewritten.
+const V_LEFT_OUT: &str = "ALTER TABLE run_labels
+    ADD COLUMN left_out BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE approvals
+    ADD COLUMN index_incomplete BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN args_left_out BIGINT NOT NULL DEFAULT 0 CHECK (args_left_out >= 0);";
+
 /// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
 /// table, empty, which no server writes yet.
 ///
@@ -2059,6 +2069,155 @@ CREATE TRIGGER cluster_in_force_entries_deletes AFTER DELETE ON cluster_in_force
     FOR EACH STATEMENT EXECUTE FUNCTION cluster_in_force_entries_guard();
 CREATE TRIGGER cluster_in_force_entries_no_truncate BEFORE TRUNCATE ON cluster_in_force_entries
     FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();";
+
+/// The version [`KEY_HISTORY_SCHEMA`](crate::key_history::KEY_HISTORY_SCHEMA): the key history
+/// ([`crate::key_history`]), as SQLite's step of the same version. One new table, empty, which
+/// no server writes yet.
+///
+/// `key_history` holds one row per event of a key, `(tenant, n)`, for every tenant and the
+/// platform, which has an audit chain of its own. It has row-level security as the other tenant
+/// tables. The forms are those of `KeyHistoryRow::check`, all of them: the table takes no row
+/// that a read refuses. `source` is held to its form and not to a list, so that a new key
+/// service needs no schema step; a new event does. `n` ends at `KEY_HISTORY_MAX`.
+///
+/// `kid` is the digest of `public_key` as `Issuer::public_key_id` makes it: the first 16 bytes
+/// of the SHA-256 over the key in its DER form (the 12 bytes `302a..2100` that begin every
+/// Ed25519 public key, then the key), in base64url without padding. `sha256(bytea)` is in
+/// Postgres 11 and later, and attenuo needs 15.
+///
+/// A row is only added. `key_history_guard` refuses every update and every delete, for the
+/// schema's owner too, an insert whose `n` is not one more than the tenant's highest, and one
+/// whose `kid` is not that of its key; a truncate is refused as for the audit tables. Of two
+/// transactions that add the same `n`, which do not see each other's rows, the primary key refuses
+/// the second. The runtime role may read and insert, and has no right to change or delete.
+///
+/// The platform scope is set first (the rule of version 13); no other table is read or
+/// changed.
+const V_KEY_HISTORY: &str = concat!(
+    r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+CREATE TABLE key_history (
+    tenant      TEXT    NOT NULL CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'),
+    n           BIGINT  NOT NULL CHECK (n BETWEEN 1 AND 10000),
+    event       TEXT    NOT NULL CHECK (event IN ('audit', 'audit_before', 'audit_dropped',
+                                                  'tokens_direct', 'tokens_delegated')),
+    kid         TEXT    NOT NULL CHECK (kid ~ '^[A-Za-z0-9_-]{1,64}$'),
+    public_key  BYTEA   NOT NULL CHECK (octet_length(public_key) = 32),
+    source      TEXT    NOT NULL CHECK (source ~ '^[a-z0-9_]{1,32}$'),
+    at          BIGINT  NOT NULL CHECK (at BETWEEN 0 AND 253402300799),
+    longest     BIGINT  NULL CHECK (longest BETWEEN 1 AND 253402300799),
+    first_known BOOLEAN NOT NULL,
+    epoch       BIGINT  NULL CHECK (epoch >= 0),
+    PRIMARY KEY (tenant, n),
+    CONSTRAINT key_history_longest
+        CHECK ((longest IS NOT NULL) = (event IN ('tokens_direct', 'tokens_delegated'))),
+    CONSTRAINT key_history_external
+        CHECK (source <> 'file' OR event NOT IN ('audit_before', 'audit_dropped'))
+);
+CREATE FUNCTION key_history_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'attenuo: key_history rows are only added';
+    END IF;
+    IF NEW.n IS DISTINCT FROM
+       (SELECT coalesce(max(h.n), 0) + 1 FROM key_history h WHERE h.tenant = NEW.tenant) THEN
+        RAISE EXCEPTION 'attenuo: row % of the key history of tenant % is not the next one',
+            NEW.n, NEW.tenant;
+    END IF;
+    IF NEW.kid <> rtrim(translate(encode(substr(sha256(
+        decode('302a300506032b6570032100', 'hex') || NEW.public_key), 1, 16), 'base64'),
+        '+/', '-_'), '=') THEN
+        RAISE EXCEPTION 'attenuo: row % of the key history of tenant % does not name its own key',
+            NEW.n, NEW.tenant;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER key_history_changes BEFORE INSERT OR UPDATE OR DELETE ON key_history
+    FOR EACH ROW EXECUTE FUNCTION key_history_guard();
+CREATE TRIGGER key_history_no_truncate BEFORE TRUNCATE ON key_history
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+"#,
+    history_tenant_tables!(row_security)
+);
+
+/// The connections of users (ADR-0046 section 8), as SQLite's step of the same version. One new
+/// table, empty, which no server writes yet.
+///
+/// `user_connections` holds the credential of each user's sign-in at a provider, for every tenant
+/// but the platform ([`crate::user_connections`]). It has row-level security as the other tenant
+/// tables. `user_tag`, `user_info` and `credential` are sealed: a text there that has not the form
+/// of a tag, or does not start as an envelope does, is not stored. Their limits are what the
+/// largest token, the largest data and the longest user come to once sealed. `position` is the
+/// order of the sign-ins, and the runtime role cannot write it. `id` sorts by its bytes whatever
+/// the database's collation is, so the list goes by the index of the primary key.
+///
+/// A row says for its whole life whose it is. `user_connections_guard`, for the schema's owner
+/// too, refuses an update that changes that, that does not count the version up by one, or that
+/// is of a row whose user has to sign in again: such a row is only deleted. A new row is connected
+/// and at version 1. It casts the times to `timestamptz`.
+///
+/// The platform scope is set first (the rule of version 13); no other table is read or changed.
+const USER_CONNECTIONS_SQL: &str = concat!(
+    r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+CREATE TABLE user_connections (
+    tenant     TEXT   NOT NULL CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'
+                                      AND tenant <> 'platform'),
+    id         TEXT   COLLATE "C" NOT NULL CHECK (id ~ '^[0-9a-f]{32}$'),
+    provider   TEXT   NOT NULL CHECK (provider ~ '^[A-Za-z0-9_-]{1,64}$'),
+    user_tag   TEXT   NOT NULL CHECK (user_tag ~ '^t1:[0-9a-f]{32}$'),
+    user_info  TEXT   NOT NULL CHECK (octet_length(user_info) <= 8192
+                                      AND left(user_info, 7) = '{"ct":"'),
+    credential TEXT   NULL CHECK (octet_length(credential) <= 65536
+                                  AND left(credential, 7) = '{"ct":"'),
+    state      TEXT   NOT NULL CHECK (state IN ('connected', 'sign_in_needed')),
+    version    BIGINT NOT NULL CHECK (version >= 1),
+    created_at TEXT   NOT NULL CHECK (created_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    updated_at TEXT   NOT NULL CHECK (updated_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    position   BIGINT GENERATED ALWAYS AS IDENTITY CHECK (position > 0),
+    PRIMARY KEY (tenant, id),
+    UNIQUE (tenant, user_tag, provider),
+    UNIQUE (tenant, position),
+    CONSTRAINT user_connections_credential_state
+        CHECK ((state = 'connected') = (credential IS NOT NULL))
+);
+CREATE INDEX user_connections_provider_idx ON user_connections (tenant, provider, id);
+CREATE FUNCTION user_connections_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.version <> 1 OR NEW.state <> 'connected' THEN
+            RAISE EXCEPTION 'attenuo: a user connection begins connected and at version 1';
+        END IF;
+    ELSE
+        IF (NEW.tenant, NEW.id, NEW.provider, NEW.user_tag, NEW.user_info, NEW.created_at,
+            NEW.position)
+           IS DISTINCT FROM
+           (OLD.tenant, OLD.id, OLD.provider, OLD.user_tag, OLD.user_info, OLD.created_at,
+            OLD.position) THEN
+            RAISE EXCEPTION 'attenuo: whose a user connection is never changes';
+        END IF;
+        IF NEW.version IS DISTINCT FROM OLD.version + 1 THEN
+            RAISE EXCEPTION 'attenuo: the version of a user connection goes up by one';
+        END IF;
+        IF OLD.state <> 'connected' THEN
+            RAISE EXCEPTION 'attenuo: a user connection that needs a sign-in is only deleted';
+        END IF;
+    END IF;
+    BEGIN
+        PERFORM NEW.created_at::timestamptz, NEW.updated_at::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'attenuo: a user connection of tenant % holds a time that is not a time',
+            NEW.tenant;
+    END;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER user_connections_changes BEFORE INSERT OR UPDATE ON user_connections
+    FOR EACH ROW EXECUTE FUNCTION user_connections_guard();
+"#,
+    connection_tenant_tables!(row_security)
+);
 
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
@@ -2398,6 +2557,39 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: SIGN_INS_SCHEMA,
         sql: V_SIGN_INS,
     },
+    Migration {
+        version: LEFT_OUT_SCHEMA,
+        description: "`run_labels.left_out`: whether the span index of the run may lack some of \
+                      what its results held, true on every row there is; `approvals.index_incomplete` (false) and \
+                      `approvals.args_left_out` (0): what an approval shows of it; no row is \
+                      rewritten",
+        // A build of the version before does not know the column and would not set it.
+        compatible_from: LEFT_OUT_SCHEMA,
+        sql: V_LEFT_OUT,
+    },
+    Migration {
+        version: crate::key_history::KEY_HISTORY_SCHEMA,
+        description: "the key history: `key_history`, empty, with row-level security: from when \
+                      on a key signed the audit chain or the tokens of a tenant; a row is only \
+                      added, one more than the tenant's highest, and never changed or deleted \
+                      (`key_history_guard`); no other table is read or changed",
+        // As the delegated token keys: the runtime role gets grants an older build does not
+        // know, and its start-up check refuses them.
+        compatible_from: crate::key_history::KEY_HISTORY_SCHEMA,
+        sql: V_KEY_HISTORY,
+    },
+    Migration {
+        version: crate::user_connections::USER_CONNECTIONS_SCHEMA,
+        description: "the sign-ins of users at the tools behind attenuo (ADR-0046 section 8): \
+                      `user_connections`, empty, with row-level security, one row per tenant, \
+                      provider and user with the credential and the user sealed; a row keeps \
+                      whose it is and counts its version up at every change \
+                      (`user_connections_guard`); no other table is read or changed",
+        // As for the delegated token keys: a build of the version before refuses a login with
+        // grants it does not know, and the runtime role gets those of the new table.
+        compatible_from: crate::user_connections::USER_CONNECTIONS_SCHEMA,
+        sql: USER_CONNECTIONS_SQL,
+    },
 ];
 
 const _: () = assert!(
@@ -2438,9 +2630,9 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 32];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
         .map_err(|_| AuditError::Storage("could not generate a key".into()))?;
     Ok(hex::encode(b))
@@ -2897,12 +3089,27 @@ const ENTRIES_TRIGGERS: &[(&str, &str, &str)] = &[
     ("cluster_in_force_entries_no_truncate", "cluster_in_force_entries", "audit_refuse"),
 ];
 
+/// The triggers of the key history.
+#[rustfmt::skip]
+const HISTORY_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("key_history_changes", "key_history", "key_history_guard"),
+    ("key_history_no_truncate", "key_history", "audit_refuse"),
+];
+
+/// The trigger of the connections of users.
+#[rustfmt::skip]
+const CONNECTION_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("user_connections_changes", "user_connections", "user_connections_guard"),
+];
+
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
 /// with their prune guards from version 15 on, the guard of the tenants' export cursors from
 /// version 17 on, the guards of `tenant_names` from version 18 on, the guard of an imported
 /// chain's `chain_meta` row from version 19 on, the guards of the encryption tables from
-/// version 21 on, the guard of the delegated token keys from the version that adds them, and
-/// the guard of the entries of the digests in force from version 25 on.
+/// version 21 on, the guard of the delegated token keys from the version that adds them, the
+/// guard of the entries of the digests in force from version 25 on, the guard of the key history
+/// from the version that adds it, and the guard of the connections of users from the version that
+/// adds them.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -2928,13 +3135,20 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     if version >= 25 {
         all.extend_from_slice(ENTRIES_TRIGGERS);
     }
+    if version >= crate::key_history::KEY_HISTORY_SCHEMA {
+        all.extend_from_slice(HISTORY_TRIGGERS);
+    }
+    if version >= crate::user_connections::USER_CONNECTIONS_SCHEMA {
+        all.extend_from_slice(CONNECTION_TRIGGERS);
+    }
     all
 }
 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
 /// version 13, the tables of the tenants' chains from version 14, the pending records from
 /// version 15, the notices and the tenants' export cursors from version 17, the tables of
-/// encryption keys from version 21, then the delegated token keys and the replaced keys.
+/// encryption keys from version 21, then the delegated token keys, the replaced keys, the key
+/// history and the connections of users.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
@@ -2944,6 +3158,10 @@ pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
         17..=20 => super::TENANT_TABLES_17.to_vec(),
         21 | 22 => super::TENANT_TABLES_21.to_vec(),
         v if v < REPLACED_KEYS_SCHEMA => super::TENANT_TABLES_23.to_vec(),
+        v if v < crate::key_history::KEY_HISTORY_SCHEMA => super::TENANT_TABLES_28.to_vec(),
+        v if v < crate::user_connections::USER_CONNECTIONS_SCHEMA => {
+            super::TENANT_TABLES_31.to_vec()
+        }
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -3101,6 +3319,13 @@ const DELEGATION_GUARDS: &[(&str, &str)] = &[("delegated_keys_guard", "delegated
 /// The trigger function of `cluster_in_force_entries`, compared as those are.
 const ENTRIES_GUARDS: &[(&str, &str)] =
     &[("cluster_in_force_entries_guard", "cluster_in_force_entries")];
+/// The trigger function of `key_history` the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: it keeps the rows as they were added, in one order without a gap.
+const HISTORY_GUARDS: &[(&str, &str)] = &[("key_history_guard", "key_history")];
+
+/// The trigger function of `user_connections` the start-up check compares with the migration's,
+/// as [`V18_GUARDS`]: it keeps whose a row is and counts its version.
+const CONNECTION_GUARDS: &[(&str, &str)] = &[("user_connections_guard", "user_connections")];
 
 /// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
 /// the migration that made it last (a later entry of a name takes the place of an earlier).
@@ -3127,6 +3352,12 @@ fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     }
     if version >= 25 {
         add(ENTRIES_GUARDS, V25);
+    }
+    if version >= crate::key_history::KEY_HISTORY_SCHEMA {
+        add(HISTORY_GUARDS, V_KEY_HISTORY);
+    }
+    if version >= crate::user_connections::USER_CONNECTIONS_SCHEMA {
+        add(CONNECTION_GUARDS, USER_CONNECTIONS_SQL);
     }
     all
 }
@@ -3650,6 +3881,39 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  GRANT UPDATE (withdrawn_at) ON delegated_keys TO attenuo_runtime;",
             )?;
         }
+        // The key history: rows are only added.
+        let history: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.key_history') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if history {
+            tx.batch(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON key_history FROM attenuo_runtime;
+                 GRANT SELECT, INSERT ON key_history TO attenuo_runtime;",
+            )?;
+        }
+        // The connections of users: a row is inserted with every column but `position`, its
+        // credential and state change, and it is deleted.
+        let connections: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.user_connections') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if connections {
+            tx.batch(
+                "REVOKE INSERT, UPDATE, TRUNCATE ON user_connections FROM attenuo_runtime;
+                 GRANT SELECT, DELETE ON user_connections TO attenuo_runtime;
+                 GRANT INSERT (tenant, id, provider, user_tag, user_info, credential, state, \
+                 version, created_at, updated_at) ON user_connections TO attenuo_runtime;
+                 GRANT UPDATE (credential, state, version, updated_at) ON user_connections \
+                 TO attenuo_runtime;",
+            )?;
+        }
     }
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
@@ -3705,13 +3969,12 @@ mod tests {
     }
 
     /// A build of the version before does not run on version 22, where it would let a person
-    /// sign in whose account is blocked, nor on 23 to 26, which hold a table or an index it does
-    /// not know, nor on 27, which has the number alone, nor on 28, with the table of what a rewrap
-    /// replaced, nor on 29, where the table it keeps the console's sign-ins in is gone: it refuses
-    /// the schema (`SchemaTooNew`), at open and at a takeover. This build runs on each.
+    /// sign in whose account is blocked, nor on a later one, which holds a table, an index or a
+    /// column it does not know, misses one it uses, or has the number alone: it refuses the
+    /// schema (`SchemaTooNew`), at open and at a takeover. This build runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_29() {
-        for version in [22, 23, 24, 25, 26, 27, 28, 29] {
+    fn a_build_of_the_version_before_does_not_run_on_version_22_or_a_later_one() {
+        for version in 22..=POSTGRES_SCHEMA_VERSION {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));
@@ -3941,6 +4204,8 @@ mod tests {
         all.extend(super::super::ENCRYPTION_TENANT_TABLES);
         all.extend(super::super::DELEGATION_TENANT_TABLES);
         all.extend(super::super::REPLACED_TENANT_TABLES);
+        all.extend(super::super::HISTORY_TENANT_TABLES);
+        all.extend(super::super::CONNECTION_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
@@ -3985,6 +4250,14 @@ mod tests {
         assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES_21);
         assert_eq!(tenant_tables_at(22), super::super::TENANT_TABLES_21);
         assert_eq!(tenant_tables_at(23), super::super::TENANT_TABLES_23);
+        assert_eq!(
+            tenant_tables_at(POSTGRES_SCHEMA_VERSION),
+            super::super::TENANT_TABLES
+        );
+        assert_eq!(
+            tenant_tables_at(REPLACED_KEYS_SCHEMA),
+            super::super::TENANT_TABLES_28
+        );
         let guards = guards_at(21);
         for (name, _) in V21_GUARDS {
             let found: Vec<_> = guards.iter().filter(|(n, _, _)| n == name).collect();
@@ -4023,7 +4296,7 @@ mod tests {
         assert_eq!(V_REPLACED.matches("ROW LEVEL SECURITY").count(), 2);
         assert_eq!(V_REPLACED.matches("CREATE POLICY").count(), 2);
         let at = |v| tenant_tables_at(v);
-        assert_eq!(at(REPLACED_KEYS_SCHEMA), super::super::TENANT_TABLES);
+        assert_eq!(at(REPLACED_KEYS_SCHEMA), super::super::TENANT_TABLES_28);
         assert_eq!(at(REPLACED_KEYS_SCHEMA - 1), super::super::TENANT_TABLES_23);
     }
 
@@ -4175,6 +4448,125 @@ mod tests {
                 .count()
         };
         assert_eq!((triggers(before), triggers(at)), (0, 2));
+
+        let step = MIGRATIONS.iter().find(|m| m.version == at).unwrap();
+        assert!(!runs_on(before, step.version, step.compatible_from));
+        assert!(runs_on(at, step.version, step.compatible_from));
+    }
+
+    /// The migration of the key history gives row-level security to its one table and to
+    /// nothing else, sets the platform scope before any statement, adds its guard and its
+    /// triggers to the start-up check, and leaves the check of the version before as it was. A
+    /// build of the version before does not run on it.
+    #[test]
+    fn the_key_history_migration_covers_its_table_and_nothing_more() {
+        assert_eq!(super::super::HISTORY_TENANT_TABLES, ["key_history"]);
+        for line in [
+            "CREATE TABLE key_history (",
+            "ALTER TABLE key_history ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE key_history FORCE ROW LEVEL SECURITY;",
+            "CREATE POLICY tenant_rows ON key_history AS PERMISSIVE FOR ALL TO PUBLIC ",
+            "CREATE POLICY platform_read ON key_history AS PERMISSIVE FOR SELECT TO PUBLIC ",
+        ] {
+            assert_eq!(V_KEY_HISTORY.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(V_KEY_HISTORY.matches("CREATE TABLE").count(), 1);
+        assert_eq!(
+            V_KEY_HISTORY.matches("ENABLE ROW LEVEL SECURITY").count(),
+            1
+        );
+        assert_eq!(V_KEY_HISTORY.matches("CREATE POLICY").count(), 2);
+        let first = V_KEY_HISTORY
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap();
+        assert_eq!(
+            first,
+            "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
+        );
+
+        let at = crate::key_history::KEY_HISTORY_SCHEMA;
+        let before = at - 1;
+        assert_eq!(tenant_tables_at(at), super::super::TENANT_TABLES_31);
+        assert!(tenant_tables_at(at).contains(&"key_history"));
+        assert!(!tenant_tables_at(before).contains(&"key_history"));
+        assert!(tenant_tables_at(before).contains(&"delegated_keys"));
+        let guard = |v| {
+            guards_at(v)
+                .into_iter()
+                .find(|(_, t, _)| *t == "key_history")
+        };
+        assert_eq!(
+            guard(at),
+            Some(("key_history_guard", "key_history", V_KEY_HISTORY))
+        );
+        assert_eq!(guard(before), None);
+        assert!(function_body(V_KEY_HISTORY, "key_history_guard", "s").is_some());
+        assert!(function_search_path(V_KEY_HISTORY, "key_history_guard", "s").is_some());
+        let triggers = |v| {
+            expected_triggers(v)
+                .iter()
+                .filter(|(_, t, _)| *t == "key_history")
+                .count()
+        };
+        assert_eq!((triggers(before), triggers(at)), (0, 2));
+
+        let step = MIGRATIONS.iter().find(|m| m.version == at).unwrap();
+        assert!(!runs_on(before, step.version, step.compatible_from));
+        assert!(runs_on(at, step.version, step.compatible_from));
+    }
+
+    /// The migration of the connections of users gives row-level security to its one table and to
+    /// nothing else, sets the platform scope before any statement, adds its guard and its trigger
+    /// to the start-up check, and leaves the check of the version before as it was. A build of
+    /// the version before does not run on it.
+    #[test]
+    fn the_user_connections_migration_covers_its_table_and_nothing_more() {
+        const SQL: &str = USER_CONNECTIONS_SQL;
+        assert_eq!(super::super::CONNECTION_TENANT_TABLES, ["user_connections"]);
+        for line in [
+            "CREATE TABLE user_connections (",
+            "ALTER TABLE user_connections ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE user_connections FORCE ROW LEVEL SECURITY;",
+            "CREATE POLICY tenant_rows ON user_connections AS PERMISSIVE FOR ALL TO PUBLIC ",
+            "CREATE POLICY platform_read ON user_connections AS PERMISSIVE FOR SELECT TO PUBLIC ",
+        ] {
+            assert_eq!(SQL.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(SQL.matches("CREATE TABLE").count(), 1);
+        assert_eq!(SQL.matches("ENABLE ROW LEVEL SECURITY").count(), 1);
+        assert_eq!(SQL.matches("CREATE POLICY").count(), 2);
+        let first = SQL.lines().find(|l| !l.trim().is_empty()).unwrap();
+        assert_eq!(
+            first,
+            "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
+        );
+
+        let at = crate::user_connections::USER_CONNECTIONS_SCHEMA;
+        let before = at - 1;
+        assert_eq!(tenant_tables_at(at), super::super::TENANT_TABLES);
+        assert_eq!(tenant_tables_at(before), super::super::TENANT_TABLES_31);
+        assert!(super::super::TENANT_TABLES.contains(&"user_connections"));
+        assert!(!super::super::TENANT_TABLES_31.contains(&"user_connections"));
+        let guard = |v| {
+            guards_at(v)
+                .into_iter()
+                .find(|(_, t, _)| *t == "user_connections")
+        };
+        assert_eq!(
+            guard(at),
+            Some(("user_connections_guard", "user_connections", SQL))
+        );
+        assert_eq!(guard(before), None);
+        assert!(function_body(SQL, "user_connections_guard", "s").is_some());
+        assert!(function_search_path(SQL, "user_connections_guard", "s").is_some());
+        let triggers = |v| {
+            expected_triggers(v)
+                .iter()
+                .filter(|(_, t, _)| *t == "user_connections")
+                .count()
+        };
+        assert_eq!((triggers(before), triggers(at)), (0, 1));
 
         let step = MIGRATIONS.iter().find(|m| m.version == at).unwrap();
         assert!(!runs_on(before, step.version, step.compatible_from));

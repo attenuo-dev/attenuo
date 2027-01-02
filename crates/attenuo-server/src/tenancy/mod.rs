@@ -35,6 +35,7 @@ pub(crate) mod beneath;
 #[cfg(not(unix))]
 #[path = "beneath_elsewhere.rs"]
 pub(crate) mod beneath;
+pub(crate) mod bounds;
 mod compared;
 pub(crate) mod digests;
 pub mod egress;
@@ -56,6 +57,7 @@ pub(crate) mod proxy;
 pub(crate) mod readiness;
 pub(crate) mod reads;
 pub(crate) mod reload_lock;
+pub(crate) mod report_checks;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -197,6 +199,9 @@ pub struct Tenancy {
     /// (`crate::cluster_status::on_disk`): a report reads at most one tenant's files once at a
     /// time, so reads that end late never pile up.
     pub(crate) report_key_reads: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Which tenants' files a load would refuse, of those a cluster report found changed
+    /// ([`report_checks`]).
+    pub(crate) report_checks: report_checks::ReportChecks,
     /// Tests: run with the tenant's name on the blocking thread of a cluster report's read of
     /// its key files, before it reads, so a test can hold a read past the report's bound.
     #[cfg(test)]
@@ -234,9 +239,9 @@ pub struct Tenancy {
     pub(crate) read_first: std::sync::Mutex<Option<String>>,
 }
 
-/// Each tenant directory found, by name: the digests of its files and whether its
-/// `tenant.toml` enables it, or why its files cannot be read ([`Tenancy::files_states`]).
-pub type FilesStates = BTreeMap<String, Result<(digests::FileDigests, bool), String>>;
+/// Each tenant directory found, by name: the state of its files, or why they cannot be read
+/// ([`Tenancy::files_states`]).
+pub type FilesStates = BTreeMap<String, Result<spec::FilesState, String>>;
 
 /// Tests: a hook of [`Tenancy::before_head_read`].
 #[cfg(test)]
@@ -333,6 +338,7 @@ impl Tenancy {
             before_platform_keys_put_back: std::sync::Mutex::new(None),
             head_reads: std::sync::Mutex::default(),
             report_key_reads: std::sync::Mutex::default(),
+            report_checks: report_checks::ReportChecks::default(),
             #[cfg(test)]
             before_report_key_read: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -655,6 +661,7 @@ impl Tenancy {
     ) -> spec::LoadContext<'_> {
         spec::LoadContext {
             platform: &self.platform,
+            directory: &self.directory,
             egress: self.egress.allow(),
             caps: self.caps,
             overrides: &self.overrides,
@@ -665,7 +672,8 @@ impl Tenancy {
     }
 
     /// The digests of each tenant directory's files as they are on disk now, by name, each with
-    /// whether the tenant's `tenant.toml` enables it now ([`spec::files_state`]): bytes only,
+    /// where they are and whether the tenant's `tenant.toml` enables it now
+    /// ([`spec::files_state`]): bytes only,
     /// nothing validated or built. For the periodic cluster report, which runs every few
     /// seconds. Entries that are not tenant directories are left out.
     ///
@@ -1088,7 +1096,9 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]), and
 /// its users' tokens for its upstreams ([`user_tokens`]): one got with settings that are no
 /// longer in force is not sent from here on, and those of a tenant without routes, a held one too,
-/// are dropped. And let go of every state built for a tenant that
+/// are dropped. The sessions of the connect pages of such a tenant end, and those that came
+/// through a sign-in whose settings are no longer in force
+/// ([`crate::tenant::TenantRegistry::follow_connect_sessions`]). And let go of every state built for a tenant that
 /// it is no longer served from ([`drop_out_of_force`]).
 ///
 /// A request still in flight for such a tenant cannot make them again after this: the tables
@@ -1120,6 +1130,9 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     }
     let served = |name: &str| serves(&others, name);
     let closed_tokens = state.tenants().follow_user_tokens(&state.metrics);
+    if let Some(connect) = &state.connect {
+        state.tenants().follow_connect_sessions(&connect.sessions);
+    }
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
@@ -1520,6 +1533,9 @@ mod meeting_for_tests;
 
 #[cfg(test)]
 mod registry_tests;
+
+#[cfg(test)]
+mod memory_tests;
 
 #[cfg(test)]
 mod names_tests;

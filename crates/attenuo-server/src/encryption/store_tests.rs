@@ -204,6 +204,12 @@ impl Deployment {
         self.clock.advance(Duration::from_secs(7 * 24 * 3600));
     }
 
+    /// The key `id` alone does not open any more, and the keys in use are out of the cache.
+    pub(crate) fn lose_the_key(&self, id: &str) {
+        self.kek.refuse_key(id, WrapErrorKind::UnwrapRefused);
+        self.clock.advance(Duration::from_secs(7 * 24 * 3600));
+    }
+
     /// The key service answers again, and is asked again: it is left alone for a while after a
     /// failed call.
     pub(crate) fn find_the_keys(&self) {

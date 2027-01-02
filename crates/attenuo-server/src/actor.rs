@@ -40,8 +40,6 @@ use std::time::Duration;
 
 use attenuo_token::jose::typ_is;
 use axum::http::StatusCode;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use jsonwebtoken::{Algorithm, Validation};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -285,16 +283,15 @@ impl ActorTrustRegistry {
 
     /// [`from_config`](Self::from_config), which logs nothing when `quiet`.
     pub(crate) fn load(entries: &[ActorTrustConfig], quiet: bool) -> anyhow::Result<Self> {
-        // One client for every entry without `ca_pem_path`; an entry with one gets its own
-        // (`build_entry`), so its extra roots are trusted for its fetches and no other.
-        let client = crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[])?;
+        // One client for every entry without `ca_pem_path` and one for each such file, so its
+        // extra roots are trusted for the fetches of the entries that name it and no other.
+        let mut clients = crate::idp::jwks::EntryClients::new(FETCH_TIMEOUT);
         let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut listed = std::collections::BTreeSet::new();
         for cfg in entries {
-            let entry = build_entry(cfg, &client)?;
+            let entry = build_entry(cfg, &mut clients)?;
             let shown = crate::idp::jwks::url_for_log(&entry.label);
-            if out.iter().any(|e| {
-                e.config.issuer == entry.config.issuer && e.trust_domain == entry.trust_domain
-            }) {
+            if !listed.insert((entry.config.issuer.clone(), entry.trust_domain.clone())) {
                 anyhow::bail!("[[actor_trust]] `{shown}` is listed twice");
             }
             if !quiet {
@@ -413,7 +410,7 @@ impl ActorTrustRegistry {
 
 fn build_entry(
     cfg: &ActorTrustConfig,
-    client: &crate::idp::jwks::FetchClient,
+    clients: &mut crate::idp::jwks::EntryClients,
 ) -> anyhow::Result<Entry> {
     let nonempty = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
     let label = match (&cfg.issuer, &cfg.spiffe_trust_domain) {
@@ -502,7 +499,8 @@ fn build_entry(
     if cfg.jwks_ttl_seconds == 0 {
         return Err(fail("jwks_ttl_seconds must be positive"));
     }
-    let client = crate::idp::jwks::entry_client(client, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
+    let (client, _) = clients
+        .client(cfg.ca_pem_path.as_deref())
         .map_err(|e| fail(&e))?;
     let jwks = JwksCache::new(
         client,
@@ -574,22 +572,7 @@ type JsonObject = Map<String, Value>;
 
 /// Decode header and payload without verifying anything.
 fn peek(token: &str) -> Result<(JsonObject, JsonObject), ActorTokenError> {
-    let mut parts = token.split('.');
-    let (Some(h), Some(p), Some(_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(ActorTokenError::Malformed(
-            "expected three dot-separated parts".into(),
-        ));
-    };
-    let part = |s: &str, what: &str| -> Result<JsonObject, ActorTokenError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(s)
-            .map_err(|e| ActorTokenError::Malformed(format!("{what}: {e}")))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| ActorTokenError::Malformed(format!("{what}: {e}")))
-    };
-    Ok((part(h, "header")?, part(p, "payload")?))
+    attenuo_token::jose::unverified(token).map_err(|e| ActorTokenError::Malformed(e.to_string()))
 }
 
 /// Check `iss`, `aud`, `exp`, `nbf`, `iat` and `sub`; return `sub` and `exp`.
@@ -691,6 +674,8 @@ pub(crate) fn parse_spiffe_id(id: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
     use std::collections::BTreeMap;
 
     /// The `actor token issuer JWKS unavailable` line is bounded per `[[actor_trust]]` entry:
@@ -764,7 +749,7 @@ mod tests {
     fn entry(cfg: ActorTrustConfig) -> Entry {
         build_entry(
             &cfg,
-            &crate::idp::jwks::fetch_client(FETCH_TIMEOUT, &[]).unwrap(),
+            &mut crate::idp::jwks::EntryClients::new(FETCH_TIMEOUT),
         )
         .unwrap()
     }

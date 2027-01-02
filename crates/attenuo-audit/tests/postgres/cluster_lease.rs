@@ -304,7 +304,7 @@ fn the_lease_works_as_the_runtime_role() {
 /// A signer that runs a hook once, inside its next signature: between a checkpoint pass's
 /// snapshot and its store.
 struct Deposer {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -314,7 +314,7 @@ impl attenuo_token::ExternalSigner for Deposer {
     }
 
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
 
@@ -356,10 +356,10 @@ fn a_signer_deposed_between_its_snapshot_and_its_store_is_fenced() {
         return;
     };
     let schema = Schema::new(config);
-    let rng = ring::rand::SystemRandom::new();
-    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let signer = Arc::new(Deposer {
-        key: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+        key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
         hook: Mutex::new(None),
     });
     let issuer = attenuo_token::Issuer::with_external_signer(

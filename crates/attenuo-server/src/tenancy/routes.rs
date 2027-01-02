@@ -6,6 +6,7 @@
 //! | `POST /t/{tenant}/token`, `POST /t/{tenant}/token/renew` | token endpoint and renewal |
 //! | `POST /t/{tenant}/access/v1/evaluation`, `/evaluations`, `/search/action` | AuthZEN endpoints |
 //! | `GET`, `POST /t/{tenant}/approvals/{id}` | approval page |
+//! | `GET /t/{tenant}/connect`, `/sign-in`, `/signed-in/{name}`, `/style.css`, `POST .../disconnect/{provider}`, `.../sign-out` | the pages of the users' sign-ins ([`crate::connect`]); not mounted while `[connect]` is refused at start |
 //! | `GET /t/{tenant}/.well-known/jwks.json` | keys |
 //! | `GET /t/{tenant}/.well-known/attenuo-key-certificates.json` | keys |
 //! | `GET /t/{tenant}/.well-known/attenuo-audit-keys.json` | keys |
@@ -144,6 +145,34 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         }
     };
     let proxy = Inner::Proxy;
+    // In no released server, as `[connect]` is refused at start.
+    let connect = match &state.connect {
+        Some(_) => Router::new()
+            .route("/t/{tenant}/connect", get(to(&inner)))
+            .route(
+                "/t/{tenant}/connect/sign-in",
+                get(to(&inner)).fallback(crate::connect::only_get),
+            )
+            .route(
+                "/t/{tenant}/connect/signed-in/{name}",
+                get(to(&inner)).fallback(crate::connect::only_get),
+            )
+            .route(
+                "/t/{tenant}/connect/to/{provider}",
+                get(to(&inner)).post(to(&inner)),
+            )
+            .route(
+                "/t/{tenant}/connect/callback/{provider}",
+                get(to(&inner)).fallback(crate::connect::only_get),
+            )
+            .route(
+                "/t/{tenant}/connect/disconnect/{provider}",
+                post(to(&inner)),
+            )
+            .route("/t/{tenant}/connect/sign-out", post(to(&inner)))
+            .route("/t/{tenant}/connect/style.css", get(to(&inner))),
+        None => Router::new(),
+    };
     Router::new()
         .route(
             "/t/{tenant}/mcp/{server}",
@@ -190,6 +219,7 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // The catch-all routes ([`CATCH_ALL`], [`CATCH_ALL_REST`]).
         .route("/t/{tenant}", get(to(&inner)).post(to(&inner)))
         .route("/t/{tenant}/{*rest}", get(to(&inner)).post(to(&inner)))
+        .merge(connect)
 }
 
 /// Where [`dispatch`] sends a tenant's request.
@@ -227,6 +257,10 @@ fn handlers(state: &Arc<AppState>) -> Router {
         token_routes = token_routes.route_layer(layer.clone());
         authzen_routes = authzen_routes.route_layer(layer);
     }
+    let connect = match &state.connect {
+        Some(_) => crate::connect::routes(),
+        None => Router::new(),
+    };
     Router::new()
         .route("/.well-known/jwks.json", get(wellknown::jwks))
         .route(
@@ -259,6 +293,7 @@ fn handlers(state: &Arc<AppState>) -> Router {
             get(approvals::user_get).post(approvals::user_decide),
         )
         .merge(authzen_routes)
+        .merge(connect)
         .with_state(state.clone())
 }
 
@@ -278,7 +313,11 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
         return tenant_unknown().into_response();
     };
     let revoke = crate::limits::is_tenant_revoke(&req);
-    let tenant = match resolve_for(&state, &id, revoke).await {
+    let (tenant, waited) = crate::place::waited(resolve_for(&state, &id, revoke)).await;
+    if waited {
+        crate::console_oidc::look_up_again(&mut req);
+    }
+    let tenant = match tenant {
         Ok(tenant) => tenant,
         Err(NoState::Unknown) => return tenant_unknown().into_response(),
         Err(NoState::Busy) => {

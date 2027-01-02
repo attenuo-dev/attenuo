@@ -43,7 +43,9 @@
 //!    [`Authorizer::record_rejection`]. See [`listed`].
 //!
 //! 7. bounds what it holds in memory (SR-36): request bodies over
-//!    [`ProxyConfig::max_request_body_bytes`] (default 4 MiB) get `413`; an upstream body it
+//!    [`ProxyConfig::max_request_body_bytes`] (default 4 MiB), or with more JSON values than
+//!    [`ProxyConfig::max_request_body_values`] (default 100,000), get `413` before they are
+//!    parsed ([`request_body`]); an upstream body it
 //!    must buffer (a JSON response to filter, one SSE event) over
 //!    [`ProxyConfig::max_upstream_body_bytes`] (default 16 MiB) gets `502` (or ends the
 //!    stream); and when every one of [`ProxyConfig::max_sessions`] session slots holds a live
@@ -181,6 +183,7 @@ pub mod listed;
 pub(crate) mod log_window;
 pub mod proxy;
 pub mod records;
+pub mod request_body;
 pub mod resource;
 pub mod screen;
 pub mod session;
@@ -247,14 +250,16 @@ pub mod fuzzing {
 
 pub use auth::{
     is_challenge_url, ApprovalTicket, AuthDecision, AuthError, Authenticated, Authorizer,
-    CallContext, ClientCertThumbprint, DeclinedApproval, DroppedResponsesOn, RequestAuth,
+    CallContext, ClientCertThumbprint, DeclinedApproval, DroppedResponsesOn, RequestAuth, Room,
     UpstreamRequestKind, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
 };
-pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamClient, UpstreamConfig};
+pub use config::{
+    ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, SharedBodyRoom, UpstreamClient, UpstreamConfig,
+};
 pub use credential::{
     CredentialConfig, CredentialError, CredentialKind, UpstreamCredential, UpstreamCredentials,
 };
-pub use guard::{StreamEndCause, REASON_UPSTREAM_STREAM_END_SHAPE};
+pub use guard::{EndsWhen, StreamEndCause, REASON_UPSTREAM_STREAM_END_SHAPE};
 pub use proxy::ext_authz::{
     GATEWAY_SECRET_HEADER, PARTIAL_BODY_HEADER, REASON_EXT_AUTHZ_AMBIGUOUS_BODY,
     REASON_EXT_AUTHZ_BATCH_UNSUPPORTED, REASON_EXT_AUTHZ_BODY_INCOMPLETE,
@@ -263,14 +268,16 @@ pub use proxy::ext_authz::{
 pub use proxy::upstream_requests::CODE_URL_ELICITATION_REQUIRED;
 pub use proxy::{
     router, router_with_clock, serve, DECISION_ID_HEADER, MAX_BATCH_MESSAGES,
-    REASON_BATCH_TOO_LARGE, REASON_CHAIN_TOO_LONG, REASON_INVALID_NAME, REASON_REQUEST_TOO_LARGE,
-    REASON_SESSION_MISMATCH, REASON_SESSION_REGISTRY_FULL, REASON_SIGNER_UNAVAILABLE,
-    REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_AWAITED, REASON_TOO_MANY_SESSIONS,
-    REASON_UPSTREAM_AUTH_REFUSED, REASON_UPSTREAM_BODY_TOO_LARGE,
-    REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE, REASON_UPSTREAM_NOT_EVENT_STREAM,
-    REASON_UPSTREAM_REQUEST_REFUSED, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
+    REASON_BATCH_TOO_LARGE, REASON_CHAIN_TOO_LONG, REASON_ENCRYPTION_KEY_UNAVAILABLE,
+    REASON_INVALID_NAME, REASON_OVERLOADED, REASON_REQUEST_TOO_LARGE, REASON_SESSION_MISMATCH,
+    REASON_SESSION_REGISTRY_FULL, REASON_SIGNER_UNAVAILABLE, REASON_TOOL_NOT_LISTED,
+    REASON_TOO_MANY_AWAITED, REASON_TOO_MANY_SESSIONS, REASON_UPSTREAM_AUTH_REFUSED,
+    REASON_UPSTREAM_BODY_TOO_LARGE, REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE,
+    REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_REQUEST_REFUSED,
+    REASON_UPSTREAM_SIGN_IN_REQUIRED, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
     REASON_UPSTREAM_USER_NOT_ELIGIBLE, REASON_UPSTREAM_USER_REFUSED,
 };
+pub use request_body::{BodyCaller, BodyRoom, BodyUnits};
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
 pub use session::{FullAt, SessionOwner, SessionPlace, SessionPool, SessionRegistry};
@@ -278,6 +285,7 @@ pub use stage::Stage;
 pub use subject_log::{LoggedSubject, SubjectLog};
 pub use traceparent::{otel_int, TraceHook, TraceParent, OTEL_TARGET};
 pub use user_credential::{
-    CredentialKey, CredentialUser, InvalidUserToken, Obtained, SearchList, UserCredential,
-    UserCredentialError, UserCredentialSource, UserCredentialSourceError, UserCredentialSources,
+    CredentialKey, CredentialUser, InvalidSignIn, InvalidUserToken, Obtained, SearchList, SignIn,
+    UserCredential, UserCredentialError, UserCredentialSource, UserCredentialSourceError,
+    UserCredentialSources,
 };

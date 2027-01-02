@@ -402,6 +402,32 @@ test('lease page of the run: user windows match `attenuo lease tree`', async () 
   await bothThemes('lease-user-windows');
 });
 
+test('keyboard: open a lease revocation and cancel it without changing the lease', async () => {
+  await c.go(`#/lease/${data.rootLease}`);
+  await c.page.locator('ul.leases').waitFor();
+  const trigger = c.page.getByRole('button', { name: 'Revoke…', exact: true });
+  const focused = (locator) => locator.evaluate((el) => el === document.activeElement);
+  const keyboard = c.page.keyboard;
+  assert.equal((await leaseRow(data.rootLease)).active, true);
+
+  // Walk the tab order, including the navigation. A direct focus() would hide a skipped button.
+  for (let i = 0; i < 50 && !await focused(trigger); i++) await keyboard.press('Tab');
+  assert.ok(await focused(trigger), 'Tab did not reach Revoke');
+  await keyboard.press('Enter');
+  const dialog = c.page.getByRole('dialog', { name: 'Revoke lease' });
+  await dialog.waitFor();
+  assert.ok(await focused(dialog.getByLabel(/Reason/)), 'the reason should have initial focus');
+  await keyboard.type('keyboard smoke test');
+  await keyboard.press('Tab');
+  assert.ok(await focused(dialog.getByLabel(/Type the last/)), 'Tab should reach confirmation');
+  await keyboard.type(data.rootLease.slice(-6));
+  assert.ok(await dialog.getByRole('button', { name: 'Revoke', exact: true }).isEnabled());
+  await keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.ok(await focused(trigger), 'Escape did not return focus to Revoke');
+  assert.equal((await leaseRow(data.rootLease)).active, true, 'Escape revoked the lease');
+});
+
 test('leaving the page closes an open revoke dialog', async () => {
   await c.go(`#/lease/${data.rootLease}`);
   await c.page.locator('ul.leases').waitFor();
@@ -1347,6 +1373,20 @@ test('a pruned log, from stubbed answers: the explorer line, a pruned seq, the p
     assert.deepEqual(await out.locator('.pill.big').allTextContents(), ['chain broken']);
     assert.equal(await kvValue(out, 'Span counts'), 'all right');
     assert.equal(await out.locator('#span-counts').count(), 0);
+    assert.equal(await out.locator('#newer-records').count(), 0);
+
+    // Records with members this server does not know: no pass, and no broken chain when nothing
+    // else is wrong. The names are text of the log.
+    stub.verify = { ...stub.verify, first_bad_seq: null, newer_records: { entries: 2, first_seq: 23, members: ['labels.example', '<b>x</b>'] } };
+    await button('Verify now').click();
+    await out.locator('#newer-records').waitFor();
+    assert.deepEqual(await out.locator('.pill.big.bad').allTextContents(), ['newer records']);
+    assert.match(await out.locator('#newer-records').innerText(), /labels\.example, <b>x<\/b>\), the first at seq 23\./);
+    await bothThemes('verify-newer-records', probe);
+    stub.verify = { ...stub.verify, bad_checkpoints: [{ seq: 250, reason: 'signature does not verify' }] };
+    await button('Verify now').click();
+    await out.locator('.pill.big', { hasText: 'chain broken' }).waitFor();
+    assert.equal(await out.locator('#newer-records').count(), 1);
 
     await onlyPruned410s(probe);
   } finally {

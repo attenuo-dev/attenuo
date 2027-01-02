@@ -22,9 +22,11 @@
 //!     policy_ids: [read_public]     # optional, compared as a set
 //!     session:                      # optional: the run's output labels (ADR-0009)
 //!       tainted_by: [web/fetch]     # sources as server/tool; tainted when non-empty
-//!       tainted: true               # optional; set it alone for an unreadable taint state
+//!       tainted: true               # optional; with index_incomplete and no sources for an
+//!                                   # unreadable taint state
 //!       untrusted_args: [body]      # optional: arguments that matched an untrusted result
 //!       args_contain_untrusted: true  # optional; defaults to untrusted_args being non-empty
+//!       index_incomplete: true      # optional: some of what the run read was not indexed
 //!     approval: { by: user }        # optional: the call carries a granted approval
 //!     budget:                       # optional: what the run limits have left (ADR-0010)
 //!       calls_remaining: 1          # each member optional; `limited` defaults to true
@@ -588,14 +590,19 @@ pub struct SessionSpec {
     /// `true` may be set alone, and it stays `true` whenever an argument is listed.
     #[serde(default)]
     pub args_contain_untrusted: Option<bool>,
+    /// `context.session.index_incomplete`, default `false`: some of what the run has read is not
+    /// in the index the arguments are matched with. `true` makes the run tainted.
+    #[serde(default)]
+    pub index_incomplete: Option<bool>,
 }
 
 impl SessionSpec {
     fn labels(&self) -> CallLabels {
-        let mut session = SessionLabels::from_sources(self.tainted_by.iter().cloned());
-        if let Some(t) = self.tainted {
-            session.tainted = t || !session.tainted_by.is_empty();
-        }
+        let session = SessionLabels::stated(
+            self.tainted_by.iter().cloned(),
+            self.tainted,
+            self.index_incomplete,
+        );
         let mut args = ArgLabels::from_args(self.untrusted_args.iter().cloned());
         if let Some(c) = self.args_contain_untrusted {
             args.contain_untrusted = c || !args.untrusted.is_empty();
@@ -2166,7 +2173,7 @@ cases:
     chain:
       - { agent: a, capabilities: ["github:*"] }
       - b
-    session: { tainted_by: [web/fetch], untrusted_args: [repo] }
+    session: { tainted_by: [web/fetch], untrusted_args: [repo], index_incomplete: true }
     approval: { by: user }
     usage: { calls: 2 }
     call: { server: github, tool: read_file }
@@ -2189,6 +2196,7 @@ cases:
         // Authenticated 1000 s before `now` in the file, and still 1000 s before `at`.
         assert_eq!(i.chain.originating_user.authenticated_at, stamp(at - 1000));
         assert!(i.labels.session.tainted && i.labels.args.contain_untrusted);
+        assert!(i.labels.session.index_incomplete);
         assert_eq!(i.labels.usage.calls, 2);
         // Without an explicit time, the default (a minute before) applies at `at`.
         let d = f.cases[2].input_at(f.now_unix(), at).unwrap();

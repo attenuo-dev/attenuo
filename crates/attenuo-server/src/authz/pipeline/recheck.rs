@@ -30,6 +30,37 @@ use super::{Pipeline, PipelineDecision};
 /// What stopped a call the lease re-check stopped, in its follow-up record's diagnostics.
 const LEASES_RECHECKED: &str = "the leases were checked again after that decision was recorded";
 
+/// An allowed call as it is kept until the re-check before its answer: what the follow-up
+/// record of a stop names, so the digest of the arguments and not the arguments. An AuthZEN
+/// batch keeps one for each allowed entry.
+#[derive(Debug, Clone)]
+pub(crate) struct KeptCall {
+    /// The call without its arguments.
+    call: ToolCall,
+    /// [`ToolCall::arguments_digest`] of the call with them.
+    arguments_digest: String,
+    /// The decision that allowed it.
+    allow: Uuid,
+}
+
+impl KeptCall {
+    /// `call`, allowed in the decision `allow`. Its arguments are dropped here.
+    pub(crate) fn new(mut call: ToolCall, allow: Uuid) -> Self {
+        let arguments_digest = call.arguments_digest();
+        call.arguments = std::collections::BTreeMap::new();
+        Self {
+            call,
+            arguments_digest,
+            allow,
+        }
+    }
+
+    /// The call, without its arguments.
+    pub(crate) fn call(&self) -> &ToolCall {
+        &self.call
+    }
+}
+
 impl Pipeline {
     /// The re-check of one decision, run by [`Pipeline::decide_with`] once the decision's
     /// records are written: `out` itself unless it is an allow whose record is in the log and
@@ -54,6 +85,7 @@ impl Pipeline {
             Err((reason, detail)) => self.stop_allowed(
                 chain,
                 call,
+                None,
                 out.decision_id,
                 reason,
                 LEASES_RECHECKED,
@@ -95,6 +127,7 @@ impl Pipeline {
                 self.stop_allowed(
                     chain,
                     call,
+                    None,
                     *allow,
                     reason,
                     LEASES_RECHECKED,
@@ -108,7 +141,8 @@ impl Pipeline {
     /// Stop every call of `allowed` (given with the decision id of its allow) for `reason`,
     /// without a lease read: as [`Pipeline::recheck_allowed`] when the chain is not live, for
     /// a reason found apart from the leases (a tenant's state that is no longer in force,
-    /// `tenant_changed`). `why` says in the follow-up record's diagnostics
+    /// `tenant_changed`; a user who has to sign in for the upstream first,
+    /// `upstream_sign_in_required`). `why` says in the follow-up record's diagnostics
     /// what stopped them. Returns the decisions the calls are answered with, one per call, in
     /// order.
     pub fn stop_all_allowed(
@@ -136,7 +170,53 @@ impl Pipeline {
         why: &'static str,
         now: OffsetDateTime,
     ) -> PipelineDecision {
-        self.stop_allowed(chain, call, allow, reason, why, Vec::new(), now)
+        self.stop_allowed(chain, call, None, allow, reason, why, Vec::new(), now)
+    }
+
+    /// [`Pipeline::recheck_allowed`] for one call that was kept without its arguments.
+    ///
+    /// # Errors
+    ///
+    /// The decision of the stop when the chain is not live.
+    pub(crate) fn recheck_kept(
+        &self,
+        chain: &DelegationChain,
+        kept: &KeptCall,
+        now: OffsetDateTime,
+    ) -> Result<(), Box<PipelineDecision>> {
+        self.check_leases(chain, now).map_err(|(reason, detail)| {
+            Box::new(self.stop_allowed(
+                chain,
+                &kept.call,
+                Some(&kept.arguments_digest),
+                kept.allow,
+                reason,
+                LEASES_RECHECKED,
+                detail,
+                now,
+            ))
+        })
+    }
+
+    /// [`Pipeline::stop_one_allowed`] for a call that was kept without its arguments.
+    pub(crate) fn stop_kept(
+        &self,
+        chain: &DelegationChain,
+        kept: &KeptCall,
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> PipelineDecision {
+        self.stop_allowed(
+            chain,
+            &kept.call,
+            Some(&kept.arguments_digest),
+            kept.allow,
+            reason,
+            why,
+            Vec::new(),
+            now,
+        )
     }
 
     /// Stop an allowed call whose chain the re-check found not live (or that `why` says was
@@ -146,12 +226,14 @@ impl Pipeline {
     /// first check's lease denial (no policy ids, no budget, usage or argument figures). Its
     /// `decision_id` is the follow-up's, which is not in the log when the append failed
     /// (`audit_seq` is then `None`, and `lease_recheck_unrecorded_total` counts it). Nothing
-    /// is refunded or given back.
+    /// is refunded or given back. `arguments_digest` is given for a call that was kept without
+    /// its arguments ([`KeptCall`]), and is what the record says of them.
     #[allow(clippy::too_many_arguments)]
     fn stop_allowed(
         &self,
         chain: &DelegationChain,
         call: &ToolCall,
+        arguments_digest: Option<&str>,
         allow: Uuid,
         reason: &'static str,
         why: &'static str,
@@ -163,6 +245,9 @@ impl Pipeline {
             .tenant_decision(&self.tenant, Decision::Deny.as_str());
         let mut record = DecisionRecord::new(now, Decision::Deny, reason, chain, call, Vec::new());
         record.decision_id = Some(allow);
+        if let Some(digest) = arguments_digest {
+            digest.clone_into(&mut record.arguments_digest);
+        }
         let decision_id = record.id;
         diagnostics.push(format!(
             "allowed by decision {allow}, then stopped before it was forwarded: {why}"
@@ -216,6 +301,8 @@ impl Pipeline {
             limit: None,
             charged: None,
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
         }
     }

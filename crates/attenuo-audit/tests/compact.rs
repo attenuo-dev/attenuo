@@ -115,6 +115,8 @@ fn approval(n: u32) -> Approval {
         arguments: json!({"repo": "alice/site", "n": n}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{n}"),
         chain: chain("alice", ("r0", "r1")),
         created_at: now(),
@@ -204,6 +206,7 @@ fn populated(path: &Path, issuer: &Issuer) {
                 decision_id: "d-label".into(),
                 seq: 1405,
                 at: now(),
+                left_out: false,
             },
         )
         .unwrap();
@@ -1564,6 +1567,73 @@ fn a_compaction_and_a_backup_carry_the_delegated_token_keys() {
     assert_eq!(rows(&path), before, "the compacted file");
 }
 
+/// The connections of users are in a compacted file and in a backup, row for row and with the
+/// order of the sign-ins: each opens there under the tenant's keys, one that needs a sign-in stays
+/// so, and a later sign-in gets a place after every one before it. The deleted ones are in
+/// neither, and what the files hold of a user or a token is sealed.
+#[test]
+fn a_compaction_and_a_backup_carry_the_connections_of_users() {
+    use attenuo_audit::value_seal::testing::TestSealing;
+    use attenuo_audit::UserConnectionsIn;
+    use common::connections::{credential, id, user};
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = issuer();
+    let path = small_file(dir.path(), &issuer);
+    let t = &attenuo_core::TenantId::default_tenant();
+    let keys = std::sync::Arc::new(TestSealing::default());
+    let open = |path: &Path| {
+        SqliteLeaseStore::open(path)
+            .unwrap()
+            .with_value_sealing(keys.clone())
+    };
+    let gone = {
+        let store = open(&path);
+        let put = |who: &str| {
+            store
+                .put_user_connection(t, id(), "github", &user(who), &credential(who), t0())
+                .unwrap()
+                .at
+        };
+        put("stays");
+        let _ = store
+            .mark_connection_sign_in_needed(t, &put("marked"), t0())
+            .unwrap();
+        let gone = put("gone");
+        assert!(store.delete_connection(t, &gone.id).unwrap().is_some());
+        gone.id
+    };
+    let rows = |path: &Path| -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let sql = "SELECT concat_ws('|', tenant, id, provider, user_tag, user_info, credential, \
+                   state, version, created_at, updated_at, position) FROM user_connections \
+                   ORDER BY position";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let before = rows(&path);
+    assert_eq!(before.len(), 2);
+    let copy = dir.path().join("copy.sqlite");
+    attenuo_audit::sqlite::backup(&path, &copy).unwrap();
+    compact(&path, options()).unwrap();
+    for (what, path) in [("the backup", &copy), ("the compacted file", &path)] {
+        assert_eq!(rows(path), before, "{what}");
+        let store = open(path);
+        let read = |who: &str| store.user_connection(t, "github", &user(who)).unwrap();
+        let kept = read("stays").unwrap().credential.unwrap();
+        assert_eq!(kept.token(), "stays", "{what}");
+        assert!(read("marked").unwrap().credential.is_none(), "{what}");
+        assert!(read("gone").is_none(), "{what}");
+        store
+            .put_user_connection(t, id(), "github", &user("new"), &credential("new"), t0())
+            .unwrap();
+        // The third place was that of the deleted one.
+        assert!(rows(path)[2].ends_with("|4"), "{what}");
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!bytes.windows(32).any(|w| w == gone.as_bytes()));
+}
+
 /// The note of what the checkpoint sink took is in a compacted file and in a backup, so a server
 /// on either goes on from it.
 #[test]
@@ -1596,4 +1666,35 @@ fn a_compaction_and_a_backup_carry_the_notes_of_deliveries() {
     assert_eq!(noted(&copy), Some(newest), "the backup");
     compact(&path, options()).unwrap();
     assert_eq!(noted(&path), Some(newest), "the compacted file");
+}
+
+/// The key history is in a compacted file and in a backup, row for row and in its order.
+#[test]
+fn a_compaction_and_a_backup_carry_the_key_history() {
+    use attenuo_audit::KeyHistoryIn;
+    use common::history::{row, tokens_row};
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer());
+    let tenants = [
+        attenuo_core::TenantId::default_tenant(),
+        attenuo_core::TenantId::platform(),
+    ];
+    {
+        let log = SqliteAudit::open(&path).unwrap();
+        log.add_key_history(&tenants[0], &[row(1, 1), tokens_row(2, 2)])
+            .unwrap();
+        log.add_key_history(&tenants[0], &[row(3, 3)]).unwrap();
+        log.add_key_history(&tenants[1], &[row(1, 4)]).unwrap();
+    }
+    let rows = |path: &Path| {
+        let log = SqliteAudit::open(path).unwrap();
+        tenants.each_ref().map(|t| log.key_history(t).unwrap())
+    };
+    let before = rows(&path);
+    assert_eq!(before.each_ref().map(Vec::len), [3, 1]);
+    let copy = dir.path().join("copy.sqlite");
+    attenuo_audit::sqlite::backup(&path, &copy).unwrap();
+    assert_eq!(rows(&copy), before, "the backup");
+    compact(&path, options()).unwrap();
+    assert_eq!(rows(&path), before, "the compacted file");
 }

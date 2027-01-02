@@ -72,6 +72,8 @@ fn approval(round: usize, n: usize, call_hash: &str) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-gated-{round}-{n}"),
         chain: chain("alice", (&root, &hop)),
         created_at: t0(),

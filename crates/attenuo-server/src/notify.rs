@@ -1062,6 +1062,20 @@ pub fn reason_summary(a: &Approval) -> String {
             "; {n} arguments could not be checked and count as untrusted"
         )),
     }
+    match a.untrusted_args_left_out {
+        0 => {}
+        1 => s.push_str("; 1 more argument counts as untrusted and is not named here"),
+        n => s.push_str(&format!(
+            "; {n} more arguments count as untrusted and are not named here"
+        )),
+    }
+    // Nor this: that the other arguments matched nothing says little then.
+    if a.index_incomplete {
+        s.push_str(
+            "; the server did not check all that this run has read, so an argument may carry \
+             untrusted text that is not named here",
+        );
+    }
     s
 }
 
@@ -1249,8 +1263,8 @@ pub fn lease_notice_json(event_id: &str, r: &LeaseRevocation) -> Value {
 
 /// HMAC-SHA-256 of `msg` under `secret`, hex.
 pub fn hmac_hex(secret: &[u8], msg: &[u8]) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    hex::encode(ring::hmac::sign(&key, msg).as_ref())
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    hex::encode(aws_lc_rs::hmac::sign(&key, msg).as_ref())
 }
 
 /// The [`SIGNATURE_HEADER`] value: `t=<timestamp>,v1=<hex HMAC-SHA-256 of "<timestamp>.<body>">`.
@@ -2630,6 +2644,8 @@ mod tests {
                 },
             ],
             untrusted_args: Vec::new(),
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             decision_id: "22222222-2222-4222-8222-222222222222".into(),
             chain,
             created_at: t,
@@ -2736,6 +2752,28 @@ mod tests {
             reason_summary(&a),
             "a policy asks for approval of this call; 1 argument matches an untrusted result; \
              2 arguments could not be checked and count as untrusted"
+        );
+    }
+
+    #[test]
+    fn reason_says_what_is_not_named() {
+        let asks = "a policy asks for approval of this call";
+        let mut a = approval(ApprovalState::Pending);
+        a.labels.clear();
+        a.untrusted_args_left_out = 1;
+        assert_eq!(
+            reason_summary(&a),
+            format!("{asks}; 1 more argument counts as untrusted and is not named here")
+        );
+        a.untrusted_args_left_out = 12;
+        a.index_incomplete = true;
+        assert_eq!(
+            reason_summary(&a),
+            format!(
+                "{asks}; 12 more arguments count as untrusted and are not named here; the server \
+                 did not check all that this run has read, so an argument may carry untrusted \
+                 text that is not named here"
+            )
         );
     }
 

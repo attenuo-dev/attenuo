@@ -171,6 +171,49 @@ fn decide_returns_the_record_it_appended() {
     assert_eq!(d.policy_ids, stored.record.policy_ids);
 }
 
+/// Calls the proxy stops for a reason of its own (ADR-0046 section 8): one `deny` record for
+/// each, in order, that names its allow. The chain is live, and its leases are not read.
+#[tokio::test]
+async fn stop_allowed_records_a_follow_up_for_each_call() {
+    let (p, leases, audit, chain) = setup();
+    let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: Duration::minutes(5),
+    });
+    let tenant = attenuo_core::TenantId::default_tenant();
+    let auth = ServerAuthorizer::new(issuer.verifier(), Arc::new(p), tenant);
+    let now = OffsetDateTime::now_utc();
+    leases
+        .register(&LeaseId::new("l1"), None, now + Duration::hours(1))
+        .unwrap();
+    let chain = super::bind_hops(&*leases, chain);
+    let mut calls = Vec::new();
+    for tool in ["read_file", "read_issue"] {
+        let call = ToolCall::new("github", tool, json!({}));
+        let allow = auth.authorize(&chain, &call, now).await;
+        assert!(allow.is_allow(), "{allow:?}");
+        calls.push((call, allow.decision_id));
+    }
+    let before = audit.snapshot().unwrap().len();
+    let reason = attenuo_proxy::REASON_UPSTREAM_SIGN_IN_REQUIRED;
+    let stops = auth.stop_allowed(&chain, &calls, reason, "why", now).await;
+    let entries = audit.snapshot().unwrap().split_off(before);
+    assert_eq!((stops.len(), entries.len()), (2, 2));
+    for ((stop, entry), (call, allow)) in stops.iter().zip(&entries).zip(&calls) {
+        assert_eq!(stop.decision, Decision::Deny);
+        assert_eq!(
+            (stop.reason.as_str(), stop.decision_id),
+            (reason, entry.record.id)
+        );
+        assert_eq!(entry.record.decision, Decision::Deny);
+        assert_eq!(entry.record.reason, reason);
+        assert_eq!(entry.record.tool, call.tool);
+        assert_eq!(entry.record.decision_id, Some(*allow));
+    }
+}
+
 #[tokio::test]
 async fn verified_tokens_are_cached_but_expiry_is_rechecked() {
     let (p, _leases, _audit, _chain) = setup();

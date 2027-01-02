@@ -53,6 +53,8 @@ fn pending(n: u32, call_hash: &str, ttl: Duration) -> Approval {
             seq: Some(3),
             kind: UntrustedKind::Leaf,
         }],
+        untrusted_args_left_out: 2,
+        index_incomplete: true,
         decision_id: "d-gated".into(),
         chain: chain("alice", ("l1", "l2")),
         created_at: t0(),

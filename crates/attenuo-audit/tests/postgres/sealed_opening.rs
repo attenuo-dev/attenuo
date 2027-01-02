@@ -10,8 +10,8 @@ use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{AuditError, ChainRef, KeyRowsIn, PostgresAudit, SealingFault};
 use attenuo_core::TenantId;
 use attenuo_token::{ExternalSigner, Issuer, IssuerConfig, SignerError, SignerErrorKind};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 
 use crate::audit::{issuer, log, signed, sql};
 use crate::common::archives::{
@@ -24,12 +24,12 @@ use crate::common::imported::{
     WHOLE,
 };
 use crate::common::opening::{
-    a_checkpoint_waits_for_the_keys, a_clear_entry_after_encryption_began_is_found,
-    a_foreign_entry_latches_the_signer, a_key_service_that_hangs_holds_up_its_own_chain,
-    a_log_that_closes_waits_for_keys_for_a_while, a_sealed_chain_grows_past_its_bound,
-    a_signer_waits_for_its_sealing, beginnings, many_encrypted,
-    more_chains_wait_than_there_are_threads, sealed_entries_are_opened_and_signed, signed_again,
-    Foreign,
+    a_caller_is_answered_when_its_part_is_signed, a_checkpoint_waits_for_the_keys,
+    a_clear_entry_after_encryption_began_is_found, a_foreign_entry_latches_the_signer,
+    a_key_service_that_hangs_holds_up_its_own_chain, a_log_that_closes_waits_for_keys_for_a_while,
+    a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing, beginnings,
+    many_encrypted, more_chains_wait_than_there_are_threads, sealed_entries_are_opened_and_signed,
+    signed_again, Foreign,
 };
 use crate::common::pruning::{
     a_prune_after_encryption_began_latches, a_prune_below_the_keys_copies_nothing,
@@ -93,6 +93,14 @@ fn a_checkpoint_waits_for_keys_that_cannot_be_had() {
 fn a_sealed_chain_grows_past_its_bound_of_unsigned_entries() {
     let test = "a_sealed_chain_grows_past_its_bound_of_unsigned_entries";
     check(test, 5, |_, _, s| a_sealed_chain_grows_past_its_bound(s, 5));
+}
+
+#[test]
+fn a_caller_is_answered_when_what_it_asked_for_is_signed() {
+    let test = "a_caller_is_answered_when_what_it_asked_for_is_signed";
+    check(test, 4, |_, _, s| {
+        a_caller_is_answered_when_its_part_is_signed(s);
+    });
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //!
 //! The file is made here from fixed seeds, never by hand. Each value is computed twice: once
 //! by `attenuo_audit::seal`, once by the code in this file straight from the ADR's
-//! definitions (`ring` and RFC 8785 JSON, none of the module's code), and the two must agree
+//! definitions (`aws-lc-rs` and RFC 8785 JSON, none of the module's code), and the two must agree
 //! before the file is compared byte for byte. The file also holds envelopes that must not
 //! parse and envelopes that must not open, each with the error expected.
 //! `scripts/check-seal-vectors.py`, which CI runs, recomputes and checks all of it with
@@ -18,9 +18,9 @@ use attenuo_audit::seal::{
     RecordEnvelope, SealError, SealingDek, TagField, ValueEnvelope,
 };
 use attenuo_core::{jcs, DecisionRecord};
+use aws_lc_rs::{aead, hkdf, hmac};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::{aead, hkdf, hmac};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -358,6 +358,21 @@ fn values() -> Vec<ValueIn> {
             row_key: vec![json!(-9_007_199_254_740_992_i64)],
             plaintext: "at minus 2^53",
         },
+        // A stored connection: who it is of, beside the tag above, and what the provider gave.
+        ValueIn {
+            dek: "dek-acme",
+            table: "user_connections",
+            column: "user_info",
+            row_key: vec![json!("00112233445566778899aabbccddeeff")],
+            plaintext: r#"{"issuer":"https://idp.example.test","ix":"ix-2026-12","provider":"github","user_key":"alice"}"#,
+        },
+        ValueIn {
+            dek: "dek-acme",
+            table: "user_connections",
+            column: "credential",
+            row_key: vec![json!("00112233445566778899aabbccddeeff")],
+            plaintext: r#"{"data":{"scope":"repo"},"kind":"refresh_token","provider":"github","token":"not a real one"}"#,
+        },
     ]
 }
 
@@ -444,6 +459,15 @@ fn build() -> Value {
                 "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             ),
             ("call_hash", TagField::CallHash, ""),
+            // The user of a stored connection: the canonical JSON array of issuer and user key.
+            (
+                "user_tag",
+                TagField::User,
+                r#"["https://idp.example.test","alice"]"#,
+            ),
+            // The same letters, with the place where the issuer ends one further on.
+            ("user_tag", TagField::User, r#"["a","bc"]"#),
+            ("user_tag", TagField::User, r#"["ab","c"]"#),
         ] {
             let tag = spec_tag(&okm_tag, field, value);
             assert_eq!(module.tag(f, value), tag);

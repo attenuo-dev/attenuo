@@ -36,7 +36,7 @@ secret_sha256 = "<the sha256sum output>"
 # ... the tools of this server, as for a proxied server
 ```
 
-The route is on the main listener (`[server] listen`), like `/mcp/<server>`. Requests to it share `[proxy] max_request_body_bytes`, `[limits] mcp_requests_per_minute` and `[limits] max_in_flight` with the proxy, and `[limits] request_timeout_seconds` bounds them as it bounds the routes other than `/mcp/<server>`. Keep the secret out of logs and version control; anyone who has it, and an agent's token, can ask attenuo for decisions in that agent's name (each one recorded and charged as a real call).
+The route is on the main listener (`[server] listen`), like `/mcp/<server>`. Requests to it share `[proxy] max_request_body_bytes`, `[limits] mcp_requests_per_minute`, `[limits] max_in_flight` and `[limits] max_body_values` with the proxy, and `[limits] request_timeout_seconds` bounds them as it bounds the routes other than `/mcp/<server>`. Keep the secret out of logs and version control; anyone who has it, and an agent's token, can ask attenuo for decisions in that agent's name (each one recorded and charged as a real call).
 
 ## agentgateway
 
@@ -94,7 +94,7 @@ Nothing but the URL: the agent sends its MCP requests to the gateway with its at
 
 ## What you lose compared with attenuo's proxy
 
-- No output labelling: tool results are not recorded or labelled, and do not taint the run. Policies that ask for approval after untrusted output do not see such output. AuthZEN callers have the same limit.
+- No output labelling: tool results are not recorded or labelled, and do not taint the run. Policies that ask for approval after untrusted output do not see such output, and `context.session.index_incomplete` stays `false`, which says nothing of what the agent has read. AuthZEN callers have the same limit.
 - No list filtering: the agent sees the MCP server's full `tools/list`.
 - Revocation is seen at the next request; an open listen stream is not ended. With [`[leases.notify]`](../reference/config.md#leasesnotify) set, attenuo sends a signed `lease.revoked` notice to a webhook after each revocation. agentgateway v1.7.0 has no way to receive it, so a small receiver of your own would have to close the gateway's streams whose token's chain contains a `lease_id` it names. Closing every stream of a listed `chain_id` would also cut valid tokens of the chain's other branches. That was not run. The notice is a hint and can be late or lost ([Revocation notices](../reference/authzen.md#revocation-notices)).
 - Sessions are not bound to the agent that opened them by attenuo, and Cedar sees no `context.session_id`.

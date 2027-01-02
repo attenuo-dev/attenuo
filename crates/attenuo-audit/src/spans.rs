@@ -15,7 +15,9 @@
 //!   [`attenuo_core::fingerprint::MAX_FINGERPRINTS_PER_VALUE`] per result. A result whose
 //!   fingerprints would take the run past the cap evicts the oldest results' sets (smallest
 //!   `seq`) first, whole. An evicted result's label stays in the run's taint state, so eviction
-//!   can drop an argument match but never makes a run look untainted. The check costs the same
+//!   can drop an argument match but never makes a run look untainted, and the same transaction
+//!   says on the run's labels that its index does not hold all ([`RunLabel::left_out`](crate::RunLabel::left_out)), as a
+//!   message that does not fit does. The check costs the same
 //!   in a run of any size: the SQLite store keeps each run's row count in `run_span_counts`
 //!   (schema version 10, written by each writer of `run_spans`), and both stores read the oldest
 //!   results only as far as the eviction goes (`evictions`). A lookup returns at most
@@ -28,9 +30,16 @@
 //!   revoked may still be renewed, and nothing sweeps expired runs yet.
 
 use attenuo_core::fingerprint::Fingerprint;
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 use crate::error::AuditError;
+
+/// The schema version whose step adds `run_labels.left_out` ([`RunLabel::left_out`]), and what an
+/// approval shows of it (`approvals.index_incomplete`) and of the arguments its list leaves out
+/// (`approvals.args_left_out`).
+///
+/// [`RunLabel::left_out`]: crate::RunLabel::left_out
+pub(crate) const LEFT_OUT_SCHEMA: u32 = crate::console::SIGN_INS_SCHEMA + 1;
 
 /// Most fingerprints the span index keeps for one run. At 32 bytes of hash and a `seq` per
 /// entry, about 1 MB of index rows per run in SQLite; ten results at the per-result cap.
@@ -86,7 +95,7 @@ impl SpanKey {
 
     /// A fresh random key (the memory store's, which lives as long as its index).
     pub(crate) fn random() -> Result<Self, AuditError> {
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng)
             .map_err(|_| AuditError::Storage("could not generate a span key".into()))?;
         Ok(Self(key))

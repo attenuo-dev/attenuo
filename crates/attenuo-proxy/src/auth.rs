@@ -5,6 +5,9 @@
 //! decision. The real implementation (token verification + policy engine + audit log) plugs in
 //! behind this trait; tests use `testing::StaticAuthorizer` (behind the `testing` feature).
 
+use std::any::Any;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,6 +40,13 @@ pub struct AuthDecision {
     /// `[{arg, seq, kind}]` (ADR-0009 phase 2), which the `-32008` and `-32003` error data carry
     /// as `untrusted_args`. `None` when there are none.
     pub untrusted_args: Option<serde_json::Value>,
+    /// How many more arguments count as untrusted and are not in `untrusted_args`, which the same
+    /// error data carry as `untrusted_args_left_out` when it is not 0.
+    pub untrusted_args_left_out: u64,
+    /// The run has read more than the server indexed, so an argument that is not in
+    /// `untrusted_args` may still copy an untrusted result. The same error data carry it as
+    /// `index_incomplete` when it is true.
+    pub index_incomplete: bool,
     /// For a call to a destructive tool: the run's usage of it before the call,
     /// `{calls, amount, destination_seen}` (run-limits design section 3.5), which the `-32008`
     /// and `-32003` error data carry as `usage`. `None` for any other tool.
@@ -104,6 +114,8 @@ impl AuthDecision {
             approval: None,
             limit: None,
             untrusted_args: None,
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
             declined: None,
         }
@@ -118,6 +130,8 @@ impl AuthDecision {
             approval: None,
             limit: None,
             untrusted_args: None,
+            untrusted_args_left_out: 0,
+            index_incomplete: false,
             usage: None,
             declined: None,
         }
@@ -446,6 +460,33 @@ pub struct Authenticated {
     pub resources: Vec<String>,
 }
 
+tokio::task_local! {
+    static ROOM: Room;
+}
+
+/// Room to record a message ([`Authorizer::room_to_record`]). It is free again when the last
+/// clone is dropped.
+#[derive(Debug, Clone)]
+pub struct Room(#[allow(dead_code)] Arc<dyn Any + Send + Sync>);
+
+impl Room {
+    /// Room that is free again when `held` is dropped.
+    pub fn new(held: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(held))
+    }
+
+    /// Run `work` with this room: [`Room::current`] is this one in it.
+    pub async fn hold<F: Future>(self, work: F) -> F::Output {
+        ROOM.scope(self, work).await
+    }
+
+    /// The room that the message being recorded has already. An implementation that records on
+    /// another task takes it along, so that the room is not free before the record is written.
+    pub fn current() -> Option<Self> {
+        ROOM.try_with(Clone::clone).ok()
+    }
+}
+
 /// Authentication and authorization, as the proxy sees it.
 #[async_trait]
 pub trait Authorizer: Send + Sync {
@@ -563,10 +604,40 @@ pub trait Authorizer: Send + Sync {
                 approval: None,
                 limit: None,
                 untrusted_args: None,
+                untrusted_args_left_out: 0,
+                index_incomplete: false,
                 usage: None,
                 declined: None,
             })
             .collect())
+    }
+
+    /// Stop allowed calls of `chain` that will not be sent after all, for a `reason` that has
+    /// nothing to do with the leases: the user has to sign in for the upstream first
+    /// ([`crate::REASON_UPSTREAM_SIGN_IN_REQUIRED`]). `allowed` pairs each call with the
+    /// decision id its allow returned, and `why` says in the record what stopped them. Answers
+    /// one denial per call, in order, with the id of the record that stops it.
+    ///
+    /// Implementations that keep an audit log must append, for each call, a `deny` record
+    /// whose `decision_id` names the allow, as for [`Authorizer::recheck_allowed`]. The default
+    /// calls [`Authorizer::record_rejection`] for each call: the log then has a `deny` record of
+    /// it, which does not name the allow or say `why`. The calls are not sent, whatever this
+    /// answers.
+    async fn stop_allowed(
+        &self,
+        chain: &DelegationChain,
+        allowed: &[(ToolCall, Uuid)],
+        reason: &'static str,
+        why: &'static str,
+        now: OffsetDateTime,
+    ) -> Vec<AuthDecision> {
+        let _ = why;
+        let mut stops = Vec::with_capacity(allowed.len());
+        for (call, _) in allowed {
+            let id = self.record_rejection(chain, call, reason, now).await;
+            stops.push(AuthDecision::deny(reason, id));
+        }
+        stops
     }
 
     /// How user subjects are written into the proxy's log lines (`[logging]
@@ -653,6 +724,17 @@ pub trait Authorizer: Send + Sync {
         let _ = (chain, server, session_digest, now);
     }
 
+    /// Room to record one message of a stream, or `None` when this authorizer keeps no count of
+    /// what it records at once (the default). The proxy asks before it makes the value that is
+    /// recorded, and reads no further in the stream until it has been recorded: a message waits
+    /// for room as bytes and not as a parsed value, and when the client has gone it is dropped
+    /// and not recorded. The room is held ([`Room::hold`]) while
+    /// [`Authorizer::record_result`] and [`Authorizer::record_upstream_message`] run for the
+    /// message: see [`Room::current`].
+    async fn room_to_record(&self) -> Option<Room> {
+        None
+    }
+
     /// Record the upstream's answer to an allowed request of any method that gets a decision
     /// (`tools/call`, `resources/read`, `tasks/result`, ...;
     /// [`crate::label::is_labelled_method`]) before the proxy relays it (output labelling,
@@ -660,6 +742,9 @@ pub trait Authorizer: Send + Sync {
     /// `is_error`, or the whole message when it holds more than one of these; `decision_id` is the id the call's decision returned. `call` names the call
     /// and its chain as the call's decision record does, with the digest of its arguments and
     /// not the arguments: what the proxy keeps of a call while it waits.
+    ///
+    /// `result` is counted so that an implementation can work on it on another thread without a
+    /// copy. It should have let go of its own count when it returns, else the proxy copies it.
     ///
     /// Implementations that keep an audit log must append a `tool_result` record and, for an
     /// untrusted result, add a label to the delegation run's taint state. `Err` carries a
@@ -670,7 +755,7 @@ pub trait Authorizer: Send + Sync {
         &self,
         call: &ResultCall,
         decision_id: Uuid,
-        result: &Value,
+        result: &Arc<Value>,
         is_error: bool,
         now: OffsetDateTime,
     ) -> Result<(), String> {
@@ -696,7 +781,7 @@ pub trait Authorizer: Send + Sync {
     async fn record_upstream_message(
         &self,
         message: &ResultCall,
-        value: &Value,
+        value: &Arc<Value>,
         now: OffsetDateTime,
     ) -> Result<(), String> {
         let _ = (message, value, now);

@@ -10,14 +10,16 @@
 //!   for the same file. A default that changes between two versions does not show.
 //! - **No secret is in it.** The digest is shown to admins and kept in the
 //!   database, and a short secret could be guessed from it. Only whether one is set is in the
-//!   digest. A URL a node sends to or reads from is in it without its user info and its query,
-//!   which may hold one ([`place`]); its path is in the digest. The names in tokens (an issuer, an
-//!   audience, a resource) are public, and in it as they are.
+//!   digest. A URL a node sends to or reads from is in it without its user info, its query and its
+//!   fragment, which may hold one ([`place`]); its path is in the digest. The names in tokens (an
+//!   issuer, an audience, a resource) are public, and in it as they are.
 //! - **No path of a file is in it**: nodes may mount the same file in different places. The texts
 //!   of the catalog and the schema are in it, each as its SHA-256; of a CA file only whether one
 //!   is named.
 //! - **What a node may have of its own** is not in it: addresses, listeners, the logs, the metrics,
-//!   the store's connection. Nor is what another digest of the report has.
+//!   the store's connection, its bounds and its lease. Of `[store]` it has what the cluster
+//!   promises of its records: `replication` and `rollback_reference`. Nor is in it what another
+//!   digest of the report has.
 //!
 //! Each section is taken apart field by field with no `..`: a new key does not compile until
 //! someone says here whether it counts. Not so for the sections of which only their being there
@@ -34,9 +36,11 @@ use serde_json::{json, Value};
 
 use super::{
     ActorTrustConfig, AdminSection, AdminUiSection, ApprovalsSection, AuditSection, AuthzenSection,
-    Config, DevSection, IdJagCeilingConfig, IdpConfig, IssuerSection, LeasesSection, LimitsSection,
-    OAuthDiscoverySection, PolicySection, ProxySection, RetentionSection, RootGrant, ServerSection,
-    TenancySection, TenantOverride, TokenBroker, TokenSection, WagIssuerConfig,
+    BrokerClientAuth, Config, ConnectSection, ConnectSignIn, DevSection, IdJagCeilingConfig,
+    IdpConfig, IssuerSection, LeasesSection, LimitsSection, OAuthDiscoverySection, PolicySection,
+    ProxySection, RetentionSection, RootGrant, ServerSection, StoreRollbackReference, StoreSection,
+    TenancySection, TenantOverride, TokenBroker, TokenSection, UpstreamProvider,
+    UpstreamProviderKind, WagIssuerConfig,
 };
 
 /// The texts of the files `[policy]` names, as the policy engine of the start was built from
@@ -134,6 +138,8 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
         idps,
         wag_issuers,
         token_brokers,
+        connect,
+        upstream_providers,
         root_grants,
         dev,
         admin_ui,
@@ -147,12 +153,14 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
         limits,
         tenancy,
         server,
+        store,
         // Each node's own.
-        store: _,
         metrics: _,
         telemetry: _,
         logging: _,
         source_path: _,
+        // Not a key of the file.
+        user_connections: _,
         // In the `tls` digest.
         outgoing_tls: _,
         // In the `agents` digest.
@@ -172,6 +180,14 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
     t.entries("idps", idps, idp_table);
     t.entries("wag_issuers", wag_issuers, wag_issuer_table);
     t.entries("token_brokers", token_brokers, token_broker_table);
+    if let Some(connect) = connect {
+        t.section("connect", connect_table(connect));
+    }
+    t.entries(
+        "upstream_providers",
+        upstream_providers,
+        upstream_provider_table,
+    );
     t.entries("root_grants", root_grants, root_grant_table);
     t.section("dev", dev_table(dev));
     t.section("admin_ui", admin_ui_table(admin_ui));
@@ -183,6 +199,7 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
     t.section("leases", leases_table(leases));
     t.entries("actor_trust", actor_trust, actor_trust_table);
     t.section("limits", limits_table(limits));
+    t.section("store", store_table(store));
     if let Some(tenancy) = tenancy {
         t.section("tenancy", tenancy_table(tenancy));
     }
@@ -190,34 +207,89 @@ fn canonical(config: &Config, files: PolicyFiles<'_>) -> BTreeMap<&'static str, 
 }
 
 /// What of a URL, or of a name that may be one, is in the digest: the text as it is, but for one
-/// with user info or a query, since either may hold a secret. Of that one: the scheme, the host,
-/// the port and the path, and which of the two it has. A text with an `@` or a `?` that is no URL
-/// with a host: only that it is there.
+/// with user info, a query or a fragment, since each may hold a secret. Of that one: the scheme,
+/// the host, the port and the path, and which of the three it has. A text with an `@` or a `?`
+/// that is no URL with a host: only that it is there. One with a `#` and neither of them is a name
+/// (`urn:tools#files`), and as it is.
 fn place(text: &str) -> Value {
-    let cut = |place: &str, user_info: bool, query: bool| json!({ "place": place, "user_info": user_info, "query": query });
+    let cut = |place: &str, user_info: bool, query: bool, fragment: bool| {
+        json!({
+            "place": place,
+            "user_info": user_info,
+            "query": query,
+            "fragment": fragment,
+        })
+    };
     let Ok(mut url) = reqwest::Url::parse(text) else {
         let (at, query) = (text.contains('@'), text.contains('?'));
         return if at || query {
-            cut("", at, query)
+            cut("", at, query, text.contains('#'))
         } else {
             json!(text)
         };
     };
     let query = url.query().is_some();
+    let fragment = url.fragment().is_some();
     if !url.has_host() && text.contains('@') {
         // `user:secret@host` with no scheme parses as a URL of the scheme `user`.
-        return cut("", true, query);
+        return cut("", true, query, fragment);
     }
     let user_info = !url.username().is_empty() || url.password().is_some();
-    if !query && !user_info {
+    if !query && !user_info && !(fragment && url.has_host()) {
         return json!(text);
     }
     if user_info && (url.set_username("").is_err() || url.set_password(None).is_err()) {
-        return cut("", user_info, query);
+        return cut("", user_info, query, fragment);
     }
     url.set_query(None);
     url.set_fragment(None);
-    cut(url.as_str(), user_info, query)
+    cut(url.as_str(), user_info, query, fragment)
+}
+
+/// Of `[store]`, what the cluster promises of its records whichever node leads: how a commit is
+/// replicated, and whether a record of the chain outside the database is required.
+fn store_table(section: &StoreSection) -> Table {
+    let StoreSection {
+        replication,
+        rollback_reference,
+        // Each node's own: how it reaches the store, and its bounds and its timers there.
+        backend: _,
+        url: _,
+        schema: _,
+        password_file: _,
+        password_env: _,
+        tls: _,
+        tls_ca_file: _,
+        tls_client_cert_file: _,
+        tls_client_key_file: _,
+        pool_size: _,
+        checkout_timeout_ms: _,
+        io_timeout_ms: _,
+        lock_timeout_ms: _,
+        statement_timeout_ms: _,
+        idle_in_transaction_timeout_ms: _,
+        transaction_timeout_ms: _,
+        max_connection_lifetime_seconds: _,
+        node_name: _,
+        leader_ttl_seconds: _,
+        leader_renew_ms: _,
+        leader_margin_ms: _,
+        max_clock_skew_ms: _,
+        prune_url: _,
+        prune_password_file: _,
+        prune_password_env: _,
+        pod_label: _,
+        // Of the command line, for one takeover.
+        accept_cluster_digests: _,
+    } = section;
+    let mut t = Table::default();
+    t.opt("replication", replication.as_ref());
+    t.put(
+        "rollback_reference",
+        rollback_reference,
+        &StoreRollbackReference::default(),
+    );
+    t
 }
 
 fn server_table(section: &ServerSection) -> Table {
@@ -438,6 +510,7 @@ fn credential_table(entry: &CredentialConfig) -> Table {
         scope,
         resource,
         audience,
+        provider,
     } = entry;
     let mut t = Table::default();
     t.always("kind", kind);
@@ -449,6 +522,7 @@ fn credential_table(entry: &CredentialConfig) -> Table {
     t.opt("scope", scope.as_ref());
     t.opt("resource", resource.as_deref().map(place).as_ref());
     t.opt("audience", audience.as_deref().map(place).as_ref());
+    t.opt("provider", provider.as_ref());
     t
 }
 
@@ -658,6 +732,90 @@ fn token_broker_table(entry: &TokenBroker) -> Table {
     );
     t.set("ca_pem_path", ca_pem_path.is_some());
     t.opt("subject_token_type", subject_token_type.as_ref());
+    t
+}
+
+fn connect_table(section: &ConnectSection) -> Table {
+    let ConnectSection {
+        enabled,
+        max_connection_days,
+        sign_in,
+    } = section;
+    let mut t = Table::default();
+    t.put("enabled", enabled, &false);
+    // Without a value an older connection keeps the day that is stored with it, so the default
+    // written out is not the same as no value.
+    t.opt("max_connection_days", max_connection_days.as_ref());
+    t.entries("sign_in", sign_in, connect_sign_in_table);
+    t
+}
+
+fn connect_sign_in_table(entry: &ConnectSignIn) -> Table {
+    let ConnectSignIn {
+        name,
+        idp,
+        client_id,
+        scopes,
+        // The path of a secret, and always set.
+        client_secret_path: _,
+    } = entry;
+    let mut t = Table::default();
+    t.always("name", name);
+    t.always("idp", &place(idp));
+    t.always("client_id", client_id);
+    t.put("scopes", scopes, &super::connect::default_scopes());
+    t
+}
+
+fn upstream_provider_table(entry: &UpstreamProvider) -> Table {
+    let UpstreamProvider {
+        name,
+        kind,
+        client_id,
+        client_auth,
+        authorize_url,
+        token_url,
+        revoke_url,
+        base_url,
+        issuer,
+        iss_required,
+        resource,
+        scopes,
+        extra_authorize_params,
+        pkce,
+        ca_pem_path,
+        allow_non_expiring,
+        // The path of a secret, and always set.
+        client_secret_path: _,
+    } = entry;
+    let url = |url: &Option<String>| url.as_deref().map(place);
+    let mut t = Table::default();
+    t.always("name", name);
+    t.put("kind", kind, &UpstreamProviderKind::default());
+    t.always("client_id", client_id);
+    // Unset is HTTP Basic.
+    let basic = BrokerClientAuth::ClientSecretBasic;
+    t.put("client_auth", &client_auth.unwrap_or(basic), &basic);
+    t.opt("authorize_url", url(authorize_url).as_ref());
+    t.opt("token_url", url(token_url).as_ref());
+    t.opt("revoke_url", url(revoke_url).as_ref());
+    // Unset is github.com.
+    let base_url = base_url.as_ref().filter(|_| {
+        let origin = entry.github_origin();
+        origin.as_deref() != Some(super::upstream_providers::GITHUB)
+    });
+    t.opt("base_url", base_url.map(|base| place(base)).as_ref());
+    t.opt("issuer", url(issuer).as_ref());
+    t.put("iss_required", iss_required, &false);
+    t.opt("resource", url(resource).as_ref());
+    t.put("scopes", scopes, &Vec::new());
+    // The names only: a value is shown nowhere, since a secret may stand in it by mistake.
+    let params: Vec<&String> = extra_authorize_params.keys().collect();
+    t.put("extra_authorize_params", &params, &Vec::new());
+    let default_pkce = kind.sends_pkce();
+    t.put("pkce", &pkce.unwrap_or(default_pkce), &default_pkce);
+    t.set("ca_pem_path", ca_pem_path.is_some());
+    t.put("allow_non_expiring", allow_non_expiring, &false);
     t
 }
 
@@ -987,6 +1145,10 @@ fn actor_trust_table(entry: &ActorTrustConfig) -> Table {
 fn limits_table(section: &LimitsSection) -> Table {
     let LimitsSection {
         max_in_flight,
+        max_body_values,
+        long_body_rooms,
+        max_decisions_at_once,
+        decision_wait_seconds,
         header_read_timeout_seconds,
         request_body_timeout_seconds,
         request_timeout_seconds,
@@ -1002,6 +1164,14 @@ fn limits_table(section: &LimitsSection) -> Table {
     let d = LimitsSection::default();
     let mut t = Table::default();
     t.put("max_in_flight", max_in_flight, &d.max_in_flight);
+    t.put("max_body_values", max_body_values, &d.max_body_values);
+    t.put("long_body_rooms", long_body_rooms, &d.long_body_rooms);
+    t.opt("max_decisions_at_once", max_decisions_at_once.as_ref());
+    t.put(
+        "decision_wait_seconds",
+        decision_wait_seconds,
+        &d.decision_wait_seconds,
+    );
     t.put(
         "header_read_timeout_seconds",
         header_read_timeout_seconds,

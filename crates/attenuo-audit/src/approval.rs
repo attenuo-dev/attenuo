@@ -187,6 +187,12 @@ pub struct Approval {
     /// (ADR-0009 phase 2), as in the gated decision's `labels.untrusted_args`. Empty when there
     /// are none, and for approvals stored before phase 2.
     pub untrusted_args: Vec<UntrustedArg>,
+    /// How many more arguments of the call matched, or were not looked up, and have no entry in
+    /// `untrusted_args`: the gated decision's `labels.untrusted_args_left_out`.
+    pub untrusted_args_left_out: u64,
+    /// The run's span index may not hold all that the run has read: the gated decision's
+    /// `labels.index_incomplete`. False for an approval stored before schema version 30.
+    pub index_incomplete: bool,
     /// Id of the decision record that answered `approval_required`.
     pub decision_id: String,
     /// The delegation chain that made the call: whose run it is (`originating_user`) and what
@@ -368,6 +374,37 @@ pub(crate) fn check_cnf(cnf: Option<&attenuo_token::Confirmation>) -> Result<(),
             c.member()
         ))),
         _ => Ok(()),
+    }
+}
+
+impl Approval {
+    /// The one of `candidates` (approvals for one call, as
+    /// [`crate::ApprovalStore::approvals_for_call`] reads them) that
+    /// [`crate::ApprovalStore::take_approval`] would take at `now` for the hop `lease` of the
+    /// run `chain_id` and for `holder`. Nothing is taken, and whether the lease is live is not
+    /// looked at.
+    ///
+    /// # Errors
+    ///
+    /// The id that [`ApprovalTake::OtherHolder`] would name: there is a usable approval, and
+    /// `holder` did not prove its binding.
+    pub fn to_take<'a>(
+        candidates: &'a [Approval],
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        holder: Holder<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<&'a Approval>, String> {
+        let usable = candidates
+            .iter()
+            .map(ApprovalFacts::of)
+            .enumerate()
+            .filter(|(_, a)| rules::usable_by_hop(a, chain_id, lease, now));
+        match rules::pick(usable, holder) {
+            Ok(i) => Ok(candidates.get(i)),
+            Err(ApprovalTake::OtherHolder(id)) => Err(id),
+            Err(_) => Ok(None),
+        }
     }
 }
 

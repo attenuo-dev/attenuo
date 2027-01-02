@@ -77,8 +77,6 @@ use std::time::Duration;
 use attenuo_token::jose::typ_is;
 pub(crate) use attenuo_token::subject::check_subject;
 use axum::http::StatusCode;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use jsonwebtoken::{Algorithm, Validation};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -404,10 +402,11 @@ impl IdpRegistry {
     /// [`from_config`](Self::from_config), which logs nothing when `quiet`: the caller then
     /// logs the warnings itself where it needs them ([`log_warnings`]).
     pub(crate) fn load(idps: &[IdpConfig], our_issuer: &str, quiet: bool) -> anyhow::Result<Self> {
-        // One client for every entry without `ca_pem_path`; an entry with one gets its own,
-        // so its extra roots are trusted for its fetches and no other.
-        let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
-        let mut out = Vec::with_capacity(idps.len());
+        // One client for every entry without `ca_pem_path` and one for each such file, so its
+        // extra roots are trusted for the fetches of the entries that name it and no other.
+        let mut clients = jwks::EntryClients::new(FETCH_TIMEOUT);
+        let mut out: Vec<TrustedIdp> = Vec::with_capacity(idps.len());
+        let mut issuers = std::collections::BTreeSet::new();
         for cfg in idps {
             if cfg.issuer.is_empty() {
                 anyhow::bail!("[[idps]]: issuer must not be empty");
@@ -417,10 +416,7 @@ impl IdpRegistry {
             if !quiet {
                 log_warnings_of(None, cfg);
             }
-            if out
-                .iter()
-                .any(|t: &TrustedIdp| t.config.issuer == cfg.issuer)
-            {
+            if !issuers.insert(cfg.issuer.as_str()) {
                 anyhow::bail!("[[idps]]: issuer `{shown}` is listed twice");
             }
             if cfg.allowed_algs.is_empty() {
@@ -477,7 +473,8 @@ impl IdpRegistry {
                     jwks::url_for_log(source)
                 )
             })?;
-            let client = jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
+            let (client, _) = clients
+                .client(cfg.ca_pem_path.as_deref())
                 .map_err(|e| anyhow::anyhow!("[[idps]] `{shown}`: {e}"))?;
             let jwks = JwksCache::new(
                 client,
@@ -932,21 +929,7 @@ pub(crate) fn unverified_payload(token: &str) -> Option<JsonObject> {
 }
 
 fn peek(token: &str) -> Result<(JsonObject, JsonObject), IntakeError> {
-    let mut parts = token.split('.');
-    let (Some(h), Some(p), Some(_sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(IntakeError::Malformed(
-            "expected three dot-separated parts".into(),
-        ));
-    };
-    let part = |s: &str, what: &str| -> Result<Map<String, Value>, IntakeError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(s)
-            .map_err(|e| IntakeError::Malformed(format!("{what}: {e}")))?;
-        serde_json::from_slice(&bytes).map_err(|e| IntakeError::Malformed(format!("{what}: {e}")))
-    };
-    Ok((part(h, "header")?, part(p, "payload")?))
+    attenuo_token::jose::unverified(token).map_err(|e| IntakeError::Malformed(e.to_string()))
 }
 
 /// A claim that is present but is not a NumericDate this server can compare: a string, `null`,
@@ -1647,6 +1630,7 @@ mod tests {
     #[tokio::test]
     async fn a_workload_authorization_grant_is_never_an_id_token() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
         let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
         let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let cfg = IdpConfig {
@@ -1696,6 +1680,7 @@ mod tests {
     #[tokio::test]
     async fn a_credential_with_crit_is_refused_before_the_issuer() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
         let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
         let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let reg = IdpRegistry::from_config(&[], "https://attenuo.example").unwrap();

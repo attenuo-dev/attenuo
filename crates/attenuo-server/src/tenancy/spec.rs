@@ -15,6 +15,9 @@
 //! - `[[token_brokers]]` (ADR-0046, experimental), with the platform's own keys and checks: the
 //!   token endpoints that give its users' own tokens for its upstreams with `kind =
 //!   "user_exchange"`;
+//! - `[connect]` and `[[upstream_providers]]` (ADR-0046 section 8), with the platform's own keys
+//!   and checks: a tenant that has one of them, or an upstream with `kind = "user_connection"`,
+//!   is refused until a later release turns them on;
 //! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's;
 //! - `[[operators]]`, the tenant's own admin operators (ADR-0039 section 4): `name`,
 //!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
@@ -30,6 +33,9 @@
 //! `[authzen]`, `[oauth_discovery]`, `[tenancy]`, the other keys of `[audit]` and `[leases]`) is
 //! refused, and so is any unknown key. `[audit.retention]` is in the ADR's list but is refused
 //! until the PR that defines it.
+//!
+//! **Bounded lists.** Each list of the file has a most number of entries
+//! (`crate::tenancy::bounds`), checked before a path it names is opened.
 //!
 //! **No secret from the platform's environment.** A key that names an environment variable
 //! (`[upstreams.credential] secret_env`, `[[audit.export]] token_env` and `hmac_secret_env`,
@@ -47,20 +53,24 @@
 //! upstream-credential and export checks), on a copy of the platform config with the tenant's
 //! sections in place. Nothing is started: no client, notifier or sink.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use attenuo_core::TenantId;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    ActorTrustConfig, AgentConfig, ApprovalsSection, Config, IdpConfig, LeaseNotifySection,
-    PepConfig, PolicySection, RootGrant, TenantCaps,
+    ActorTrustConfig, AgentConfig, ApprovalsSection, ClientCrlRule, Config, IdpConfig,
+    LeaseNotifySection, PepConfig, PolicySection, RootGrant, TenantCaps,
 };
 use crate::tenancy::beneath::FileId;
+use crate::tenancy::bounds::{self, short};
 use crate::tenancy::digests::{ContentSha256, FileDigest, FileDigests, Shown};
 use crate::tenancy::egress::EgressAllow;
-use crate::tenancy::paths::{name_of, FileNames, TenantDir};
+use crate::tenancy::paths::{
+    larger_than, name_of, FileNames, TenantDir, MAX_FILE_BYTES, MAX_TENANT_BYTES,
+    MAX_TENANT_FILE_BYTES,
+};
 
 /// The file of a tenant, in its directory.
 pub const TENANT_FILE: &str = "tenant.toml";
@@ -73,6 +83,8 @@ pub const ALLOWED: &[&str] = &[
     "policy",
     "idps",
     "token_brokers",
+    "connect",
+    "upstream_providers",
     "agents",
     "peps",
     "actor_trust",
@@ -224,6 +236,12 @@ pub struct TenantFile {
     /// `[[token_brokers]]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_brokers: Vec<crate::config::TokenBroker>,
+    /// `[connect]` and `[[connect.sign_in]]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<crate::config::ConnectSection>,
+    /// `[[upstream_providers]]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_providers: Vec<crate::config::UpstreamProvider>,
     /// `[[agents]]`.
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
@@ -294,6 +312,9 @@ pub struct TenantSpec {
     /// (ADR-0046), with the digests in `files` of the files it names: which of the tenant's
     /// tokens outlive a tenants reload ([`crate::user_exchange::Tokens::put_in_force`]).
     pub(crate) user_exchange: std::sync::Arc<crate::user_exchange::Settings>,
+    /// What decides where a user's login at each tool may go, as `user_exchange`
+    /// ([`crate::user_connection::Settings`], ADR-0046 section 8).
+    pub(crate) user_connection: std::sync::Arc<crate::user_connection::Settings>,
 }
 
 impl TenantSpec {
@@ -314,24 +335,34 @@ impl TenantSpec {
     }
 
     /// Whether every path of its file is the same place as in `other`. The same names can lead
-    /// elsewhere with the same content, as when a mounted volume is written again; what is built
-    /// from the files needs the places they are at now ([`read_checked`]).
+    /// elsewhere with the same content, as when a mounted volume is written again. Until a load
+    /// puts the new places in force, each build finds the files anew ([`read_checked`]).
     pub(crate) fn same_places(&self, other: &Self) -> bool {
         places(&self.file) == places(&other.file)
     }
+
+    /// Whether a path of its file leads to another place in `now` than when the tenant was
+    /// loaded. `None` when `now` is of another `tenant.toml`, whose paths are other ones: the
+    /// tenant's digest shows that change.
+    pub(crate) fn moved(&self, now: &Places) -> Option<bool> {
+        let loaded = &self.files.get(TENANT_FILE)?.sha256;
+        (*loaded == now.tenant_toml).then(|| places(&self.file) != now.at)
+    }
 }
 
-/// Every path of `file`, in the order of [`path_fields`].
-fn places(file: &TenantFile) -> Vec<PathBuf> {
+/// Every path of `file`, in the order of [`path_fields`], with what it names.
+fn places(file: &TenantFile) -> Vec<(PathBuf, Use)> {
     let mut file = file.clone();
     let fields = path_fields(&mut file).into_iter();
-    fields.map(|(_, path, _)| path.clone()).collect()
+    fields.map(|(_, path, of)| (path.clone(), of)).collect()
 }
 
 /// What [`load`] needs from the platform.
 pub struct LoadContext<'a> {
     /// The platform config: the sections a tenant cannot set, and the base of the checks.
     pub platform: &'a Config,
+    /// The tenants directory (canonical).
+    pub directory: &'a Path,
     /// `[tenancy] egress_allow`.
     pub egress: &'a EgressAllow,
     /// The caps of `[tenancy]`.
@@ -382,6 +413,25 @@ pub(crate) fn read(
     })
 }
 
+/// [`read`], and nothing is logged, neither here nor by [`ReadTenant::check`]: for the cluster
+/// report ([`crate::tenancy::report_checks`]), which runs every few seconds. A refusal leaves
+/// what is known of the tenant's policies: it is no load's.
+///
+/// # Errors
+///
+/// As [`load`], without the tenant's name.
+pub(crate) fn read_quietly(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+) -> Result<ReadTenant, String> {
+    let mode = LoadMode {
+        quiet_warnings: true,
+        ..LoadMode::default()
+    };
+    read_inner(parent, id, cx, &mode)
+}
+
 /// The files of a tenant as [`read`] read them, not checked yet.
 pub(crate) struct ReadTenant {
     id: TenantId,
@@ -394,8 +444,8 @@ pub(crate) struct ReadTenant {
     bytes: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
     /// As [`TenantSpec::names`].
     names: FileNames,
-    /// Whether the read was a quiet one (for one of the tenant's own routes): then
-    /// [`check`](Self::check) logs nothing of what it builds either.
+    /// Whether the read was a quiet one (for one of the tenant's own routes, or the cluster
+    /// report): then [`check`](Self::check) logs nothing of what it builds either.
     quiet_warnings: bool,
 }
 
@@ -409,6 +459,11 @@ pub(crate) struct LoadedTenant {
 }
 
 impl ReadTenant {
+    /// The digests of the files read.
+    pub(crate) fn files(&self) -> &FileDigests {
+        &self.files
+    }
+
     /// Check the sections of the tenant from the bytes [`read`] read, and nothing else: its
     /// policies are parsed and validated here, which takes the processor's time and none of a
     /// disk's, unless [`LoadContext::policies`] knows that they build. A refusal forgets what
@@ -441,11 +496,19 @@ impl ReadTenant {
                 |path| Some(files.get(names.of(path)?)?.sha256.clone()),
             )
             .map_err(|e| format!("{e:#}"))?;
-            Ok((operators, user_exchange))
+            let user_connection = crate::user_connection::Settings::of_sections(
+                file.connect.as_ref(),
+                &file.idps,
+                &file.upstreams,
+                &file.upstream_providers,
+                |path| Some(files.get(names.of(path)?)?.sha256.clone()),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            Ok((operators, user_exchange, user_connection))
         };
-        let (operators, user_exchange) = check().map_err(|e| {
+        let (operators, user_exchange, user_connection) = check().map_err(|e| {
             cx.policies.forget(id.as_str());
-            format!("tenant `{id}`: {e}")
+            format!("tenant `{id}`: {}", short(e, cx.directory))
         })?;
         Ok(LoadedTenant {
             spec: TenantSpec {
@@ -458,6 +521,7 @@ impl ReadTenant {
                 operators: std::sync::Arc::new(operators),
                 console_roles_refused,
                 user_exchange: std::sync::Arc::new(user_exchange),
+                user_connection: std::sync::Arc::new(user_connection),
             },
             files: bytes,
         })
@@ -489,7 +553,8 @@ struct LoadMode {
     redact_egress: bool,
     /// The warnings of the console roles, and all that the checks of the sections log of what
     /// they build, are not logged. The tenant's own admin can ask for such a load at any time,
-    /// so its route would write them to the platform's log again and again.
+    /// so its route would write them to the platform's log again and again. So would the
+    /// cluster report.
     quiet_warnings: bool,
 }
 
@@ -544,35 +609,109 @@ static ROUTE_REFUSAL_LOG: attenuo_core::log_limit::LogLimit =
 /// When `tenant.toml` or a file it names cannot be found or read through the path rule, or
 /// `tenant.toml` does not parse; the text starts with ``tenant `<name>`:``.
 pub fn file_digests(parent: &Path, id: &TenantId) -> Result<FileDigests, String> {
-    files_state(parent, id).map(|(files, _)| files)
+    files_state(parent, id).map(|state| state.files)
 }
 
-/// [`file_digests`], and whether `tenant.toml` enables the tenant (`enabled`, as it reads
-/// now): what the cluster report needs to tell a tenant that would have keys from one that
-/// would not.
+/// Where the paths of a `tenant.toml` lead, found through the path rule.
+#[derive(Debug, Clone)]
+pub(crate) struct Places {
+    /// The SHA-256 of the `tenant.toml`.
+    tenant_toml: ContentSha256,
+    /// As [`places`] gives them.
+    at: Vec<(PathBuf, Use)>,
+}
+
+/// A tenant's files as they are on disk ([`files_state`]).
+#[derive(Debug, Clone)]
+pub struct FilesState {
+    /// As [`file_digests`] gives them.
+    pub files: FileDigests,
+    /// Whether `tenant.toml` enables the tenant: what the cluster report needs to tell a tenant
+    /// that would have keys from one that would not.
+    pub enabled: bool,
+    /// Where they are.
+    pub(crate) places: Places,
+}
+
+/// The [`FilesState`] of the tenant `id` as it is on disk now.
 ///
 /// # Errors
 ///
 /// As [`file_digests`].
-pub fn files_state(parent: &Path, id: &TenantId) -> Result<(FileDigests, bool), String> {
-    let inner = || -> Result<(FileDigests, bool), String> {
+pub fn files_state(parent: &Path, id: &TenantId) -> Result<FilesState, String> {
+    let state = || {
         let mut dir = TenantDir::open(parent, id.clone())?;
-        let (file_path, bytes, text) = read_tenant_file(&dir)?;
-        let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
+        let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
+        let refused = |e: toml::de::Error| {
             format!(
                 "{TENANT_FILE}: {}",
                 crate::config::toml_error_text(&text, &e)
             )
-        })?;
+        };
+        bounds::check(&text.parse().map_err(refused)?)?;
+        let mut file: TenantFile = toml::from_str(&text).map_err(refused)?;
         let marked = check_paths(&mut dir, &mut file)?;
-        digest_files(&dir, &file_path, &bytes, &marked).map(|files| (files, file.enabled))
+        Ok(FilesState {
+            files: digest_files(&dir, &file_path, &bytes, &marked)?,
+            enabled: file.enabled,
+            places: Places {
+                tenant_toml: ContentSha256::of(&bytes),
+                at: places(&file),
+            },
+        })
     };
-    inner().map_err(|e| format!("tenant `{id}`: {e}"))
+    state().map_err(|e: String| format!("tenant `{id}`: {}", short(e, parent)))
+}
+
+/// The largest `tenant.toml` that [`moved_now`] reads. A load reads up to 4 MiB
+/// ([`MAX_TENANT_FILE_BYTES`]), which takes long to parse; this is room for more than a thousand entries.
+pub(crate) const LOOK_BYTES: u64 = 256 * 1024;
+
+/// How long [`moved_now`] follows the paths of one tenant.
+pub(crate) const LOOK_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+
+// Some tenants that use up their time still leave some for the others.
+const _: () = assert!(
+    LOOK_TIME.as_millis() * 10 <= crate::tenancy::readiness::LIST_READS_DEADLINE.as_millis()
+);
+
+/// Whether a path of the tenant of `spec`, loaded from `parent`, leads to another place now
+/// ([`TenantSpec::moved`]), for a list of many tenants: what one of them has in its directory
+/// takes little of the time for the others. Of the files only `tenant.toml` is read, up to
+/// [`LOOK_BYTES`], and only the one that was loaded is parsed. Its paths are followed for
+/// [`LOOK_TIME`].
+///
+/// `None` when it cannot be told: one of these bounds is passed, `tenant.toml` is another one,
+/// or a path leads to no file it may.
+pub(crate) fn moved_now(parent: &Path, spec: &TenantSpec) -> Option<bool> {
+    moved_within(parent, spec, LOOK_TIME)
+}
+
+/// [`moved_now`], with the paths followed for `limit`.
+pub(crate) fn moved_within(
+    parent: &Path,
+    spec: &TenantSpec,
+    limit: std::time::Duration,
+) -> Option<bool> {
+    let mut dir = TenantDir::open(parent, spec.id.clone()).ok()?;
+    let (_, bytes, text) = read_tenant_file(&dir, LOOK_BYTES).ok()?;
+    let tenant_toml = ContentSha256::of(&bytes);
+    if spec.files.get(TENANT_FILE)?.sha256 != tenant_toml {
+        return None;
+    }
+    let mut file: TenantFile = toml::from_str(&text).ok()?;
+    dir.until(std::time::Instant::now() + limit);
+    check_paths(&mut dir, &mut file).ok()?;
+    spec.moved(&Places {
+        tenant_toml,
+        at: places(&file),
+    })
 }
 
 /// The tenant's `tenant.toml`: its path, bytes and text. Refused when it is a link, not a
-/// regular file, unreadable or not UTF-8.
-fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), String> {
+/// regular file, unreadable, larger than `max` bytes, not UTF-8 or with more parts than a
+/// parse is made for ([`crate::tenancy::bounds::count`]).
+fn read_tenant_file(dir: &TenantDir, max: u64) -> Result<(PathBuf, Vec<u8>, String), String> {
     let file_path = dir.root().join(TENANT_FILE);
     // First for the text of a refusal; the read itself follows no link either.
     if dir.is_link(TENANT_FILE) {
@@ -581,10 +720,12 @@ fn read_tenant_file(dir: &TenantDir) -> Result<(PathBuf, Vec<u8>, String), Strin
         ));
     }
     let bytes = dir
-        .read(&file_path)
-        .map_err(|e| format!("{TENANT_FILE} {e}"))?;
+        .read_file_of(&file_path, max)
+        .map_err(|e| format!("{TENANT_FILE} {e}"))?
+        .bytes;
     let text =
         String::from_utf8(bytes.to_vec()).map_err(|_| format!("{TENANT_FILE} is not UTF-8"))?;
+    bounds::count(&text)?;
     Ok((file_path, bytes.to_vec(), text))
 }
 
@@ -612,6 +753,18 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Tests: what [`BEFORE_FILE`] calls.
+#[cfg(test)]
+pub(crate) type FileHook = Box<dyn Fn(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called on the reading thread before each file that `tenant.toml` names is read, with
+    /// its name.
+    pub(crate) static BEFORE_FILE: std::cell::RefCell<Option<FileHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: the tenant each key source the last check of a tenant's sections made on this
@@ -621,14 +774,25 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The reading of [`read`], [`read_quietly`] and [`read_for_tenant_route`]; the reason of a
+/// refusal is a [`short`] one.
 fn read_inner(
     parent: &Path,
     id: &TenantId,
     cx: &LoadContext<'_>,
     mode: &LoadMode,
 ) -> Result<ReadTenant, String> {
+    read_files(parent, id, cx, mode).map_err(|e| short(e, parent))
+}
+
+fn read_files(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+    mode: &LoadMode,
+) -> Result<ReadTenant, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir)?;
+    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
     if let Some(want) = &mode.tenant_file_sha256 {
         if ContentSha256::of(&bytes) != *want {
             mode.files_changed.set(true);
@@ -650,6 +814,9 @@ fn read_inner(
         )
     })?;
     check_keys(&table)?;
+    bounds::check(&table)?;
+    // Before the second parse: together they would take half as much again.
+    drop(table);
     let mut file: TenantFile = toml::from_str(&text).map_err(|e| {
         format!(
             "{TENANT_FILE}: {}",
@@ -693,8 +860,8 @@ fn read_inner(
                 if let Some(left_out) = ROUTE_REFUSAL_LOG.allow(id.as_str()) {
                     tracing::warn!(
                         tenant = %id,
-                        field = %field,
-                        reason = %e,
+                        field = %short(field.clone(), parent),
+                        reason = %short(e, parent),
                         left_out,
                         "a tenant's URL is refused by the egress rule; its route is told only that"
                     );
@@ -757,9 +924,10 @@ pub fn console_roles_refusal(roles: &[TenantConsoleRole], platform: &Config) -> 
 /// `[[console_roles]]`: at most [`MAX_CONSOLE_ROLES`], each with a claim and a value.
 fn check_console_roles(roles: &[TenantConsoleRole]) -> Result<(), String> {
     if roles.len() > MAX_CONSOLE_ROLES {
-        return Err(format!(
-            "[[console_roles]] has {} entries; at most {MAX_CONSOLE_ROLES} are allowed",
-            roles.len()
+        return Err(bounds::refusal(
+            "[[console_roles]]",
+            roles.len(),
+            MAX_CONSOLE_ROLES,
         ));
     }
     for (i, m) in roles.iter().enumerate() {
@@ -1016,14 +1184,35 @@ fn tenant_caps(platform: &TenantCaps, limits: &TenantLimits) -> Result<TenantCap
 
 /// What a path field names. Every entry of [`path_fields`] says which, so a new field is judged
 /// when it is added.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
     /// A file the server reads that holds no secret: its SHA-256 may be shown.
     NotSecret,
+    /// A [`NotSecret`](Self::NotSecret) with the CA certificates that an HTTP client is made
+    /// with, and the list whose clients those are: the entries of one list that name one file
+    /// share its client ([`crate::idp::jwks::CaClients`]), those of two lists do not. They
+    /// are bounded in number ([`crate::tenancy::bounds::clients`]).
+    Ca(&'static str),
+    /// As [`Ca`](Self::Ca), of a token broker, an upstream provider or an export sink: each has a
+    /// client of its own,
+    /// whatever file another one names.
+    OwnCa,
+    /// A [`NotSecret`](Self::NotSecret) that says what the policies are checked against: the tool
+    /// catalog and the schema. What is made of one takes many times its size, so it has the bound
+    /// of `tenant.toml` ([`MAX_TENANT_FILE_BYTES`]).
+    OfPolicy,
     /// A file the server reads that holds a secret: its SHA-256 stays in the process
-    /// ([`crate::tenancy::digests`]).
+    /// ([`crate::tenancy::digests`]). A load reads it as a secret file, so it refuses one whose
+    /// owner or mode may not be, and so does a build at another place ([`read_checked`]).
     Secret,
-    /// A file the server writes (a SPIFFE bundle state file): not in the digest.
+    /// A [`Secret`](Self::Secret) that no load reads as one: only the export sink does, when it
+    /// starts. With one that may not read it none of the tenant's sinks runs, and the tenant is
+    /// served ([`crate::audit_export::check_tenant_tokens`] reads the tokens alone). A build leaves its
+    /// owner and mode to the sink too. A new field that holds a secret is a `Secret`, unless it is
+    /// certain that a load takes the tenant whatever the owner and mode of the file are.
+    SecretOfSink,
+    /// A file the server writes (a SPIFFE bundle state file): not in the digest. Each has an HTTP
+    /// client of its own, so it counts with [`Ca`](Self::Ca).
     Written,
 }
 
@@ -1032,13 +1221,13 @@ enum Use {
 fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
     let mut out: Vec<(String, &mut PathBuf, Use)> = Vec::new();
     let p = &mut file.policy;
-    for (key, v) in [
-        ("policies_path", &mut p.policies_path),
-        ("catalog_path", &mut p.catalog_path),
-        ("schema_path", &mut p.schema_path),
+    for (key, v, usage) in [
+        ("policies_path", &mut p.policies_path, Use::NotSecret),
+        ("catalog_path", &mut p.catalog_path, Use::OfPolicy),
+        ("schema_path", &mut p.schema_path, Use::OfPolicy),
     ] {
         if let Some(v) = v.as_mut() {
-            out.push((format!("[policy] {key}"), v, Use::NotSecret));
+            out.push((format!("[policy] {key}"), v, usage));
         }
     }
     for idp in &mut file.idps {
@@ -1049,16 +1238,31 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
                     crate::idp::jwks::url_for_log(&idp.issuer)
                 ),
                 v,
-                Use::NotSecret,
+                Use::Ca("[[idps]]"),
             ));
         }
     }
     for b in &mut file.token_brokers {
-        let at = |key: &str| format!("[[token_brokers]] `{}` {key}", b.name);
+        let name = crate::clientauth::shown(&b.name);
+        let at = |key: &str| format!("[[token_brokers]] `{name}` {key}");
         let (secret, ca) = (at("client_secret_path"), at("ca_pem_path"));
         out.push((secret, &mut b.client_secret_path, Use::Secret));
         if let Some(v) = b.ca_pem_path.as_mut() {
-            out.push((ca, v, Use::NotSecret));
+            out.push((ca, v, Use::OwnCa));
+        }
+    }
+    for s in file.connect.iter_mut().flat_map(|c| &mut c.sign_in) {
+        let secret = format!("{} client_secret_path", s.at());
+        out.push((secret, &mut s.client_secret_path, Use::Secret));
+    }
+    for p in &mut file.upstream_providers {
+        let (secret, ca) = (
+            format!("{} client_secret_path", p.at()),
+            format!("{} ca_pem_path", p.at()),
+        );
+        out.push((secret, &mut p.client_secret_path, Use::Secret));
+        if let Some(v) = p.ca_pem_path.as_mut() {
+            out.push((ca, v, Use::OwnCa));
         }
     }
     for (section, list) in [
@@ -1066,7 +1270,8 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         ("[[peps]]", &mut file.peps),
     ] {
         for a in list.iter_mut() {
-            let at = |k: &str| format!("{section} `{}` {k}", a.id);
+            let id = crate::clientauth::shown(&a.id);
+            let at = |k: &str| format!("{section} `{id}` {k}");
             let mut fields: Vec<(String, &mut PathBuf, Use)> = Vec::new();
             let at_ca = at("ca_pem_path");
             let at_tls_ca = at("tls_client_ca_pem_path");
@@ -1076,7 +1281,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             let at_state = at("tls_client_spiffe_bundle_state_path");
             let at_crl = at("tls_client_crl_paths");
             if let Some(v) = a.ca_pem_path.as_mut() {
-                fields.push((at_ca, v, Use::NotSecret));
+                fields.push((at_ca, v, Use::Ca(section)));
             }
             if let Some(v) = a.tls_client_ca_pem_path.as_mut() {
                 fields.push((at_tls_ca, v, Use::NotSecret));
@@ -1085,7 +1290,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
                 fields.push((at_crl_issuer, v, Use::NotSecret));
             }
             if let Some(v) = a.tls_client_spiffe_bundle_ca_pem_path.as_mut() {
-                fields.push((at_bundle_ca, v, Use::NotSecret));
+                fields.push((at_bundle_ca, v, Use::Ca("SPIFFE bundles")));
             }
             if let Some(v) = a.tls_client_spiffe_bundle_bootstrap_path.as_mut() {
                 fields.push((at_bootstrap, v, Use::NotSecret));
@@ -1105,7 +1310,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             out.push((
                 format!("[[actor_trust]] `{label}` ca_pem_path"),
                 v,
-                Use::NotSecret,
+                Use::Ca("[[actor_trust]]"),
             ));
         }
     }
@@ -1133,11 +1338,15 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
         }
     }
     for s in &mut file.audit.export {
-        let name = s.name.clone();
+        let name = crate::clientauth::shown(&s.name);
         for (key, v, usage) in [
             ("token_path", &mut s.token_path, Use::Secret),
-            ("hmac_secret_path", &mut s.hmac_secret_path, Use::Secret),
-            ("ca_pem_path", &mut s.ca_pem_path, Use::NotSecret),
+            (
+                "hmac_secret_path",
+                &mut s.hmac_secret_path,
+                Use::SecretOfSink,
+            ),
+            ("ca_pem_path", &mut s.ca_pem_path, Use::OwnCa),
             (
                 "client_cert_pem_path",
                 &mut s.client_cert_pem_path,
@@ -1146,7 +1355,7 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             (
                 "client_key_pem_path",
                 &mut s.client_key_pem_path,
-                Use::Secret,
+                Use::SecretOfSink,
             ),
         ] {
             if let Some(v) = v.as_mut() {
@@ -1175,31 +1384,78 @@ struct Named {
 fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, String> {
     let mut marked = Marked::default();
     let mut named = Vec::new();
+    let mut with_client = BTreeSet::new();
+    let mut own_clients = 0;
+    let mut resolved_bytes = 0;
     for (field, path, usage) in path_fields(file) {
         let canonical = match usage {
-            Use::NotSecret => dir.file(&field, path)?,
-            Use::Secret => {
+            Use::NotSecret | Use::Ca(_) | Use::OwnCa => dir.file(&field, path)?,
+            Use::OfPolicy => {
                 let c = dir.file(&field, path)?;
-                marked.secret.push(c.clone());
+                marked.of_policy.insert(c.clone());
+                c
+            }
+            Use::Secret | Use::SecretOfSink => {
+                let c = dir.file(&field, path)?;
+                marked.secret.insert(c.clone());
+                if usage != Use::SecretOfSink {
+                    marked.judged.insert(c.clone());
+                }
                 c
             }
             Use::Written => {
                 let c = dir.written_file(&field, path)?;
-                marked.written.push(c.clone());
+                marked.written.insert(c.clone());
                 c
             }
         };
+        match usage {
+            Use::OwnCa => own_clients += 1,
+            Use::Ca(list) => {
+                with_client.insert((list, canonical.clone()));
+            }
+            Use::Written => {
+                with_client.insert(("state files", canonical.clone()));
+            }
+            Use::NotSecret | Use::OfPolicy | Use::Secret | Use::SecretOfSink => {}
+        }
+        let resolved = canonical
+            .strip_prefix(dir.root())
+            .unwrap_or(&canonical)
+            .to_owned();
+        resolved_bytes += resolved.as_os_str().len();
+        bounds::resolved_paths(resolved_bytes, &field)?;
         named.push(Named {
             field,
             as_written: path.clone(),
-            file: canonical
-                .strip_prefix(dir.root())
-                .unwrap_or(&canonical)
-                .to_owned(),
+            file: resolved,
             id: dir.file_id(&canonical),
         });
         *path = canonical;
     }
+    // The sign-in pages have a client of their own for each CA file of their providers, which
+    // the entries share, and each entry has one more, which fetches the keys.
+    for sign_in in file.connect.iter().flat_map(|c| &c.sign_in) {
+        let idp = file.idps.iter().find(|idp| idp.issuer == sign_in.idp);
+        if let Some(ca) = idp.and_then(|idp| idp.ca_pem_path.as_ref()) {
+            with_client.insert(("[[connect.sign_in]]", ca.clone()));
+            own_clients += 1;
+        }
+    }
+    bounds::clients(with_client.len() + own_clients)?;
+    let crl_settings: HashSet<_> = (file.agents.iter().chain(&file.peps))
+        .filter(|a| a.tls_client_crl_paths.is_some())
+        .map(|a| {
+            (
+                &a.tls_client_ca_pem_path,
+                &a.tls_client_crl_paths,
+                &a.tls_client_crl_issuer_pem_path,
+                a.tls_client_crl_stale.unwrap_or(ClientCrlRule::Refuse),
+                a.tls_client_crl_missing.unwrap_or(ClientCrlRule::Refuse),
+            )
+        })
+        .collect();
+    bounds::crl_sets(crl_settings.len())?;
     policy_file_is_its_own(&named, dir.file_id(&dir.root().join(TENANT_FILE)))?;
     Ok(marked)
 }
@@ -1208,9 +1464,14 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Marked, Str
 #[derive(Default)]
 struct Marked {
     /// The files the server writes: left out of the digest.
-    written: Vec<PathBuf>,
+    written: BTreeSet<PathBuf>,
     /// The files that hold a secret. A file two fields name holds one when either says so.
-    secret: Vec<PathBuf>,
+    secret: BTreeSet<PathBuf>,
+    /// Those of `secret` whose owner and mode a load judges: all but the ones that only a
+    /// [`Use::SecretOfSink`] names.
+    judged: BTreeSet<PathBuf>,
+    /// The tool catalog and the schema of the policies: at most [`MAX_TENANT_FILE_BYTES`] each.
+    of_policy: BTreeSet<PathBuf>,
 }
 
 impl Marked {
@@ -1298,6 +1559,18 @@ pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
             b.token_url.clone(),
         ));
     }
+    // A sign-in on the pages reads the provider's discovery document, also when its `[[idps]]`
+    // entry has a `jwks_url`.
+    for s in file.connect.iter().flat_map(|c| &c.sign_in) {
+        out.push((
+            format!("{} idp (its discovery document)", s.at()),
+            s.idp.clone(),
+        ));
+    }
+    for p in &file.upstream_providers {
+        let urls = p.called_urls().into_iter();
+        out.extend(urls.map(|(key, url)| (format!("{} {key}", p.at()), url)));
+    }
     for (section, list) in [("[[agents]]", &file.agents), ("[[peps]]", &file.peps)] {
         for a in list {
             if let Some(u) = &a.jwks_url {
@@ -1348,6 +1621,8 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
     // the platform's alone, never a tenant's.
     c.wag_issuers = Vec::new();
     c.token_brokers = file.token_brokers.clone();
+    c.connect = file.connect.clone();
+    c.upstream_providers = file.upstream_providers.clone();
     c.agents = file.agents.clone();
     c.peps = file.peps.clone();
     c.actor_trust = file.actor_trust.clone();
@@ -1396,6 +1671,8 @@ fn check_sections(
         check_credential_headers(&c)?;
         // `c` has the platform's own `[issuer]`, so the tenant's names are given beside it.
         c.check_token_brokers_of(Some(id), quiet_warnings)?;
+        c.check_user_connections_of(Some(id), quiet_warnings)?;
+        c.refuse_user_connections()?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;
@@ -1509,8 +1786,8 @@ fn check_credential_headers(c: &crate::config::Config) -> anyhow::Result<()> {
 /// Why [`read_checked`] gives no files.
 #[derive(Debug)]
 pub(crate) enum NotAsChecked {
-    /// The files were read and are other ones than those `spec` was loaded from: a path they
-    /// name resolves elsewhere, or their digest is another. Nothing in them was looked at.
+    /// The files are other ones than those `spec` was loaded from: their names, a digest, which
+    /// of them hold a secret or the place of one the server writes. Nothing in them was looked at.
     OtherFiles(String),
     /// Anything else, so every cause that is not named above.
     Refused(String),
@@ -1536,34 +1813,96 @@ impl std::fmt::Display for NotAsChecked {
 /// then reads these bytes only, so a file changed since the tenants reload checked it is
 /// never built from.
 ///
+/// **At another place.** The names can lead elsewhere than when `spec` was loaded, as when a
+/// mounted volume is written again. The files are then those the names lead to now, all of them
+/// found in one pass, and they are given only when that `tenant.toml`, the names, every digest and
+/// which files hold a secret are what `spec` has, and each secret file has an owner and mode that
+/// a load takes. A load does not judge those of a file that only an export sink reads as a secret
+/// ([`Use::SecretOfSink`]), so they are not judged here: the sink gets the owner and mode with
+/// the bytes, and judges them as after a load. The files are given under the places that `spec` has
+/// for them, which is where a build from `spec` asks for them. Nothing is kept of it: the next
+/// build looks again, and only a load puts places in force, that of a tenants reload or of a
+/// tenant's policy reload that found another policy file. A file the server writes has no digest,
+/// so its place has to be the one of `spec`.
+///
 /// # Errors
 ///
-/// When a file cannot be read through the path rule, a path now resolves elsewhere, or the
-/// digests of what was read are not those in `spec.files` (the files changed since they were
-/// loaded: a tenants reload checks them and puts them in force).
+/// When a file cannot be read through the path rule, a name leads elsewhere while they are read,
+/// or they are not those of `spec` (the files changed since they were loaded: a tenants reload
+/// checks them and puts them in force).
 pub(crate) fn read_checked(
     parent: &Path,
     spec: &TenantSpec,
 ) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
+    read_as_checked(parent, spec).map_err(|e| match e {
+        NotAsChecked::Refused(why) => NotAsChecked::Refused(short(why, parent)),
+        others @ NotAsChecked::OtherFiles(_) => others,
+    })
+}
+
+fn read_as_checked(
+    parent: &Path,
+    spec: &TenantSpec,
+) -> Result<crate::tenancy::files::CheckedFiles, NotAsChecked> {
     let mut dir = TenantDir::open(parent, spec.id.clone())?;
-    let (file_path, bytes, text) = read_tenant_file(&dir)?;
-    let mut fresh: TenantFile =
-        toml::from_str(&text).map_err(|_| format!("{TENANT_FILE} no longer parses"))?;
+    let (file_path, bytes, text) = read_tenant_file(&dir, MAX_TENANT_FILE_BYTES)?;
+    let no_longer = |_| format!("{TENANT_FILE} no longer parses");
+    bounds::check(&text.parse().map_err(no_longer)?)?;
+    let mut fresh: TenantFile = toml::from_str(&text).map_err(no_longer)?;
     let marked = check_paths(&mut dir, &mut fresh)?;
-    if places(&fresh) != places(&spec.file) {
-        return Err(NotAsChecked::OtherFiles(
-            "a path the tenant's files name resolves elsewhere since they were loaded".into(),
-        ));
+    let others = || {
+        NotAsChecked::OtherFiles(
+            "the tenant's files are at another place than when they were loaded, and they are not \
+             the files that were checked; a tenants reload checks them and puts them in force"
+                .into(),
+        )
+    };
+    let changed = || {
+        NotAsChecked::OtherFiles(
+            "the tenant's files changed since the tenants reload checked them; a tenants reload \
+             checks them and puts them in force"
+                .into(),
+        )
+    };
+    let (now, loaded) = (places(&fresh), places(&spec.file));
+    let moved = now != loaded;
+    // Before a file is read: with the same `tenant.toml` the two lists have the same fields.
+    if moved {
+        let same =
+            spec.files.get(TENANT_FILE).map(|f| &f.sha256) == Some(&ContentSha256::of(&bytes));
+        if !same {
+            return Err(changed());
+        }
+        let mut of_both = now.iter().zip(&loaded);
+        if of_both.any(|(n, l)| l.1 == Use::Written && n != l) {
+            return Err(NotAsChecked::OtherFiles(
+                "the path of a file that the server writes leads to another place than when the \
+                 tenant was loaded; a tenants reload puts that place in force"
+                    .into(),
+            ));
+        }
     }
-    dir.recheck()?;
     let mut out = crate::tenancy::files::CheckedFiles::default();
     let files = digest_files_keeping(&dir, &file_path, &bytes, &marked, Some(&mut out))?;
+    // After the reads, as a load does: they are all of the places found above, none of which
+    // was left meanwhile.
+    dir.recheck()?;
+    if moved {
+        if files != spec.files {
+            return Err(others());
+        }
+        let names = dir.names();
+        for path in &marked.judged {
+            out.may_be_secret(path)
+                .map_err(|why| format!("`{}`: {why}", names.of(path).unwrap_or_default()))?;
+        }
+        let read = now.iter().zip(&loaded).filter(|(_, l)| l.1 != Use::Written);
+        return out
+            .placed(read.map(|(n, l)| (n.0.as_path(), l.0.as_path())))
+            .ok_or_else(others);
+    }
     if files != spec.files {
-        return Err(NotAsChecked::OtherFiles(
-            "the tenant's files changed since the tenants reload checked them; a \
-                    tenants reload checks them and puts them in force"
-                .into(),
-        ));
+        return Err(changed());
     }
     Ok(out)
 }
@@ -1582,6 +1921,14 @@ fn digest_files(
 }
 
 /// [`digest_files`], keeping each file's bytes, by canonical path, in `keep` when given.
+///
+/// The files have at most [`MAX_TENANT_BYTES`] together: one that would pass that is not read,
+/// and the tenant is refused. A load, the build of a tenant's state, a policy reload and the
+/// cluster report read a tenant's files here. Besides, a policy reload measures the policy file
+/// alone first ([`crate::tenancy::policy_reload::size_of`]).
+///
+/// The files that the server writes count where they are read, so with `keep`. The report,
+/// which has no digest of them, does not open them.
 fn digest_files_keeping(
     dir: &TenantDir,
     file_path: &Path,
@@ -1594,7 +1941,14 @@ fn digest_files_keeping(
     let digest = |name: String, path: &Path, sha256: ContentSha256| FileDigest {
         name,
         sha256,
-        secret: marked.secret.iter().any(|secret| secret == path),
+        secret: marked.secret.contains(path),
+    };
+    let mut left = MAX_TENANT_BYTES.saturating_sub(toml_bytes.len() as u64);
+    let too_much = |name: &str| {
+        format!(
+            "`{name}`: with it the tenant's files have more than {MAX_TENANT_BYTES} bytes together, \
+             which is the most for {TENANT_FILE} and all the files it names"
+        )
     };
     for (written_as, canonical) in dir.checked() {
         if marked.written.contains(canonical) {
@@ -1603,9 +1957,37 @@ fn digest_files_keeping(
         let sha256 = match contents.get(canonical.as_path()) {
             Some(known) => known.clone(),
             None => {
-                let read = dir
-                    .read_file(canonical)
-                    .map_err(|e| format!("`{}` {e}", written_as.display()))?;
+                #[cfg(test)]
+                BEFORE_FILE.with(|h| {
+                    if let Some(h) = h.borrow().as_ref() {
+                        h(&name_of(written_as));
+                    }
+                });
+                // `tenant.toml` is counted already, also where one of its keys names it, and has
+                // the size it was counted with.
+                let counted = canonical == file_path;
+                let most_of_one = if marked.of_policy.contains(canonical) {
+                    MAX_TENANT_FILE_BYTES
+                } else {
+                    MAX_FILE_BYTES
+                };
+                let most = if counted {
+                    toml_bytes.len() as u64
+                } else {
+                    left.min(most_of_one)
+                };
+                let read = dir.read_file_of(canonical, most).map_err(|e| {
+                    if counted && e.starts_with(&larger_than(most)) {
+                        format!("{TENANT_FILE} changed while the tenant's files were read")
+                    } else if most < most_of_one && e.starts_with(&larger_than(most)) {
+                        too_much(&name_of(written_as))
+                    } else {
+                        format!("`{}` {e}", written_as.display())
+                    }
+                })?;
+                if !counted {
+                    left -= read.bytes.len() as u64;
+                }
                 let sha256 = ContentSha256::of(&read.bytes);
                 if let Some(keep) = keep.as_deref_mut() {
                     keep.insert(canonical.clone(), read);
@@ -1618,10 +2000,17 @@ fn digest_files_keeping(
         named.insert(name.clone(), digest(name, canonical, sha256));
     }
     // The files the server writes, for the checks that read them: not in the digest, and one
-    // that cannot be read is theirs to refuse.
+    // that cannot be read is theirs to refuse. Each is small, and read before it is counted.
     if let Some(keep) = keep {
         for canonical in &marked.written {
             let now = crate::client_spiffe_endpoint::read_written(dir, canonical)?;
+            let bytes = now.file.as_ref().ok().and_then(Option::as_ref);
+            left = left
+                .checked_sub(bytes.map_or(0, |f| f.bytes.len() as u64))
+                .ok_or_else(|| {
+                    let name = canonical.strip_prefix(dir.root()).unwrap_or(canonical);
+                    too_much(&name.display().to_string())
+                })?;
             keep.insert_written(canonical.clone(), now);
         }
     }
@@ -1632,15 +2021,16 @@ fn digest_files_keeping(
 }
 
 /// Tests: each path field `file` sets, as [`path_fields`] names it, and what it names: `secret`,
-/// `not secret` or `written`.
+/// `secret of a sink`, `not secret` or `written`.
 #[cfg(test)]
 pub(crate) fn path_marks_for_tests(file: &TenantFile) -> BTreeMap<String, &'static str> {
     path_fields(&mut file.clone())
         .into_iter()
         .map(|(field, _, usage)| {
             let mark = match usage {
-                Use::NotSecret => "not secret",
+                Use::NotSecret | Use::OfPolicy | Use::Ca(_) | Use::OwnCa => "not secret",
                 Use::Secret => "secret",
+                Use::SecretOfSink => "secret of a sink",
                 Use::Written => "written",
             };
             (field, mark)

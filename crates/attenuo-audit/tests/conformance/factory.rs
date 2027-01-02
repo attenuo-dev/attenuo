@@ -17,11 +17,12 @@ use std::sync::Arc;
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
-    ConsoleSessionStore, DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree,
-    LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn,
-    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunLimitKeysIn,
-    RunStatePrune, SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention,
-    TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    ConsoleSessionStore, DelegatedKeysIn, KeyHistoryIn, KeyRowsIn, LeasePrune, LeaseStore,
+    LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox,
+    NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore,
+    RunLimitKeysIn, RunStatePrune, SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore,
+    StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, UserConnectionsIn,
+    WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -54,14 +55,18 @@ pub enum Cap {
     AtomicRecords,
     /// [`Factory::plant_bad_key_row`]: leave a key row in a form the store's own checks
     /// refuse, as someone with write access to the database could; and
-    /// [`Factory::plant_bad_delegated_key`], the same for a delegated token key.
+    /// [`Factory::plant_bad_delegated_key`], the same for a delegated token key, and
+    /// [`Factory::edit_key_history`], for the key history.
     RawKeyRows,
+    /// The store seals the values of its tenants with the keys it is given
+    /// ([`Options::sealing`]). The memory store takes none.
+    Sealing,
 }
 
 impl Cap {
     /// Every capability, so that a check over all of them cannot miss a new one (the match
     /// below fails to compile when one is added and not listed).
-    pub const ALL: [Cap; 9] = [
+    pub const ALL: [Cap; 10] = [
         Cap::SecondHandle,
         Cap::Outbox,
         Cap::SignedLog,
@@ -71,6 +76,7 @@ impl Cap {
         Cap::LeaseTree,
         Cap::AtomicRecords,
         Cap::RawKeyRows,
+        Cap::Sealing,
     ];
 
     #[allow(dead_code)]
@@ -84,15 +90,16 @@ impl Cap {
             | Cap::NodeMarker
             | Cap::LeaseTree
             | Cap::AtomicRecords
-            | Cap::RawKeyRows => {}
+            | Cap::RawKeyRows
+            | Cap::Sealing => {}
         }
     }
 }
 
 /// The unscoped lease store a backend implements: every tenant's rows, each call naming its
 /// tenant, the replay markers, the console's sign-ins, sessions, accounts and groups (platform
-/// rows), and the key rows of customer-held encryption keys, with the test helper that sets a
-/// tenant's sealing time.
+/// rows), the delegated token keys, the connections of users, and the key rows of customer-held
+/// encryption keys, with the test helper that sets a tenant's sealing time.
 pub trait RawLeases:
     LeaseStore
     + ReplayStore
@@ -102,6 +109,7 @@ pub trait RawLeases:
     + KeyRowsIn
     + RunLimitKeysIn
     + DelegatedKeysIn
+    + UserConnectionsIn
     + SetValuesSealed
     + Debug
 {
@@ -116,6 +124,7 @@ impl<
             + KeyRowsIn
             + RunLimitKeysIn
             + DelegatedKeysIn
+            + UserConnectionsIn
             + SetValuesSealed
             + Debug
             + ?Sized,
@@ -215,11 +224,11 @@ impl<S: StoreRetention + ReplayStore + ?Sized> Unscoped for TenantScoped<S> {
 }
 
 /// The unscoped audit log a backend implements: the default tenant's chain, every other
-/// tenant's chain by name ([`AuditChainsIn`]), and the store's tenancy state
-/// ([`AuditTenancy`]).
-pub trait RawLog: AuditSink + AuditChainsIn + AuditTenancy {}
+/// tenant's chain by name ([`AuditChainsIn`]), the store's tenancy state ([`AuditTenancy`]),
+/// and every tenant's key history ([`KeyHistoryIn`]).
+pub trait RawLog: AuditSink + AuditChainsIn + AuditTenancy + KeyHistoryIn {}
 
-impl<T: AuditSink + AuditChainsIn + AuditTenancy + ?Sized> RawLog for T {}
+impl<T: AuditSink + AuditChainsIn + AuditTenancy + KeyHistoryIn + ?Sized> RawLog for T {}
 
 /// The lease store as the cases use it: one tenant's handle on the store, with the retention
 /// passes for that tenant and the replay markers.
@@ -237,6 +246,8 @@ pub struct Options {
     pub checkpoints: Option<(DetachedSigner, u64)>,
     /// Seal every tenant's values with these keys ([`Sealed`]).
     pub sealing: Option<Arc<TestSealing>>,
+    /// How many connections a deletion of a user's reads at a time, instead of its own number.
+    pub connection_page: Option<usize>,
     /// How many connections each Postgres store of the database may open, instead of the
     /// factory's own number.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -532,8 +543,17 @@ pub trait Factory: Sync {
         )
     }
 
+    /// Run `sql`, a change of `key_history`, past the guards and the checks of the table
+    /// ([`Cap::RawKeyRows`] only).
+    fn edit_key_history(&self, _db: &Db, _sql: &str) {
+        panic!(
+            "{} cannot change the key history behind the store (no Cap::RawKeyRows)",
+            self.name()
+        )
+    }
+
     /// A handle on the database of `db` with no sealing, as a process that was given none has
-    /// ([`Cap::RawKeyRows`] only, as the four after it).
+    /// ([`Cap::RawKeyRows`] only, as the five after it).
     fn open_unsealed(&self, _db: &Db) -> Db {
         panic!("{} has no second handle", self.name())
     }
@@ -551,6 +571,12 @@ pub trait Factory: Sync {
 
     /// Run `sql` on the lease store's tables, behind the store.
     fn exec(&self, _db: &Db, _sql: &str) {
+        panic!("{} cannot change rows behind the store", self.name())
+    }
+
+    /// Run `sql`, which changes rows of `user_connections`, with the guards of the table off, as
+    /// someone who can write the database could.
+    fn exec_past_the_guards(&self, _db: &Db, _sql: &str) {
         panic!("{} cannot change rows behind the store", self.name())
     }
 
@@ -610,6 +636,14 @@ impl<F: Factory + ?Sized> Factory for &F {
         (**self).plant_bad_delegated_key(db, from, kid);
     }
 
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        (**self).edit_key_history(db, sql);
+    }
+
+    fn exec(&self, db: &Db, sql: &str) {
+        (**self).exec(db, sql);
+    }
+
     fn value(&self, db: &Db, sql: &str) -> Option<String> {
         (**self).value(db, sql)
     }
@@ -656,6 +690,14 @@ impl<F: Factory> Factory for OtherTenant<F> {
         self.0.plant_bad_delegated_key(db, from, kid);
     }
 
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        self.0.edit_key_history(db, sql);
+    }
+
+    fn exec(&self, db: &Db, sql: &str) {
+        self.0.exec(db, sql);
+    }
+
     fn value(&self, db: &Db, sql: &str) -> Option<String> {
         self.0.value(db, sql)
     }
@@ -684,6 +726,9 @@ thread_local! {
     pub static RUNNING: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
+/// The cases that check what a store with no keys does: their databases get none.
+pub const WITHOUT_KEYS: &[&str] = &["user_connections_a_store_without_keys_keeps_none"];
+
 impl<F: Factory> Factory for Sealed<F> {
     fn name(&self) -> &'static str {
         self.0.name()
@@ -694,7 +739,9 @@ impl<F: Factory> Factory for Sealed<F> {
     }
 
     fn open_with(&self, mut opts: Options) -> Db {
-        opts.sealing = Some(Arc::new(TestSealing::rotating(3)));
+        if !WITHOUT_KEYS.contains(&RUNNING.get()) {
+            opts.sealing = Some(Arc::new(TestSealing::rotating(3)));
+        }
         let db = self.0.open_with(opts);
         if !SETS_THE_SEALING_TIME.contains(&RUNNING.get()) {
             let at = time::macros::datetime!(2026-12-01 00:00 UTC);
@@ -722,6 +769,14 @@ impl<F: Factory> Factory for Sealed<F> {
 
     fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
         self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        self.0.edit_key_history(db, sql);
+    }
+
+    fn exec(&self, db: &Db, sql: &str) {
+        self.0.exec(db, sql);
     }
 
     fn value(&self, db: &Db, sql: &str) -> Option<String> {
@@ -764,6 +819,7 @@ pub fn seed_default(s: &dyn Leases) {
         decision_id: "seed-label".into(),
         seq: 1,
         at: old,
+        left_out: false,
     };
     s.add_label(&root, &label).unwrap();
     s.add_label(&gone, &label).unwrap();
@@ -841,6 +897,9 @@ fn sqlite_db(
     }
     if let (Some(sealing), None) = (&opts.sealing, &file) {
         leases = leases.with_value_sealing(sealing.clone());
+    }
+    if let Some(rows) = opts.connection_page {
+        leases = leases.with_connection_page(rows);
     }
     let log = Arc::new(log);
     let leases = Arc::new(leases);
@@ -1017,6 +1076,7 @@ impl Factory for Sqlite {
             Cap::NodeMarker,
             Cap::LeaseTree,
             Cap::RawKeyRows,
+            Cap::Sealing,
         ]
     }
 
@@ -1061,6 +1121,27 @@ impl Factory for Sqlite {
     fn exec(&self, db: &Db, sql: &str) {
         db.raw_audit()
             .with_connection(|c| Ok(c.execute_batch(sql)?))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    fn exec_past_the_guards(&self, db: &Db, sql: &str) {
+        db.raw_audit()
+            .with_connection(|c| {
+                let guards: Vec<(String, String)> = c
+                    .prepare(
+                        "SELECT name, sql FROM sqlite_master \
+                         WHERE type = 'trigger' AND tbl_name = 'user_connections'",
+                    )?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                assert_eq!(guards.len(), 2);
+                let off: String = guards
+                    .iter()
+                    .map(|(name, _)| format!("DROP TRIGGER {name}; "))
+                    .collect();
+                let on: String = guards.iter().map(|(_, sql)| format!("{sql}; ")).collect();
+                Ok(c.execute_batch(&format!("BEGIN IMMEDIATE; {off}{sql}; {on}COMMIT"))?)
+            })
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
@@ -1130,6 +1211,24 @@ impl Factory for Sqlite {
             })
             .expect("write the delegated key");
     }
+
+    /// A writer of the file drops the triggers and sets `ignore_check_constraints`.
+    fn edit_key_history(&self, db: &Db, sql: &str) {
+        db.raw_audit()
+            .with_connection(|c| {
+                c.execute_batch(
+                    "DROP TRIGGER IF EXISTS key_history_next; \
+                     DROP TRIGGER IF EXISTS key_history_no_update; \
+                     DROP TRIGGER IF EXISTS key_history_no_delete; \
+                     PRAGMA ignore_check_constraints = ON",
+                )?;
+                let changed = c.execute(sql, [])?;
+                c.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                assert_ne!(changed, 0, "{sql}");
+                Ok(())
+            })
+            .expect("change the key history");
+    }
 }
 
 /// SQLite in memory: [`SqliteLeaseStore::open_in_memory`] and [`SqliteAudit::open_in_memory`],
@@ -1149,6 +1248,7 @@ impl Factory for SqliteMemory {
             Cap::RawEdit,
             Cap::NodeMarker,
             Cap::LeaseTree,
+            Cap::Sealing,
         ]
     }
 
@@ -1181,6 +1281,7 @@ pub const POSTGRES_CAPS: &[Cap] = &[
     Cap::LeaseTree,
     Cap::AtomicRecords,
     Cap::RawKeyRows,
+    Cap::Sealing,
 ];
 
 #[cfg(feature = "postgres")]
@@ -1354,11 +1455,15 @@ mod pg {
 
         fn handle_with(schema: Arc<Schema>, sealing: Option<Arc<TestSealing>>) -> Db {
             let (runtime, fence) = (&schema.runtime, &schema.fence);
-            let leases = match &sealing {
+            let mut leases = match &sealing {
                 Some(s) => PostgresLeaseStore::open_sealed(runtime, fence, s.clone()),
                 None => PostgresLeaseStore::open_for_key_rows(runtime, fence),
-            };
-            let leases = Arc::new(leases.expect("open the Postgres store"));
+            }
+            .expect("open the Postgres store");
+            if let Some(rows) = schema.opts.connection_page {
+                leases = leases.with_connection_page(rows);
+            }
+            let leases = Arc::new(leases);
             // The log's units write with the lease store's quotas, as the server opens them.
             let mut log = PostgresAudit::open(&schema.runtime, &schema.fence)
                 .expect("open the Postgres audit log")
@@ -1523,6 +1628,13 @@ mod pg {
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
 
+        fn exec_past_the_guards(&self, db: &Db, sql: &str) {
+            self.exec(
+                db,
+                &format!("SET LOCAL session_replication_role = replica; {sql}"),
+            );
+        }
+
         fn value(&self, db: &Db, sql: &str) -> Option<String> {
             let schema = db.pg.clone().expect("a Postgres handle has its schema");
             // `n` for no value, so that an empty text is told from none.
@@ -1551,6 +1663,7 @@ mod pg {
                 "lease_bindings",
                 "console_used_sign_ins",
                 "console_sessions",
+                "user_connections",
             ]
             .iter()
             .map(|table| {
@@ -1604,6 +1717,26 @@ mod pg {
                 .admin
                 .with_write_tx(|_, tx| tx.batch(&sql))
                 .expect("write the delegated key");
+        }
+
+        /// The owner drops the checks; the triggers are off for the transaction
+        /// (`session_replication_role = replica`, which takes a superuser).
+        fn edit_key_history(&self, db: &Db, sql: &str) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            schema
+                .admin
+                .with_write_tx(|_, tx| {
+                    tx.batch(&format!(
+                        "ALTER TABLE key_history DROP CONSTRAINT IF EXISTS \
+                         key_history_event_check, DROP CONSTRAINT IF EXISTS key_history_longest, \
+                         DROP CONSTRAINT IF EXISTS key_history_n_check, \
+                         DROP CONSTRAINT IF EXISTS key_history_at_check; \
+                         SET LOCAL session_replication_role = replica; \
+                         DO $edit$ BEGIN {sql}; IF NOT FOUND THEN RAISE EXCEPTION \
+                         'the edit changed nothing'; END IF; END $edit$"
+                    ))
+                })
+                .expect("change the key history");
         }
     }
 }

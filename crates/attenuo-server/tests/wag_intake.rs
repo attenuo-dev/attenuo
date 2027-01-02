@@ -232,6 +232,7 @@ fn config(
         ),
     ]);
     cfg.server.public_url = Some(BASE.into());
+    cfg.admin.serve_on_main_listener = true;
     cfg.issuer.issuer = BASE.into();
     cfg.issuer.audience = "attenuo-test".into();
     cfg.admin.token = Some(ADMIN.into());
@@ -276,7 +277,9 @@ impl Harness {
             _upstreams: ups,
             server: spawn_router(router).await.unwrap(),
             state,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -1120,7 +1123,9 @@ async fn a_wag_used_before_a_restart_is_refused_after_it_r16() {
         .join("attenuo.sqlite")
         .to_string_lossy()
         .into_owned();
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let redeem = |server: &common::Running, wag: &str| {
         let req = client
             .post(server.url("/token"))

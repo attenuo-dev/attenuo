@@ -162,7 +162,7 @@ impl Db {
             "[issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo-test\"\n\
              private_key_pem_path = {key:?}\n\n\
              [token]\ndpop = \"off\"\n\n\
-             [admin]\ntoken = \"{admin}\"\n",
+             [admin]\nserve_on_main_listener = true\ntoken = \"{admin}\"\n",
             key = dir.path().join("k1.pem").display().to_string(),
             admin = admin_token,
         );
@@ -276,6 +276,7 @@ impl Db {
             with.issuer.vault = vault;
         }
         with.server.public_url = Some("https://attenuo.example".into());
+        with.admin.serve_on_main_listener = true;
         with.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(keys.directory.clone().unwrap_or_else(|| self.tenants())),
@@ -316,6 +317,7 @@ impl Db {
     }
 
     async fn report_of(&self, node: &Node) -> Value {
+        forget_the_last_pass(node);
         crate::cluster_status::report_now(node.state())
             .await
             .unwrap();
@@ -1436,6 +1438,124 @@ async fn a_unit_on_postgres_keeps_the_tenants_lease_quota() {
     );
 }
 
+/// A tenant's call with a granted approval waits for its turn with no transaction open: on
+/// Postgres it waits longer than a transaction may stand idle, and is allowed by its approval.
+/// So also when it waits again, since another approval was there when it came to take its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waits_for_its_turn_with_no_transaction_open_on_postgres() {
+    let Some(db) = Db::new("a_call_waits_for_its_turn_with_no_transaction_open_on_postgres").await
+    else {
+        return;
+    };
+    let page = "[approvals]\nclient_id = \"approval-page\"\n";
+    db.write_tenant(
+        "acme",
+        &format!("{page}{WITH_POLICIES}unknown_tools = \"allow\"\n"),
+    );
+    let asks = "permit (principal, action, resource);\n@obligation(\"approval\")\n\
+                forbid (principal, action, resource) when { !context.approval.present };\n";
+    std::fs::write(db.tenants().join("acme/policies.cedar"), asks).unwrap();
+    db.set_in_config("limits", "max_decisions_at_once", 1);
+    db.set_in_config("limits", "decision_wait_seconds", 60);
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let scope = crate::cluster::Scope::Term { term, epoch };
+    crate::cluster::scoped(Some(scope), async move {
+        let id = attenuo_core::TenantId::parse("acme").unwrap();
+        let acme = super::routes::resolve(&state, &id).await;
+        let acme = acme.unwrap_or_else(|| {
+            let others = state.tenants().others();
+            let why = others.entries.get("acme").map(|e| e.last_error.clone());
+            panic!("no routes: {why:?} {:?}", others.refused)
+        });
+        state.blocking(move |s| waits_idle(s, &acme)).await;
+    })
+    .await;
+}
+
+/// The part of [`a_call_waits_for_its_turn_with_no_transaction_open_on_postgres`] that blocks.
+fn waits_idle(s: &AppState, acme: &Arc<crate::tenant::TenantState>) {
+    use crate::authz::decision_turn_tests::grant_anew;
+    use crate::authz::turns::Asker;
+    use attenuo_audit::{Approval, ApprovalMethod, ApprovalStore as _, LeaseRegistry as _};
+    use attenuo_core::{AgentId, Capability, CapabilitySet, DelegationChain, ToolCall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Longer than `idle_in_transaction_session_timeout`, as the store sets it.
+    let idle = PostgresConfig::new("").idle_in_transaction_timeout + Duration::from_secs(1);
+    let (now, hour) = (s.now(), time::Duration::hours(1));
+    let lease = attenuo_core::LeaseId::new("waits-idle");
+    let leases = &acme.stores.leases;
+    leases.register(&lease, None, now + hour).unwrap();
+    leases.record_cnf(&lease, None).unwrap();
+    let user = attenuo_core::OriginatingUser {
+        subject: "alice".into(),
+        issuer: "https://idp.example".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let caps = CapabilitySet::from_iter([Capability::new("mail", "send")]);
+    let chain = DelegationChain::root(user, AgentId::new("a"), caps, now, hour, lease).unwrap();
+    let chain = crate::authz::bind_hops(&**leases, chain);
+    let call = ToolCall::new("mail", "send", json!({"to": "bob"}));
+    let ctx = attenuo_proxy::CallContext {
+        token_presented: true,
+        ..Default::default()
+    };
+    let p = &acme.pipeline;
+    let asked = p.decide_with(&chain, &call, &ctx, now);
+    let why = format!("an approval is opened: {asked:?}");
+    let asked = asked.approval.expect(&why).approval_id;
+    let like = leases.approval(&asked.to_string()).unwrap().unwrap();
+    // Declined, so that no new one joins it.
+    let by = attenuo_audit::Approver {
+        subject: "operator".into(),
+        method: ApprovalMethod::AdminToken,
+    };
+    leases.decide_approval(&like.id, false, &by, now).unwrap();
+    let with = |id: uuid::Uuid| Approval {
+        id: id.to_string(),
+        ..like.clone()
+    };
+
+    // The evaluation that waits is the first one, and then the second one: before it another
+    // call takes the approval, and a user grants a new one.
+    for waits_at in [0, 1] {
+        let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        grant_anew(&**leases, &with(first), ApprovalMethod::AdminToken, now);
+        let (acme, new) = (Arc::clone(acme), with(second));
+        let asked = AtomicUsize::new(0);
+        *p.mid_decision_hook.lock().unwrap() = Some(Box::new(move || {
+            let n = asked.fetch_add(1, Ordering::Relaxed);
+            if n < waits_at {
+                let (run, hop, call) = (&new.chain_id, &new.lease, &new.call_hash);
+                let none = attenuo_audit::Holder::default();
+                let leases = &acme.stores.leases;
+                let took = leases.take_approval(run, hop, call, none, "another", now);
+                took.unwrap();
+                grant_anew(&**leases, &new, ApprovalMethod::IdToken, now);
+            } else if n == waits_at {
+                let of = attenuo_core::TenantId::parse("acme").unwrap();
+                let turns = acme.pipeline.turns().expect("tenancy is on");
+                let busy = turns.take(&of, None, &Asker::default()).unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(idle);
+                    drop(busy);
+                });
+            }
+        }));
+        let started = Instant::now();
+        let d = p.decide_with(&chain, &call, &ctx, now);
+        assert!(started.elapsed() >= idle, "it waited");
+        assert!(d.is_allow(), "{waits_at}: {d:?}");
+        let used = [first, second][waits_at];
+        assert_eq!(d.consumed_approval.map(|(id, _)| id), Some(used));
+    }
+}
+
 /// On Postgres, the node that takes over delivers the notices left open, each by its own
 /// tenant's notifier and to its receiver only (`acme`'s never at `beta`'s, the default tenant's
 /// at neither), through the connections of the notify work.
@@ -1835,6 +1955,7 @@ impl Db {
         std::fs::write(&path, format!("{text}\n{sink}")).unwrap();
         let mut cfg = Config::load(&path).unwrap();
         cfg.server.public_url = Some("https://attenuo.example".into());
+        cfg.admin.serve_on_main_listener = true;
         cfg.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(self.tenants()),
@@ -3516,10 +3637,11 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
     // The sink comes to hold a checkpoint of the platform chain past its head while a
     // standby waits: its takeover judges the platform chain and finds a rollback.
     let d = db.start("d", &url).await.expect("d starts");
-    let e = db.start("e", &url).await.expect("e starts");
     db.run_out();
     assert_eq!(d.tick().await, Role::Leader { epoch: 4 });
     assert!(d.eventually_serving().await.is_some());
+    // Started once `d` leads: its timer would else take the lease that ran out.
+    let e = db.start("e", &url).await.expect("e starts");
     assert_eq!(e.tick().await, Role::Standby);
     reference.plant(attenuo_core::tenant::PLATFORM, &key, 13);
     drop(d);
@@ -3755,7 +3877,10 @@ fn operator_token(name: &str) -> String {
 
 /// `GET path` with `token` from the node's real server at `base`: status and body.
 async fn get_from(base: &str, path: &str, token: &str) -> (u16, Value) {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .no_proxy()
+        .build()
+        .unwrap();
     let res = client
         .get(format!("{base}{path}"))
         .bearer_auth(token)
@@ -5604,6 +5729,7 @@ async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
                 .open(&second)
                 .unwrap(),
         );
+        crate::test_end_fifo_reads(&second);
         std::fs::remove_file(&second).unwrap();
         std::fs::write(&second, held).unwrap();
         assert_eq!(kids(again(When::Reconnect).await.unwrap()), both);
@@ -8169,11 +8295,19 @@ async fn verified_with_vault(db: &Db, node: &Node, verified: bool) -> Value {
 }
 
 /// `GET /admin/cluster` on `node`, its body.
+/// The pause after a pass that was slow on this machine does not count.
 async fn route_of(node: &Node) -> Value {
+    forget_the_last_pass(node);
     crate::cluster_status::cluster_status(axum::extract::State(Arc::clone(node.state())))
         .await
         .unwrap()
         .0
+}
+
+fn forget_the_last_pass(node: &Node) {
+    if let Some(tenancy) = node.state().tenancy() {
+        tenancy.report_checks.forget_the_last();
+    }
 }
 
 /// The record of the digests in force at `(epoch, seq)`, read as the database's owner.
@@ -8396,7 +8530,17 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
         return;
     };
     let url = String::new();
-    db.write_tenant("acme", "enabled = false\n");
+    // Its policy file is in a directory that a link names.
+    let policy = "[policy]\npolicies_path = \"policy/policy.cedar\"\n";
+    db.write_tenant("acme", &format!("enabled = false\n{policy}"));
+    let of_acme = db.tenants().join("acme");
+    let volume = |name: &str| {
+        std::fs::create_dir(of_acme.join(name)).unwrap();
+        std::fs::write(of_acme.join(name).join("policy.cedar"), "").unwrap();
+        let _ = std::fs::remove_file(of_acme.join("policy"));
+        std::os::unix::fs::symlink(name, of_acme.join("policy")).unwrap();
+    };
+    volume("one");
     db.write_tenant("beta", "display_name = \"Beta\"\n");
     db.write_key("acme", &new_key());
     db.write_key("beta", &new_key());
@@ -8406,7 +8550,8 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
     let b = db.start_with("b", &url, false).await.expect("b starts");
     assert_eq!(b.tick().await, Role::Standby);
     retire_unsigned_on(&a, "acme").await.unwrap();
-    assert!(db.tenants().join("acme").join("tenant.toml").exists());
+    assert!(of_acme.join("tenant.toml").exists());
+    volume("two");
     let c = db.start_with("c", &url, false).await.expect("c starts");
     assert_eq!(c.tick().await, Role::Standby);
     let gauge = |node: &Node| -> u64 {
@@ -8424,6 +8569,7 @@ async fn the_directory_of_a_retired_tenant_is_no_difference() {
         assert_eq!(body["drift"], json!([]), "{name}: {body}");
         let files = &body["files"];
         assert_eq!(files["retired_directories"], json!(["acme"]), "{name}");
+        assert!(files.get("tenants_moved").is_none(), "{name}: {files}");
         let digests = files["digests"].as_object().unwrap();
         let of_acme = |k: &String| k.ends_with(":acme");
         assert!(!digests.keys().any(of_acme), "{name}: {body}");
@@ -8506,9 +8652,10 @@ async fn no_accept_value_is_shown_for_files_the_last_load_refused() {
     lead(&b).await;
 }
 
-/// Files that changed since the start, and that a takeover refuses, are as other files until a
-/// takeover read them. From its refusal on the value shown is the one it printed, though it put
-/// back what was in memory before.
+/// Files that changed since the start, and that a takeover would refuse: `files.unsettled` names
+/// them before the takeover, and no value is shown. From its refusal on the value shown is the
+/// one it printed, though it put back what was in memory before. Files that it takes give a
+/// value, and the takeover takes that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed() {
     let Some(db) =
@@ -8530,14 +8677,18 @@ async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed()
     db.write_tenant("acme", WITH_POLICIES);
     db.write_tenant("beta", "display_name = \"Other\"\n");
     let body = ends(route_of(&b)).await;
-    assert!(body["files"].get("unsettled").is_none(), "{body}");
-    let of_files = body["in_force"]["accept_value"].clone();
-    assert!(of_files.is_string(), "{body}");
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+    assert_eq!(body["drift"], json!(["tenant:acme", "tenant:beta"]));
     drop(a);
     db.run_out();
     let printed = refused_takeover(&b).await;
-    assert_ne!(json!(printed), of_files);
     assert!(last_error_on(&b, "acme").is_none(), "put back");
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
+    assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
+    // Changed again and no better: still named, and the value is still the one printed.
+    std::fs::write(db.tenants().join("acme/policies.cedar"), "nor this").unwrap();
     let body = ends(route_of(&b)).await;
     assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
     assert_eq!(body["in_force"]["accept_value"], json!(printed), "{body}");
@@ -8560,6 +8711,88 @@ async fn the_accept_value_shown_after_a_refused_takeover_is_the_one_it_printed()
     let body = ends(route_of(&b)).await;
     assert_eq!(body["files"]["unsettled"], json!(["tenant:acme"]), "{body}");
     assert_eq!(body["in_force"]["accept_value"], Value::Null, "{body}");
+}
+
+/// What the report names of files changed since the start, on a standby and on the leader: a new
+/// tenant that a load refuses with its keys, one that the guard on disk refuses, and every
+/// changed tenant while the check is not done in time. The value shown once they are right is the
+/// one the takeover compares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_files_that_a_load_refuses_are_unsettled() {
+    use crate::read_limits_tests::hold;
+    let Some(db) = Db::new("changed_files_that_a_load_refuses_are_unsettled").await else {
+        return;
+    };
+    let guard = db.dir.path().join("guard.cedar");
+    let any = "@id(\"g\")\nforbid (principal, action, resource) when { resource.name == \"x\" };";
+    std::fs::write(&guard, any).unwrap();
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    // acme's share leaves the tenants with a default share one place.
+    let share = crate::config::TenantOverride {
+        max_sessions: Some(87_499),
+        ..Default::default()
+    };
+    let section = || TenancySection {
+        keys_directory: Some(db.keys()),
+        guard_policies: Some(guard.clone()),
+        overrides: [("acme".to_owned(), share.clone())].into(),
+        ..TenancySection::default()
+    };
+    let a = db.node_in("a", section()).await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.node_in("b", section()).await;
+    assert_eq!(b.tick().await, Role::Standby);
+    let value = |body: &Value| body["in_force"]["accept_value"].clone();
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["drift"], json!([]), "{body}");
+
+    db.write_tenant("beta", "display_name = \"\"\n");
+    db.write_key("beta", &new_key());
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    let unsettled = json!(["tenant-keys:beta", "tenant:beta"]);
+    for node in [&a, &b] {
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["files"]["unsettled"], unsettled, "{body}");
+        assert_eq!(value(&body), Value::Null, "{body}");
+    }
+    let row = ends(db.report_of(&b)).await;
+    assert_eq!(row["files"]["unsettled"], unsettled, "{row}");
+
+    db.write_tenant("beta", "");
+    let body = ends(route_of(&b)).await;
+    assert!(body["files"].get("unsettled").is_none(), "{body}");
+    assert!(value(&body).is_string(), "{body}");
+    // One directory more than the shares have places for.
+    db.write_tenant("gamma", "");
+    db.write_key("gamma", &new_key());
+    let body = ends(route_of(&b)).await;
+    let unfit = json!(["tenant-keys:gamma", "tenant:gamma"]);
+    assert_eq!(body["files"]["unsettled"], unfit, "{body}");
+    std::fs::remove_dir_all(db.tenants().join("gamma")).unwrap();
+    let names = "@id(\"g\")\nforbid (principal, action == Action::\"s/t\", resource);";
+    std::fs::write(&guard, names).unwrap();
+    let body = ends(route_of(&b)).await;
+    let all = json!(["tenant-keys:beta", "tenant:acme", "tenant:beta"]);
+    assert_eq!(body["files"]["unsettled"], all, "{body}");
+    std::fs::write(&guard, any).unwrap();
+
+    let held = hold(b.state(), "cluster report: changed tenants");
+    let limit = [("cluster report: changed tenants", Duration::from_millis(50))];
+    b.state().reload_reads.set_limits(&limit);
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["unsettled"], all, "{body}");
+    assert!(body["files"].get("unread").is_none(), "{body}");
+    drop(held);
+    b.state().reload_reads.set_limits(&[]);
+
+    let body = ends(route_of(&b)).await;
+    let shown = value(&body);
+    assert!(shown.is_string(), "{body}");
+    drop(a);
+    db.run_out();
+    assert_eq!(json!(refused_takeover(&b).await), shown);
 }
 
 /// The keys of a tenant that a takeover does not have as its files give them: refused as another

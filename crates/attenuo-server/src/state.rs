@@ -117,6 +117,10 @@ pub struct AppState {
     /// A digest of each section of the config in force but the reloadable lists, which
     /// `POST /admin/agents/reload` compares the file with to say what needs a restart.
     pub(crate) config_sections: crate::config::SectionDigests,
+    /// What the connect pages of all tenants share: the sessions and the key of the sign-ins
+    /// under way ([`crate::connect`]). `None` in every released server, and then no page is
+    /// mounted.
+    pub(crate) connect: Option<Arc<crate::connect::Connect>>,
     /// The digest of the settings in force that only a start reads
     /// ([`crate::config::start_digest`]): the `config` digest of the cluster report.
     pub(crate) config_digest: String,
@@ -165,6 +169,8 @@ pub struct AppState {
     pub trace: Option<Arc<crate::telemetry::ServerTrace>>,
     /// `[limits]`: the in-flight cap, the deadlines and the rate limits ([`crate::limits`]).
     pub(crate) limits: Arc<crate::limits::Limits>,
+    /// The room that long request bodies share ([`crate::body_rooms`]).
+    pub(crate) body_rooms: Arc<crate::body_rooms::BodyRooms>,
     /// Each tenant's share of `[proxy] max_sessions` ([`crate::session_shares`]). Used only
     /// with tenancy on.
     pub(crate) session_shares: Arc<crate::session_shares::SessionShares>,
@@ -571,6 +577,40 @@ impl AppState {
         Self::start(config, clock, storage, seams)
     }
 
+    /// For `examples/connect_pages.rs`: the next SQLite lease store that this thread opens for a
+    /// server seals its values under keys that are in memory only. What it holds cannot be read
+    /// after the process has ended.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_the_next_store_for_tests() {
+        SHARE_FOR_TESTS.set(Some(Box::new(|leases, _| {
+            let keys = attenuo_audit::value_seal::testing::TestSealing::default();
+            Arc::new(leases.with_value_sealing(Arc::new(keys)))
+        })));
+    }
+
+    /// For `examples/connect_pages.rs`: the link that an agent of the user `user_key` of `issuer`
+    /// gets for the tool `provider` of the default tenant.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn connect_link_for_tests(
+        &self,
+        provider: &str,
+        issuer: &str,
+        user_key: &str,
+    ) -> Option<String> {
+        use crate::user_connection::Links as _;
+        let pages = self.tenants().default_tenant().connect.clone()?;
+        let clock = Arc::clone(&self.clock);
+        let links = crate::connect::Links::new(pages, clock, Arc::clone(&self.leadership));
+        let who = crate::user_connection::Who {
+            provider: provider.to_owned(),
+            issuer: issuer.to_owned(),
+            user_key: user_key.to_owned(),
+        };
+        links.link(&who).map(|(url, _)| url)
+    }
+
     /// The start. `seams` are the defaults on every path a config reaches: only the tests'
     /// constructors above set them.
     fn start(
@@ -585,6 +625,10 @@ impl AppState {
         // The tenants' keys go on their chains here: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();
+        // `[connect]` and what goes with it are refused until a later release turns them on
+        // (ADR-0046 section 8, plan PR 7c). Before `[encryption]`, which they need, so that the
+        // message is about them.
+        config.refuse_user_connections_at_start()?;
         // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
         // PR 7): it is built and tested, but no config reaches it.
         let place = storage.place(&config.audit.sqlite_path);
@@ -640,11 +684,8 @@ impl AppState {
             )?)),
             _ => None,
         };
-        config.admin.check_listen(config.server.listen)?;
+        config.check_admin_api()?;
         let forwarded = crate::forwarded::Settings::from_config(config)?;
-        config
-            .dev
-            .check(config.admin.api_listen(config.server.listen))?;
         config.check_admin_token()?;
         config.check_admin_operators()?;
         let admin_credentials = crate::operators::AdminCredentials::from_config(&config.admin)?;
@@ -719,8 +760,9 @@ impl AppState {
         let sign_in_key = crate::console_oidc::SignInKey::of(&issuer, &key_secret);
         let mut startup_key_uses = Vec::new();
         if config.admin_ui.oidc.is_some() {
-            startup_key_uses
-                .push("console sign-ins in progress and known browsers ([admin_ui.oidc])");
+            startup_key_uses.push(
+                "console sessions, sign-ins in progress and known browsers ([admin_ui.oidc])",
+            );
         }
         if config.token.dpop_nonce == crate::config::DpopNonceMode::Required {
             startup_key_uses.push("[token] dpop_nonce");
@@ -909,6 +951,7 @@ impl AppState {
         let mut pipeline = Pipeline::new(policy, stores.leases.clone(), stores.audit.clone())
             .with_recorded(stores.recorded.clone())
             .with_tenant(stores.leases.tenant().clone())
+            .with_turns(at_start.is_some().then(|| config.limits.turns()))
             // Postgres cannot record U+0000: a rejection record names the caller's text
             // without it (the request is refused either way).
             .with_nul_free_rejections(leadership.has_lease())
@@ -1032,10 +1075,23 @@ impl AppState {
                 config
                     .upstreams
                     .iter()
-                    .filter(|u| u.takes_user_credentials())
+                    .filter(|u| crate::config::exchanges(u))
                     .map(|u| u.name.as_str()),
             ),
         )?;
+
+        let connect = config
+            .user_connections
+            .accepted()
+            .then(|| Arc::new(crate::connect::Connect::new(&leadership)));
+        let pages = match &connect {
+            Some(shared) => {
+                let tenant = attenuo_core::TenantId::default_tenant();
+                let logins = Arc::new(crate::user_connection::Settings::of(config, |_| None)?);
+                crate::connect::Pages::from_config(config, &tenant, "", shared, logins)?
+            }
+            None => None,
+        };
 
         let default_tenant = TenantState::new(TenantParts {
             stores,
@@ -1063,6 +1119,7 @@ impl AppState {
             lease_notifier: lease_notifier.map(Arc::new),
             upstream_credentials,
             user_exchange,
+            connect: pages,
         });
 
         let delegated_keys = crate::delegated_keys::Keeper::start(
@@ -1110,6 +1167,7 @@ impl AppState {
             reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
+            connect,
             config_digest,
             dev_allow_root_mint: config.dev.allow_root_mint,
             authzen_allow_unsigned_chain: config.authzen.allow_unsigned_chain,
@@ -1129,6 +1187,12 @@ impl AppState {
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             clock,
             trace,
+            body_rooms: Arc::new(crate::body_rooms::BodyRooms::new(
+                usize::try_from(config.limits.max_body_values).unwrap_or(usize::MAX),
+                config.proxy.max_request_body_bytes,
+                config.limits.long_body_rooms,
+                &metrics_for_limits,
+            )),
             limits: Arc::new(crate::limits::Limits::new(
                 &config.limits,
                 metrics_for_limits,
@@ -1829,9 +1893,10 @@ impl AppState {
         let state = Arc::clone(self);
         // Carry the caller's span and trace context onto the blocking thread.
         let carry = crate::telemetry::Carry::capture();
-        match tokio::task::spawn_blocking(move || on_blocking_thread(|| carry.run(|| f(&state))))
-            .await
-        {
+        // The guard is this future's: when the request goes, its work leaves the line of turns.
+        let (asker, _present) = crate::authz::turns::Asker::new();
+        let run = move || on_blocking_thread(|| carry.run(|| asker.scope(|| f(&state))));
+        match tokio::task::spawn_blocking(run).await {
             Ok(r) => r,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
         }
@@ -4110,7 +4175,7 @@ fn sealed_by_the_test() -> bool {
 
 /// The SQLite lease store as the server shares it.
 fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     if let Some(share) = SHARE_FOR_TESTS.take() {
         return share(leases, attenuo_core::TenantId::platform());
     }
@@ -4119,7 +4184,7 @@ fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
 
 /// Tests: how a store is shared, given the store as it was opened and the platform's tenant,
 /// whose keys seal the console's sessions.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) type ShareStore =
     Box<dyn FnOnce(SqliteLeaseStore, attenuo_core::TenantId) -> Arc<dyn ServerStore>>;
 
@@ -4127,13 +4192,16 @@ pub(crate) type ShareStore =
 #[cfg(test)]
 pub(crate) type SeeAudit = Box<dyn FnOnce(&Arc<SqliteAudit>)>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     /// Tests: how the next lease store opened on this thread is shared, so that a test can
     /// seal its values: `[encryption]` is refused at start (`crate::encryption::store_tests`).
     pub(crate) static SHARE_FOR_TESTS: std::cell::Cell<Option<ShareStore>> =
         const { std::cell::Cell::new(None) };
+}
 
+#[cfg(test)]
+thread_local! {
     /// Tests: given the next SQLite audit log this thread opens for a server, so that a test
     /// can seal its records.
     pub(crate) static AUDIT_FOR_TESTS: std::cell::Cell<Option<SeeAudit>> =
@@ -5304,20 +5372,26 @@ mod tests {
              INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ('l', 1, 'default'); \
              INSERT INTO console_sessions (id_sha256, issuer, subject, display, claims, role, \
                csrf_sha256, created_at, last_seen, expires_at) \
-               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2);");
+               VALUES (zeroblob(32), 'i', 's', 'd', '{}', 'viewer', zeroblob(32), 1, 1, 2); \
+             INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, \
+               credential, state, version, created_at, updated_at) \
+               VALUES ('default', printf('%032x', 1), 'github', 't1:' || printf('%032x', 1), \
+               '{\"ct\":\"AA\"}', '{\"ct\":\"AB\"}', 'connected', 1, '2026-12-10T00:00:00Z', \
+               '2026-12-10T00:00:00Z');");
         let marked = attenuo_audit::backup_mark(&db, EndAccess).unwrap().mark;
         // The new mark is the last write of the ending.
         sql(
             "CREATE TRIGGER kept BEFORE UPDATE ON audit_meta WHEN NEW.key = 'backup_copy' \
              BEGIN SELECT RAISE(ABORT, 'no new mark'); END;",
         );
-        // The live leases, the spans and the sessions.
-        let left = || -> [i64; 3] {
+        // The live leases, the spans, the sessions and the sign-ins of users at tools.
+        let left = || -> [i64; 4] {
             let c = rusqlite::Connection::open(&db).unwrap();
             [
                 "leases WHERE revoked_at IS NULL",
                 "run_spans",
                 "console_sessions",
+                "user_connections",
             ]
             .map(|t| {
                 let count = format!("SELECT count(*) FROM {t}");
@@ -5329,13 +5403,13 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("ending the access"), "{text}");
         assert!(text.contains("no new mark"), "{text}");
-        assert_eq!(left(), [1, 1, 1]);
+        assert_eq!(left(), [1, 1, 1, 1]);
         let mark = attenuo_audit::backup_mark(&db, Show).unwrap().mark;
         assert!(mark.is_some() && mark == marked, "{mark:?}");
 
         sql("DROP TRIGGER kept");
         drop(crate::build(&cfg).unwrap());
-        assert_eq!(left(), [0, 0, 0]);
+        assert_eq!(left(), [0, 0, 0, 0]);
         assert_eq!(attenuo_audit::backup_mark(&db, Show).unwrap().mark, None);
     }
 

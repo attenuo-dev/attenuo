@@ -237,7 +237,9 @@ class Approval:
     """An approval as ``GET /approvals/{id}`` and the ``/admin/approvals`` routes show it.
     Fields the dataclass does not name (``labels``, ``decision_id``, ``created_at``, ...) are
     in ``raw``, among them ``untrusted_args`` (``[{arg, seq, kind}]``, present when an argument
-    of the call matched an untrusted result of the run).
+    of the call matched an untrusted result of the run), ``untrusted_args_left_out`` (how many
+    more did, present when there are any) and ``index_incomplete`` (``True`` when the run has read
+    more than the server indexed, else absent).
 
     ``state`` is ``pending``, ``granted``, ``declined`` or ``consumed``; ``expired`` is the
     server's view of whether ``expires_at`` has passed. ``usable`` is true for a grant that a

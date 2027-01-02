@@ -66,6 +66,8 @@ fn approval(id: &str, v: &str) -> Approval {
             seq: Some(3),
             kind: UntrustedKind::Leaf,
         }],
+        untrusted_args_left_out: 2,
+        index_incomplete: true,
         decision_id: "decision".into(),
         chain: DelegationChain::root(
             OriginatingUser {
@@ -235,7 +237,49 @@ const TABLES: &[Table] = &[
             Ok(json!([c.subject, c.display, c.claims]).to_string())
         },
     },
+    Table {
+        name: "user_connections",
+        keys: ["connection-1", "connection-2"],
+        write: |w, key, v| {
+            let user = ConnectionUser::new(format!("user_info {v}"), format!("key {v}"))?;
+            let c = w.connection(key, "github", &user, &credential(v))?;
+            Ok(Row::from([
+                ("user_tag", some(c.user_tag)),
+                ("user_info", some(c.user_info)),
+                ("credential", c.credential.map(String::into_bytes)),
+            ]))
+        },
+        read: |r, key, row| {
+            let c = r.connection(
+                key,
+                "github",
+                &ConnectionCells {
+                    user_tag: text(row, "user_tag"),
+                    user_info: text(row, "user_info"),
+                    credential: opt(row, "credential"),
+                },
+            )?;
+            let credential = c.credential.unwrap();
+            Ok(json!([
+                c.user.issuer(),
+                c.user.key(),
+                credential.kind().as_str(),
+                credential.token(),
+                credential.data()
+            ])
+            .to_string())
+        },
+    },
 ];
+
+fn credential(v: &str) -> ConnectionCredential {
+    ConnectionCredential::new(
+        CredentialKind::RefreshToken,
+        Zeroizing::new(format!("credential {v}")),
+        Map::from_iter([("scope".to_owned(), json!(format!("data {v}")))]),
+    )
+    .unwrap()
+}
 
 fn table(name: &str) -> &'static Table {
     TABLES.iter().find(|t| t.name == name).unwrap()
@@ -254,7 +298,18 @@ fn sealed(s: &TestSealer, t: &Table, key: &str, v: &str) -> Row {
     (t.write)(&ValueWriter::new(s.tenant(), Some(&*ready)), key, v).unwrap()
 }
 
+/// A clear row of `t`. No store writes one of `user_connections`: it is what the sealed one says.
 fn clear(t: &Table, key: &str, v: &str) -> Row {
+    if t.name == "user_connections" {
+        let info = json!({"issuer": format!("user_info {v}"), "ix": "ix-1", "provider": "github", "user_key": v});
+        let credential =
+            json!({"data": {}, "kind": "refresh_token", "provider": "github", "token": v});
+        return Row::from([
+            ("user_tag", some(v.to_owned())),
+            ("user_info", some(info.to_string())),
+            ("credential", some(credential.to_string())),
+        ]);
+    }
     (t.write)(&ValueWriter::new(TENANT, None), key, v).unwrap()
 }
 
@@ -317,6 +372,9 @@ fn every_column_of_the_design_has_a_case() {
         ("console_sessions", "display"),
         ("console_sessions", "claims"),
         ("console_sessions", "subject"),
+        ("user_connections", "user_info"),
+        ("user_connections", "user_tag"),
+        ("user_connections", "credential"),
     ]
     .into();
     let listed: BTreeSet<_> = SEALED_COLUMNS.iter().map(|c| (c.table, c.column)).collect();
@@ -368,12 +426,13 @@ fn every_column_is_sealed_in_its_own_cell_and_reads_back() {
                 "{c}: {plain}"
             );
         }
-        let clear = clear(t, key, "zq one");
-        assert_eq!(
-            read(Some(&s), true, t, key, &row).unwrap(),
-            read(None, false, t, key, &clear).unwrap(),
-            "{c}"
-        );
+        let content = if c.never_clear() {
+            r#"["user_info zq one","key zq one","refresh_token","credential zq one",{"scope":"data zq one"}]"#
+                .to_owned()
+        } else {
+            read(None, false, t, key, &clear(t, key, "zq one")).unwrap()
+        };
+        assert_eq!(read(Some(&s), true, t, key, &row).unwrap(), content, "{c}");
     });
 }
 
@@ -523,7 +582,7 @@ fn a_tag_is_checked_against_the_rows_value_and_index_key() {
 #[test]
 fn a_clear_value_is_read_until_every_value_is_sealed() {
     let s = TestSealer::new(TENANT);
-    for t in TABLES {
+    for t in TABLES.iter().filter(|t| t.name != "user_connections") {
         let row = clear(t, t.keys[0], "zq");
         let today = read(None, false, t, t.keys[0], &row).unwrap();
         // Without a sealer, the mark in the store changes nothing.
@@ -537,6 +596,9 @@ fn a_clear_value_is_read_until_every_value_is_sealed() {
     }
     // Column by column: one clear cell in a sealed row.
     each_column(|t, c| {
+        if c.never_clear() {
+            return;
+        }
         let row = sealed(&s, t, t.keys[0], "zq");
         let mixed = with(&row, c, &clear(t, t.keys[0], "zq")[c.column]);
         assert_refused(read(Some(&s), true, t, t.keys[0], &mixed), c, "clear");
@@ -559,10 +621,136 @@ fn a_clear_value_is_read_until_every_value_is_sealed() {
     });
 }
 
+/// The connections of users were never stored clear: a clear cell is refused with a sealer and
+/// without, whatever the mark in the store says, and none is written.
+#[test]
+fn a_connection_is_never_clear() {
+    let s = TestSealer::new(TENANT);
+    let t = table("user_connections");
+    let never: Vec<_> = SEALED_COLUMNS.iter().filter(|c| c.never_clear()).collect();
+    assert_eq!(never.len(), 3);
+    for values_sealed in [false, true] {
+        for c in &never {
+            let row = sealed(&s, t, t.keys[0], "zq");
+            let mixed = with(&row, c, &clear(t, t.keys[0], "zq")[c.column]);
+            let got = read(Some(&s), values_sealed, t, t.keys[0], &mixed);
+            assert_refused(got, c, "clear");
+            for sealer in [false, true] {
+                let form = stored_form(c, b"zq", sealer, values_sealed);
+                assert!(form.is_err(), "{c}: {form:?}");
+            }
+        }
+        let row = clear(t, t.keys[0], "zq");
+        for sealer in [None, Some(&s)] {
+            let got = read(sealer, values_sealed, t, t.keys[0], &row);
+            assert_refused(got, never[0], "a clear row");
+        }
+        let row = sealed(&s, t, t.keys[0], "zq");
+        let got = read(None, values_sealed, t, t.keys[0], &row);
+        assert_refused(got, never[0], "no sealer");
+    }
+    let clear = ValueWriter::new(TENANT, None);
+    let e = (t.write)(&clear, t.keys[0], "zq").unwrap_err();
+    let of_a_replacement = clear.connection_credential(t.keys[0], "github", &credential("zq"));
+    for e in [e, of_a_replacement.unwrap_err()] {
+        let AuditError::Sealing { kind, detail } = &e else {
+            panic!("{e}");
+        };
+        assert_eq!(*kind, SealingFault::NotConfigured);
+        assert!(detail.contains("[encryption]"), "{detail}");
+    }
+}
+
+/// Both sealed values of a connection name the provider they were made for, and each is compared
+/// with the one the row names: the user alone, the credential alone, and with no look at the tag.
+#[test]
+fn a_connection_opens_for_its_own_provider_only() {
+    let s = TestSealer::new(TENANT);
+    let ready = s.prepare().unwrap();
+    let writer = ValueWriter::new(TENANT, Some(&*ready));
+    let reader = ValueReader::new(TENANT, Some(&s as &dyn TenantSealer), true).unwrap();
+    let user = ConnectionUser::new("a", "bc").unwrap();
+    let of = |provider| {
+        let cells = writer.connection("c", provider, &user, &credential("zq"));
+        cells.unwrap()
+    };
+    let refused_in = |got: Result<ConnectionContent, AuditError>, column: &str| {
+        let e = got.unwrap_err();
+        let AuditError::Sealing { kind, detail } = &e else {
+            panic!("{e}");
+        };
+        assert_eq!(*kind, SealingFault::Refused);
+        assert!(detail.contains(column), "{column}: {detail}");
+        assert!(detail.contains("another provider"), "{detail}");
+        assert!(!detail.contains("git"), "{detail}");
+    };
+    let own = of("github");
+    let both = |provider, cells: &ConnectionCells| {
+        [
+            reader.connection("c", provider, cells),
+            reader.connection_by_id("c", provider, cells),
+        ]
+    };
+    for got in both("github", &own) {
+        assert!(got.unwrap().user == user);
+    }
+    for got in both("gitlab", &own) {
+        refused_in(got, "user_info");
+    }
+    let got = reader.connection_user("c", "gitlab", &own.user_info);
+    let none = got.map(|user| ConnectionContent {
+        user,
+        credential: None,
+    });
+    refused_in(none, "user_info");
+    // A credential that was made for another provider under the same row id.
+    let mixed = ConnectionCells {
+        credential: of("gitlab").credential,
+        ..own.clone()
+    };
+    for got in both("github", &mixed) {
+        refused_in(got, "credential");
+    }
+    let mixed = ConnectionCells {
+        user_info: of("gitlab").user_info,
+        ..own
+    };
+    for got in both("github", &mixed) {
+        refused_in(got, "user_info");
+    }
+}
+
+/// The tag of a connection's user covers the issuer and the user key, and where one ends.
+#[test]
+fn the_tag_of_a_user_covers_the_issuer_and_the_key() {
+    let s = TestSealer::new(TENANT);
+    let ready = s.prepare().unwrap();
+    let tag = |issuer, key| {
+        let user = ConnectionUser::new(issuer, key).unwrap();
+        let writer = ValueWriter::new(TENANT, Some(&*ready));
+        writer
+            .connection("c", "github", &user, &credential("zq"))
+            .unwrap()
+    };
+    let one = tag("a", "bc").user_tag;
+    let of = ready.tag(TagField::User, r#"["a","bc"]"#).unwrap();
+    assert_eq!(one, of.tag);
+    assert_eq!(tag("a", "bc").user_tag, one);
+    for (issuer, key) in [("ab", "c"), ("x", "bc"), ("a", "bd"), ("a\",\"b", "c")] {
+        assert_ne!(tag(issuer, key).user_tag, one, "{issuer} {key}");
+    }
+    // It is not the tag of a subject that reads the same.
+    let subject = ready.tag(TagField::Subject, r#"["a","bc"]"#).unwrap();
+    assert_ne!(subject.tag, one);
+}
+
 #[test]
 fn a_sealed_value_with_no_sealer_is_refused() {
     let s = TestSealer::new(TENANT);
     each_column(|t, c| {
+        if c.never_clear() {
+            return;
+        }
         let row = clear(t, t.keys[0], "zq");
         let one = with(&row, c, &sealed(&s, t, t.keys[0], "zq")[c.column]);
         // The arguments are judged by the hash beside them (the test below).
@@ -690,7 +878,7 @@ fn a_broken_envelope_is_never_clear() {
             let clear = with(&clear(t, t.keys[0], "zq"), c, &some(bad));
             assert_refused(read(Some(&s), true, t, t.keys[0], &sealed), c, what);
             // The arguments of a clear row are judged by the hash beside them.
-            if c.column != "arguments" {
+            if c.column != "arguments" && !c.never_clear() {
                 assert_refused(read(Some(&s), false, t, t.keys[0], &clear), c, what);
                 assert_refused(read(None, false, t, t.keys[0], &clear), c, what);
             }

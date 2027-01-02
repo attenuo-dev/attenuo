@@ -85,3 +85,7 @@ Chosen option: "`[admin] listen`, with a refusal off loopback unless `serve_on_m
 ### Note 2026-12-22: text out of date at acceptance
 
 The CLI option for a separate admin URL, listed as later, exists too (`--admin-server`).
+
+### Note 2027-01-01: a public URL counts as off loopback
+
+`[server] public_url` names what is in front of the main listener. When its host is not loopback, a main listener on loopback is treated as one off loopback: without `[admin] listen` the server starts only with `[admin] serve_on_main_listener = true`, and `[dev] allow_root_mint` needs a loopback `[admin] listen` or the demo-only `[dev] allow_root_mint_off_loopback = true`. The refusal names the setting. The same list of settings serves the other start-up checks ([config reference](../reference/config.md#what-counts-as-reachable-from-another-host)).

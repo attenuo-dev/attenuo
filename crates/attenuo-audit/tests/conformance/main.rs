@@ -165,6 +165,8 @@ macro_rules! with_cases {
             run_state_sessions_are_write_once_per_server => cases::leases::session_bindings_are_write_once_per_server, [];
             run_state_labels_keep_the_first_per_source => cases::labels::labels_keep_the_first_per_source, [];
             run_state_a_label_without_a_decision_is_kept => cases::labels::a_label_without_a_decision_is_kept_as_written, [];
+            run_state_a_label_keeps_saying_what_was_left_out => cases::labels::a_label_that_says_something_was_left_out_keeps_saying_it, [];
+            run_state_a_run_says_when_its_index_does_not_hold_all => cases::spans::a_run_says_when_its_index_does_not_hold_all, [];
             run_state_spans_are_found_by_run => cases::spans::spans_are_found_by_run_and_name_their_result, [];
             run_state_a_probe_returns_at_most_the_lowest_seqs => cases::spans::a_probe_returns_at_most_the_lowest_seqs_sr91, [];
             run_state_spans_of_an_unknown_run_are_refused => cases::spans::unknown_run_is_refused, [];
@@ -415,6 +417,32 @@ macro_rules! with_cases {
             delegated_keys_a_retired_name_keeps_none_in_force => cases::delegated_keys::a_retired_name_keeps_none_in_force, [];
             delegated_keys_a_second_handle_sees_them => cases::delegated_keys::a_second_handle_sees_them, [SecondHandle];
             delegated_keys_a_row_that_does_not_check_is_a_store_error => cases::delegated_keys::a_row_that_does_not_check_is_a_store_error, [RawKeyRows];
+            // The key history (`docs/design/kms-signer-plan.md`, PR 4a).
+            key_history_add_and_read_back => cases::key_history::add_and_read_back, [];
+            key_history_each_tenant_keeps_its_rows => cases::key_history::each_tenant_keeps_its_rows, [];
+            key_history_two_writers_at_once_leave_no_gap => cases::key_history::two_writers_at_once_leave_no_gap, [];
+            key_history_a_history_past_its_bound_is_an_error => cases::key_history::a_history_past_its_bound_is_an_error, [RawKeyRows];
+            key_history_a_history_changed_behind_the_store_is_an_error => cases::key_history::a_history_changed_behind_the_store_is_an_error, [RawKeyRows];
+            key_history_the_log_names_the_keys_of_what_it_retains => cases::key_history::the_log_names_the_keys_of_what_it_retains, [SignedLog];
+            key_history_the_edges_of_a_prune_name_their_keys => cases::key_history::the_edges_of_a_prune_name_their_keys, [SignedLog];
+            key_history_the_chains_of_the_tenants_count_as_signing_kids_counts_them => cases::key_history::the_chains_of_the_tenants_count_as_signing_kids_counts_them, [SignedLog];
+            key_history_the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain => cases::key_history::the_default_answer_takes_a_tenants_anchor_and_not_the_platforms_chain, [SignedLog];
+            // The connections of users at tools (ADR-0046 section 8).
+            user_connections_a_store_without_keys_keeps_none => cases::user_connections::a_store_without_keys_keeps_none, [];
+            user_connections_a_sign_in_is_kept_and_read_back => cases::user_connections::a_sign_in_is_kept_and_read_back, [Sealing];
+            user_connections_the_widest_values_are_kept => cases::user_connections::the_widest_values_are_kept, [Sealing];
+            user_connections_a_change_takes_the_version => cases::user_connections::a_change_takes_the_version, [Sealing];
+            user_connections_nothing_is_changed_once_a_sign_in_is_needed => cases::user_connections::nothing_is_changed_once_a_sign_in_is_needed, [Sealing];
+            user_connections_each_tenant_provider_and_user_is_its_own => cases::user_connections::each_tenant_provider_and_user_is_its_own, [Sealing];
+            user_connections_a_users_connections_are_deleted_at_every_provider => cases::user_connections::a_users_connections_are_deleted_at_every_provider, [Sealing];
+            user_connections_a_providers_connections_are_deleted_in_steps => cases::user_connections::a_providers_connections_are_deleted_in_steps, [Sealing];
+            user_connections_a_users_own_list_has_each_provider_once => cases::user_connections::a_users_own_list_has_each_provider_once, [Sealing];
+            user_connections_a_list_goes_page_by_page => cases::user_connections::a_list_goes_page_by_page, [Sealing];
+            user_connections_the_platform_and_unknown_forms_are_refused => cases::user_connections::the_platform_and_unknown_forms_are_refused, [Sealing];
+            user_connections_a_second_handle_sees_them => cases::user_connections::a_second_handle_sees_them, [Sealing, SecondHandle];
+            user_connections_of_two_changes_of_one_version_one_is_made => cases::user_connections::of_two_changes_of_one_version_one_is_made, [Sealing, SecondHandle];
+            user_connections_two_sign_ins_at_the_same_time_leave_one => cases::user_connections::two_sign_ins_at_the_same_time_leave_one, [Sealing, SecondHandle];
+            user_connections_a_deletion_beside_sign_ins_leaves_a_whole_one_or_none => cases::user_connections::a_deletion_beside_sign_ins_leaves_a_whole_one_or_none, [Sealing, SecondHandle];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

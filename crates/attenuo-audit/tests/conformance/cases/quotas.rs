@@ -54,6 +54,8 @@ fn approval(n: usize, root: &str, call: &str, now: OffsetDateTime) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: vec![],
         untrusted_args: vec![],
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("d-quota-{n}"),
         chain: chain("alice", (root, &hop)),
         created_at: now,

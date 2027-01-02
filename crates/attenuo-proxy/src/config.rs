@@ -63,13 +63,13 @@ impl UpstreamConfig {
         self
     }
 
-    /// Is the entry of kind [`CredentialKind::UserExchange`](crate::CredentialKind::UserExchange),
-    /// so that its requests carry the credential of their user, from a source
+    /// Is the entry of a kind that [is per user](crate::CredentialKind::is_per_user), so that
+    /// its requests carry the credential of their user, from a source
     /// ([`ProxyConfig::with_user_credential_source`])?
     pub fn takes_user_credentials(&self) -> bool {
         self.credential
             .as_ref()
-            .is_some_and(|c| c.kind == crate::CredentialKind::UserExchange)
+            .is_some_and(|c| c.kind.is_per_user())
     }
 
     /// Set [`UpstreamConfig::allow_sampling`].
@@ -139,6 +139,11 @@ pub struct ProxyConfig {
     /// [`DEFAULT_MAX_REQUEST_BODY_BYTES`].
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
+    /// Most JSON values, the keys of objects included, in one client request body; more gets
+    /// `413`, before the body is parsed ([`crate::request_body`]). Default
+    /// [`crate::request_body::DEFAULT_MAX_BODY_VALUES`].
+    #[serde(default = "default_max_request_body_values")]
+    pub max_request_body_values: usize,
     /// Idle lifetime of an `Mcp-Session-Id` binding. Default
     /// [`crate::session::DEFAULT_SESSION_TTL`].
     #[serde(default = "default_session_ttl")]
@@ -198,8 +203,8 @@ pub struct ProxyConfig {
     /// The sources of the upstreams that take the user's own credential, by upstream name
     /// (ADR-0046, [`crate::user_credential`]). Set through
     /// [`ProxyConfig::with_user_credential_source`]. The server sets one for each upstream with
-    /// `[upstreams.credential] kind = "user_exchange"`; one of that kind without a source is not
-    /// mounted. An upstream has a shared credential or a source, never both: one with both is
+    /// `[upstreams.credential] kind = "user_exchange"`; one of a kind that is per user without a
+    /// source is not mounted. An upstream has a shared credential or a source, never both: one with both is
     /// not mounted. A source counts only for the name and URL its upstream had when it was set.
     /// When no upstream has them any more, no upstream without a credential of its own is
     /// mounted. Never serialized. Default: none.
@@ -226,11 +231,11 @@ pub struct ProxyConfig {
     pub resource_binding: ResourceBinding,
     /// The HTTP client every request to every upstream goes through, with a credential or
     /// without, in place of the proxy's own clients. `None` (the default): the proxy's own,
-    /// which follow no redirect, and for an upstream with a credential on plain `http://` or a
-    /// loopback host use no proxy of the environment. For a caller that bounds where upstream
-    /// requests may go (the server's tenants and their `[tenancy] egress_allow`): it builds
-    /// the client so that it follows no redirect, and checks every upstream URL before it
-    /// puts the upstream in this config. Never serialized.
+    /// which follow no redirect, and use no proxy of the environment for an upstream on a
+    /// loopback host or for one with a credential on plain `http://`. For a caller that bounds
+    /// where upstream requests may go (the server's tenants and their `[tenancy]
+    /// egress_allow`): it builds the client so that it follows no redirect, and checks every
+    /// upstream URL before it puts the upstream in this config. Never serialized.
     #[serde(skip)]
     pub upstream_client: Option<UpstreamClient>,
     /// A pool the session bindings are also counted in, shared with other proxies
@@ -240,6 +245,12 @@ pub struct ProxyConfig {
     /// serialized.
     #[serde(skip)]
     pub session_pool: Option<std::sync::Arc<crate::session::SessionPool>>,
+    /// The room that the long request bodies of this proxy share with those of others
+    /// ([`crate::request_body::BodyRoom`]): one that finds no room gets `503` `overloaded`.
+    /// `None` (the default): only the two limits above bound a body, and nothing bounds all of
+    /// them together. Never serialized.
+    #[serde(skip)]
+    pub body_room: Option<SharedBodyRoom>,
     /// The keep time of a request awaited in a session whose `POST` ended without its answer:
     /// the upstream may still answer it on the listen stream or in another body of the session
     /// for this long ([`crate::label`]). A request whose `POST` is open stays awaited however
@@ -313,6 +324,10 @@ fn default_max_upstream_body_bytes() -> usize {
     DEFAULT_MAX_UPSTREAM_BODY_BYTES
 }
 
+fn default_max_request_body_values() -> usize {
+    crate::request_body::DEFAULT_MAX_BODY_VALUES
+}
+
 fn default_max_request_body_bytes() -> usize {
     DEFAULT_MAX_REQUEST_BODY_BYTES
 }
@@ -337,6 +352,27 @@ fn default_true() -> bool {
     true
 }
 
+/// [`ProxyConfig::body_room`]. Two are equal only when they are the same room.
+#[derive(Clone)]
+pub struct SharedBodyRoom(pub(crate) std::sync::Arc<dyn crate::request_body::BodyRoom>);
+
+impl std::fmt::Debug for SharedBodyRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedBodyRoom")
+    }
+}
+
+impl PartialEq for SharedBodyRoom {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(
+            std::sync::Arc::as_ptr(&self.0),
+            std::sync::Arc::as_ptr(&other.0),
+        )
+    }
+}
+
+impl Eq for SharedBodyRoom {}
+
 impl ProxyConfig {
     /// A config for these upstreams on `listen`, with every other setting at its default.
     pub fn new(listen: SocketAddr, upstreams: Vec<UpstreamConfig>) -> Self {
@@ -347,6 +383,7 @@ impl ProxyConfig {
             require_listed_tools: true,
             max_upstream_body_bytes: DEFAULT_MAX_UPSTREAM_BODY_BYTES,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_request_body_values: crate::request_body::DEFAULT_MAX_BODY_VALUES,
             session_ttl: crate::session::DEFAULT_SESSION_TTL,
             max_sessions: crate::session::DEFAULT_MAX_SESSIONS,
             max_sessions_per_principal: crate::session::DEFAULT_MAX_SESSIONS_PER_PRINCIPAL,
@@ -363,6 +400,7 @@ impl ProxyConfig {
             resource_binding: ResourceBinding::default(),
             upstream_client: None,
             session_pool: None,
+            body_room: None,
             awaited_keep: crate::label::AWAITED_RESULT_TTL,
         }
     }
@@ -370,6 +408,15 @@ impl ProxyConfig {
     /// Set [`ProxyConfig::session_pool`].
     pub fn with_session_pool(mut self, pool: std::sync::Arc<crate::session::SessionPool>) -> Self {
         self.session_pool = Some(pool);
+        self
+    }
+
+    /// Set [`ProxyConfig::body_room`].
+    pub fn with_body_room(
+        mut self,
+        room: std::sync::Arc<dyn crate::request_body::BodyRoom>,
+    ) -> Self {
+        self.body_room = Some(SharedBodyRoom(room));
         self
     }
 
@@ -499,6 +546,12 @@ impl ProxyConfig {
     /// Set [`ProxyConfig::max_request_body_bytes`].
     pub fn with_max_request_body_bytes(mut self, bytes: usize) -> Self {
         self.max_request_body_bytes = bytes;
+        self
+    }
+
+    /// Set [`ProxyConfig::max_request_body_values`].
+    pub fn with_max_request_body_values(mut self, values: usize) -> Self {
+        self.max_request_body_values = values;
         self
     }
 

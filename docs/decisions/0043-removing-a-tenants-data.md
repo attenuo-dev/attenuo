@@ -153,6 +153,7 @@ It holds: the removal's id; the tenant's name; the last position and hash of the
 | Audit | `tenant_audit`; `tenant_checkpoints`, all but the last one; on Postgres `audit_pending`, which holds whole records: it is emptied into the chain before the closing record, and takes no new row for this tenant after it |
 | Postgres only | `lease_prune_state`, `lease_prune_runs` |
 | Encryption | `encryption_keys` and, on Postgres, `encryption_replaced` (the wrapped keys that a rewrap replaced), by the shred |
+| Users' sign-ins at tools | `user_connections` ([ADR-0046](0046-per-user-upstream-credentials.md) section 8; nothing writes it yet). Once the shred has run, none of its values opens, unless a key bundle was given out before (`attenuo encryption export-keys`) and the KEK can still be used. The tokens stay good at the tools until they are ended there |
 
 Open notices are deleted, never sent.
 
@@ -162,6 +163,7 @@ Open notices are deleted, never sent.
 |---|---|
 | The last checkpoint, and the tenant's rows in `chain_meta`, `tenant_audit_heads` (Postgres only) and `tenant_audit_anchors` | Positions, hashes, times and signatures. No content. Their "never delete" guards stay as they are |
 | `tenant_names`, `tenant_removals` | The name block and the proof |
+| `key_history` | Public keys, key ids, where each key was held, and times. They say which key signed the checkpoints that stay, and rows of this table are only ever added |
 | `used_credentials` | One key space for all tenants, so a credential is used once anywhere. The rows are digests and go when they expire |
 | `encryption_forget`, `encryption_state` | Markers with a name and a number or a time. Their guards refuse a delete |
 | `checkpoint_deliveries`, `audit_key_ceilings`, `cluster_in_force` (Postgres) | Hashes, public keys and digests in append-only tables. They can name the tenant |
@@ -180,7 +182,7 @@ So the tenant's **name**, the **length** of its chain and the **times** of its c
 ### 7. SQLite, Postgres and standbys
 
 - **SQLite.** Deleting a row leaves its bytes in free pages until they are used again. A backup made with `attenuo audit backup` copies every page, free ones too. So after `done`, stop the server and run `attenuo audit compact`, then take a new backup. Backups made before the compact can hold deleted rows.
-- **Postgres.** Only the leader deletes, and each batch checks the leader epoch. Physical standbys replay the deletes. The removal is not finished on a standby until it has replayed them. Deleted rows also stay in dead row versions until `VACUUM`, and in archived WAL and base backups until those are deleted.
+- **Postgres.** Only the leader deletes, and each batch checks the leader epoch. Physical standbys replay the deletes. The removal is not finished on a standby until it has replayed them. Deleted rows also stay in dead row versions in the files of their tables, until `VACUUM (FULL, ANALYZE)` of each table with every server stopped. Their values can stay in the statistics for longer, as in a table with no rows left ([what to do](../guides/encrypting-stored-data.md#copies-from-before-the-step)). Archived WAL and base backups hold both until those are deleted.
 - **A failover to a standby that was behind** can bring rows back and lose the statement. The platform chain is then behind its newest checkpoint in the sink. When the store checks against the sink, that is a rollback, and no node leads on it ([backup and restore](../guides/backup-restore.md#postgres)).
 - **A restore of an old backup brings the tenant back.** This is true on both stores, and SQLite has no automatic check for it. The database cannot remember a removal it has not seen. So the operator keeps the statement files off the host and runs each removal again after a restore. `attenuo tenant remove --again <statement file>` *(proposed)* does it without a new waiting period.
 
@@ -357,6 +359,7 @@ On 2026-12-22 the owner accepted the recommended answers as a whole, from a shor
 - The tenancy design (section 4.4) says that a retired tenant's chain "can still be read and pruned by the platform". The store can do it, but no route reaches it: a platform access needs a tenant that is served (`crates/attenuo-server/src/tenancy/access.rs`). That is why the archive is made inside the removal.
 - Revisit when tenancy is turned on, and when plan PR 12 is built.
 - **Amendment of 2026-12-24: `delegated_keys`.** This table came after the lists of [section 6](#6-deleting-the-rows) were written ([ADR-0041](0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-in-the-server)). It is on the list of what is **kept on purpose**, with the audit log's own remains. A row holds the certificate of a public key: the issuer URL, the tenant's name, the name of a node, key ids and times, and no content of the tenant. The audit record of a key names only a digest of the certificate, so whoever reads an archive needs the rows to say what was certified: a removal that makes an archive has to put the certificates in it. The guard of the table refuses every delete. ADR-0041 decides in item 20 which rows may go with a prune once a migration allows it. The same rule then holds for a removal, whose audit rows are gone at its end: the rows whose time is past and that were not withdrawn go with them, and the withdrawn ones stay. Retiring a tenant's name withdraws its keys already, in the same transaction.
+- **2027-01-01: old rows on Postgres.** The sentence on dead row versions in [section 7](#7-sqlite-postgres-and-standbys) named a plain `VACUUM`. It now names `VACUUM (FULL, ANALYZE)` of each table, with every server stopped as it locks the table. It also names the statistics. A plain `VACUUM` can leave the bytes of an old row in the file, and a `VACUUM` of the whole database by a login that is not a superuser can fail when another session drops a table. [The guide](../guides/encrypting-stored-data.md#copies-from-before-the-step) has the statements.
 
 ## Facts not verified
 

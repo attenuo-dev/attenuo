@@ -117,16 +117,6 @@ pub(crate) enum Answer {
     Failed,
 }
 
-/// What pass `pass` found owed for the default chain is signed now: `answered` is the newest pass
-/// with an answer, and `last` what it was. A pass after `pass` can have failed meanwhile, and
-/// answered: that stays.
-pub(crate) fn answered_in_part<E>(answered: &mut u64, last: &mut Option<Result<(), E>>, pass: u64) {
-    if pass > *answered {
-        *answered = pass;
-        *last = Some(Ok(()));
-    }
-}
-
 #[derive(Debug, Default)]
 struct State {
     beside: BTreeMap<ChainRef, Beside>,

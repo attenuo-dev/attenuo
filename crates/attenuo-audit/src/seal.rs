@@ -36,8 +36,8 @@
 //! plaintext with. Other copies are not zeroed: the [`DecisionRecord`] that `open_record`
 //! returns and the one a caller passes to `seal_record` (their strings are ordinary heap
 //! memory), the tree the canonical JSON encoder builds and any buffer it outgrows, and the
-//! JSON parser's scratch space. `ring`'s own key objects do not zero their memory when
-//! dropped either (ADR-0040 section 3).
+//! JSON parser's scratch space. The key objects of `aws-lc-rs` overwrite their memory when
+//! dropped (ADR-0048).
 //!
 //! # Envelopes
 //!
@@ -72,10 +72,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use attenuo_core::jcs;
 use attenuo_core::tenant::{TenantId, DEFAULT_TENANT, PLATFORM};
 use attenuo_core::DecisionRecord;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::{aead, hkdf, hmac};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{aead, hkdf, hmac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -192,6 +192,10 @@ pub enum TagField {
     /// The digest that finds an identical retry of an approval (`approvals.call_hash`). No
     /// record header holds it.
     CallHash,
+    /// The user of a stored connection (`user_connections.user_tag`): the canonical JSON array
+    /// of the issuer and the user key, which [`ConnectionUser`](crate::ConnectionUser) makes. No
+    /// record header holds it.
+    User,
 }
 
 impl TagField {
@@ -204,16 +208,17 @@ impl TagField {
             TagField::Server => "server",
             TagField::Tool => "tool",
             TagField::CallHash => "call_hash",
+            TagField::User => "user_tag",
         }
     }
 }
 
 // ------------------------------------------------------------------------------------------
-// Primitives. Every use of `ring` is in these few functions, which the unit tests check
+// Primitives. Every use of `aws-lc-rs` is in these few functions, which the unit tests check
 // against published vectors.
 // ------------------------------------------------------------------------------------------
 
-/// An HKDF output length for `ring`'s `expand`.
+/// An HKDF output length for `aws-lc-rs`'s `expand`.
 struct Len(usize);
 
 impl hkdf::KeyType for Len {

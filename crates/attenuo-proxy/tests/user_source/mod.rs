@@ -5,14 +5,16 @@
 // Each test binary uses its own part of this module.
 #![allow(dead_code)]
 
+pub mod sign_in;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use attenuo_core::DelegationChain;
 use attenuo_proxy::testing::{spawn_router, Spawned};
 use attenuo_proxy::{
-    CredentialKey, CredentialUser, Obtained, SearchList, UserCredential, UserCredentialError,
-    UserCredentialSource,
+    CredentialKey, CredentialUser, Obtained, SearchList, SignIn, UserCredential,
+    UserCredentialError, UserCredentialSource,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -51,6 +53,7 @@ struct State {
     made: Vec<(String, UserCredential)>,
     asked: Vec<CredentialKey>,
     refused: Vec<UserCredential>,
+    withdrawn: Vec<UserCredential>,
     fail: Option<UserCredentialError>,
     stream_end: Option<OffsetDateTime>,
     /// Drop the token to send after this many answers.
@@ -82,6 +85,15 @@ impl MemorySource {
     /// The stream end of the tokens made from now on.
     pub fn set_stream_end(&self, at: Option<OffsetDateTime>) {
         self.state().stream_end = at;
+    }
+
+    /// Withdraw `token` before its time. It is still searched for.
+    pub fn withdraw(&self, token: &str) {
+        let mut state = self.state();
+        let made = state.made.iter().find(|(t, _)| t == token);
+        let credential = made.expect("a token of this source").1.clone();
+        state.to_send.retain(|_, c| *c != credential);
+        state.withdrawn.push(credential);
     }
 
     /// Forget the token to send after every `n` answers, so that many fetches happen.
@@ -230,7 +242,7 @@ impl UserCredentialSource for MemorySource {
         let mut held = self.held.subscribe();
         held.wait_for(|held| !held).await.unwrap();
         tokio::task::yield_now().await;
-        if let Some(error) = self.state().fail {
+        if let Some(error) = self.state().fail.clone() {
             return Err(error);
         }
         Ok(Obtained::after_waiting(self.make(key).1))
@@ -245,12 +257,17 @@ impl UserCredentialSource for MemorySource {
         state.got.get(user).into_iter().flatten().cloned().collect()
     }
 
-    fn refused(&self, credential: &UserCredential) {
+    fn is_still_good(&self, credential: &UserCredential) -> bool {
+        !self.state().withdrawn.contains(credential)
+    }
+
+    fn refused(&self, credential: &UserCredential) -> Option<SignIn> {
         let mut state = self.state();
         state.refused.push(credential.clone());
         state.to_send.retain(|_, c| c != credential);
         drop(state);
         self.refusals.send_modify(|n| *n += 1);
+        None
     }
 }
 

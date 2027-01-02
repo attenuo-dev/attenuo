@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 
 use crate::delegated_keys::DelegatedKeyRow;
 use crate::error::AuditError;
+use crate::key_history::StoredRow;
 use digest::Value;
 
 /// The `audit_meta` key of the import's marker.
@@ -232,6 +233,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("seq", Int),
             ("at", Text),
             ("tenant", Text),
+            ("left_out", Bool),
         ],
         sqlite_order: "chain_id, source",
         pg_order: "chain_id COLLATE \"C\", source COLLATE \"C\"",
@@ -281,6 +283,8 @@ pub(crate) const TABLES: &[TableSpec] = &[
             ("position", Int),
             ("x5t_s256", OptText),
             ("tenant", Text),
+            ("index_incomplete", Bool),
+            ("args_left_out", Int),
         ],
         sqlite_order: "position",
         pg_order: "position",
@@ -399,6 +403,24 @@ pub(crate) const TABLES: &[TableSpec] = &[
         overriding: false,
     },
     TableSpec {
+        name: "key_history",
+        columns: &[
+            ("tenant", Text),
+            ("n", Int),
+            ("event", Text),
+            ("kid", Text),
+            ("public_key", Blob),
+            ("source", Text),
+            ("at", Int),
+            ("longest", OptInt),
+            ("first_known", Bool),
+            ("epoch", OptInt),
+        ],
+        sqlite_order: "tenant, n",
+        pg_order: "tenant COLLATE \"C\", n",
+        overriding: false,
+    },
+    TableSpec {
         name: "console_accounts",
         columns: &[
             ("id", Text),
@@ -486,7 +508,31 @@ pub(crate) const TABLES: &[TableSpec] = &[
         pg_order: "name COLLATE \"C\"",
         overriding: false,
     },
+    USER_CONNECTIONS,
 ];
+
+/// The connections of users, sealed only ([`crate::user_connections`]). A tenant's rows go one
+/// after another, in the order of its sign-ins. A build that does not read sealed records refuses
+/// a source that holds one (`encryption`).
+pub(crate) const USER_CONNECTIONS: TableSpec = TableSpec {
+    name: "user_connections",
+    columns: &[
+        ("id", Text),
+        ("tenant", Text),
+        ("provider", Text),
+        ("user_tag", Text),
+        ("user_info", Text),
+        ("credential", OptText),
+        ("state", Text),
+        ("version", Int),
+        ("created_at", Text),
+        ("updated_at", Text),
+        ("position", Int),
+    ],
+    sqlite_order: "tenant, position",
+    pg_order: "tenant COLLATE \"C\", position",
+    overriding: true,
+};
 
 /// The Postgres tables the import knows that have no SQLite counterpart: those the
 /// migration made and leaves as they are. A schema with any other table is refused.
@@ -841,6 +887,7 @@ pub(crate) fn row_check(
         "checkpoints" => &[("seq", 0, "seq >= 0")],
         "audit_anchors" => &[("through_seq", 1, "through_seq > 0")],
         "run_span_counts" => &[("spans", 1, "spans > 0")],
+        "approvals" => &[("args_left_out", 0, "args_left_out >= 0")],
         "console_accounts" => &[("last_change", 0, "last_change >= 0")],
         "console_scim_state" => &[
             ("id", 1, "id = 1"),
@@ -909,6 +956,19 @@ pub(crate) fn row_check(
                          as it is",
                         text(1),
                         text(0)
+                    ),
+                ));
+            }
+        }
+        "key_history" => {
+            if let Err(e) = key_history_check(values) {
+                return Err(refuse(
+                    "bad_value",
+                    format!(
+                        "key_history row {} of tenant {}: {e}; this store cannot be imported as \
+                         it is",
+                        int_at("n").unwrap_or_default(),
+                        key()
                     ),
                 ));
             }
@@ -1003,6 +1063,63 @@ fn delegated_key_check(values: &[Value]) -> Result<(), AuditError> {
         },
     }
     .check(&tenant)
+}
+
+/// Whether a row of `key_history`, its values in the order of its spec, is one a store may
+/// hold: what every read of the copy would check ([`StoredRow::row`]).
+fn key_history_check(values: &[Value]) -> Result<(), AuditError> {
+    let wrong = || AuditError::Storage("a value of another type than its column's".into());
+    let optional = |v: &Value| match v {
+        Value::Null => Ok(None),
+        Value::Int(v) => Ok(Some(*v)),
+        _ => Err(wrong()),
+    };
+    let [Value::Text(_), Value::Int(n), Value::Text(event), Value::Text(kid), Value::Blob(public_key), Value::Text(source), Value::Int(at), longest, Value::Int(first_known), epoch] =
+        values
+    else {
+        return Err(wrong());
+    };
+    StoredRow {
+        n: *n,
+        event: event.clone(),
+        kid: kid.clone(),
+        public_key: public_key.clone(),
+        source: source.clone(),
+        at: *at,
+        longest: optional(longest)?,
+        first_known: *first_known,
+        epoch: optional(epoch)?,
+    }
+    .row()
+    .map(drop)
+}
+
+/// Refuses a `key_history` with a gap in the numbers of a tenant, fed with its rows in the
+/// order of its spec: no store would add them, and a read of one refuses the history.
+#[derive(Debug, Default)]
+pub(crate) struct HistoryOrder(Option<(String, i64)>);
+
+impl HistoryOrder {
+    pub(crate) fn row(&mut self, spec: &TableSpec, values: &[Value]) -> Result<(), ImportError> {
+        let ("key_history", [Value::Text(tenant), Value::Int(n), ..]) = (spec.name, values) else {
+            return Ok(());
+        };
+        let next = match &self.0 {
+            Some((t, last)) if t == tenant => last + 1,
+            _ => 1,
+        };
+        if *n != next {
+            return Err(refuse(
+                "bad_value",
+                format!(
+                    "key_history of tenant {tenant:?} has no row {next}; this store cannot be \
+                     imported as it is"
+                ),
+            ));
+        }
+        self.0 = Some((tenant.clone(), *n));
+        Ok(())
+    }
 }
 
 /// A record of a format above the source's `min_reader_version` (the record format gate,

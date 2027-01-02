@@ -71,7 +71,7 @@ fn record(i: u64) -> DecisionRecord {
         "approval": {"id": uuid::Uuid::new_v4(), "call_hash": call.call_hash()},
         "result": {"digest": attenuo_core::digest::sha256_json(&json!({"echo": i})), "size": 9, "error": false, "label": "untrusted", "fingerprints": 1},
         "usage": {"calls": 3, "amount": AMOUNT + i, "destination_seen": true},
-        "labels": {"tainted_by": [1], "untrusted_args": [{"arg": "to", "seq": 1, "kind": "leaf"}]},
+        "labels": {"tainted_by": [1], "untrusted_args": [{"arg": "to", "seq": 1, "kind": "leaf"}], "untrusted_args_left_out": 2},
     }))
     .unwrap();
     // Of now, so that no sink lags by the age of a record.

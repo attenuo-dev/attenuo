@@ -9,8 +9,8 @@
 //! whether its port is held by another process.
 //!
 //! The ports come from [`super::free_port`], which closes its listener before the child
-//! binds the port, so another process can take the port in between (and two calls in a row
-//! can even return the same port). A start that fails because a port was taken is tried
+//! binds the port, so another process can take the port in between (no two starts of this
+//! process get the same one). A start that fails because a port was taken is tried
 //! again with fresh ports by [`with_fresh_ports`], a few times at most, and says so on stderr.
 
 use std::fmt;
@@ -524,7 +524,9 @@ mod tests {
         let dir = work_dir("status");
         let log = dir.join("child.log");
         let mut child = sh("sleep 60", &log);
-        let http = reqwest::Client::new();
+        let http = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let url = format!("http://127.0.0.1:{port}/healthz");
         let e = wait_started(
             "attenuo-server",

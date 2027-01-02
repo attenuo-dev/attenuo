@@ -237,8 +237,11 @@ pub enum TimeoutKind {
 pub(crate) enum ConsoleLookup {
     /// A live session.
     Live,
-    /// No live session has this id.
+    /// No live session has this id, or the time in the cookie has passed.
     None,
+    /// No server with this issuer key and these settings made the cookie. The store was not
+    /// asked.
+    Foreign,
     /// The look-up got no turn: too many others ran and waited.
     Overloaded,
     /// The store did not answer, or what it holds cannot be read.
@@ -247,12 +250,19 @@ pub(crate) enum ConsoleLookup {
 
 impl ConsoleLookup {
     /// In the order of the variants, which index the counters.
-    const ALL: [Self; 4] = [Self::Live, Self::None, Self::Overloaded, Self::Failed];
+    const ALL: [Self; 5] = [
+        Self::Live,
+        Self::None,
+        Self::Foreign,
+        Self::Overloaded,
+        Self::Failed,
+    ];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
             Self::None => "none",
+            Self::Foreign => "foreign",
             Self::Overloaded => "overloaded",
             Self::Failed => "failed",
         }
@@ -489,9 +499,13 @@ pub struct Metrics {
     /// decision (allow, deny).
     results_recorded: [AtomicU64; 2],
     taint_matches: [AtomicU64; 2],
+    /// Decisions on calls of a run whose span index may lack some of what it has read, by
+    /// decision (allow, deny).
+    index_incomplete: [AtomicU64; 2],
     /// SR-55: time to acquire a run's lock, observed once per guarded decision (its count is
     /// the guarded decisions).
     run_lock_wait: Histogram,
+    turn_wait: Histogram,
     /// The background WAL checkpointer of the audit store, when there is one.
     wal: OnceLock<WalSource>,
     /// The audit store's shed appends (the SQLite store's `append_stats`, set at start).
@@ -728,7 +742,9 @@ impl Default for Metrics {
             approvals_decline_lookup_errors: AtomicU64::default(),
             results_recorded: Default::default(),
             taint_matches: Default::default(),
+            index_incomplete: Default::default(),
             run_lock_wait: Histogram::new(&STAGE_BUCKETS),
+            turn_wait: Histogram::new(&STAGE_BUCKETS),
             wal: OnceLock::new(),
             append: OnceLock::new(),
             signer: OnceLock::new(),
@@ -1001,9 +1017,10 @@ impl Metrics {
         self.pod_label_patches[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one allowed call that the lease re-check after the append stopped, whose
-    /// follow-up `deny` record could not be written (`lease_recheck_unrecorded_total`,
-    /// ADR-0037 section 11). The call was still refused.
+    /// Count one allowed call that was stopped after its append (by the lease re-check, or
+    /// because its user has to sign in for the upstream first), whose follow-up `deny` record
+    /// could not be written (`lease_recheck_unrecorded_total`, ADR-0037 section 11). The call
+    /// was still refused.
     pub fn lease_recheck_unrecorded(&self) {
         self.lease_recheck_unrecorded
             .fetch_add(1, Ordering::Relaxed);
@@ -1024,7 +1041,8 @@ impl Metrics {
         }
     }
 
-    /// Count one request refused by `[limits] max_in_flight`.
+    /// Count one request refused by `[limits] max_in_flight`, or for want of room for its long
+    /// body (`crate::body_rooms`).
     pub fn request_shed(&self) {
         self.requests_shed.fetch_add(1, Ordering::Relaxed);
     }
@@ -1819,6 +1837,23 @@ impl Metrics {
         self.taint_matches[usize::from(!allowed)].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one decision of a run whose span index may lack some of what the run has read
+    /// (`labels.index_incomplete` of its record).
+    pub fn index_incomplete(&self, allowed: bool) {
+        self.index_incomplete[usize::from(!allowed)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record how long a piece of policy work waited for its turn.
+    pub(crate) fn observe_turn_wait(&self, d: Duration) {
+        self.turn_wait.observe(d);
+    }
+
+    /// How many waits for a turn were recorded.
+    #[cfg(test)]
+    pub(crate) fn turn_waits(&self) -> u64 {
+        self.turn_wait.count.load(Ordering::Relaxed)
+    }
+
     /// Record how long a guarded decision waited for its run's lock (SR-55).
     pub fn observe_run_lock_wait(&self, d: Duration) {
         self.run_lock_wait.observe(d);
@@ -2141,8 +2176,8 @@ impl Metrics {
         simple_counter(
             &mut out,
             "lease_recheck_unrecorded_total",
-            "Allowed calls stopped by the lease re-check after the append whose follow-up deny \
-             record could not be written; each was still refused.",
+            "Allowed calls stopped after the append, by the lease re-check or for a sign-in of \
+             the user, whose follow-up deny record could not be written; each was still refused.",
             &self.lease_recheck_unrecorded,
         );
         header_lines(
@@ -2620,6 +2655,12 @@ impl Metrics {
             "Time a decision waited for its delegation run's lock (SR-55); only decisions whose \
              policy input includes run limits or run usage take it.",
         );
+        self.turn_wait.render(
+            &mut out,
+            "turn_wait_seconds",
+            "With tenancy on: time a piece of policy work (the evaluation of a call, or the \
+             digest and fingerprints of a result) waited for its turn while other work of its tenant ran.",
+        );
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
@@ -2642,7 +2683,8 @@ impl Metrics {
                 &mut out,
                 "console_session_lookups_total",
                 "Look-ups of the session of a request's cookie, by result: live, none (no live \
-                 session has this id), overloaded (too many look-ups were waiting, answered 503) \
+                 session has this id, or its time has passed), foreign (the cookie was not made \
+                 with this issuer key and these settings, the store was not asked), overloaded (too many look-ups were waiting, answered 503) \
                  or failed (the store). Written only when sign-in is on.",
                 "counter",
             );
@@ -3274,6 +3316,20 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "{PREFIX}_taint_matches_total{{decision=\"{decision}\"}} {n}"
+            );
+        }
+        header_lines(
+            out,
+            "index_incomplete_decisions_total",
+            "Decisions in runs that have read more than the server indexed, so an argument with \
+             no match may still copy it, by decision.",
+            "counter",
+        );
+        for (i, decision) in ["allow", "deny"].iter().enumerate() {
+            let n = self.index_incomplete[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_index_incomplete_decisions_total{{decision=\"{decision}\"}} {n}"
             );
         }
     }
@@ -4372,6 +4428,7 @@ mod tests {
         assert!(text
             .contains("attenuo_approvals_decided_total{outcome=\"declined\",by=\"operator\"} 0\n"));
         assert!(text.contains("attenuo_run_lock_wait_seconds_count 0\n"));
+        assert!(text.contains("attenuo_turn_wait_seconds_count 0\n"));
         assert!(text.contains("attenuo_audit_checkpoint_last_timestamp_seconds 0\n"));
         // No WAL source, no WAL series.
         assert!(!text.contains("audit_wal_"));

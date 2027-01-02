@@ -48,7 +48,7 @@ enum Gate {
 
 /// An external signer that says on `entered` each time it is asked, and can be held there.
 struct GateSigner {
-    key: ring::signature::Ed25519KeyPair,
+    key: aws_lc_rs::signature::Ed25519KeyPair,
     mode: Mutex<Gate>,
     entered: Mutex<mpsc::Sender<()>>,
     open: Mutex<mpsc::Receiver<()>>,
@@ -65,12 +65,12 @@ struct Handles {
 
 impl Handles {
     fn new(mode: Gate) -> Self {
-        let rng = ring::rand::SystemRandom::new();
-        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let doc = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let (entered_tx, entered) = mpsc::channel();
         let (open, open_rx) = mpsc::channel();
         let signer = Arc::new(GateSigner {
-            key: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+            key: aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
             mode: Mutex::new(mode),
             entered: Mutex::new(entered_tx),
             open: Mutex::new(open_rx),
@@ -115,7 +115,7 @@ impl attenuo_token::ExternalSigner for GateSigner {
         "gate"
     }
     fn public_key(&self) -> [u8; 32] {
-        use ring::signature::KeyPair as _;
+        use aws_lc_rs::signature::KeyPair as _;
         self.key.public_key().as_ref().try_into().unwrap()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
@@ -3489,4 +3489,67 @@ fn a_prunes_hold_keeps_back_only_the_checkpoints_of_its_chain_from_its_record_on
         goes(&ChainRef::of(&a), 7);
     });
     state.wait_for_prune_hooks(&default, 9);
+}
+
+/// What `ask` is told when the pass that serves it finds the key as `first` says, and the next one,
+/// which ends before the caller looks for its answer, as `then` says.
+fn a_pass_between_the_request_and_its_answer(
+    (first, then): (Gate, Gate),
+    ask: impl FnOnce(&SqliteAudit) -> Result<(), AuditError>,
+) -> Result<(), AuditError> {
+    let h = Handles::new(Gate::Good);
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(h.issuer.detached_signer(), 2);
+    let log = Arc::new(log);
+    log.start_checkpoint_signer();
+    h.set(first);
+    // A boundary is owed, and the head is past it.
+    for i in 0..3 {
+        log.append(record(i)).unwrap();
+    }
+    let (asked, signer) = (log.clone(), h.signer.clone());
+    let (ran, done) = mpsc::channel();
+    log.inner.signer.once_asked.set(move |own| {
+        let ended = |pass: u64, gate: Gate| {
+            let by = Instant::now() + WAIT;
+            while asked.inner.signer.passes() < pass
+                || asked.signer_stats().failing != (gate == Gate::Down)
+            {
+                assert!(Instant::now() < by, "no pass ended as {gate:?}");
+                std::thread::yield_now();
+            }
+        };
+        ended(own, first);
+        *signer.mode.lock().unwrap() = then;
+        // The next boundary is owed. What is owed since the failure is signed without one.
+        if then == Gate::Down {
+            asked.append(record(3)).unwrap();
+        }
+        ended(own + 1, then);
+        ran.send(()).unwrap();
+    });
+    let told = ask(&log);
+    done.try_recv().expect("the other pass ended first");
+    told
+}
+
+/// A caller is told what the pass that served it answered. Another pass ends before the caller
+/// looks, with another answer: a failure takes no checkpoint back that is stored, and a pass that
+/// fails at nothing hides no failure.
+#[test]
+fn a_caller_is_told_what_its_own_pass_answered() {
+    let now = datetime!(2026-10-23 12:00 UTC);
+    let head = |log: &SqliteAudit| log.checkpoint_signed(now).map(drop);
+    let settle = |log: &SqliteAudit| log.settle_checkpoints();
+    let down = |r: &Result<(), AuditError>| {
+        matches!(r, Err(AuditError::Signer(e))
+            if e.kind == attenuo_token::SignerErrorKind::Unavailable)
+    };
+    for ask in [&head as &dyn Fn(&SqliteAudit) -> _, &settle] {
+        let signed = a_pass_between_the_request_and_its_answer((Gate::Good, Gate::Down), ask);
+        assert!(signed.is_ok(), "{signed:?}");
+        let failed = a_pass_between_the_request_and_its_answer((Gate::Down, Gate::Good), ask);
+        assert!(down(&failed), "{failed:?}");
+    }
 }

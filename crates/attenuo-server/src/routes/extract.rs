@@ -10,7 +10,8 @@
 //! | --- | --- | --- |
 //! | a query parameter that does not parse | 400 | `invalid_request` |
 //! | a path parameter that does not parse or is not UTF-8 | 400 | `invalid_request` |
-//! | a body over the limit (axum's default, 2 MiB) | 413 | `request_too_large` |
+//! | a body over the limit (2 MiB), or with more than `[limits] max_body_values` JSON values | 413 | `request_too_large` |
+//! | a long body while there is no room for it (`crate::body_rooms`) | 503 | `temporarily_unavailable` |
 //! | a body that cannot be read | 400 | `invalid_request` |
 //! | a body not read within `[limits] request_body_timeout_seconds` | 408 | `request_timeout` |
 //! | a tenant route whose tenant was reloaded while its body was read | 503 | `temporarily_unavailable` |
@@ -22,16 +23,22 @@
 //! Every REST and AuthZEN route uses these instead of axum's. A JSON body is read as [`Body`]
 //! and parsed with `routes::parse_json`, which already answers in this shape.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::Bytes;
+use attenuo_proxy::request_body;
+use axum::body::{Bytes, HttpBody as _};
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
+use futures_util::StreamExt as _;
 use serde::de::DeserializeOwned;
 
+use crate::body_rooms::Caller;
 use crate::error::ApiError;
+use crate::operators::AdminIdentity;
 use crate::state::AppState;
 use crate::tenant::RoutedTenant;
 
@@ -189,12 +196,6 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Path<T>
 #[derive(Debug, Clone, Default)]
 pub struct Body(pub Bytes);
 
-/// [`Body`] without the check of the tenant's state, for a route that makes that check itself and
-/// answers it in its own way: the AuthZEN evaluations, whose answer is `decision: false` with a
-/// deny record.
-#[derive(Debug, Clone, Default)]
-pub struct UncheckedBody(pub Bytes);
-
 impl std::ops::Deref for Body {
     type Target = Bytes;
     fn deref(&self) -> &Bytes {
@@ -202,8 +203,8 @@ impl std::ops::Deref for Body {
     }
 }
 
-/// The [`ApiError`] for a body that could not be read.
-pub fn body_rejection(rejection: BytesRejection) -> ApiError {
+/// The [`ApiError`] for a body of the identity provider's listener that could not be read.
+pub(crate) fn body_rejection(rejection: BytesRejection) -> ApiError {
     tracing::debug!(error = ?rejection.body_text(), "request body refused");
     body_refused(
         crate::limits::is_body_timeout(&rejection),
@@ -211,8 +212,8 @@ pub fn body_rejection(rejection: BytesRejection) -> ApiError {
     )
 }
 
-/// The same for a body that `timed_out`, that is `too_large`, or that could not be read for another
-/// reason.
+/// The [`ApiError`] for a body that `timed_out`, that is `too_large`, or that could not be read
+/// for another reason.
 pub(crate) fn body_refused(timed_out: bool, too_large: bool) -> ApiError {
     if timed_out {
         return ApiError::new(
@@ -236,24 +237,74 @@ impl FromRequest<Arc<AppState>> for Body {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, ApiError> {
-        let tenant = req.extensions().get::<RoutedTenant>().cloned();
-        let UncheckedBody(body) = UncheckedBody::from_request(req, state).await?;
-        if let Some(RoutedTenant(tenant)) = tenant {
-            crate::tenancy::require_in_force(state, &tenant)?;
+        let (parts, body) = req.into_parts();
+        let caller = caller_of(&parts.extensions);
+        let body = read(state, &parts.headers, &parts.extensions, body, &caller).await?;
+        if let Some(RoutedTenant(tenant)) = parts.extensions.get::<RoutedTenant>() {
+            crate::tenancy::require_in_force(state, tenant)?;
         }
         Ok(Self(body))
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for UncheckedBody {
-    type Rejection = ApiError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        Bytes::from_request(req, state)
-            .await
-            .map(UncheckedBody)
-            .map_err(body_rejection)
+/// The caller of a request with `extensions`: the operator it authenticated as, by the subject,
+/// which no two accounts share, and else its address.
+fn caller_of(extensions: &Extensions) -> Caller {
+    match extensions.get::<AdminIdentity>() {
+        Some(operator) => Caller::Known {
+            run: operator.subject(),
+            agent: None,
+        },
+        None => unknown_caller(extensions),
     }
+}
+
+/// The caller of a request with `extensions` whose credentials were not looked at yet.
+pub(crate) fn unknown_caller(extensions: &Extensions) -> Caller {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    Caller::Unknown(crate::limits::peer_key(peer))
+}
+
+/// Read the `body` of a request of `caller` ([`crate::body_rooms::BodyRooms::read`]), under the
+/// tenant in `extensions`.
+pub(crate) async fn read(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    body: axum::body::Body,
+    caller: &Caller,
+) -> Result<Bytes, ApiError> {
+    let (tenant, prefixed) = RoutedTenant::of_request(extensions);
+    let tenant = (prefixed && !tenant.is_default()).then(|| tenant.as_str());
+    state.body_rooms.read(headers, body, tenant, caller).await
+}
+
+/// The longest body [`read_off`] reads: what a body may be long without taking a room.
+const READ_OFF_BYTES: u64 = request_body::FREE_UNITS * request_body::BYTES_PER_UNIT as u64;
+/// How long [`read_off`] waits for it.
+const READ_OFF_WAIT: Duration = Duration::from_secs(1);
+
+/// Read a short `body` of a request that is refused already and throw it away, so that its
+/// HTTP/1 connection can carry the next request: a proxy sends those of many clients on one.
+/// A body that is longer, that does not arrive soon, or that the client sends only once it is
+/// asked to (`Expect: 100-continue`) is left, and the connection ends with the answer
+/// ([`crate::early_close`]).
+pub(crate) async fn read_off(headers: &HeaderMap, body: axum::body::Body) {
+    if headers.contains_key(header::EXPECT) || body.size_hint().lower() > READ_OFF_BYTES {
+        return;
+    }
+    let mut frames = body.into_data_stream();
+    let all = async {
+        let mut read = 0u64;
+        while let Some(Ok(frame)) = frames.next().await {
+            read += frame.len() as u64;
+            if read > READ_OFF_BYTES {
+                return;
+            }
+        }
+    };
+    // Late or not, the answer is the refusal.
+    let _ = tokio::time::timeout(READ_OFF_WAIT, all).await;
 }
 
 #[cfg(test)]
@@ -264,6 +315,56 @@ mod tests {
     struct Q {
         #[allow(dead_code)]
         from: Option<u64>,
+    }
+
+    /// A refused request's body is read off to its end when it is short, no further than
+    /// [`READ_OFF_BYTES`] when it is not, and not at all when the client waits to be asked for it.
+    #[tokio::test]
+    async fn a_refused_body_is_read_off_up_to_a_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const FRAME: usize = 10_000;
+        let most = usize::try_from(READ_OFF_BYTES).unwrap() / FRAME;
+        for (expect, frames, asked) in [
+            (false, most, most + 1),
+            (false, most * 10, most + 1),
+            (true, 1, 0),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::clone(&count);
+            let body = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |_| {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                let frame = (n < frames).then(|| Ok::<_, std::io::Error>(vec![b' '; FRAME]));
+                std::task::Poll::Ready(frame)
+            }));
+            let mut headers = HeaderMap::new();
+            if expect {
+                headers.insert(header::EXPECT, "100-continue".parse().unwrap());
+            }
+            read_off(&headers, body).await;
+            assert_eq!(count.load(Ordering::SeqCst), asked, "{expect} {frames}");
+        }
+    }
+
+    /// Two accounts that show the same name are two callers.
+    #[test]
+    fn an_operators_bodies_are_counted_by_account() {
+        let caller = |sub: &str| {
+            let mut extensions = Extensions::new();
+            extensions.insert(AdminIdentity {
+                sso: Some(Arc::new(crate::operators::SsoOperator {
+                    issuer: "https://idp.test".into(),
+                    sub: sub.into(),
+                    display: "Alice".into(),
+                })),
+                name: "Alice".into(),
+                ..AdminIdentity::unknown_sso()
+            });
+            caller_of(&extensions)
+        };
+        assert!(matches!(caller("a"), Caller::Known { agent: None, .. }));
+        assert_eq!(caller("a"), caller("a"));
+        assert_ne!(caller("a"), caller("b"));
+        assert!(matches!(caller_of(&Extensions::new()), Caller::Unknown(_)));
     }
 
     #[test]

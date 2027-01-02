@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
+use attenuo_audit::key_history::KEY_HISTORY_SCHEMA;
 use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, AuditChainsIn, AuditError, AuditExportCursors,
     AuditLog, AuditRetention, AuditSink, CheckpointKeys, LeaseCnf, LeaseRegistry, NewNotice,
@@ -180,15 +181,33 @@ const DELEGATED_KEYS_OBJECTS: &[&str] = &[
     "trigger delegated_keys_update",
 ];
 
-/// The number of tables that migration 21 (`encryption_keys`, `encryption_state`,
-/// `encryption_forget`), migration 22 ([`ACCOUNT_TABLES`]), the one after it
-/// (`delegated_keys`) and that of the notes of deliveries (`sink_notes`) add, new and empty in
-/// every migrated file. The step of the sign-ins without a row changes the number of tables by
-/// none: `console_logins` goes and `console_used_sign_ins` comes.
-const TABLES_SINCE_21: usize = 3 + ACCOUNT_TABLES.len() + 1 + 1;
-
 /// What the migration of the notes of deliveries adds to the schema, as [`objects`] names it.
 const SINK_NOTES_OBJECTS: &[&str] = &["table sink_notes"];
+
+/// What the migration of the key history adds to the schema, as [`objects`] names it.
+const KEY_HISTORY_OBJECTS: &[&str] = &[
+    "table key_history",
+    "trigger key_history_next",
+    "trigger key_history_no_delete",
+    "trigger key_history_no_update",
+];
+
+/// What the migration of the connections of users adds to the schema, as [`objects`] names it.
+const USER_CONNECTIONS_OBJECTS: &[&str] = &[
+    "index user_connections_provider_idx",
+    "table user_connections",
+    "trigger user_connections_insert",
+    "trigger user_connections_update",
+];
+
+/// The number of tables that migration 21 (`encryption_keys`, `encryption_state`,
+/// `encryption_forget`), migration 22 ([`ACCOUNT_TABLES`]), the one after it
+/// (`delegated_keys`), that of the notes of deliveries (`sink_notes`), that of the key history
+/// (`key_history`) and that of the connections of users (`user_connections`) add, new and empty in
+/// every migrated file. The step of the sign-ins without a
+/// row changes the number of tables by none: `console_logins` goes and `console_used_sign_ins`
+/// comes.
+const TABLES_SINCE_21: usize = 3 + ACCOUNT_TABLES.len() + 4;
 
 /// What the step of the sign-ins without a row adds to the schema, as [`objects`] names it.
 const SIGN_INS_OBJECTS: &[&str] = &[
@@ -210,7 +229,7 @@ fn objects_kept(before: &[String], after: &[String]) -> bool {
         .all(|o| after.contains(o) != SIGN_INS_GONE.contains(&o.as_str()))
 }
 
-/// What migrations 18, 21, 22 and the one after them add, sorted as [`objects`] sorts them.
+/// What migrations 18, 21, 22 and those after them add, sorted as [`objects`] sorts them.
 fn objects_since_18() -> Vec<&'static str> {
     let mut all: Vec<&str> = MIGRATION_18_OBJECTS
         .iter()
@@ -220,6 +239,8 @@ fn objects_since_18() -> Vec<&'static str> {
         .chain(MIGRATION_24_OBJECTS)
         .chain(SINK_NOTES_OBJECTS)
         .chain(SIGN_INS_OBJECTS)
+        .chain(KEY_HISTORY_OBJECTS)
+        .chain(USER_CONNECTIONS_OBJECTS)
         .copied()
         .collect();
     all.sort_unstable();
@@ -289,11 +310,16 @@ fn dump(path: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
 /// `approvals.position` (migration 2) is each row's rowid, which
 /// `a_version_1_file_keeps_its_approvals_in_order` checks value for value;
 /// `chain_meta.base_seq` (migration 19) is 0 in every row a chain started natively;
-/// `console_scim_state.cancel_counter` (the step of the sign-ins without a row) is 0.
+/// `console_scim_state.cancel_counter` (the step of the sign-ins without a row) is 0;
+/// `run_labels.left_out` is 1, and `approvals.index_incomplete` and `approvals.args_left_out`
+/// are 0 (the step that says what a span index lacks).
 const FILLED_COLUMNS: &[(&str, &str)] = &[
     ("approvals", "position"),
     ("chain_meta", "base_seq"),
     ("console_scim_state", "cancel_counter"),
+    ("run_labels", "left_out"),
+    ("approvals", "index_incomplete"),
+    ("approvals", "args_left_out"),
 ];
 
 /// The `tenant` column migration 11 adds, as [`dump`] reads it in an old row: the text
@@ -409,6 +435,8 @@ fn approval(n: u32) -> Approval {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated".into(),
         chain: chain("alice", ("l1", "l2")),
         created_at: t0(),
@@ -684,7 +712,7 @@ const APPROVAL_COLUMNS: &str = "id, chain_id, lease, call_hash, server, tool, ar
 /// except `approvals`, which has version 1's shape and gets each approval's position as its
 /// rowid, `used_credentials` (version 3), `audit_anchors` (version 5), `lease_resources`
 /// (version 7), `lease_cnf` (version 8), `audit_export_cursors` (version 9) and
-/// `run_span_counts` with its trigger (version 10), which are left out,
+/// `run_span_counts` with its trigger (version 10) and `user_connections`, which are left out,
 /// and `lease_subjects`, without the `issuer` of version 4; every row of every other table;
 /// and `user_version` 1. No
 /// `sqlite_sequence`, as in a real version 1 file.
@@ -697,7 +725,7 @@ fn version_1_copy(source: &Path, path: &Path) {
                 "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
                  AND name NOT LIKE 'sqlite_%' \
                  AND type != 'trigger' \
-                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors', 'run_span_counts', 'tenant_names') \
+                 AND tbl_name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors', 'run_span_counts', 'tenant_names', 'user_connections') \
                  ORDER BY type DESC, name",
             )
             .unwrap();
@@ -714,7 +742,7 @@ fn version_1_copy(source: &Path, path: &Path) {
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' \
                  AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors', 'run_span_counts', 'tenant_names')",
+                 AND name NOT IN ('approvals', 'used_credentials', 'audit_anchors', 'lease_resources', 'lease_cnf', 'audit_export_cursors', 'run_span_counts', 'tenant_names', 'user_connections')",
             )
             .unwrap();
         let rows = stmt.query_map([], |r| r.get(0)).unwrap();
@@ -1218,8 +1246,11 @@ fn a_version_5_file_gains_the_approval_certificate() {
         );
     }
     let cols = &after["approvals"].0;
-    assert_eq!(&cols[cols.len() - 2..], ["x5t_s256", "tenant"]);
-    let unbound = format!("|NULL|{DEFAULT_TENANT_TEXT}");
+    assert_eq!(
+        &cols[cols.len() - 4..],
+        ["x5t_s256", "tenant", "index_incomplete", "args_left_out"]
+    );
+    let unbound = format!("|NULL|{DEFAULT_TENANT_TEXT}|i:0|i:0");
     assert!(after["approvals"].1.iter().all(|r| r.ends_with(&unbound)));
     assert_eq!(head(&path), head_before);
     let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
@@ -1835,8 +1866,16 @@ fn a_lease_file_from_before_the_approval_columns_is_adopted() {
     assert_rows_kept(&rows, &after);
     let approval_cols = &after["approvals"].0;
     assert_eq!(
-        &approval_cols[approval_cols.len() - 5..],
-        ["jkt", "untrusted_args", "position", "x5t_s256", "tenant"]
+        &approval_cols[approval_cols.len() - 7..],
+        [
+            "jkt",
+            "untrusted_args",
+            "position",
+            "x5t_s256",
+            "tenant",
+            "index_incomplete",
+            "args_left_out",
+        ]
     );
     assert_eq!(objects(&path), current_objects());
     assert_eq!(
@@ -2059,6 +2098,13 @@ fn an_empty_pre_versioning_log_records_the_current_entry_hash() {
 
 // --- migration 11: the tenant column ----------------------------------------------------------
 
+/// `answers` as the step that says what a span index lacks leaves them: every label there is
+/// counts as one that left something out, and nothing else changes.
+fn after_the_left_out(answers: &str) -> String {
+    assert!(answers.contains("left_out: false"));
+    answers.replace("left_out: false", "left_out: true")
+}
+
 /// Everything of the default tenant that the stores answer about the leases of
 /// [`write_tenant_rows`], read through the store (the scoped traits answer for the default
 /// tenant in a test build).
@@ -2140,6 +2186,7 @@ fn write_tenant_rows(store: &SqliteLeaseStore) {
                 decision_id: "d-label".into(),
                 seq: 1,
                 at: t0(),
+                left_out: false,
             },
         )
         .unwrap();
@@ -2192,7 +2239,8 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 29);
+    // The step of the connections of users, the last one, comes right after the key history.
+    assert_eq!(SCHEMA_VERSION, KEY_HISTORY_SCHEMA + 1);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2216,10 +2264,17 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
         "lease_sessions",
     ] {
         let (cols, table_rows) = &after[table];
-        assert_eq!(cols.last().map(String::as_str), Some("tenant"), "{table}");
+        // What a later step adds stands behind the tenant.
+        let (later, values) = match table {
+            "run_labels" => (1, "|i:1"),
+            "approvals" => (2, "|i:0|i:0"),
+            _ => (0, ""),
+        };
+        assert_eq!(cols[cols.len() - 1 - later], "tenant", "{table}");
         assert!(!table_rows.is_empty(), "{table} has a row to migrate");
+        let end = format!("{DEFAULT_TENANT_TEXT}{values}");
         assert!(
-            table_rows.iter().all(|r| r.ends_with(DEFAULT_TENANT_TEXT)),
+            table_rows.iter().all(|r| r.ends_with(&end)),
             "{table}: every row is the default tenant's"
         );
     }
@@ -2228,7 +2283,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
         kept_columns(&after["user_windows"], &windows_before),
         windows_before
     );
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert_eq!(head(&path), head_before);
     // A binary of version 10 refuses the file now: its version is newer than it knows.
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
@@ -2271,8 +2326,8 @@ fn a_version_11_file_gains_the_console_tables() {
         rows.len() + 8 + TABLES_SINCE_21,
         "only the two console tables, the four tenant chain tables, the tenants' export \
          cursors, the names of tenants, the three tables of the customer-held keys, the four \
-         tables of the console's accounts and groups, the one of the delegated keys and the one of \
-         the notes of deliveries are new"
+         tables of the console's accounts and groups, the one of the delegated keys, that of the \
+         notes of deliveries, that of the key history and that of the connections of users are new"
     );
     for table in [
         "console_used_sign_ins",
@@ -2284,7 +2339,7 @@ fn a_version_11_file_gains_the_console_tables() {
     ] {
         assert!(after[table].1.is_empty(), "{table} starts empty");
     }
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert_eq!(head(&path), head_before);
     let limits = ConsoleLimits {
         idle_seconds: 900,
@@ -2351,7 +2406,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 29);
+    assert_eq!(SCHEMA_VERSION, KEY_HISTORY_SCHEMA + 1);
     assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
@@ -2368,7 +2423,9 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
             || MIGRATION_22_OBJECTS.contains(&o.as_str())
             || DELEGATED_KEYS_OBJECTS.contains(&o.as_str())
             || SINK_NOTES_OBJECTS.contains(&o.as_str())
-            || SIGN_INS_OBJECTS.contains(&o.as_str())),
+            || SIGN_INS_OBJECTS.contains(&o.as_str())
+            || KEY_HISTORY_OBJECTS.contains(&o.as_str())
+            || USER_CONNECTIONS_OBJECTS.contains(&o.as_str())),
         "{added:?}"
     );
     assert!(objects_kept(&objects_before, &objects_after));
@@ -2385,7 +2442,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     ] {
         assert!(after[table].1.is_empty(), "{table} starts empty");
     }
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert_eq!(head(&path), head_before);
     assert_eq!(user_version(&path), i64::from(SCHEMA_VERSION));
     let log = SqliteAudit::open(&path).unwrap();
@@ -2598,7 +2655,7 @@ fn migration_16_keeps_every_row() {
         );
     }
     // With migration 17's table of the tenants' export cursors, and what migrations 18, 21,
-    // 22 and the two after them add.
+    // 22 and those after them add.
     assert!(added.contains(&"table tenant_export_cursors".to_owned()));
     assert!(objects_since_18()
         .iter()
@@ -2610,7 +2667,7 @@ fn migration_16_keeps_every_row() {
     assert_rows_kept(&rows, &after);
     assert_eq!(after["used_credentials"].0, ["key", "expires_at", "tenant"]);
     assert_eq!(after.len(), rows.len() + 2 + TABLES_SINCE_21);
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     let default = attenuo_core::TenantId::default_tenant();
     let mut live = store.live_markers_of(&default, now).unwrap();
     live.sort_unstable();
@@ -3113,6 +3170,8 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
                 .chain(MIGRATION_24_OBJECTS)
                 .chain(SINK_NOTES_OBJECTS)
                 .chain(SIGN_INS_OBJECTS)
+                .chain(KEY_HISTORY_OBJECTS)
+                .chain(USER_CONNECTIONS_OBJECTS)
                 .map(|o| (*o).to_owned()),
         )
         .collect();
@@ -3352,7 +3411,7 @@ fn migration_20_moves_only_the_version_on_sqlite() {
         (store.schema().version, store.schema().migrated_from),
         (SCHEMA_VERSION, Some(20))
     );
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert!(SqliteAudit::open(&path).unwrap().verify_chain().unwrap().ok);
 }
 
@@ -3655,17 +3714,21 @@ fn migration_22_keeps_sessions_and_adds_empty_account_tables() {
         MIGRATION_24_OBJECTS,
         SINK_NOTES_OBJECTS,
         SIGN_INS_OBJECTS,
+        KEY_HISTORY_OBJECTS,
+        USER_CONNECTIONS_OBJECTS,
     ]
     .concat();
     want.sort_unstable();
     assert_eq!(added, want);
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + ACCOUNT_TABLES.len() + 2);
-    for t in ACCOUNT_TABLES
-        .into_iter()
-        .chain(["delegated_keys", "sink_notes"])
-    {
+    assert_eq!(after.len(), rows.len() + ACCOUNT_TABLES.len() + 4);
+    for t in ACCOUNT_TABLES.into_iter().chain([
+        "delegated_keys",
+        "sink_notes",
+        "key_history",
+        "user_connections",
+    ]) {
         assert!(after[t].1.is_empty(), "{t} starts empty");
     }
     assert_eq!(head(&path), head_before);
@@ -3871,17 +3934,25 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
         MIGRATION_24_OBJECTS,
         SINK_NOTES_OBJECTS,
         SIGN_INS_OBJECTS,
+        KEY_HISTORY_OBJECTS,
+        USER_CONNECTIONS_OBJECTS,
     ]
     .concat();
     want.sort_unstable();
     assert_eq!(added, want, "the steps after it ran too");
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 2);
-    assert!(after["delegated_keys"].1.is_empty());
-    assert!(after["sink_notes"].1.is_empty());
+    assert_eq!(after.len(), rows.len() + 4);
+    for t in [
+        "delegated_keys",
+        "sink_notes",
+        "key_history",
+        "user_connections",
+    ] {
+        assert!(after[t].1.is_empty(), "{t}");
+    }
     assert_eq!(head(&path), head_before);
-    assert_eq!(tenant_answers(&store), answers);
+    assert_eq!(tenant_answers(&store), after_the_left_out(&answers));
     assert!(SqliteAudit::open(&path).unwrap().verify_chain().unwrap().ok);
 
     let now = time::macros::datetime!(2026-12-23 10:00 UTC);
@@ -3919,8 +3990,9 @@ fn the_undo_of_the_delegated_keys_gives_the_schema_of_the_version_before() {
     assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
 }
 
-/// The step of the notes of deliveries on a file of the version before: every row kept, the one
-/// new table empty, and the newest checkpoint owed until a delivery of it is noted.
+/// The step of the notes of deliveries, and those after it, on a file of the version before:
+/// every row kept, the new tables empty, and the newest checkpoint owed until a delivery of it is
+/// noted.
 #[test]
 fn the_step_of_the_sink_notes_adds_an_empty_table() {
     use attenuo_audit::AuditChainsIn;
@@ -3945,12 +4017,18 @@ fn the_step_of_the_sink_notes_adds_an_empty_table() {
         .into_iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    let mut want = [SINK_NOTES_OBJECTS, SIGN_INS_OBJECTS].concat();
+    let mut want = [
+        SINK_NOTES_OBJECTS,
+        SIGN_INS_OBJECTS,
+        KEY_HISTORY_OBJECTS,
+        USER_CONNECTIONS_OBJECTS,
+    ]
+    .concat();
     want.sort_unstable();
-    assert_eq!(added, want);
+    assert_eq!(added, want, "the steps after it ran too");
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
-    assert_eq!(after.len(), rows.len() + 1);
+    assert_eq!(after.len(), rows.len() + 3);
     assert!(after["sink_notes"].1.is_empty());
     assert_eq!(head(&path), head_before);
     let tenant = attenuo_core::TenantId::default_tenant();
@@ -3987,12 +4065,11 @@ fn the_step_of_the_sign_ins_without_a_row_keeps_everything_else() {
              '{}', 'viewer', zeroblob(32), 1, 1, 9000);",
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
-            .unwrap();
+        conn.pragma_update(None, "user_version", 28).unwrap();
     }
     let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
     let log = SqliteAudit::open(&path).unwrap();
-    assert_eq!(log.schema().migrated_from, Some(SCHEMA_VERSION - 1));
+    assert_eq!(log.schema().migrated_from, Some(28));
     let objects_after = objects(&path);
     assert_eq!(objects_after, current_objects());
     assert!(objects_kept(&objects_before, &objects_after));
@@ -4011,7 +4088,7 @@ fn the_step_of_the_sign_ins_without_a_row_keeps_everything_else() {
 #[test]
 fn the_undo_of_the_sign_ins_step_gives_the_schema_of_the_version_before() {
     let mut before = Connection::open_in_memory().unwrap();
-    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, SCHEMA_VERSION - 1).unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, 28).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("undone.sqlite");
     drop(SqliteAudit::open(&path).unwrap());
@@ -4019,6 +4096,250 @@ fn the_undo_of_the_sign_ins_step_gives_the_schema_of_the_version_before() {
     assert_ne!(shape(&undone), shape(&before));
     undone
         .execute_batch(attenuo_audit::sqlite::undo_sign_ins_sql())
+        .unwrap();
+    assert_eq!(shape(&undone), shape(&before));
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
+}
+
+/// The step that says what a span index lacks, on a file of the version before with a run that
+/// has read a result and an approval that waits: every row kept, the run counts as one whose
+/// index may lack something, since nothing is noted of it, and the approval shows
+/// nothing. A run that starts after the step is not marked.
+#[test]
+fn the_step_of_the_left_out_marks_every_run_there_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.sqlite");
+    let now = t0();
+    let label = |source: &str| attenuo_audit::RunLabel {
+        source: source.into(),
+        decision_id: "d".into(),
+        seq: 1,
+        at: now,
+        left_out: false,
+    };
+    let (old, new) = (LeaseId::new("old-run"), LeaseId::new("new-run"));
+    let pending = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_leases(&store);
+        store
+            .register(&old, None, now + Duration::hours(1))
+            .unwrap();
+        store.add_label(&old, &label("mail/read")).unwrap();
+        assert!(!store.labels(&old).unwrap()[0].left_out);
+        approval(1)
+    };
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_left_out_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 29).unwrap();
+    }
+    let (rows, objects_before) = (dump(&path), objects(&path));
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(store.schema().migrated_from, Some(29));
+    let added: Vec<String> = objects(&path)
+        .into_iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    let mut want = [KEY_HISTORY_OBJECTS, USER_CONNECTIONS_OBJECTS].concat();
+    want.sort_unstable();
+    assert_eq!(added, want, "the steps after it ran too");
+    assert!(objects_kept(&objects_before, &objects(&path)));
+    assert_rows_kept(&rows, &dump(&path));
+    assert!(store.labels(&old).unwrap()[0].left_out);
+    let read = store.approval(&pending.id).unwrap().unwrap();
+    assert_eq!(
+        (read.index_incomplete, read.untrusted_args_left_out),
+        (false, 0)
+    );
+    store
+        .register(&new, None, now + Duration::hours(1))
+        .unwrap();
+    store.add_label(&new, &label("mail/read")).unwrap();
+    assert!(!store.labels(&new).unwrap()[0].left_out);
+}
+
+/// The undo of that step gives the schema of a file migrated to the version before.
+#[test]
+fn the_undo_of_the_left_out_step_gives_the_schema_of_the_version_before() {
+    let mut before = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, 29).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    assert_ne!(shape(&undone), shape(&before));
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_left_out_sql())
+        .unwrap();
+    assert_eq!(shape(&undone), shape(&before));
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
+}
+
+/// The migration of the key history on a file of the version before: every row kept, those of
+/// the delegated keys too, its new table empty with its triggers, the same answers and the
+/// same head, and a history can be written.
+#[test]
+fn the_key_history_migration_keeps_every_row_and_adds_an_empty_table() {
+    use attenuo_audit::{DelegatedKeysIn, KeyHistoryIn};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let tenant = attenuo_core::TenantId::default_tenant();
+    let now = time::macros::datetime!(2026-12-23 10:00 UTC);
+    let answers = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        write_tenant_rows(&store);
+        let row = common::delegated::row(&issuer, &tenant, now);
+        assert!(store.insert_delegated_key(&tenant, &row).unwrap());
+        tenant_answers(&store)
+    };
+    let before = KEY_HISTORY_SCHEMA - 1;
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_key_history_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", before).unwrap();
+    }
+    let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
+    assert!(!rows.contains_key("key_history"));
+    assert_eq!(rows["delegated_keys"].1.len(), 1);
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(
+        (store.schema().version, store.schema().migrated_from),
+        (SCHEMA_VERSION, Some(before))
+    );
+    assert_eq!(objects(&path), current_objects());
+    let added: Vec<String> = objects(&path)
+        .into_iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    let mut want = [KEY_HISTORY_OBJECTS, USER_CONNECTIONS_OBJECTS].concat();
+    want.sort_unstable();
+    assert_eq!(added, want, "the step after it ran too");
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len() + 2);
+    assert!(after["key_history"].1.is_empty());
+    assert_eq!(head(&path), head_before);
+    assert_eq!(tenant_answers(&store), answers);
+    let log = SqliteAudit::open(&path).unwrap();
+    assert!(log.verify_chain().unwrap().ok);
+    let history = [
+        common::history::row(1, 1),
+        common::history::tokens_row(2, 2),
+    ];
+    log.add_key_history(&tenant, &history).unwrap();
+    assert_eq!(log.key_history(&tenant).unwrap(), history);
+}
+
+/// The migration of the connections of users from every earlier version, each a file with a lease
+/// and an audit record in it: the rows are kept, the one new table is there and empty, and a user
+/// can sign in. A file of a version after this one is refused and left as it is.
+#[test]
+fn the_user_connections_migration_runs_from_every_version_and_keeps_every_row() {
+    use attenuo_audit::value_seal::testing::TestSealing;
+    use attenuo_audit::UserConnectionsIn;
+    let now = time::macros::datetime!(2026-12-23 10:00 UTC);
+    let tenant = attenuo_core::TenantId::default_tenant();
+    let user = common::connections::user("someone");
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = issuer();
+    for before in 1..SCHEMA_VERSION {
+        let path = dir.path().join(format!("v{before}.sqlite"));
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            attenuo_audit::sqlite::migrate_to_for_tests(&mut conn, before).unwrap();
+            assert_eq!(user_version(&path), i64::from(before));
+            conn.execute_batch(
+                "INSERT INTO leases (id, expires_at) VALUES ('l', '2030-01-01T00:00:00Z'); \
+                 INSERT INTO lease_bindings (id, binding) VALUES ('l', 'b')",
+            )
+            .unwrap_or_else(|e| panic!("{before}: {e}"));
+        }
+        let (rows, objects_before) = (dump(&path), objects(&path));
+        assert!(!rows.contains_key("user_connections"));
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        assert_eq!(
+            (store.schema().version, store.schema().migrated_from),
+            (SCHEMA_VERSION, Some(before))
+        );
+        assert_eq!(objects(&path), current_objects(), "{before}");
+        let after = dump(&path);
+        assert_rows_kept(&rows, &after);
+        assert!(after["user_connections"].1.is_empty(), "{before}");
+        if before + 1 == SCHEMA_VERSION {
+            let added: Vec<String> = objects(&path)
+                .into_iter()
+                .filter(|o| !objects_before.contains(o))
+                .collect();
+            assert_eq!(added, USER_CONNECTIONS_OBJECTS);
+            assert_eq!(after.len(), rows.len() + 1);
+        }
+        let store = store.with_value_sealing(std::sync::Arc::new(TestSealing::default()));
+        let credential = common::connections::credential("one");
+        store
+            .put_user_connection(
+                &tenant,
+                common::connections::id(),
+                "github",
+                &user,
+                &credential,
+                now,
+            )
+            .unwrap();
+        assert!(store
+            .user_connection(&tenant, "github", &user)
+            .unwrap()
+            .is_some());
+    }
+
+    let path = dir.path().join("newer.sqlite");
+    write_log(&path, &issuer, 1);
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    let before = dump(&path);
+    let e = SqliteLeaseStore::open(&path).unwrap_err();
+    assert!(
+        matches!(e, attenuo_audit::AuditError::SchemaTooNew { found, .. } if found == SCHEMA_VERSION + 1),
+        "{e:?}"
+    );
+    assert_eq!(dump(&path), before);
+}
+
+/// The undo that the tests make a file of the version before with gives the schema of a file
+/// migrated to that version and no further.
+#[test]
+fn the_undo_of_the_key_history_gives_the_schema_of_the_version_before() {
+    let mut before = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, KEY_HISTORY_SCHEMA - 1).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    assert_ne!(shape(&undone), shape(&before));
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_key_history_sql())
+        .unwrap();
+    assert_eq!(shape(&undone), shape(&before));
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
+}
+
+/// The same for the migration after that one.
+#[test]
+fn the_undo_of_the_user_connections_gives_the_schema_of_the_version_before() {
+    let mut before = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, SCHEMA_VERSION - 1).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    assert_ne!(shape(&undone), shape(&before));
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_user_connections_sql())
         .unwrap();
     assert_eq!(shape(&undone), shape(&before));
     assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));

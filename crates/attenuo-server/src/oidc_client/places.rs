@@ -1,15 +1,19 @@
-//! The places of the sign-in callbacks that ask the identity provider (ADR-0050 section 2).
+//! The places of the sign-in callbacks that ask the identity provider: those of the console
+//! (ADR-0050 section 2), and those of the pages under `/connect` (ADR-0046 section 8).
 //!
-//! Only the provider can say whether a code is real, and it allows the console a number of calls.
+//! Only the provider can say whether a code is real, and it allows a client a number of calls.
 //! So a callback needs a place of a [`Lane`] before it asks. A lane bounds the calls by number and
-//! by rate. A callback that finds no place waits, for [`WAIT`] at most, and the places go to the
+//! by rate. A callback that finds no place waits, for [`LaneLimits::wait`] at most, and the places go to the
 //! waiting keys (client addresses) in turns, so what one key sends holds another one back by no
 //! more than one turn. When the room is full, the newest of the key with the most waiting gives
 //! way.
 //!
-//! There are two lanes: the open one, and the one kept for known browsers and step-ups (section
-//! 4), whose keys are accounts. In that one a key has a share of its own, and the accounts of
-//! tenants ([`Group`]) have one together. [`RefusedCodes`] says which accounts may not use it.
+//! The console has two lanes: the open one, and the one kept for known browsers and step-ups
+//! (ADR-0050 section 4), whose keys are accounts. In that one a key has a share of its own, and the
+//! accounts of tenants ([`Group`]) have one together. [`RefusedCodes`] says which accounts may not
+//! use it. The pages have one open lane for each sign-in entry of each tenant, and no kept one,
+//! since they know no browser from before; and one for each tool of each tenant, for the codes of
+//! its users, with turns by user.
 //!
 //! All of it is in memory: only the leader serves these routes. A [`Place`] and a turn are given
 //! back when they are dropped, so also when the client goes away.
@@ -27,45 +31,51 @@ use tokio::time::Instant;
 use crate::metrics::SignInCallbacks;
 
 /// How long a callback waits for a place at most.
-pub(super) const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
 /// The shortest time after which one who waits looks again. A place that comes free is handed
 /// over when it does; the look is for a call that only the rate or a pause held back.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// After as many refused codes in a row an account has no kept place for [`UNKNOWN_FOR`].
-pub(super) const REFUSED_CODES_IN_A_ROW: u32 = 3;
+pub(crate) const REFUSED_CODES_IN_A_ROW: u32 = 3;
 
 /// How long an account counts as unknown after that.
-pub(super) const UNKNOWN_FOR: Duration = Duration::from_secs(600);
+pub(crate) const UNKNOWN_FOR: Duration = Duration::from_secs(600);
 
-/// The bounds of a lane.
+/// The bounds of a lane. The look-ups of sessions take their turns in one too
+/// (`console_oidc/lookups.rs`).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct LaneLimits {
+pub(crate) struct LaneLimits {
     /// Most calls at once.
-    pub(super) places: usize,
-    /// Calls that may start in a second, once the burst is used up.
-    pub(super) per_second: u32,
+    pub(crate) places: usize,
+    /// Calls that may start in a second, once the burst is used up. `None`: as many as have a
+    /// place.
+    pub(crate) per_second: Option<u32>,
     /// Calls that may start at once after a quiet time.
-    pub(super) burst: u32,
+    pub(crate) burst: u32,
     /// Most callbacks that wait.
-    pub(super) room: usize,
+    pub(crate) room: usize,
+    /// How long one waits at most.
+    pub(crate) wait: Duration,
     /// Most calls at once of one key.
-    pub(super) per_key: usize,
-    /// Most calls at once of all [`Group::Tenants`] together, who have half of the room too.
-    pub(super) tenants: usize,
+    pub(crate) per_key: usize,
+    /// Most calls at once of all [`Group::Tenants`] together. In a full room they give way while
+    /// they have more than half of it.
+    pub(crate) tenants: usize,
 }
 
 impl LaneLimits {
     /// The time in which the rate gives one more call.
     fn interval(&self) -> Duration {
-        Duration::from_secs(1) / self.per_second.max(1)
+        self.per_second
+            .map_or(Duration::ZERO, |n| Duration::from_secs(1) / n.max(1))
     }
 }
 
 /// Who a callback is of, for a lane that does not serve everyone alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Group {
+pub(crate) enum Group {
     /// Anyone else.
     Main,
     /// Accounts whose roles all come from tenants.
@@ -88,25 +98,26 @@ struct Key {
     name: String,
 }
 
-/// There was no place in time, or the room was full.
+/// There was no place in time, the room was full, or those of the name were sent away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct NoPlace {
+pub(crate) struct NoPlace {
     /// When to try again, in seconds.
-    pub(super) retry_after: u64,
+    pub(crate) retry_after: u64,
 }
 
 impl NoPlace {
     /// For one that may come back at once, to wait as another does.
-    pub(super) fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self { retry_after: 1 }
     }
 }
 
 /// A bounded number of places with a room to wait in.
-pub(super) struct Lane {
+pub(crate) struct Lane {
     limits: LaneLimits,
     state: Mutex<LaneState>,
-    counts: Arc<SignInCallbacks>,
+    /// Where the numbers of the metrics go, for a lane that has some.
+    counts: Option<Arc<SignInCallbacks>>,
 }
 
 #[derive(Default)]
@@ -132,6 +143,11 @@ struct LaneState {
     next_number: u64,
     #[cfg(test)]
     wait: Option<Duration>,
+    #[cfg(test)]
+    given: u64,
+    /// Places in the room that a test holds ([`Lane::hold`]).
+    #[cfg(test)]
+    held_room: usize,
 }
 
 struct Waiter {
@@ -141,7 +157,10 @@ struct Waiter {
 
 impl LaneState {
     fn room_used(&self) -> usize {
-        self.waiting.values().map(VecDeque::len).sum()
+        let waiting: usize = self.waiting.values().map(VecDeque::len).sum();
+        #[cfg(test)]
+        let waiting = self.held_room + waiting;
+        waiting
     }
 
     /// When the next call may start: now, or later for the rate or a pause.
@@ -215,7 +234,7 @@ impl LaneState {
 
 impl Lane {
     /// A lane with every place free and the whole burst to use.
-    pub(super) fn new(limits: LaneLimits, counts: Arc<SignInCallbacks>) -> Arc<Self> {
+    pub(crate) fn new(limits: LaneLimits, counts: Option<Arc<SignInCallbacks>>) -> Arc<Self> {
         Arc::new(Self {
             limits,
             state: Mutex::default(),
@@ -225,20 +244,19 @@ impl Lane {
 
     /// How long a callback waits for a place at most.
     #[cfg(not(test))]
-    #[allow(clippy::unused_self)]
     fn wait(&self) -> Duration {
-        WAIT
+        self.limits.wait
     }
 
-    /// [`WAIT`], or what the test set with [`Lane::wait_for`].
+    /// [`LaneLimits::wait`], or what the test set with [`Lane::wait_for`].
     #[cfg(test)]
     fn wait(&self) -> Duration {
-        self.state().wait.unwrap_or(WAIT)
+        self.state().wait.unwrap_or(self.limits.wait)
     }
 
     /// Let callbacks wait for `wait`: for a test that fills the room, on a machine of any speed.
     #[cfg(test)]
-    pub(super) fn wait_for(&self, wait: Duration) {
+    pub(crate) fn wait_for(&self, wait: Duration) {
         self.state().wait = Some(wait);
     }
 
@@ -250,8 +268,9 @@ impl Lane {
     ///
     /// # Errors
     ///
-    /// [`NoPlace`] after [`WAIT`], or at once for the one that gives way in a full room.
-    pub(super) async fn place(
+    /// [`NoPlace`] after [`LaneLimits::wait`], or at once for the one that gives way in a full room and for
+    /// those that [`send_away`](Self::send_away) takes out.
+    pub(crate) async fn place(
         self: &Arc<Self>,
         group: Group,
         name: &str,
@@ -291,14 +310,19 @@ impl Lane {
             number,
         };
         loop {
-            let look = {
+            let look = if self.limits.per_second.is_some() {
                 let state = self.state();
                 state.may_start(&self.limits, Instant::now()).min(until)
+            } else {
+                // Only a place can be missing, and that is handed over when it comes free.
+                until
             };
             tokio::select! {
                 biased;
                 answer = &mut mine => {
-                    return answer.unwrap_or(Err(NoPlace { retry_after: WAIT.as_secs() }));
+                    return answer.unwrap_or(Err(NoPlace {
+                        retry_after: self.limits.wait.as_secs(),
+                    }));
                 }
                 () = tokio::time::sleep_until(look.max(Instant::now() + LOOK_EVERY)) => {}
             }
@@ -315,8 +339,86 @@ impl Lane {
         }
     }
 
+    /// Answer every callback of `name` that waits with [`NoPlace::now`]. None of them takes
+    /// a place, so the rate stays for the other keys.
+    pub(crate) fn send_away(&self, name: &str) {
+        let mut state = self.state();
+        state.turns.retain(|k| k.name != name);
+        let of_name: Vec<Key> = state
+            .waiting
+            .keys()
+            .filter(|k| k.name == name)
+            .cloned()
+            .collect();
+        for waiter in of_name
+            .iter()
+            .filter_map(|k| state.waiting.remove(k))
+            .flatten()
+        {
+            // One that went away needs no answer.
+            let _ = waiter.answer.send(Err(NoPlace::now()));
+        }
+        // Each of them shows the numbers when it leaves ([`Turn`]).
+    }
+
+    /// How many of `name` wait, in both groups together.
+    pub(crate) fn waiting(&self, name: &str) -> usize {
+        let state = self.state();
+        let of = |tenants| {
+            let name = name.to_owned();
+            let queue = state.waiting.get(&Key { tenants, name });
+            queue.map_or(0, VecDeque::len)
+        };
+        of(false) + of(true)
+    }
+
+    /// How many wait in the group of the tenants' accounts, and in the other, for a test.
+    #[cfg(test)]
+    pub(crate) fn waiting_by_group(&self) -> (usize, usize) {
+        let state = self.state();
+        let of = |tenants| {
+            let keys = state
+                .waiting
+                .iter()
+                .filter(|(key, _)| key.tenants == tenants);
+            keys.map(|(_, waiting)| waiting.len()).sum()
+        };
+        (of(true), of(false))
+    }
+
+    /// Every place that is free now, and with `room` every place in the room too, for a test.
+    #[cfg(test)]
+    pub(crate) fn hold(self: &Arc<Self>, room: bool) -> HeldPlaces {
+        let mut state = self.state();
+        let places = self.limits.places - state.used;
+        let room = usize::from(room) * (self.limits.room - state.room_used());
+        state.used += places;
+        state.held_room += room;
+        HeldPlaces {
+            lane: self.clone(),
+            places,
+            room,
+        }
+    }
+
+    /// How many places are free, and how many more may wait, for a test.
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> (usize, usize) {
+        let state = self.state();
+        (
+            self.limits.places - state.used,
+            self.limits.room - state.room_used(),
+        )
+    }
+
+    /// How many places it gave, for a test.
+    #[cfg(test)]
+    pub(crate) fn given(&self) -> u64 {
+        self.state().given
+    }
+
     /// Start no call for `pause` from now: the provider asked for less.
-    pub(super) fn pause(&self, pause: Duration) {
+    pub(crate) fn pause(&self, pause: Duration) {
         let mut state = self.state();
         let until = Instant::now() + pause;
         state.paused_until = Some(state.paused_until.map_or(until, |t| t.max(until)));
@@ -334,6 +436,10 @@ impl Lane {
             };
             match waiter.answer.send(Ok(place)) {
                 Ok(()) => {
+                    #[cfg(test)]
+                    {
+                        state.given += 1;
+                    }
                     state.used += 1;
                     state.used_by_tenants += usize::from(key.tenants);
                     state.last = Some(if key.tenants {
@@ -358,13 +464,33 @@ impl Lane {
             .paused_until
             .map_or(0, |t| (t - Instant::now()).as_secs() + 1);
         NoPlace {
-            retry_after: paused.max(WAIT.as_secs()),
+            retry_after: paused.max(self.limits.wait.as_secs()),
         }
     }
 
     /// The numbers of the metrics.
     fn show(&self, state: &LaneState) {
-        self.counts.show(state.used, state.room_used());
+        if let Some(counts) = &self.counts {
+            counts.show(state.used, state.room_used());
+        }
+    }
+}
+
+/// What [`Lane::hold`] holds; dropped, it is given back.
+#[cfg(test)]
+pub(crate) struct HeldPlaces {
+    lane: Arc<Lane>,
+    places: usize,
+    room: usize,
+}
+
+#[cfg(test)]
+impl Drop for HeldPlaces {
+    fn drop(&mut self) {
+        let mut state = self.lane.state();
+        state.used -= self.places;
+        state.held_room -= self.room;
+        self.lane.serve(&mut state);
     }
 }
 
@@ -385,7 +511,7 @@ impl Drop for Turn<'_> {
 }
 
 /// The right to ask the provider now. Dropped, the place goes to the next.
-pub(super) struct Place {
+pub(crate) struct Place {
     /// `None` for one that was never handed over.
     lane: Option<(Arc<Lane>, Key)>,
 }
@@ -415,11 +541,11 @@ impl Drop for Place {
 
 /// The sign-ins whose callback is being completed: one callback at a time for each.
 #[derive(Default)]
-pub(super) struct UnderWay(Arc<Mutex<HashSet<[u8; 32]>>>);
+pub(crate) struct UnderWay(Arc<Mutex<HashSet<[u8; 32]>>>);
 
 impl UnderWay {
     /// Hold the sign-in with this `state` (its SHA-256), unless a callback of it holds it.
-    pub(super) fn hold(&self, state_sha256: [u8; 32]) -> Option<Held> {
+    pub(crate) fn hold(&self, state_sha256: [u8; 32]) -> Option<Held> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -432,7 +558,7 @@ impl UnderWay {
 }
 
 /// A sign-in that is being completed, until this is dropped.
-pub(super) struct Held {
+pub(crate) struct Held {
     all: Arc<Mutex<HashSet<[u8; 32]>>>,
     state_sha256: [u8; 32],
 }
@@ -447,10 +573,10 @@ impl Drop for Held {
 }
 
 /// The codes that the provider refused, by the account whose browser or session brought them.
-/// Only for accounts that signed in here ([`super::sign_in_cookie::Account`]), so there are no
+/// Only for accounts that signed in here ([`crate::console_oidc`]), so there are no
 /// more entries than accounts.
 #[derive(Default)]
-pub(super) struct RefusedCodes(Mutex<HashMap<[u8; 16], Refused>>);
+pub(crate) struct RefusedCodes(Mutex<HashMap<[u8; 16], Refused>>);
 
 struct Refused {
     in_a_row: u32,
@@ -463,7 +589,7 @@ impl RefusedCodes {
     }
 
     /// Whether so many codes of the account were refused that it counts as unknown now.
-    pub(super) fn too_many(&self, account: &[u8; 16]) -> bool {
+    pub(crate) fn too_many(&self, account: &[u8; 16]) -> bool {
         self.all()
             .get(account)
             .is_some_and(|r| r.in_a_row >= REFUSED_CODES_IN_A_ROW && r.last.elapsed() < UNKNOWN_FOR)
@@ -471,7 +597,7 @@ impl RefusedCodes {
 
     /// The provider refused a code of the account. True for the one after which it counts as
     /// unknown.
-    pub(super) fn refused(&self, account: &[u8; 16]) -> bool {
+    pub(crate) fn refused(&self, account: &[u8; 16]) -> bool {
         let mut all = self.all();
         all.retain(|_, r| r.last.elapsed() < UNKNOWN_FOR);
         let r = all.entry(*account).or_insert(Refused {
@@ -488,7 +614,7 @@ impl RefusedCodes {
     }
 
     /// The provider took a code of the account, which does not end the time it is unknown for.
-    pub(super) fn taken(&self, account: &[u8; 16]) {
+    pub(crate) fn taken(&self, account: &[u8; 16]) {
         let mut all = self.all();
         if all
             .get(account)
@@ -507,26 +633,28 @@ mod tests {
     fn lane(places: usize, per_second: u32, burst: u32, room: usize) -> Arc<Lane> {
         let limits = LaneLimits {
             places,
-            per_second,
+            per_second: Some(per_second),
             burst,
             room,
+            wait: WAIT,
             per_key: places,
             tenants: places,
         };
-        Lane::new(limits, Arc::default())
+        Lane::new(limits, Some(Arc::default()))
     }
 
     /// A lane where a key has at most 2 places, and the keys of tenants 3 together.
     fn shared(places: usize, room: usize) -> Arc<Lane> {
         let limits = LaneLimits {
             places,
-            per_second: MANY,
+            per_second: Some(MANY),
             burst: MANY,
             room,
+            wait: WAIT,
             per_key: 2,
             tenants: 3,
         };
-        Lane::new(limits, Arc::default())
+        Lane::new(limits, Some(Arc::default()))
     }
 
     /// As many places and as much rate as nobody needs.
@@ -613,6 +741,36 @@ mod tests {
         assert!(b2.is_finished());
         assert!(!a[1].is_finished() && !b.is_finished() && !c.is_finished());
         drop(place);
+    }
+
+    /// The callbacks of one name that wait are sent away at once, in both groups, and use up
+    /// nothing: the others keep their turns and the whole rate that is left.
+    #[tokio::test(start_paused = true)]
+    async fn the_waiting_of_one_name_are_sent_away() {
+        let lane = lane(2, 1, 4, 100);
+        let first = lane.place(Group::Main, "t").await.unwrap();
+        let second = lane.place(Group::Main, "b").await.unwrap();
+        let mut away = Vec::new();
+        for group in [Group::Main, Group::Tenants, Group::Main, Group::Main] {
+            let lane = lane.clone();
+            away.push(tokio::spawn(async move { lane.place(group, "t").await }));
+            settle().await;
+        }
+        let b = arrive(&lane, "b").await;
+        let c = arrive(&lane, "c").await;
+        assert_eq!(room_and_used(&lane), (6, 2));
+        lane.send_away("t");
+        assert_eq!(room_and_used(&lane), (2, 2));
+        for t in away {
+            assert_eq!(t.await.unwrap().unwrap_err(), NoPlace::now());
+        }
+        // A name that has none waiting changes nothing.
+        lane.send_away("t");
+        assert!(!b.is_finished() && !c.is_finished());
+        drop((first, second));
+        settle().await;
+        assert!(b.is_finished() && c.is_finished(), "the burst is theirs");
+        assert_eq!(lane.given(), 4);
     }
 
     /// Which of these have a place, by their number; the ones that wait are left alone.

@@ -85,6 +85,7 @@
 //!
 //! Every time is the caller's clock (the server's [`attenuo_core::Clock`]), in Unix seconds.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -1044,9 +1045,15 @@ pub(crate) enum Profile<'a> {
 /// The sources of one start or reload, by normalised URL, shared by the agents and the PEPs,
 /// with what they are built with.
 pub(crate) struct Sources {
-    list: Vec<BundleSource>,
+    /// The sources made so far, by their URL (normalised).
+    by_url: HashMap<String, BundleSource>,
+    /// The state file of each of them that has one, as its endpoint's `state_key`.
+    state_files: HashSet<PathBuf>,
     /// One HTTP client for the sources without an endpoint CA file, made on first need.
     shared_client: Option<crate::idp::jwks::FetchClient>,
+    /// One HTTP client for the sources that name the same endpoint CA file.
+    ca_clients: crate::idp::jwks::CaClients,
+    bootstraps: crate::client_spiffe_endpoint::Bootstraps,
     clock: Arc<dyn attenuo_core::Clock>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     /// The `[[actor_trust]]` bundle URLs (normalised) and their trust domains: a URL that one
@@ -1063,8 +1070,11 @@ impl Sources {
         actor_trust: Vec<(String, String)>,
     ) -> Self {
         Self {
-            list: Vec::new(),
+            by_url: HashMap::new(),
+            state_files: HashSet::new(),
             shared_client: None,
+            ca_clients: crate::idp::jwks::CaClients::only(FETCH_TIMEOUT),
+            bootstraps: crate::client_spiffe_endpoint::Bootstraps::default(),
             clock,
             metrics,
             actor_trust,
@@ -1100,7 +1110,7 @@ impl Sources {
                  {trust_domain:?}: a bundle endpoint serves the bundle of one trust domain"
             ));
         }
-        if let Some(s) = self.list.iter().find(|s| s.inner.key == key) {
+        if let Some(s) = self.by_url.get(&key) {
             if s.inner.trust_domain != trust_domain {
                 return Err(format!(
                     "tls_client_spiffe_bundle_url is also the bundle URL of an entry whose \
@@ -1170,10 +1180,7 @@ impl Sources {
                         path.display().to_string()
                     )
                 };
-                let (roots, sha256) =
-                    crate::idp::jwks::read_ca_pem_ders_and_digest(path).map_err(fail)?;
-                let client =
-                    crate::idp::jwks::fetch_client_only(FETCH_TIMEOUT, &roots).map_err(fail)?;
+                let (client, sha256) = self.ca_clients.client(path).map_err(fail)?;
                 (client, Some(path.to_path_buf()), Some(sha256), None)
             }
             Profile::Spiffe(set) => {
@@ -1198,13 +1205,7 @@ impl Sources {
                          file, and the bootstrap file is the operator's"
                         .into());
                 }
-                let taken = self.list.iter().any(|s| {
-                    s.inner
-                        .endpoint
-                        .as_ref()
-                        .is_some_and(|e| e.state_key == state_key)
-                });
-                if taken {
+                if self.state_files.contains(&state_key) {
                     return Err(
                         "tls_client_spiffe_bundle_state_path is also the state file of another \
                          bundle URL; each bundle URL needs a state file of its own"
@@ -1219,6 +1220,7 @@ impl Sources {
                 })?;
                 let ep = crate::client_spiffe_endpoint::Endpoint::load(
                     set,
+                    &mut self.bootstraps,
                     &key,
                     trust_domain,
                     self.clock.now_utc().unix_timestamp(),
@@ -1229,12 +1231,13 @@ impl Sources {
                     ep.trust.clone(),
                     self.clock.clone(),
                 )?;
+                self.state_files.insert(state_key);
                 (client, None, None, Some(ep))
             }
         };
         let s = BundleSource::new(
             url.to_owned(),
-            key,
+            key.clone(),
             trust_domain.to_owned(),
             ca_pem_path,
             ca_pem_sha256,
@@ -1243,7 +1246,7 @@ impl Sources {
             self.clock.clone(),
             self.metrics.clone(),
         );
-        self.list.push(s.clone());
+        self.by_url.insert(key, s.clone());
         Ok(s)
     }
 }
@@ -1259,11 +1262,20 @@ fn web_pki_client() -> reqwest::Result<crate::idp::jwks::FetchClient> {
 #[derive(Default)]
 pub(crate) struct StatusList(Mutex<Vec<Weak<dyn BundleStatus>>>);
 
+/// Whether a list that holds `len` weak handles now, one more than before, is to be walked for
+/// those whose value is gone: at each power of two from 64 on. So a list of N is walked about
+/// log N times while it fills, not N times, and holds at most twice what was alive, or 64.
+pub(crate) fn walk_at(len: usize) -> bool {
+    len >= 64 && len.is_power_of_two()
+}
+
 impl StatusList {
     pub(crate) fn push(&self, s: Weak<dyn BundleStatus>) {
         let mut l = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        l.retain(|w| w.strong_count() > 0);
         l.push(s);
+        if walk_at(l.len()) {
+            l.retain(|w| w.strong_count() > 0);
+        }
     }
 
     /// The largest age of a bundle in force (0 without one) and how many sources may not be
@@ -1298,6 +1310,32 @@ mod tests {
     use base64::Engine as _;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The list of the sources lets go of those that are gone while it grows, and not at each
+    /// one that is added: of many that come and go it holds fewer than 64, of many that stay all.
+    #[test]
+    fn the_list_of_the_sources_drops_those_that_are_gone() {
+        struct Usable;
+        impl BundleStatus for Usable {
+            fn status(&self) -> (Option<i64>, bool) {
+                (Some(7), true)
+            }
+        }
+        let list = StatusList::default();
+        let len = || list.0.lock().unwrap().len();
+        for _ in 0..1_000 {
+            let source: Arc<dyn BundleStatus> = Arc::new(Usable);
+            list.push(Arc::downgrade(&source));
+            assert!(len() < 64, "{}", len());
+        }
+        let stay: Vec<Arc<dyn BundleStatus>> = (0..1_000).map(|_| Arc::new(Usable) as _).collect();
+        for source in &stay {
+            list.push(Arc::downgrade(source));
+        }
+        assert!((1_000..1_064).contains(&len()), "{}", len());
+        assert_eq!(list.read(), (7, 0));
+        assert_eq!(len(), 1_000);
+    }
 
     /// A fixed time for [`Roots`]: the certificates the tests make are valid at it.
     const NOW: i64 = 1_900_000_000;

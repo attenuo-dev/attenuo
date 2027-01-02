@@ -22,7 +22,7 @@
 //! `cargo check -p attenuo-server --lib` locally.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The concrete SQLite store types.
 const TYPES: &[&str] = &["SqliteAudit", "SqliteLeaseStore"];
@@ -35,17 +35,14 @@ const ALLOWED: &str = "state.rs";
 /// finds the egress rule's refusal in the source chain of an HTTP client's error;
 /// `tenancy/platform.rs` tells the refusal of a key another chain holds, and a refusal of the
 /// tenancy rules, from a store fault;
-/// `user_exchange/broker.rs` finds in an HTTP client's error that the answer was not HTTP;
+/// `token_endpoint.rs` finds in an HTTP client's error that the answer was not HTTP;
 /// `external_signer/mod.rs` reads the kind of a key service's error.
 const ALLOWED_DOWNCASTS: &[(&str, &str)] = &[
     ("tls.rs", "i.downcast_ref::<E>()"),
     ("tenancy/egress.rs", "err.downcast_ref::<EgressRefused>()"),
     ("tenancy/platform.rs", "e.downcast_ref::<KeyShared>()"),
     ("tenancy/platform.rs", "e.downcast_ref::<Refusal>()"),
-    (
-        "user_exchange/broker.rs",
-        "e.downcast_ref::<hyper::Error>()",
-    ),
+    ("token_endpoint.rs", "e.downcast_ref::<hyper::Error>()"),
     ("external_signer/mod.rs", "e.downcast_ref::<KeyNotRead>()"),
     ("external_signer/mod.rs", "e.downcast_ref::<TokenError>()"),
 ];
@@ -365,7 +362,7 @@ fn visit_items(
         match m.body {
             None => {
                 let child = match &m.path_attr {
-                    Some(p) => file.parent().unwrap().join(p),
+                    Some(p) => resolved(file.parent().unwrap(), p),
                     None => {
                         let flat = dir.join(format!("{}.rs", m.name));
                         if flat.exists() {
@@ -402,6 +399,21 @@ fn visit_items(
     }
     out.push_str(&text[pos..limit]);
     Ok(out)
+}
+
+/// The file that `path` of a `#[path]` names from `dir`, with its `..` resolved, so that it is
+/// the same file as the one found by walking the tree.
+fn resolved(dir: &Path, path: &str) -> PathBuf {
+    let mut file = dir.to_path_buf();
+    for part in Path::new(path).components() {
+        match part {
+            Component::ParentDir => {
+                file.pop();
+            }
+            part => file.push(part),
+        }
+    }
+    file
 }
 
 /// The directory of the files of the child modules of `file`.
@@ -657,6 +669,23 @@ fn scanner_skips_a_file_only_when_its_module_is_a_test_module() {
     ];
     let found = check("orphan", &files).unwrap();
     assert_eq!(found, ["orphan_tests.rs: names SqliteAudit"]);
+}
+
+/// A file in a directory above, named by `#[path]`, is the module that declares it: left out when
+/// that is a test module, and searched once when it is not.
+#[test]
+fn scanner_follows_a_path_to_a_directory_above() {
+    let inner = "#[cfg(test)]\n#[path = \"../above_tests.rs\"]\nmod above;\n\
+                 #[path = \"../shared.rs\"]\nmod shared;\n";
+    let files = [
+        ("lib.rs", "mod routes;\n"),
+        ("routes/mod.rs", "mod inner;\n"),
+        ("routes/inner.rs", inner),
+        ("above_tests.rs", "#[test]\nfn t(_: &SqliteAudit) {}\n"),
+        ("shared.rs", "fn f(_: &SqliteLeaseStore) {}\n"),
+    ];
+    let found = check("above", &files).unwrap();
+    assert_eq!(found, ["shared.rs: names SqliteLeaseStore"]);
 }
 
 /// Got through before: a downcast through `Any` reached the SQLite type without naming it

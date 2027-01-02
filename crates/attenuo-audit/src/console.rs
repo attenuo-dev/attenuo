@@ -154,7 +154,7 @@ impl ConsoleSignIn {
 /// A console session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsoleSession {
-    /// SHA-256 of the session id (the session cookie's 32 bytes): the key.
+    /// SHA-256 of the session id (32 bytes of the session cookie): the key.
     pub id_sha256: [u8; 32],
     /// The provider's issuer.
     pub issuer: String,
@@ -219,7 +219,7 @@ impl ConsoleLimits {
     }
 
     /// Whether a session last seen at `last_seen` is to be marked as seen at `now`.
-    pub(crate) fn touch_due(&self, last_seen: i64, now: i64) -> bool {
+    pub fn touch_due(&self, last_seen: i64, now: i64) -> bool {
         now.saturating_sub(last_seen) >= self.touch_every_seconds
     }
 

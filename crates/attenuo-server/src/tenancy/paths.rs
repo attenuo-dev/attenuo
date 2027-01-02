@@ -43,6 +43,22 @@ use crate::tenancy::beneath::{Dir, FileId, Kind, Look, NotBeneath, Root};
 /// Largest file this module reads: 16 MiB.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest `tenant.toml`, and largest tool catalog and schema of a tenant's policies: 4 MiB each.
+/// A parse takes many times the size of the file
+/// ([`crate::tenancy::bounds::count`]).
+pub(crate) const MAX_TENANT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most bytes of all the files of one tenant together, `tenant.toml` and each file it names
+/// counted once. A load holds them all until the tenant is checked, and
+/// [`READS_AT_ONCE`](crate::tenancy::reads::READS_AT_ONCE) tenants are loaded at a time.
+pub(crate) const MAX_TENANT_BYTES: u64 = 4 * MAX_FILE_BYTES;
+
+/// How the reason starts for which [`TenantDir::read_file_of`] reads nothing of a file with more
+/// than `max` bytes. The size of the file follows.
+pub(crate) fn larger_than(max: u64) -> String {
+    format!("is larger than {max} bytes")
+}
+
 /// A file read through the path rule ([`TenantDir::read_file`]).
 pub struct ReadFile {
     /// Its bytes, zeroed when dropped.
@@ -53,6 +69,13 @@ pub struct ReadFile {
     pub mode: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: called on the reading thread once the size of a file is known, before it is read.
+    pub(crate) static AFTER_SIZE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// One tenant's directory, open, with every path checked in it so far.
 #[derive(Debug)]
 pub struct TenantDir {
@@ -60,6 +83,8 @@ pub struct TenantDir {
     parent: PathBuf,
     root: Root,
     checked: Vec<(PathBuf, PathBuf)>,
+    /// When no more paths are checked ([`until`](TenantDir::until)).
+    until: Option<std::time::Instant>,
 }
 
 impl TenantDir {
@@ -76,7 +101,23 @@ impl TenantDir {
             parent: parent.to_path_buf(),
             root,
             checked: Vec::new(),
+            until: None,
         })
+    }
+
+    /// Refuse each path that [`file`](Self::file) or [`written_file`](Self::written_file) is asked
+    /// for after `until`, for a look that may not take long whatever the tenant's links are.
+    pub(crate) fn until(&mut self, until: std::time::Instant) {
+        self.until = Some(until);
+    }
+
+    fn in_time(&self) -> Result<(), String> {
+        match self.until {
+            Some(until) if std::time::Instant::now() >= until => {
+                Err("its paths take too long to follow".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The tenant.
@@ -102,6 +143,7 @@ impl TenantDir {
     ///
     /// Why the path is refused; the message names the field and the path as written.
     pub fn file(&mut self, field: &str, path: &Path) -> Result<PathBuf, String> {
+        self.in_time()?;
         relative(field, path)?;
         let (place, kind) = self.root.resolve(path).map_err(|e| match e {
             NotBeneath::Outside => outside(field, path),
@@ -137,6 +179,7 @@ impl TenantDir {
     ///
     /// As [`file`](Self::file).
     pub fn written_file(&mut self, field: &str, path: &Path) -> Result<PathBuf, String> {
+        self.in_time()?;
         relative(field, path)?;
         let name = path
             .file_name()
@@ -263,6 +306,16 @@ impl TenantDir {
     ///
     /// Why it cannot be read.
     pub fn read_file(&self, canonical: &Path) -> Result<ReadFile, String> {
+        self.read_file_of(canonical, MAX_FILE_BYTES)
+    }
+
+    /// [`read_file`](Self::read_file) of at most `max` bytes: nothing of a larger file is read
+    /// ([`larger_than`]).
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read.
+    pub(crate) fn read_file_of(&self, canonical: &Path, max: u64) -> Result<ReadFile, String> {
         use std::io::Read as _;
         let (mut file, dir, name) = self.open_named(canonical)?;
         let own = |file: &std::fs::File| its_own(&dir, name, file).map_err(|e| e.to_string());
@@ -270,9 +323,15 @@ impl TenantDir {
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot be read: {e}"))?;
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
+        if meta.len() > max {
+            return Err(format!("{} (it has {})", larger_than(max), meta.len()));
         }
+        #[cfg(test)]
+        AFTER_SIZE.with(|h| {
+            if let Some(h) = h.borrow().as_ref() {
+                h();
+            }
+        });
         // One byte more than the file holds, to see that it did not grow.
         let room = meta.len() + 1;
         let mut out = zeroize::Zeroizing::new(Vec::with_capacity(

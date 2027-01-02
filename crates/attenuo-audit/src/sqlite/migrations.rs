@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = crate::console::SIGN_INS_SCHEMA;
+pub const SCHEMA_VERSION: u32 = crate::user_connections::USER_CONNECTIONS_SCHEMA;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -315,7 +315,38 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       written",
         apply: |conn| Ok(conn.execute_batch(super::console::SIGN_INS_STEP)?),
     },
+    Migration {
+        version: crate::spans::LEFT_OUT_SCHEMA,
+        description: "`run_labels.left_out`: whether the span index of the run may lack some of \
+                      what its results held, 1 on every row there is; `approvals.index_incomplete` and `approvals.args_left_out` \
+                      (0): what an approval shows of it; no row is rewritten",
+        apply: |conn| Ok(conn.execute_batch(LEFT_OUT_STEP)?),
+    },
+    Migration {
+        version: crate::key_history::KEY_HISTORY_SCHEMA,
+        description: "the key history: `key_history`, empty: from when on a key signed the \
+                      audit chain or the tokens of a tenant; triggers let a row only be added, \
+                      one more than the tenant's highest, and refuse every change and delete; \
+                      no other table is read or written",
+        apply: key_history_table,
+    },
+    Migration {
+        version: crate::user_connections::USER_CONNECTIONS_SCHEMA,
+        description: "the sign-ins of users at the tools behind attenuo (ADR-0046 section 8): \
+                      `user_connections`, empty, one row per tenant, provider and user with the \
+                      credential and the user sealed; triggers keep whose a row is and count its \
+                      version up at every change; no other table is read or written",
+        apply: user_connections,
+    },
 ];
+
+/// The step of [`LEFT_OUT_SCHEMA`](crate::spans::LEFT_OUT_SCHEMA).
+const LEFT_OUT_STEP: &str = "ALTER TABLE run_labels
+    ADD COLUMN left_out INTEGER NOT NULL DEFAULT 1 CHECK (left_out IN (0, 1));
+ALTER TABLE approvals
+    ADD COLUMN index_incomplete INTEGER NOT NULL DEFAULT 0 CHECK (index_incomplete IN (0, 1));
+ALTER TABLE approvals
+    ADD COLUMN args_left_out INTEGER NOT NULL DEFAULT 0 CHECK (args_left_out >= 0);";
 
 const _: () = assert!(
     MIGRATIONS[MIGRATIONS.len() - 1].version == SCHEMA_VERSION,
@@ -1436,6 +1467,155 @@ fn v24_admin_index(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// `key_history` holds one row per event of a key, `(tenant, n)`, for every tenant and the
+/// platform, which has an audit chain of its own. The forms are those of
+/// [`KeyHistoryRow::check`](crate::key_history::KeyHistoryRow::check); that `kid` is the digest of
+/// `public_key` is checked there only, since SQLite has no SHA-256. `source` is held to its form
+/// and not to a list, so that a new key service needs no schema step; a new event does.
+///
+/// A row is only added: every update and delete is refused, and an insert whose `n` is not one
+/// more than the tenant's highest, so also a `REPLACE` of a row, for which SQLite runs no
+/// delete trigger. On SQLite a writer of the file can do all of that itself; the triggers stop
+/// mistakes. The table is `WITHOUT ROWID`.
+const KEY_HISTORY_TABLE: &str = r#"
+CREATE TABLE key_history (
+    tenant      TEXT    NOT NULL CHECK (typeof(tenant) = 'text'
+                                        AND length(tenant) BETWEEN 1 AND 40
+                                        AND tenant GLOB '[a-z]*'
+                                        AND tenant NOT GLOB '*[^a-z0-9-]*'
+                                        AND instr(tenant, char(0)) = 0),
+    n           INTEGER NOT NULL CHECK (typeof(n) = 'integer'
+                                        AND n BETWEEN 1 AND 10000),
+    event       TEXT    NOT NULL CHECK (event IN ('audit', 'audit_before', 'audit_dropped',
+                                                  'tokens_direct', 'tokens_delegated')),
+    kid         TEXT    NOT NULL CHECK (typeof(kid) = 'text'
+                                        AND length(kid) BETWEEN 1 AND 64
+                                        AND instr(kid, char(0)) = 0
+                                        AND kid NOT GLOB '*[^A-Za-z0-9_-]*'),
+    public_key  BLOB    NOT NULL CHECK (typeof(public_key) = 'blob'
+                                        AND length(public_key) = 32),
+    source      TEXT    NOT NULL CHECK (typeof(source) = 'text'
+                                        AND length(source) BETWEEN 1 AND 32
+                                        AND instr(source, char(0)) = 0
+                                        AND source NOT GLOB '*[^a-z0-9_]*'),
+    at          INTEGER NOT NULL CHECK (typeof(at) = 'integer'
+                                        AND at BETWEEN 0 AND 253402300799),
+    longest     INTEGER NULL CHECK (longest IS NULL
+                                    OR (typeof(longest) = 'integer'
+                                        AND longest BETWEEN 1 AND 253402300799)),
+    first_known INTEGER NOT NULL CHECK (typeof(first_known) = 'integer'
+                                        AND first_known IN (0, 1)),
+    epoch       INTEGER NULL CHECK (epoch IS NULL
+                                    OR (typeof(epoch) = 'integer' AND epoch >= 0)),
+    PRIMARY KEY (tenant, n),
+    CHECK ((longest IS NOT NULL) = (event IN ('tokens_direct', 'tokens_delegated'))),
+    CHECK (source <> 'file' OR event NOT IN ('audit_before', 'audit_dropped'))
+) WITHOUT ROWID;
+CREATE TRIGGER key_history_next BEFORE INSERT ON key_history
+WHEN NEW.n IS NOT (SELECT coalesce(max(h.n), 0) + 1 FROM key_history h WHERE h.tenant = NEW.tenant)
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a row of the key history is not the next one');
+END;
+CREATE TRIGGER key_history_no_update BEFORE UPDATE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+CREATE TRIGGER key_history_no_delete BEFORE DELETE ON key_history BEGIN
+    SELECT RAISE(ABORT, 'attenuo: key_history rows are only added');
+END;
+"#;
+
+/// The migration of the key history, as Postgres's of the same version: [`KEY_HISTORY_TABLE`],
+/// empty. No server writes it yet.
+fn key_history_table(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(KEY_HISTORY_TABLE)?;
+    Ok(())
+}
+
+/// `user_connections` holds the credential of each user's sign-in at a provider, for every tenant
+/// but the platform ([`crate::user_connections`]). `user_tag`, `user_info` and `credential` are
+/// sealed: a text there that has not the form of a tag, or does not start as an envelope does, is
+/// not stored. Their limits are what the largest token, the largest data and the longest user
+/// come to once sealed.
+///
+/// A row says for its whole life whose it is. An update may change the credential, the state and
+/// the time of the change, counts the version up by one, and is refused once the user has to sign
+/// in again: such a row is only deleted. As for `encryption_state`, an insert that would take the
+/// place of a row is refused before SQLite resolves the conflict. `position` is the order of the
+/// sign-ins and is never given twice. On SQLite a writer of the file can do all of that itself;
+/// the triggers stop mistakes.
+const USER_CONNECTIONS_TABLE: &str = concat!(
+    r#"
+CREATE TABLE user_connections (
+    tenant     TEXT    NOT NULL CHECK (typeof(tenant) = 'text'
+                                       AND length(tenant) BETWEEN 1 AND 40
+                                       AND tenant GLOB '[a-z]*'
+                                       AND tenant NOT GLOB '*[^a-z0-9-]*'
+                                       AND instr(tenant, char(0)) = 0
+                                       AND tenant <> 'platform'),
+    id         TEXT    NOT NULL CHECK (typeof(id) = 'text' AND length(id) = 32
+                                       AND instr(id, char(0)) = 0
+                                       AND id NOT GLOB '*[^0-9a-f]*'),
+    provider   TEXT    NOT NULL CHECK (typeof(provider) = 'text'
+                                       AND length(provider) BETWEEN 1 AND 64
+                                       AND instr(provider, char(0)) = 0
+                                       AND provider NOT GLOB '*[^A-Za-z0-9_-]*'),
+    user_tag   TEXT    NOT NULL CHECK (typeof(user_tag) = 'text' AND length(user_tag) = 35
+                                       AND instr(user_tag, char(0)) = 0
+                                       AND substr(user_tag, 1, 3) = 't1:'
+                                       AND substr(user_tag, 4) NOT GLOB '*[^0-9a-f]*'),
+    user_info  TEXT    NOT NULL CHECK (typeof(user_info) = 'text'
+                                       AND length(CAST(user_info AS BLOB)) <= 8192
+                                       AND instr(user_info, char(0)) = 0
+                                       AND substr(user_info, 1, 7) = '{"ct":"'),
+    credential TEXT    NULL CHECK (credential IS NULL
+                                   OR (typeof(credential) = 'text'
+                                       AND length(CAST(credential AS BLOB)) <= 65536
+                                       AND instr(credential, char(0)) = 0
+                                       AND substr(credential, 1, 7) = '{"ct":"')),
+    state      TEXT    NOT NULL CHECK (state IN ('connected', 'sign_in_needed')),
+    version    INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version >= 1),
+    created_at TEXT    NOT NULL CHECK (instr(created_at, char(0)) = 0 AND "#,
+    rfc3339_check!("created_at"),
+    r#"),
+    updated_at TEXT    NOT NULL CHECK (instr(updated_at, char(0)) = 0 AND "#,
+    rfc3339_check!("updated_at"),
+    r#"),
+    position   INTEGER PRIMARY KEY AUTOINCREMENT CHECK (position > 0),
+    UNIQUE (tenant, id),
+    UNIQUE (tenant, user_tag, provider),
+    CHECK ((state = 'connected') = (credential IS NOT NULL))
+);
+CREATE INDEX user_connections_provider_idx ON user_connections (tenant, provider, id);
+CREATE TRIGGER user_connections_insert BEFORE INSERT ON user_connections BEGIN
+    SELECT RAISE(ABORT, 'attenuo: a user connection is not written over')
+        WHERE EXISTS (SELECT 1 FROM user_connections c WHERE c.position = NEW.position
+                      OR (c.tenant = NEW.tenant AND c.id = NEW.id)
+                      OR (c.tenant = NEW.tenant AND c.user_tag = NEW.user_tag
+                          AND c.provider = NEW.provider));
+    SELECT RAISE(ABORT, 'attenuo: a user connection begins connected and at version 1')
+        WHERE NEW.version IS NOT 1 OR NEW.state IS NOT 'connected';
+END;
+CREATE TRIGGER user_connections_update BEFORE UPDATE ON user_connections BEGIN
+    SELECT RAISE(ABORT, 'attenuo: whose a user connection is never changes')
+        WHERE NEW.tenant IS NOT OLD.tenant OR NEW.id IS NOT OLD.id
+           OR NEW.provider IS NOT OLD.provider OR NEW.user_tag IS NOT OLD.user_tag
+           OR NEW.user_info IS NOT OLD.user_info OR NEW.created_at IS NOT OLD.created_at
+           OR NEW.position IS NOT OLD.position;
+    SELECT RAISE(ABORT, 'attenuo: the version of a user connection goes up by one')
+        WHERE NEW.version IS NOT OLD.version + 1;
+    SELECT RAISE(ABORT, 'attenuo: a user connection that needs a sign-in is only deleted')
+        WHERE OLD.state IS NOT 'connected';
+END;
+"#
+);
+
+/// The migration of the connections of users (ADR-0046 section 8), as Postgres's of the same
+/// version: [`USER_CONNECTIONS_TABLE`], empty. No server writes it yet.
+fn user_connections(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(USER_CONNECTIONS_TABLE)?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -1482,11 +1662,42 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
 }
 
+/// The SQL of [`undo_user_connections_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_user_connections {
+    () => {
+        "DROP TABLE user_connections; "
+    };
+}
+
+/// The SQL of [`undo_key_history_sql`]; the table of the connections of users goes first.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_key_history {
+    () => {
+        concat!(undo_user_connections!(), "DROP TABLE key_history; ")
+    };
+}
+
+/// The SQL of [`undo_left_out_sql`]; the key history, a later step, goes first.
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_left_out {
+    () => {
+        concat!(
+            undo_key_history!(),
+            "ALTER TABLE approvals DROP COLUMN args_left_out; \
+         ALTER TABLE approvals DROP COLUMN index_incomplete; \
+         ALTER TABLE run_labels DROP COLUMN left_out; "
+        )
+    };
+}
+
 /// The SQL of [`undo_sign_ins_sql`].
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_sign_ins {
     () => {
-        "DROP TABLE console_used_sign_ins; \
+        concat!(
+            undo_left_out!(),
+            "DROP TABLE console_used_sign_ins; \
          ALTER TABLE console_scim_state DROP COLUMN cancel_counter; \
          CREATE TABLE console_logins ( \
              state_sha256   BLOB    PRIMARY KEY CHECK (length(state_sha256) = 32), \
@@ -1498,10 +1709,11 @@ macro_rules! undo_sign_ins {
          ALTER TABLE console_logins ADD COLUMN started_at_change INTEGER NOT NULL DEFAULT 0; \
          CREATE INDEX console_logins_client_idx ON console_logins(client, created_at); \
          CREATE INDEX console_logins_expiry_idx ON console_logins(expires_at); "
+        )
     };
 }
 
-/// The SQL of [`undo_delegated_keys_sql`]; the table of the notes of deliveries and the index
+/// The SQL of [`undo_delegated_keys_sql`]; those of the notes of deliveries and the index
 /// of migration 24 go first.
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_delegated_keys {
@@ -1527,6 +1739,33 @@ macro_rules! undo_console_accounts {
              ALTER TABLE console_logins DROP COLUMN started_at_change; "
         )
     };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the version before the
+/// migration of the connections of users: its table dropped, with its triggers. The other `undo_`
+/// SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_user_connections_sql() -> &'static str {
+    undo_user_connections!()
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the version before the
+/// key history: its table dropped, with its triggers, after what [`undo_user_connections_sql`]
+/// drops. The other `undo_` SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_key_history_sql() -> &'static str {
+    undo_key_history!()
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to the version before the
+/// step that says what a span index lacks: its three columns dropped. The other `undo_` SQL of
+/// this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_left_out_sql() -> &'static str {
+    undo_left_out!()
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to the tables of the
@@ -1977,15 +2216,31 @@ pub fn undo_tenant_column_sql() -> String {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
-    let has = |table: &str| -> rusqlite::Result<bool> {
+    let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> {
         conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'tenant')",
-            [table],
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |r| r.get(0),
         )
     };
-    // The notes of deliveries and the table of the delegated token keys, where the copy has them.
-    conn.execute_batch("DROP TABLE IF EXISTS sink_notes; DROP TABLE IF EXISTS delegated_keys;")?;
+    let has = |table: &str| has_column(table, "tenant");
+    // The columns of the step that says what a span index lacks, where the copy has them.
+    for (table, column) in [
+        ("run_labels", "left_out"),
+        ("approvals", "index_incomplete"),
+        ("approvals", "args_left_out"),
+    ] {
+        if has_column(table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};"))?;
+        }
+    }
+    // The tables of the connections of users, of the key history, of the notes of deliveries and
+    // of the delegated token keys, where the copy has them.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS user_connections; DROP TABLE IF EXISTS key_history; \
+         DROP TABLE IF EXISTS sink_notes; \
+         DROP TABLE IF EXISTS delegated_keys;",
+    )?;
     // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
     if table_exists_rusqlite(conn, "encryption_keys")? {
         conn.execute_batch(undo_customer_keys_tables!())?;

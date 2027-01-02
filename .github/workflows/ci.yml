@@ -66,6 +66,7 @@ jobs:
       lean: ${{ github.event_name != 'pull_request' || steps.filter.outputs.lean == 'true' }}
       install: ${{ github.event_name != 'pull_request' || steps.filter.outputs.install == 'true' }}
       helm: ${{ github.event_name != 'pull_request' || steps.filter.outputs.helm == 'true' }}
+      alerts: ${{ github.event_name != 'pull_request' || steps.filter.outputs.alerts == 'true' }}
       hsm-guide: ${{ github.event_name != 'pull_request' || steps.filter.outputs.hsm-guide == 'true' }}
       seal: ${{ github.event_name != 'pull_request' || steps.filter.outputs.seal == 'true' }}
     steps:
@@ -84,8 +85,9 @@ jobs:
               - "!book.toml"
               - "!book-theme/**"
               - "!.github/ISSUE_TEMPLATE/**"
-            # `predicate-quantifier: every` applies to this filter too, so the two paths
-            # are one brace pattern: a file matches when it is under fuzz/ or is this file.
+            # With `predicate-quantifier: every`, alternatives need one brace pattern.
+            alerts:
+              - "{deploy/prometheus/**,.github/workflows/ci.yml}"
             fuzz:
               - "{fuzz/**,.github/workflows/ci.yml}"
             # The image and compose files, the compose demo's config and its test.
@@ -158,9 +160,9 @@ jobs:
       # there and fails here).
       - run: cargo check -p attenuo-server -p attenuo-cli --features attenuo-server/postgres,attenuo-cli/postgres --locked
       # The server's test-only `testing` feature (the tenancy constructor of the console's
-      # browser test, `build_with_tenancy_for_tests`, and `examples/console_tenants.rs`), which
-      # `--all-targets` above leaves out: the library and that one example only.
-      - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
+      # browser test, `build_with_tenancy_for_tests`, and the examples `console_tenants` and
+      # `connect_pages`), which `--all-targets` above leaves out: the library and those two only.
+      - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --example connect_pages --locked -- -D warnings
 
   # The test, test-pkcs11, test-postgres, test-postgres-server, test-postgres-conformance, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
@@ -384,6 +386,13 @@ jobs:
       # (plan PR 9), and the CLI's unit tests with the feature.
       - run: cargo test -p attenuo-cli --features postgres --test store --locked
       - run: cargo test -p attenuo-cli --features postgres --bin attenuo --locked
+      - name: Restore a Postgres schema dump into a second disposable database
+        env:
+          BIN_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          export PG_BIN
+          PG_BIN=$(printf '%s\n' /usr/lib/postgresql/*/bin | sort -V | tail -1)
+          scripts/postgres-restore-smoke.sh
       # What `store enable-tenancy` and `tenant import` answer for a URL in a build with the
       # feature: the other jobs run these two files without it.
       - run: cargo test -p attenuo-cli --features postgres --test store_enable --test tenant_import --locked
@@ -995,6 +1004,8 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test proxy benchmark comparisons on fixtures
+        run: python3 scripts/test_compare_bench.py
       - name: Check relative links in Markdown
         run: python3 scripts/check-links.py
       - name: Check public hygiene of the tracked tree
@@ -1005,6 +1016,23 @@ jobs:
         run: python3 scripts/check-release-build.py
       - name: Check what the release workflows cache and compare before an upload
         run: python3 scripts/test_release_workflows.py
+      - name: Test benchmark report publication without running a benchmark
+        run: bash scripts/test-bench-e2e.sh
+      - name: Check Prometheus rules and alert scenarios
+        if: needs.changes.outputs.alerts == 'true'
+        working-directory: deploy/prometheus
+        run: |
+          set -euo pipefail
+          version=3.17.0
+          archive="prometheus-$version.linux-amd64"
+          sha=9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/prometheus/prometheus/releases/download/v$version/$archive.tar.gz" \
+            -o "$RUNNER_TEMP/prometheus.tar.gz"
+          echo "$sha  $RUNNER_TEMP/prometheus.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/prometheus.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$archive/promtool"
+          "$RUNNER_TEMP/promtool" check rules alerts.yml
+          "$RUNNER_TEMP/promtool" test rules alerts.test.yml
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

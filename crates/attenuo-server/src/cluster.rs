@@ -44,9 +44,11 @@ use axum::middleware::Next;
 use axum::response::Response;
 use tokio::sync::watch;
 
+mod routes;
 mod scope;
 mod workers;
 
+pub use routes::{any_node, Listener, ANY_NODE_ROUTES, LEADER_ONLY_ROUTES};
 pub use scope::{admitted_term, scoped, Scope, ScopedBody};
 pub use workers::{term_of, Workers};
 
@@ -1371,458 +1373,6 @@ impl JobTimer {
     }
 }
 
-/// The routers the gate wraps. A route is served on every node only on the routers its
-/// [`ANY_NODE_ROUTES`] entry names: the same template on another router is leader-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Listener {
-    /// The main listener ([`crate::router`]), with the admin routes when they are mounted there.
-    Main,
-    /// The `[admin] listen` listener ([`crate::admin_router`]).
-    Admin,
-    /// The console listener ([`crate::admin_ui::router`]).
-    Console,
-    /// The identity provider's listener (the `scim` module). Every route there is leader-only.
-    Scim,
-}
-
-const MAIN: &[Listener] = &[Listener::Main];
-/// Where the admin routes are mounted: the main listener, or `[admin] listen`.
-const ADMIN: &[Listener] = &[Listener::Main, Listener::Admin];
-const CONSOLE: &[Listener] = &[Listener::Console];
-
-/// The routes every node serves, leader or not, by router, each with the reason. Every other
-/// route is leader-only ([`LEADER_ONLY_ROUTES`]); a test reads the sources and fails for a
-/// route in neither list, and the server tests fail for an entry its router does not mount.
-pub const ANY_NODE_ROUTES: &[(&[Listener], &str, &str)] = &[
-    (MAIN, "/healthz", "liveness: the process runs"),
-    (
-        MAIN,
-        "/readyz",
-        "readiness: healthy, also on a standby, so rollouts and disruption budgets work",
-    ),
-    (
-        MAIN,
-        "/leaderz",
-        "says whether this node leads; load balancers route on it",
-    ),
-    (
-        ADMIN,
-        "/admin/cluster",
-        "reads only (role admin): what this node holds, its files' digests and the cluster \
-         tables, so a standby shows its own drift",
-    ),
-    (CONSOLE, "/", "the console listener's redirect to its page"),
-    (
-        CONSOLE,
-        "/admin/ui",
-        "the console listener's redirect to its page",
-    ),
-    (CONSOLE, "/favicon.svg", "a static file of the console"),
-    (
-        CONSOLE,
-        crate::admin_ui::UI_PREFIX,
-        "the console's page, a static file",
-    ),
-    (CONSOLE, "/admin/ui/{file}", "the console's static files"),
-];
-
-/// The routes only the leader serves, each with the reason; a node that does not serve answers
-/// them `503 not_leader`.
-pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
-    (
-        "/admin/ui/login",
-        "console sign-in: starts at the counters of the store, which only the leader reads",
-    ),
-    (
-        "/admin/ui/callback",
-        "console sign-in: writes the mark of the used sign-in and a session to the store",
-    ),
-    ("/admin/ui/logout", "ends a console session"),
-    (
-        "/admin/ui/step-up",
-        "console step-up: reads the session, and starts a sign-in at the counters of the store",
-    ),
-    (
-        "/admin/console/sessions/revoke",
-        "deletes console sessions from the store, with its record",
-    ),
-    (
-        "/admin/console/accounts",
-        "reads the console accounts and their groups from the store",
-    ),
-    (
-        "/admin/console/groups",
-        "reads the groups of the console accounts from the store",
-    ),
-    (
-        "/scim/v2/Users",
-        "reads the console accounts, or creates one, with its record",
-    ),
-    (
-        "/scim/v2/Users/{id}",
-        "reads, changes or deletes a console account, with its record",
-    ),
-    (
-        "/scim/v2/Groups",
-        "reads the groups of the console accounts, or creates one, and ends sessions",
-    ),
-    (
-        "/scim/v2/Groups/{id}",
-        "reads, changes or deletes a group, and ends sessions",
-    ),
-    (
-        "/scim/v2/ServiceProviderConfig",
-        "checks the provider's token against the ones the leader has in force",
-    ),
-    ("/scim/v2/ResourceTypes", "as /scim/v2/ServiceProviderConfig"),
-    (
-        "/scim/v2/ResourceTypes/{id}",
-        "as /scim/v2/ServiceProviderConfig",
-    ),
-    ("/scim/v2/Schemas", "as /scim/v2/ServiceProviderConfig"),
-    ("/scim/v2/Schemas/{id}", "as /scim/v2/ServiceProviderConfig"),
-    ("/scim/v2/Me", "as /scim/v2/ServiceProviderConfig"),
-    ("/scim/v2/Bulk", "as /scim/v2/ServiceProviderConfig"),
-    (
-        "/token",
-        "issues a token: replay markers and a lease are written",
-    ),
-    ("/token/renew", "extends a lease"),
-    (
-        "/access/v1/evaluation",
-        "a decision: lease check and audit record",
-    ),
-    (
-        "/access/v1/evaluations",
-        "decisions: lease checks and audit records",
-    ),
-    (
-        "/access/v1/search/action",
-        "reads the leases and writes a search record",
-    ),
-    ("/mcp/{server}", "decides, records and forwards calls"),
-    (
-        "/ext-authz/v1/mcp/{server}",
-        "decides and records for a gateway",
-    ),
-    (
-        "/approvals/{id}",
-        "reads or decides an approval, signs an approval token",
-    ),
-    (
-        "/admin/root-token",
-        "mints a root token and registers its lease",
-    ),
-    ("/admin/leases/revoke", "revokes leases"),
-    ("/admin/leases/{lease_id}", "reads a lease"),
-    ("/admin/leases/{lease_id}/revoke", "revokes a lease"),
-    ("/admin/leases/{lease_id}/tree", "reads a lease tree"),
-    ("/admin/budgets/refund", "refunds a charge, with its record"),
-    ("/admin/audit", "reads the audit log"),
-    ("/admin/audit/verify", "reads the audit log"),
-    ("/admin/audit/entries/{seq}", "reads the audit log"),
-    ("/admin/audit/records/{id}", "reads the audit log"),
-    ("/admin/audit/checkpoints", "reads the audit log"),
-    ("/admin/audit/checkpoint", "may sign a checkpoint"),
-    ("/admin/audit/export", "reads the audit log"),
-    ("/admin/audit/export/sinks", "reads the export cursors"),
-    ("/admin/audit/prune/plan", "reads the audit log"),
-    ("/admin/audit/prune", "prunes the audit log"),
-    ("/admin/audit/anchors", "reads the audit log"),
-    (
-        "/admin/encryption/keys",
-        "gives out the key rows, with its record",
-    ),
-    (
-        "/admin/encryption/rewrap",
-        "replaces wrapped keys, with its record",
-    ),
-    (
-        "/admin/policies",
-        "the policy set the leader enforces; a standby has not loaded its files into force",
-    ),
-    ("/admin/policies/check", "as /admin/policies"),
-    ("/admin/policies/evaluate", "as /admin/policies"),
-    (
-        "/admin/policies/reload",
-        "a reload acts on the leader, with its record",
-    ),
-    (
-        "/admin/operators/reload",
-        "a reload acts on the leader, with its record",
-    ),
-    (
-        "/admin/agents/reload",
-        "a reload acts on the leader, with its record",
-    ),
-    (
-        "/admin/keys/reload",
-        "a reload acts on the leader, with its record",
-    ),
-    (
-        "/admin/tls/reload",
-        "a reload acts on the leader, with its record",
-    ),
-    (
-        "/admin/tenants",
-        "the tenants the leader holds; a standby's may be older (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/tenants/reload",
-        "a reload acts on the leader, with its record (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/tenants/{tenant}/access",
-        "a grant acts on the leader, which keeps it, with its records (mounted only with \
-         tenancy on)",
-    ),
-    (
-        "/admin/tenants/{tenant}/retire",
-        "a retire acts on the leader, with its records (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/guard/reload",
-        "a reload acts on the leader, with its record (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit",
-        "reads the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/verify",
-        "reads the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/entries/{seq}",
-        "reads the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/records/{id}",
-        "reads the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/checkpoints",
-        "reads the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/checkpoint",
-        "may sign a checkpoint of the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/export",
-        "reads the platform chain (mounted only with tenancy on)",
-    ),
-    (
-        "/admin/platform/audit/keys",
-        "the platform chain's keys the leader holds; a standby's may be older (mounted only \
-         with tenancy on)",
-    ),
-    (
-        "/admin/platform/keys/reload",
-        "a reload acts on the leader, with its record (mounted only with tenancy on)",
-    ),
-    ("/admin/approvals", "reads approvals"),
-    ("/admin/approvals/{id}", "reads or decides an approval"),
-    (
-        "/.well-known/jwks.json",
-        "the keys a standby loaded may be older than the leader's: a client that fetched them \
-         there could trust a key the leader retired",
-    ),
-    (
-        "/.well-known/attenuo-key-certificates.json",
-        "the certificates of the keys in the JWKS, from the node that serves it",
-    ),
-    (
-        "/.well-known/attenuo-audit-keys.json",
-        "the keys that verify the audit log, as /.well-known/jwks.json: a standby's may be older",
-    ),
-    (
-        "/.well-known/authzen-configuration",
-        "metadata of the node that decides; one source with the keys",
-    ),
-    (
-        "/.well-known/oauth-protected-resource",
-        "metadata of the node that serves the resource (RFC 9728)",
-    ),
-    (
-        "/.well-known/oauth-protected-resource/mcp/{server}",
-        "metadata of the node that serves the resource (RFC 9728)",
-    ),
-    (
-        "/.well-known/oauth-authorization-server",
-        "metadata of the node that issues tokens (RFC 8414)",
-    ),
-    // The routes of the tenants other than the default (plan PR 8, mounted only with tenancy
-    // on): each as the default tenant's route it serves, for the same reason.
-    ("/t/{tenant}/token", "as /token"),
-    ("/t/{tenant}/token/renew", "as /token/renew"),
-    (
-        "/t/{tenant}/access/v1/evaluation",
-        "as /access/v1/evaluation",
-    ),
-    (
-        "/t/{tenant}/access/v1/evaluations",
-        "as /access/v1/evaluations",
-    ),
-    (
-        "/t/{tenant}/access/v1/search/action",
-        "as /access/v1/search/action",
-    ),
-    ("/t/{tenant}/approvals/{id}", "as /approvals/{id}"),
-    ("/t/{tenant}/mcp/{server}", "as /mcp/{server}"),
-    (
-        "/t/{tenant}/ext-authz/v1/mcp/{server}",
-        "as /ext-authz/v1/mcp/{server}",
-    ),
-    (
-        "/t/{tenant}/.well-known/jwks.json",
-        "as /.well-known/jwks.json",
-    ),
-    (
-        "/t/{tenant}/.well-known/attenuo-key-certificates.json",
-        "as /.well-known/attenuo-key-certificates.json",
-    ),
-    (
-        "/t/{tenant}/.well-known/attenuo-audit-keys.json",
-        "as /.well-known/attenuo-audit-keys.json",
-    ),
-    (
-        "/.well-known/authzen-configuration/t/{tenant}",
-        "as /.well-known/authzen-configuration",
-    ),
-    (
-        "/.well-known/oauth-protected-resource/t/{tenant}",
-        "as /.well-known/oauth-protected-resource",
-    ),
-    (
-        "/.well-known/oauth-protected-resource/t/{tenant}/mcp/{server}",
-        "as /.well-known/oauth-protected-resource/mcp/{server}",
-    ),
-    (
-        "/.well-known/oauth-authorization-server/t/{tenant}",
-        "as /.well-known/oauth-authorization-server",
-    ),
-    (
-        "/t/{tenant}",
-        "answers 404 only, but resolves the tenant (its state is built on the leader)",
-    ),
-    (
-        "/t/{tenant}/{*rest}",
-        "answers 404 only, but resolves the tenant (its state is built on the leader)",
-    ),
-    (
-        "/admin/whoami",
-        "names the caller from the operators the node loaded: a standby's may still list an \
-         operator the leader removed",
-    ),
-    // The admin routes of the tenants other than the default (plan PR 10, mounted only with
-    // tenancy on): each as the default tenant's admin route it serves.
-    (
-        "/t/{tenant}/admin/whoami",
-        "as /admin/whoami, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/readyz",
-        "a tenant's readiness: reads the tenant's audit head and the state of its notifiers and \
-         export sinks, which run on the leader (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/admin/readyz",
-        "mounted only in the tenants' handler router, reached through /t/{tenant}/admin/readyz \
-         (above)",
-    ),
-    (
-        "/t/{tenant}/admin/leases/revoke",
-        "as /admin/leases/revoke, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/leases/{lease_id}",
-        "as /admin/leases/{lease_id}, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/leases/{lease_id}/revoke",
-        "as /admin/leases/{lease_id}/revoke, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/leases/{lease_id}/tree",
-        "as /admin/leases/{lease_id}/tree, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/budgets/refund",
-        "as /admin/budgets/refund, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit",
-        "as /admin/audit, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/verify",
-        "as /admin/audit/verify, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/entries/{seq}",
-        "as /admin/audit/entries/{seq}, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/records/{id}",
-        "as /admin/audit/records/{id}, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/checkpoints",
-        "as /admin/audit/checkpoints, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/checkpoint",
-        "as /admin/audit/checkpoint, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/export",
-        "as /admin/audit/export, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/audit/export/sinks",
-        "as /admin/audit/export/sinks, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/encryption/keys",
-        "as /admin/encryption/keys, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/policies",
-        "as /admin/policies, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/policies/evaluate",
-        "as /admin/policies/evaluate, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/policies/reload",
-        "as /admin/policies/reload, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/keys/reload",
-        "as /admin/keys/reload, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/approvals",
-        "as /admin/approvals, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-    (
-        "/t/{tenant}/admin/approvals/{id}",
-        "as /admin/approvals/{id}, for the tenant (and a platform admin's access lives on the leader)",
-    ),
-];
-
-/// Whether `route` (a matched route template, `None` for a path no route matched) is served
-/// on every node by the router `on`.
-pub fn any_node(on: Listener, route: Option<&str>) -> bool {
-    route.is_some_and(|r| {
-        ANY_NODE_ROUTES
-            .iter()
-            .any(|(at, p, _)| *p == r && at.contains(&on))
-    })
-}
-
 /// `503 not_leader` with `Retry-After: 1`, in the route's shape: JSON-RPC on `/mcp/{server}`,
 /// the REST error shape elsewhere.
 pub(crate) fn not_leader(mcp: bool) -> Response {
@@ -2620,6 +2170,9 @@ impl Leadership {
 #[allow(unreachable_pub)]
 #[path = "../../attenuo-audit/tests/common/hang_watchdog.rs"]
 mod hang_watchdog;
+
+#[cfg(test)]
+pub(crate) use tests::{proxy_sources, sources};
 
 #[cfg(test)]
 mod tests {
@@ -3453,7 +3006,7 @@ mod tests {
         // (file, how many, how the work is scoped)
         const PLACES: &[(&str, usize, &str)] = &[
             ("state.rs", 1, "AppState::blocking: Carry takes the caller's scope along"),
-            ("authz/pipeline.rs", 1, "on_blocking_pool: Carry takes the caller's scope along"),
+            ("authz/pipeline.rs", 3, "on_blocking_pool and record_on_blocking_pool: Carry takes the caller's scope along, also through the task in which a record waits for its place"),
             ("cluster.rs", 4, "the lease thread: it reaches the stores through LeaderLease only, which is not fenced; the takeover's own task (its reload runs under Scope::Takeover); the end of a takeover and the put back of a failed one (no store)"),
             ("lib.rs", 26, "listeners and their shutdown, the job timers (each run under Scope::Term of its JobTimer), the timer that tries again a tenant's notifier that could not start (a reconcile, under the lock of forget_unserved, as at a tenants reload; a notifier it starts is gated as any other), sink shutdown waits (the tenants' notifiers and export sinks among them), the leader lease stop at the end of run (it reaches only the lease thread); no store access of their own; the cluster report task, which reaches only the ClusterStore, whose report and reads take no admission (advisory rows, written on every node); the pod label task, which reads the leadership and the DPoP fence in memory and calls the Kubernetes API, no store; the timer of the keys of [encryption] and its run on a thread that may block, under Scope::Term of its JobTimer, whose rows and records go through stores that check the term, and which on a node that does not lead only forgets keys"),
             ("auto_prune.rs", 2, "its JobTimer; each run is a task under Scope::Term of the pair it was started in"),
@@ -3479,6 +3032,9 @@ mod tests {
             ("idp/jwks.rs", 1, "the IdP key fetch, with the place of the request that starts it: no store"),
             ("user_exchange/memory.rs", 1, "a request to a token broker for a user's token (ADR-0046): it keeps the place of the request that causes it, and reads and writes no store"),
             ("user_exchange/source.rs", 1, "the signature of the statement for a token broker: it reads and writes no store, and the task of memory.rs it is made for has no scope that could go along"),
+            ("user_connection/refresh.rs", 3, "a refresh of a user's login at a tool and the repeated mark of one that the tool refused (ADR-0046): tasks under the Scope of the request that started the refresh (cluster::scoped), so neither asks the tool or writes in a later term, the refresh with the place of that request; and their calls of the store on the blocking pool, which Carry takes the scope to"),
+            ("connect/disconnect.rs", 1, "a disconnect of a user (ADR-0046), its repeated delete included: a task under the Scope of its request (cluster::scoped), so it deletes, records and asks the tool for nothing in a later term, with the place of that request until the delete is tried again"),
+            ("connect/flow.rs", 1, "the repeated delete of a user's connection of which the store does not say whether it is there (ADR-0046): a task under the Scope of the callback that made it (cluster::scoped), so it deletes and records nothing in a later term"),
             ("tenancy/routes.rs", 1, "the build of a tenant's state for its routes: a task under the Scope of the request that started it (cluster::scoped), which that request and the ones after it await"),
             ("tenancy/taken_out.rs", 3, "the drop of a tenant's state that is out of force, on the blocking pool or a thread of its own, and the watch over an open stream of one: no store, no scope"),
             ("routes/opened_export.rs", 1, "the lines of an opened copy: a task under the Scope of its request (cluster::scoped)"),
@@ -3559,13 +3115,13 @@ mod tests {
     }
 
     /// The sources of the server, without tests, comments, and (with `squeeze`) blanks.
-    fn sources(squeeze: bool) -> Vec<(String, String)> {
+    pub(crate) fn sources(squeeze: bool) -> Vec<(String, String)> {
         sources_of("src", "", squeeze)
     }
 
     /// The sources of the proxy crate, which the server mounts (its MCP sessions and the
     /// answers it awaits), named `proxy/<path>`.
-    fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
+    pub(crate) fn proxy_sources(squeeze: bool) -> Vec<(String, String)> {
         sources_of("../attenuo-proxy/src", "proxy/", squeeze)
     }
 
@@ -3910,16 +3466,19 @@ mod tests {
             ("routes/encryption_keys.rs", 1, "what is still to be sent of one key bundle, which a clock lets go of: one answer's own state"),
             ("routes/shown_entry.rs", 1, "with tenancy on, how many reads of the audit log of each tenant may ask for keys at once: places taken and given back, which decide no call"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
-            ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
+            ("authz/pipeline.rs", 2, "test hooks"),
             ("authz/quarantine.rs", 12, "holds: they only refuse; one goes only after its request's own store write or record went in, which the stores refuse outside the request's term"),
             ("authz/shared_policy.rs", 1, "the policy set in force: changed through change_memory"),
+            ("authz/turns.rs", 6, "the line of turns for policy work, who waits in it and whether their request is still there, and the run and user locks: they say when a decision is made, not what it is"),
             ("audit_export/mod.rs", 6, "the export thread's state: each step acts in one term (Workers), and a batch of an earlier term is never sent; a test record of the kind of background work the thread ran as"),
             ("auto_prune.rs", 4, "the automatic prune's status, read by no decision"),
+            ("body_rooms.rs", 2, "what the long request bodies in progress hold of their rooms, by caller, agent and tenant, and how much of it each has: taken and given back with each request, and it only refuses one more"),
             ("client_pki.rs", 3, "certificate path answers, keyed by the CA file in force (an agents reload puts in new ones)"),
             ("client_spiffe.rs", 3, "SPIFFE bundles, fetched from their source"),
             ("client_spiffe_endpoint.rs", 6, "SPIFFE bundles, fetched from their source"),
             ("clientauth.rs", 1, "the agents and peps in force: changed through change_memory"),
             ("cluster.rs", 55, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the chains of tenants that are not served, the chains the sink was late for, the audit store's count of the chains with no delivery that counts, the import pins that are not the leader's, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, how many changes asked for a record of the digests in force and which of them the last try covered, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests, and for the report alone what the last refused takeover and the last load refused, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
+            ("cpu_turn.rs", 3, "how many calls compare long arguments now, and the signal that one ended: it says when that is done, not what comes of it"),
             ("delegated_keys/mod.rs", 3, "the end of the keys' thread, the lock that holds that end off while a new key is recorded and published, and whether the thread runs"),
             ("delegated_keys/manager.rs", 8, "the keys the thread made, the certificates it read and the withdrawal still owed to the store, all of one (term, epoch) and dropped with it; the lock that makes one key at a time; the hold of a keys reload on the first of these locks; and whether its last try failed or has to wait, or the rows of a new term are not read yet, which only the metrics and readiness show. What of them is in force goes there through change_memory"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
@@ -3932,6 +3491,7 @@ mod tests {
             ("encryption/run_limits.rs", 2, "the keys of the run limits that a server with [encryption] opens before it serves, given once at start, and whether they did not open (ADR-0040): only readiness and the metrics read it, and a call that needs such a key asks the store itself"),
             ("encryption/sealer.rs", 1, "a tenant's value sealer (ADR-0040): the lock under which one operation at a time writes key records to the chain; it holds nothing, and no config reaches it yet"),
             ("forwarded.rs", 4, "log counters"),
+            ("place.rs", 1, "what one request holds until it and its work have ended: gone with the request"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
             ("idp/wag.rs", 4, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before; and a test hook"),
             (
@@ -3943,7 +3503,7 @@ mod tests {
             (
                 "oidc_client/mod.rs",
                 1,
-                "the console's IdP discovery document, fetched from it",
+                "a sign-in provider's discovery document, fetched from it, or that the fetch failed",
             ),
             (
                 "console_oidc/sessions.rs",
@@ -3953,11 +3513,14 @@ mod tests {
                  changes of them; and, tests only (cfg(test)), the store fault a test asks for",
             ),
             (
-                "console_oidc/places.rs",
+                "oidc_client/places.rs",
                 2,
-                "the places and turns of the callbacks that ask the identity provider, the \
+                "the places and turns of the callbacks that ask the identity provider, those of \
+                 the look-ups of sessions and of the console's requests at a tenant's admin \
+                 share, which only make one wait or refuse it; the \
                  sign-ins that a callback is completing, and which accounts have no kept place \
-                 after refused codes: which callback goes first, never who may sign in",
+                 after refused codes, for the console, and the first of these for each sign-in \
+                 entry of the connect pages: which callback goes first, never who may sign in",
             ),
             ("scim/accounts.rs", 2, "one call's place in the store, and the records it writes after it left the store: gone with the call, enforced nowhere"),
             ("scim/arrivals.rs", 1, "which calls of the identity provider are there, in which order they came, and which accounts lost access meanwhile: a call finds here that it was overtaken and gives no access, and what it reads after a takeover is empty with the calls gone; it only refuses, never grants"),
@@ -3968,8 +3531,8 @@ mod tests {
             ("console_scim.rs", 1, "the identity provider's tokens in force: changed through change_memory, by the operators reload"),
             ("in_force.rs", 1, "the cell of a set in force: written only with the Changing proof that change_memory and put_back_memory make"),
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter; and the body of one second of the JWKS and of the document with the keys of the audit log, made of the keys it is kept with"),
-            ("limits.rs", 20, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share, places kept for its revokes, count of revokes that wait for its state and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, how many each ever gave (cfg(test)), the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
-            ("metrics.rs", 165, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange, the look-ups of console sessions by result, the callbacks of console sign-ins and the counts of sealed records a sink sent unopened among them)"),
+            ("limits.rs", 21, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share, places kept for its revokes, count of revokes that wait for its state, turns of the console's accounts at its admin share (made at the first such request, and again when the share has another size) and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, how many each ever gave (cfg(test)), the check of the tenants served, set once at start; and how many opened copies, and how many key bundles, of each chain hold a place, which only refuses one more: a count made late refuses more, never less"),
+            ("metrics.rs", 166, "metrics, read by no decision (the access tokens of the external signers in use, for /readyz, the keys of [encryption], the metrics of the identity provider's listener and the counters of users' tokens, each set once at start, and those of each tenant with the upstreams they count, which follow the tenants in force, the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the store's tenancy state as last read (set once at a start with tenancy on), the count of directories refused for a retired name, the failed sign-in counters, the count of malformed client messages, the finished TLS handshakes by key exchange, the look-ups of console sessions by result, the callbacks of console sign-ins, the counts of sealed records a sink sent unopened and the decisions in runs that have read more than was indexed among them)"),
             ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
@@ -3991,10 +3554,15 @@ mod tests {
             ("tenancy/reload_lock.rs", 2, "the lock of the tenants reload, which the policy reloads of tenants share, and the own lock of each tenant whose policy reload runs or waits"),
             ("tenancy/platform.rs", 11, "the ids of a platform key a takeover read and has not installed yet, which only keep tenants from claiming it; the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; the store's tenancy state as last read and why the node could not take the platform chain at its last try, which only the metrics and readiness show; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
             ("tenancy/policy_checks.rs", 5, "the digest of what each tenant's policies were last built from by a check that passed: it only spares a reload the build of the same policies again, and what goes in force is built from the files; the names whose build is in hand, so another pass waits for it; how many tenants a pass built and knew, which only the log shows; the next item of a pass; and the count of builds and the build hook of the tests (cfg(test))"),
+            ("tenancy/report_checks.rs", 2, "what the cluster report's last pass over the tenants with changed files found, and the refusals it keeps for a minute: only the report reads them, and nothing goes in force by them"),
             ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),
             ("tenant.rs", 26, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself; what is out of force is taken out after each change, and each state says that it was, which only ends streams); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); whether keys are being put in force (under the keyring lock), which only keeps the users' tokens of a tenant from being dropped meanwhile; the build hook and build count of the tests, their hook of what is kept and taken out, their hook at each step that commits, and the step they have refused (cfg(test))"),
             ("user_exchange/memory.rs", 3, "users' tokens got from a token broker (ADR-0046), each kept under the upstream, the URL, the user and the agents it was made for, with the settings each tenant's are got and sent with now (set from the tenants in force after each change of them): no decision reads them, the lease is checked after one is taken and before anything is sent, and a node that takes the lead again finds only tokens within their time; and whether the tenant went, where it is kept and where it is made, after which there are none for good"),
+            ("user_connection/memory.rs", 4, "users' access tokens at the tools they signed in at (ADR-0046), each kept under the provider, the issuer and the user key, with the connections that are closed and the settings each is got and sent with (set from the tenants in force after each change of them): no decision reads them, a node that does not serve a term gives none out and drops them, and the lease is checked after one is taken and before anything is sent; the place that the changes of one connection take in turn; and whether the tenant went, where it is kept and where it is made, after which there are none for good"),
+            ("user_connection/under_way.rs", 1, "the refreshes and the marks that run now, by the tenant's name and the id of the connection: no decision reads them; one only makes another refresh or mark of the same connection wait or not begin, and whether an orderly stop has begun, after which none begins"),
             ("tenancy/taken_out.rs", 1, "one answer's own stream, which is closed when the state it came from is out of force: gone with the answer, enforced nowhere"),
+            ("connect/records.rs", 2, "how many records of the connect pages could not be written, read by no decision"),
+            ("connect/sessions.rs", 5, "who is signed in on the connect pages (ADR-0046) with the flows each began at a tool, each session with the term it was made in: another term reads none of them; and for each tenant whether it went, where it is kept and where it is made, after which its place takes no session, the marks its sign-ins under way are bound to, which go with the settings they are of, and the lane of each sign-in entry and of each tool, whose places are those of oidc_client/places.rs"),
             ("tenancy/user_tokens.rs", 1, "where each tenant's users' tokens are kept, by the tenant's name, and the tenants that were followed last: it follows the tenants in force after each change of them, and holds no more than user_exchange/memory.rs says"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("external_signer/core.rs", 1, "an external signer's fail-fast state, one per class of signature"),
@@ -4013,7 +3581,7 @@ mod tests {
             ("proxy/records.rs", 1, "the bound on repeated records: it writes fewer records and decides nothing"),
             ("proxy/session.rs", 3, "MCP session owners: a request must match its session's owner, so they only refuse; each request is decided in its own term; the places a session pool holds and its most (with tenancy on, set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it; and the registries a pool sweeps, which only drops bindings already expired"),
             ("session_shares.rs", 3, "each tenant's share of the proxy's sessions, by name, and the size of the share a tenant whose proxy is built before its share is set gets (both set from the tenants in force after each change of them): a share set late refuses more, never less, and a live session is never ended by it"),
-            ("proxy/testing.rs", 36, "the test upstream's own records (the client answers and the messages it was sent among them), the responses a test authorizer was told were dropped, the upstream messages a test authorizer was asked to record and the methods it fails to record, the upstream requests it was told were refused, the malformed client messages it was told of, and the answers a test sets on it while it runs (its raw answers to initialize and other methods, the status of its answers to DELETE, whether it lost every session, the answer of a session it loses once, the held answer to a ping): tests only, the upstream's own behaviour, never what the node enforces"),
+            ("proxy/testing.rs", 37, "the test upstream's own records (the client answers and the messages it was sent among them), the responses a test authorizer was told were dropped, the upstream messages a test authorizer was asked to record and the methods it fails to record, whether what it recorded had room, the upstream requests it was told were refused, the malformed client messages it was told of, and the answers a test sets on it while it runs (its raw answers to initialize and other methods, the status of its answers to DELETE, whether it lost every session, the answer of a session it loses once, the held answer to a ping): tests only, the upstream's own behaviour, never what the node enforces"),
             ("proxy/user_credential.rs", 1, "the index of one list of tokens to search an answer for (ADR-0046), made once from the tokens of that list and never changed: what an answer is searched for is the list, whether its index is made or not"),
         ];
         let mut calls = std::collections::BTreeMap::new();
@@ -4316,7 +3884,7 @@ mod tests {
             let leader = LEADER_ONLY_ROUTES.iter().any(|(r, _)| r == path);
             assert!(
                 any != leader,
-                "{path}: class it in ANY_NODE_ROUTES or LEADER_ONLY_ROUTES in cluster.rs, with \
+                "{path}: class it in ANY_NODE_ROUTES or LEADER_ONLY_ROUTES in cluster/routes.rs, with \
                  the reason (and say so in docs/reference/http-api.md)"
             );
         }

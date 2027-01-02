@@ -369,7 +369,10 @@ async fn reload_policies(
                 let inputs = crate::state::PolicyInputs::read(&c, i.as_str(), &bounds)?;
                 inputs.build().map(|(engine, _)| (engine, c))
             })
-            .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
+            .map_err(|e| {
+                let why = crate::tenancy::bounds::short(format!("{e:#}"), t.directory());
+                Some(format!("tenant `{i}`: {why}"))
+            })?;
             Ok::<_, Option<String>>((spec, engine, config))
         };
         // Here, where the load ends: it goes on when nobody waits for the answer any more.
@@ -568,6 +571,7 @@ fn log_put_in_force(
     crate::idp::log_warnings(tenant, &config.idps);
     config.log_upstream_warnings(tenant);
     config.log_unused_brokers(Some(tenant));
+    config.log_provider_warnings(Some(tenant));
 }
 
 /// Run `read`, the next of `reads`, a read of the files of the tenant `id`, on the blocking pool

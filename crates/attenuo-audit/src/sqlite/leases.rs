@@ -148,6 +148,9 @@ pub struct SqliteLeaseStore {
     /// Tests: how many `find_spans` calls ran, and how many probes they looked up in all.
     #[cfg(any(test, feature = "testing"))]
     span_lookups: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    /// Tests: [`with_connection_page`](Self::with_connection_page).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) connection_page: Option<usize>,
     /// Each tenant's quotas ([`crate::quota`]).
     quotas: crate::TenantQuotas,
     /// What the opener asked this store to keep until it is closed
@@ -397,6 +400,8 @@ impl SqliteLeaseStore {
             commit_hook: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             span_lookups: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            connection_page: None,
             quotas: crate::TenantQuotas::new(),
             held: None,
         })
@@ -481,6 +486,15 @@ impl SqliteLeaseStore {
     #[doc(hidden)]
     pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
         self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
+    /// Tests: how many connections a deletion of a user's reads at a time when it has to open
+    /// them ([`crate::sealed_connections`]).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_connection_page(mut self, rows: usize) -> Self {
+        self.connection_page = Some(rows);
         self
     }
 
@@ -773,6 +787,20 @@ struct SpanCountDrift {
     found: &'static str,
 }
 
+/// What [`add_spans_in`] wrote.
+#[derive(Debug, Clone, Copy)]
+struct SpansWritten {
+    /// How many fingerprints are in the index now.
+    kept: usize,
+    /// Some are not, of this result or of an older one.
+    left_out: bool,
+}
+
+/// Say on every label of the run that its span index does not hold all
+/// ([`RunLabel::left_out`]).
+pub(super) const MARK_LEFT_OUT: &str =
+    "UPDATE run_labels SET left_out = 1 WHERE chain_id = ?1 AND tenant = ?2 AND left_out = 0";
+
 /// The writes of `add_spans` for a non-empty `hashes`, inside `tx`, given the run's row count
 /// when it was just counted (`None`: read the recorded count). `Ok(Err(_))` when the count is
 /// seen to be wrong; the caller rolls `tx` back and tries again with the rows counted.
@@ -789,7 +817,7 @@ fn add_spans_in(
     hashes: &[[u8; 32]],
     counted: Option<u64>,
     message: bool,
-) -> Result<Result<usize, SpanCountDrift>, AuditError> {
+) -> Result<Result<SpansWritten, SpanCountDrift>, AuditError> {
     let total = match counted {
         Some(n) => n,
         None => match span_counts::read_count(tx, t, chain_id)? {
@@ -845,6 +873,7 @@ fn add_spans_in(
     }
     let mut deleted: u64 = 0;
     let mut inserted: u64 = 0;
+    let left_out = gone.iter().any(|old| i64::try_from(*old) != Ok(seq));
     {
         let mut delete = tx.prepare_cached(span_counts::DELETE_RESULT)?;
         for old in gone {
@@ -865,12 +894,15 @@ fn add_spans_in(
         }));
     }
     span_counts::write_count(tx, t, chain_id, total - deleted + inserted)?;
-    Ok(Ok(hashes.len()))
+    Ok(Ok(SpansWritten {
+        kept: hashes.len(),
+        left_out,
+    }))
 }
 
 /// The writes of `add_message_spans` inside `tx`, given the run's count `total`: as
 /// [`add_spans_in`] with nothing evicted, and only the first of `hashes` that fit in what is
-/// left of [`MESSAGE_SPAN_ROOM`](crate::spans::MESSAGE_SPAN_ROOM) written. Returns how many.
+/// left of [`MESSAGE_SPAN_ROOM`](crate::spans::MESSAGE_SPAN_ROOM) written.
 fn add_message_spans_in(
     tx: &rusqlite::Transaction<'_>,
     t: &str,
@@ -878,7 +910,7 @@ fn add_message_spans_in(
     seq: i64,
     hashes: &[[u8; 32]],
     total: u64,
-) -> Result<Result<usize, SpanCountDrift>, AuditError> {
+) -> Result<Result<SpansWritten, SpanCountDrift>, AuditError> {
     let deleted = tx
         .prepare_cached(span_counts::DELETE_RESULT)?
         .execute(params![chain_id, seq, t])? as u64;
@@ -889,17 +921,21 @@ fn add_message_spans_in(
         }));
     }
     let held = usize::try_from(total - deleted).unwrap_or(usize::MAX);
+    let room = message_room(held, hashes.len());
     let mut inserted: u64 = 0;
     {
         let mut insert = tx.prepare_cached(span_counts::INSERT_SPAN)?;
-        for h in &hashes[..message_room(held, hashes.len())] {
+        for h in &hashes[..room] {
             inserted += insert.execute(params![chain_id, &h[..], seq, t])? as u64;
         }
     }
     if deleted > 0 || inserted > 0 {
         span_counts::write_count(tx, t, chain_id, total - deleted + inserted)?;
     }
-    Ok(Ok(usize::try_from(inserted).unwrap_or(usize::MAX)))
+    Ok(Ok(SpansWritten {
+        kept: usize::try_from(inserted).unwrap_or(usize::MAX),
+        left_out: room < hashes.len(),
+    }))
 }
 
 fn revoke_in(
@@ -2034,6 +2070,7 @@ impl SqliteLeaseStore {
         let seq = i64::try_from(seq)
             .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
         let mut hashes = hmac_keys::spans(spans, || self.hmac_keys())?;
+        let over_cap = hashes.len() > MAX_SPANS_PER_RUN;
         hashes.truncate(MAX_SPANS_PER_RUN);
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
@@ -2068,9 +2105,13 @@ impl SqliteLeaseStore {
                 }
             };
             match add_spans_in(&tx, t, &chain_id.0, seq, &hashes, counted, message)? {
-                Ok(kept) => {
+                Ok(written) => {
+                    if over_cap || written.left_out {
+                        tx.prepare_cached(MARK_LEFT_OUT)?
+                            .execute([&chain_id.0, t])?;
+                    }
                     tx.commit()?;
-                    return Ok(kept);
+                    return Ok(written.kept);
                 }
                 Err(again) if drift.is_some() => {
                     return Err(AuditError::Storage(format!(
@@ -2137,12 +2178,17 @@ impl RunStateIn for SqliteLeaseStore {
         let seq = i64::try_from(label.seq)
             .map_err(|_| AuditError::Storage(format!("label seq {} out of range", label.seq)))?;
         tx.prepare_cached(
-            // One row per source: the label with the smallest seq wins.
-            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at, tenant) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+            // One row per source: the label with the smallest seq wins, and `left_out` stays
+            // once any of them had it.
+            "INSERT INTO run_labels (chain_id, source, decision_id, seq, at, tenant, left_out) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT (chain_id, source) DO UPDATE SET \
-               decision_id = excluded.decision_id, seq = excluded.seq, at = excluded.at \
-             WHERE excluded.seq < run_labels.seq AND run_labels.tenant = excluded.tenant",
+               decision_id = iif(excluded.seq < seq, excluded.decision_id, decision_id), \
+               at = iif(excluded.seq < seq, excluded.at, at), \
+               seq = min(seq, excluded.seq), \
+               left_out = max(left_out, excluded.left_out) \
+             WHERE (excluded.seq < seq OR excluded.left_out > left_out) \
+               AND run_labels.tenant = excluded.tenant",
         )?
         .execute(params![
             chain_id.0,
@@ -2150,7 +2196,8 @@ impl RunStateIn for SqliteLeaseStore {
             label.decision_id,
             seq,
             fmt_time(label.at)?,
-            t
+            t,
+            label.left_out
         ])?;
         tx.commit()?;
         Ok(())
@@ -2159,9 +2206,10 @@ impl RunStateIn for SqliteLeaseStore {
     fn labels(&self, tenant: &TenantId, chain_id: &LeaseId) -> Result<Vec<RunLabel>, AuditError> {
         let t = tenant.as_str();
         let conn = self.conn.lock()?;
-        // One row per source, already the first (see `add_label`).
+        // One row per source, already the first (see `add_label`). Only an exact 0 says that
+        // nothing was left out.
         let mut stmt = conn.prepare_cached(
-            "SELECT source, decision_id, seq, at FROM run_labels WHERE chain_id = ?1 \
+            "SELECT source, decision_id, seq, at, left_out IS NOT 0 FROM run_labels WHERE chain_id = ?1 \
              AND tenant = ?2 ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![chain_id.0, t], |r| {
@@ -2170,11 +2218,12 @@ impl RunStateIn for SqliteLeaseStore {
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (source, decision_id, seq, at) = row?;
+            let (source, decision_id, seq, at, left_out) = row?;
             let seq = u64::try_from(seq)
                 .map_err(|_| AuditError::Storage(format!("label seq {seq} out of range")))?;
             out.push(RunLabel {
@@ -2182,6 +2231,7 @@ impl RunStateIn for SqliteLeaseStore {
                 decision_id,
                 seq,
                 at: parse_time(&at)?,
+                left_out,
             });
         }
         Ok(out)
@@ -2457,8 +2507,9 @@ impl SqliteLeaseStore {
         tx.prepare_cached(
             "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
              labels, decision_id, chain, created_at, expires_at, state, jkt, untrusted_args, \
-             x5t_s256, tenant) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             x5t_s256, tenant, index_incomplete, args_left_out) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+             ?18, ?19)",
         )?
         .execute(params![
             stored.id,
@@ -2478,6 +2529,8 @@ impl SqliteLeaseStore {
             cells.untrusted_args,
             stored.x5t_s256,
             t,
+            stored.index_incomplete,
+            i64::try_from(stored.untrusted_args_left_out).unwrap_or(i64::MAX),
         ])?;
         tx.commit()?;
         Ok(Created::New(Box::new(stored)))

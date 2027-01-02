@@ -520,6 +520,35 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
         // changed.
         add(&["SELECT", "INSERT"], &["delegated_keys"]);
         add(&["UPDATE"], &["delegated_keys(withdrawn_at)"]);
+        // The key history: rows are only added.
+        add(&["SELECT", "INSERT"], &["key_history"]);
+        // The connections of users: rows inserted and deleted, `position` never written, and
+        // whose a row is never changed.
+        add(&["SELECT", "DELETE"], &["user_connections"]);
+        add(
+            &["INSERT"],
+            &[
+                "user_connections(tenant)",
+                "user_connections(id)",
+                "user_connections(provider)",
+                "user_connections(user_tag)",
+                "user_connections(user_info)",
+                "user_connections(credential)",
+                "user_connections(state)",
+                "user_connections(version)",
+                "user_connections(created_at)",
+                "user_connections(updated_at)",
+            ],
+        );
+        add(
+            &["UPDATE"],
+            &[
+                "user_connections(credential)",
+                "user_connections(state)",
+                "user_connections(version)",
+                "user_connections(updated_at)",
+            ],
+        );
     }
     if prune {
         add(

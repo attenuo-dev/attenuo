@@ -85,7 +85,9 @@ impl Bed {
             dir,
             admin: fake_vault::random_token(),
             clock: Arc::default(),
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -255,7 +257,7 @@ fn verified(token: &str, jwks: &Value) -> String {
     let keys = jwks["keys"].as_array().unwrap();
     let key = keys.iter().find(|k| k["kid"] == kid).expect("a listed key");
     let public = decode(key["x"].as_str().unwrap());
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, public)
         .verify(signed.as_bytes(), &decode(signature))
         .expect("the token verifies with the listed key");
     kid.to_owned()

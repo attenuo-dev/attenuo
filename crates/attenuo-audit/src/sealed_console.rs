@@ -24,7 +24,7 @@
 //! Everything else still asks for every tag, or fails.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use attenuo_core::tenant::PLATFORM;
 
@@ -33,7 +33,7 @@ use crate::console::{
 };
 use crate::error::{AuditError, SealingFault};
 use crate::seal::{TagField, ValueEnvelope};
-use crate::sealed_rows::{with_ready, Ready, TenantValues, READS_OF_THE_KEYS};
+use crate::sealed_rows::{with_ready, Forms, FormsByKey, Ready, TenantValues, READS_OF_THE_KEYS};
 use crate::value_seal::{ConsoleCells, ConsoleContent, ValueReader, ValueWriter};
 
 /// A row of `console_sessions` as stored: its clear columns decoded, the others as they are.
@@ -371,33 +371,6 @@ pub(crate) fn undo_step_up(
     Err(kept_changing())
 }
 
-/// The forms of one account's subject in the rows, as far as the platform's index keys were
-/// read.
-struct Forms<'a> {
-    subject: &'a str,
-    known: BTreeSet<String>,
-}
-
-impl<'a> Forms<'a> {
-    fn new(subject: &'a str) -> Self {
-        Self {
-            subject,
-            known: BTreeSet::new(),
-        }
-    }
-
-    /// Read the index keys again, from the audit chain: the forms that were not known yet.
-    fn newer(&mut self, values: &TenantValues) -> Result<Vec<String>, AuditError> {
-        let mut found = values.lookup(TagField::Subject, self.subject, true)?;
-        found.retain(|form| self.known.insert(form.clone()));
-        Ok(found)
-    }
-
-    fn all(&self) -> Vec<String> {
-        self.known.iter().cloned().collect()
-    }
-}
-
 /// Keep a new session. `once` is the whole transaction: it is given the cells of the session
 /// and every form of its subject in the rows, by which it finds the sessions of the account.
 /// `trim`, given every form, is a transaction that ends the account's least recently used
@@ -418,7 +391,7 @@ pub(crate) fn create(
     mut once: impl FnMut(&ConsoleCells, &[String]) -> Result<SessionPut, AuditError>,
     mut trim: impl FnMut(&[String]) -> Result<usize, AuditError>,
 ) -> Result<SessionPut, AuditError> {
-    let forms = RefCell::new(Forms::new(&session.subject));
+    let forms = RefCell::new(Forms::new(TagField::Subject, &session.subject));
     let put = with_ready(
         || {
             let ready = store.ready()?;
@@ -470,47 +443,6 @@ pub(crate) struct Ending<'a> {
     pub(crate) now: i64,
 }
 
-/// The forms of one account's subject, read key by key: also when some of the keys cannot be
-/// used.
-struct FormsByKey<'a> {
-    forms: Forms<'a>,
-    /// The index keys whose form is known: what a key was good for once stays known.
-    had: BTreeSet<String>,
-    /// The others, and why each cannot be used.
-    missing: BTreeMap<String, AuditError>,
-}
-
-impl<'a> FormsByKey<'a> {
-    fn new(subject: &'a str) -> Self {
-        Self {
-            forms: Forms::new(subject),
-            had: BTreeSet::new(),
-            missing: BTreeMap::new(),
-        }
-    }
-
-    /// Read the index keys again, from the audit chain: the forms that were not known yet.
-    fn newer(&mut self, values: &TenantValues) -> Result<Vec<String>, AuditError> {
-        let (clear, keys) = values.lookup_each(TagField::Subject, self.forms.subject)?;
-        let mut found = Vec::from_iter(clear);
-        for key in keys {
-            match key.tag {
-                Ok(tag) => {
-                    self.missing.remove(&key.ix);
-                    self.had.insert(key.ix);
-                    found.push(tag);
-                }
-                Err(e) if !self.had.contains(&key.ix) => {
-                    self.missing.insert(key.ix, e);
-                }
-                Err(_) => {}
-            }
-        }
-        found.retain(|form| self.forms.known.insert(form.clone()));
-        Ok(found)
-    }
-}
-
 /// End every session of the account `of`. `pass` is one transaction, given forms of the
 /// subject: it cancels every sign-in in progress, then the account's sessions stored under one of
 /// the forms. When it fails it sets its second argument if the store may have committed it all
@@ -541,7 +473,7 @@ pub(crate) fn end_account(
     mut pass: impl FnMut(&[String], &Cell<bool>) -> Result<ConsoleRevoke, AuditError>,
 ) -> Result<ConsoleRevoke, AuditError> {
     let values = store.values()?;
-    let mut keys = FormsByKey::new(of.subject);
+    let mut keys = FormsByKey::new(TagField::Subject, of.subject);
     let mut new = keys.newer(&values)?;
     let mut out = ConsoleRevoke::default();
     let mut passed = false;

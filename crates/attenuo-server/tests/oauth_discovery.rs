@@ -75,6 +75,9 @@ async fn start_with(dir: &Path, text: &str, edit: impl FnOnce(&mut Config)) -> S
     ];
     cfg.admin.token = Some(ADMIN.into());
     cfg.dev.allow_root_mint = true;
+    // `public_url` is not loopback, and the tests ask for both on the main listener.
+    cfg.dev.allow_root_mint_off_loopback = true;
+    cfg.admin.serve_on_main_listener = true;
     edit(&mut cfg);
     let clock = ManualClock::new();
     let (router, state) = attenuo_server::build_with_clock(&cfg, clock.clone()).unwrap();
@@ -794,6 +797,7 @@ async fn mode_on_refuses_to_start_without_what_it_needs_adr0031() {
     ] {
         let mut cfg = Config::from_toml(text).unwrap();
         cfg.audit.sqlite_path = ":memory:".into();
+        cfg.admin.serve_on_main_listener = true;
         let Err(err) = attenuo_server::build(&cfg) else {
             panic!("{text}: started");
         };

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use attenuo_kms::vault::{VaultCheckError, VaultConnection, VaultSettings, VaultWrapper};
 use attenuo_kms::{KeyPurpose, KeyWrapper, WrapContext, Wrapped, KEY_LEN};
-use ring::digest::{digest, SHA256};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::digest::{digest, SHA256};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 /// A failure: the word for stdout and the text for stderr.
 struct Failure(String, String);

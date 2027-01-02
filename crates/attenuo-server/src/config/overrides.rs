@@ -34,6 +34,8 @@
 //!   server loads and runs, and which key signs, are set in the file, where a review sees them.
 //! - `[encryption]` keys are refused, also when the file has the section: where the key that
 //!   wraps the stored data's keys is, and how long its keys are used, are set in the file.
+//! - `[connect]` keys are refused, also when the file has the section: whether users can sign in
+//!   at their tools, and for how long a login is kept, are set in the file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
 //!   an unknown key, a value of the wrong type, an empty value, two variables for one key, and
 //!   a variable that sets the same key as `ATTENUO_ADMIN_TOKEN` or `ATTENUO_LOG_FORMAT`.
@@ -255,6 +257,14 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
             "[encryption] keys cannot be set from the environment: where the key that wraps \
              the stored data's keys is, and how long keys are used, are set in the config \
              file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments[0].eq_ignore_ascii_case("connect") {
+        return Err(
+            "[connect] keys cannot be set from the environment: whether users can sign in at \
+             their tools, and for how long a login is kept, are set in the config file, where a \
+             review sees them"
                 .into(),
         );
     }
@@ -937,6 +947,25 @@ mod tests {
         let t = cfg.tenancy.expect("the section");
         assert!(!t.enabled);
         assert_eq!(t.egress_allow, ["10.0.0.0/8"]);
+    }
+
+    /// `[connect]` keys cannot be set from the environment, with the section in the file or not
+    /// (ADR-0046 section 8).
+    #[test]
+    fn connect_keys_are_refused_even_when_the_file_has_the_section() {
+        const CONNECT: &str = "[connect]\nenabled = false\nmax_connection_days = 30\n";
+        for (file, var, value) in [
+            (CONNECT, "ATTENUO__CONNECT__ENABLED", "true"),
+            (CONNECT, "attenuo__connect__max_connection_days", "3650"),
+            ("", "ATTENUO__CONNECT__ENABLED", "true"),
+        ] {
+            let e = refused(file, &[(var, value)]);
+            let want = format!("{var}: [connect] keys cannot be set from the environment");
+            assert!(e.contains(&want), "{e}");
+        }
+        let (cfg, applied) = load(CONNECT, &[]).unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(cfg.connect.unwrap().max_connection_days, Some(30));
     }
 
     /// `[encryption]` keys cannot be set from the environment, with the section in the file

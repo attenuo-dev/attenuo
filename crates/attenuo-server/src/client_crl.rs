@@ -54,6 +54,7 @@
 //! restart, and not after a reload that dropped the CA's CRL.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -185,11 +186,16 @@ pub(crate) const MISSING_LOG_REASON: &str = "crl_missing";
 /// [`Status::Ignored`]'s reason.
 pub(crate) const IGNORED_LOG_REASON: &str = "crl_ignored";
 
+/// The contents of a name, a key or a serial number of a CA certificate: one copy for all the
+/// entries of one start or reload ([`Loading::kept`]), since each may be tens of KiB long.
+type Part = Arc<[u8]>;
+
 /// CRLs by the contents of their CA's subject name, then by the CA's key.
-type ByIssuer = HashMap<Vec<u8>, Vec<(Vec<u8>, Arc<CrlFile>)>>;
+type ByIssuer = HashMap<Part, Vec<(Part, Arc<CrlFile>)>>;
 
 /// The CRLs of one entry, as put in force by a start or a reload: one per CA, by the CA's
-/// name and key.
+/// name and key. The entries of one start or reload with the same settings share it
+/// ([`shared`]).
 pub(crate) struct CrlSet {
     /// By the contents of the CA's subject name: each CA key with that name and its CRL.
     by_issuer: ByIssuer,
@@ -214,7 +220,7 @@ pub(crate) struct CrlSet {
     uncovered: Vec<String>,
     /// The CAs (subject name contents, `subjectPublicKeyInfo` contents) whose CRL was
     /// ignored at load: every certificate they issue is [`Status::Ignored`].
-    ignored: Vec<(Vec<u8>, Vec<u8>)>,
+    ignored: Vec<(Part, Part)>,
     /// The CRLs ignored at load, for the warning of [`log_in_force`]: the signer's subject
     /// name as text, and why.
     ignored_crls: Vec<(String, Ignored)>,
@@ -235,13 +241,13 @@ pub(crate) enum Ignored {
 /// `subjectPublicKeyInfo` contents `spki`, looked up as [`CrlSet::status`] does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Step {
-    pub(crate) issuer: Vec<u8>,
-    pub(crate) spki: Vec<u8>,
-    pub(crate) serial: Vec<u8>,
+    pub(crate) issuer: Part,
+    pub(crate) spki: Part,
+    pub(crate) serial: Part,
 }
 
 /// Trust anchors by the contents of their subject name, then by key, with their [`Step`]s.
-type ByAnchor = HashMap<Vec<u8>, Vec<(Vec<u8>, Vec<Step>)>>;
+type ByAnchor = HashMap<Part, Vec<(Part, Vec<Step>)>>;
 
 /// A serial number (the contents of a DER `INTEGER`) without its leading zero bytes, so that
 /// `00 01` and `01` are one serial number: non-negative serial numbers compare as numbers.
@@ -272,7 +278,7 @@ impl CrlSet {
         let crl = self
             .by_issuer
             .get(issuer)
-            .and_then(|keys| keys.iter().find(|(k, _)| k.as_slice() == spki))
+            .and_then(|keys| keys.iter().find(|(k, _)| **k == *spki))
             .map(|(_, crl)| crl);
         // A certificate an ignored CRL lists is still revoked: a listing only adds refusals.
         if crl.is_some_and(|crl| crl.serials.contains(serial_key(serial))) {
@@ -309,7 +315,7 @@ impl CrlSet {
     pub(crate) fn anchor_status(&self, subject: &[u8], spki: &[u8], now: i64) -> Status {
         self.anchors
             .get(subject)
-            .and_then(|keys| keys.iter().find(|(k, _)| k.as_slice() == spki))
+            .and_then(|keys| keys.iter().find(|(k, _)| **k == *spki))
             .map_or(Status::Good, |(_, steps)| self.steps_status(steps, now))
     }
 
@@ -324,13 +330,13 @@ impl CrlSet {
     pub(crate) fn has_crl(&self, issuer: &[u8], spki: &[u8]) -> bool {
         self.by_issuer
             .get(issuer)
-            .is_some_and(|keys| keys.iter().any(|(k, _)| k.as_slice() == spki))
+            .is_some_and(|keys| keys.iter().any(|(k, _)| **k == *spki))
     }
 
     /// With CA certificates of the entry's files that may issue certificates and have no CRL:
-    /// the warning, after `prefix` (the entry), that says what `tls_client_crl_missing` does
-    /// with their certificates. One per entry, under either rule, so that two entries never
-    /// hide each other's warning. A start logs it; a reload logs it and answers it.
+    /// the warning, after `prefix` (its entries), that says what `tls_client_crl_missing` does
+    /// with their certificates. One per set, under either rule, so that two entries with other
+    /// settings never hide each other's warning. A start logs it; a reload logs it and answers it.
     pub(crate) fn missing_warning(&self, prefix: &str) -> Option<String> {
         if self.uncovered.is_empty() {
             return None;
@@ -361,7 +367,7 @@ impl CrlSet {
     fn is_ignored(&self, issuer: &[u8], spki: &[u8]) -> bool {
         self.ignored
             .iter()
-            .any(|(n, k)| n.as_slice() == issuer && k.as_slice() == spki)
+            .any(|(n, k)| **n == *issuer && **k == *spki)
     }
 
     /// [`crls`](Self::crls) without those ignored at load: the CRLs in force.
@@ -372,10 +378,9 @@ impl CrlSet {
 
     /// Each CRL of the set with its CA's name and key.
     fn crls(&self) -> impl Iterator<Item = (&[u8], &[u8], &Arc<CrlFile>)> {
-        self.by_issuer.iter().flat_map(|(name, keys)| {
-            keys.iter()
-                .map(move |(spki, crl)| (name.as_slice(), spki.as_slice(), crl))
-        })
+        self.by_issuer
+            .iter()
+            .flat_map(|(name, keys)| keys.iter().map(move |(spki, crl)| (&**name, &**spki, crl)))
     }
 
     /// The entry's member of the list digest and of a reload's changes:
@@ -428,7 +433,7 @@ pub(crate) struct Loading {
     /// Each file read: the CRL and its DER bytes (kept only while loading, for the signature
     /// check of each entry that names it).
     files: Vec<(PathBuf, Arc<CrlFile>, Vec<u8>)>,
-    issuer_files: Vec<(PathBuf, Arc<CaFile>)>,
+    issuer_files: crate::client_pki::CaFiles,
     total_bytes: u64,
     total_entries: usize,
     /// Each CRL signature checked so far, by file (its index in `files`) and key
@@ -443,7 +448,21 @@ pub(crate) struct Loading {
     /// How many times [`nodes`] checked the signatures between CA certificates, for the
     /// tests.
     graph_builds: usize,
+    /// Every [`Part`] kept so far.
+    parts: HashSet<Part>,
+    /// The CRLs of the entries so far, by their settings.
+    sets: HashMap<SetKey, Arc<CrlSet>>,
 }
+
+/// What the CRLs of an entry follow from: the SHA-256 of its CA file, and its settings, each
+/// path as written.
+type SetKey = (
+    String,
+    Vec<OsString>,
+    Option<OsString>,
+    ClientCrlRule,
+    ClientCrlRule,
+);
 
 impl Loading {
     /// A start or reload at `now`.
@@ -451,14 +470,26 @@ impl Loading {
         Self {
             now: now.unix_timestamp(),
             files: Vec::new(),
-            issuer_files: Vec::new(),
+            issuer_files: HashMap::new(),
             total_bytes: 0,
             total_entries: 0,
             signatures: HashMap::new(),
             signature_checks: 0,
             graphs: HashMap::new(),
             graph_builds: 0,
+            parts: HashSet::new(),
+            sets: HashMap::new(),
         }
+    }
+
+    /// The one copy of `bytes` that what this start or reload makes holds.
+    fn kept(&mut self, bytes: &[u8]) -> Part {
+        if let Some(part) = self.parts.get(bytes) {
+            return part.clone();
+        }
+        let part = Part::from(bytes);
+        self.parts.insert(part.clone());
+        part
     }
 
     fn crl(&mut self, path: &Path) -> Result<(Arc<CrlFile>, usize), String> {
@@ -501,18 +532,18 @@ impl Loading {
     }
 
     fn issuer_file(&mut self, path: &Path) -> Result<Arc<CaFile>, String> {
-        if let Some((_, f)) = self.issuer_files.iter().find(|(p, _)| p == path) {
+        if let Some(f) = self.issuer_files.get(path) {
             return Ok(f.clone());
         }
         let f = Arc::new(crate::client_pki::read_ca_file(path)?);
-        self.issuer_files.push((path.to_owned(), f.clone()));
+        self.issuer_files.insert(path.to_owned(), f.clone());
         Ok(f)
     }
 
     /// [`issuer_file`](Self::issuer_file) of a file that was read, for `crate::fuzzing`.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn add_issuer_file(&mut self, path: &Path, file: CaFile) {
-        self.issuer_files.push((path.to_owned(), Arc::new(file)));
+        self.issuer_files.insert(path.to_owned(), Arc::new(file));
     }
 }
 
@@ -522,6 +553,18 @@ pub(crate) struct Settings<'a> {
     pub(crate) issuers: Option<&'a Path>,
     pub(crate) stale: Option<ClientCrlRule>,
     pub(crate) missing: Option<ClientCrlRule>,
+}
+
+impl Settings<'_> {
+    fn stale_rule(&self) -> ClientCrlRule {
+        self.stale.unwrap_or(ClientCrlRule::Refuse)
+    }
+
+    /// "refuse" by default: an entry with CRLs asks for revocation checks, so a CA in a path
+    /// without a CRL is not silently left unchecked (ADR-0024, amended 2026-11-29).
+    fn missing_rule(&self) -> ClientCrlRule {
+        self.missing.unwrap_or(ClientCrlRule::Refuse)
+    }
 }
 
 /// A CA certificate of an entry: of its CA file (a trust anchor) or of its
@@ -685,7 +728,7 @@ fn accept_issuer_file(nodes: &[Node<'_>], now: i64) -> Result<(), String> {
 /// The checks above certificate `from` of `nodes`: for each certificate on the way up through
 /// every issuer the files hold, its serial number in the CRL of the CA that issued it, until
 /// self-issued CAs. Each certificate is walked once.
-fn steps(nodes: &[Node<'_>], from: usize) -> Vec<Step> {
+fn steps(nodes: &[Node<'_>], from: usize, loading: &mut Loading) -> Vec<Step> {
     let mut out: Vec<Step> = Vec::new();
     let mut seen = vec![false; nodes.len()];
     seen[from] = true;
@@ -693,9 +736,9 @@ fn steps(nodes: &[Node<'_>], from: usize) -> Vec<Step> {
     while let Some(i) = todo.pop() {
         for &j in &nodes[i].issuers {
             let step = Step {
-                issuer: nodes[j].subject.to_vec(),
-                spki: nodes[j].spki.to_vec(),
-                serial: nodes[i].serial.to_vec(),
+                issuer: loading.kept(nodes[j].subject),
+                spki: loading.kept(nodes[j].spki),
+                serial: loading.kept(nodes[i].serial),
             };
             if !out.contains(&step) {
                 out.push(step);
@@ -707,6 +750,29 @@ fn steps(nodes: &[Node<'_>], from: usize) -> Vec<Step> {
         }
     }
     out
+}
+
+/// [`load`], once for all the entries of `loading` with the same settings and a CA file with the
+/// same contents. What a client certificate is answered follows from these and from the name the
+/// entry asks for, which is no part of the CRLs.
+pub(crate) fn shared(
+    s: &Settings<'_>,
+    ca: &CaFile,
+    loading: &mut Loading,
+) -> Result<Arc<CrlSet>, String> {
+    let key = (
+        ca.sha256().to_owned(),
+        s.paths.iter().map(|p| p.as_os_str().to_owned()).collect(),
+        s.issuers.map(|p| p.as_os_str().to_owned()),
+        s.stale_rule(),
+        s.missing_rule(),
+    );
+    if let Some(set) = loading.sets.get(&key) {
+        return Ok(set.clone());
+    }
+    let set = Arc::new(load(s, ca, loading)?);
+    loading.sets.insert(key, set.clone());
+    Ok(set)
 }
 
 /// The CRLs of an entry whose CA file is `ca`, as the module docs say. A message names the
@@ -725,10 +791,7 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
             ));
         }
     }
-    let stale = s.stale.unwrap_or(ClientCrlRule::Refuse);
-    // "refuse" by default: an entry with CRLs asks for revocation checks, so a CA in a path
-    // without a CRL is not silently left unchecked (ADR-0024, amended 2026-11-29).
-    let missing = s.missing.unwrap_or(ClientCrlRule::Refuse);
+    let (stale, missing) = (s.stale_rule(), s.missing_rule());
     let issuer_file = match s.issuers {
         None => None,
         Some(p) => Some((
@@ -757,15 +820,15 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
         let (crl, i) = loading.crl(path).map_err(fail)?;
         let signer = signed_by(&crl, i, &nodes, loading).map_err(fail)?;
         let spki = nodes[signer].spki;
-        let keys = by_issuer.entry(crl.issuer.clone()).or_default();
-        if keys.iter().any(|(k, _)| k.as_slice() == spki) {
+        let keys = by_issuer.entry(loading.kept(&crl.issuer)).or_default();
+        if keys.iter().any(|(k, _)| **k == *spki) {
             return Err(fail(
                 "a CRL of the same CA (issuer name and key) is listed before it; list one CRL \
                  per CA"
                     .into(),
             ));
         }
-        keys.push((spki.to_vec(), crl.clone()));
+        keys.push((loading.kept(spki), crl.clone()));
         files.push((path.clone(), crl.sha256.clone()));
         signers.push((path, crl, signer));
     }
@@ -805,14 +868,17 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
         let same: Vec<usize> = (0..nodes.len())
             .filter(|&i| nodes[i].subject == name && nodes[i].spki == spki)
             .collect();
-        let why = if same.iter().any(|&i| revoked(&set, &steps(&nodes, i))) {
+        let why = if same
+            .iter()
+            .any(|&i| revoked(&set, &steps(&nodes, i, loading)))
+        {
             Ignored::Revoked
         } else if !same.iter().any(|&i| current[i]) {
             Ignored::Expired
         } else {
             continue;
         };
-        ignored.push((name.to_vec(), spki.to_vec()));
+        ignored.push((loading.kept(name), loading.kept(spki)));
         set.ignored_crls.push((name_text(name), why));
     }
     set.ignored = ignored;
@@ -835,9 +901,9 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
         if !node.anchor || node.issuers.is_empty() {
             continue;
         }
-        let keys = anchors.entry(node.subject.to_vec()).or_default();
-        let steps = steps(&nodes, i);
-        match keys.iter_mut().find(|(k, _)| k.as_slice() == node.spki) {
+        let keys = anchors.entry(loading.kept(node.subject)).or_default();
+        let steps = steps(&nodes, i, loading);
+        match keys.iter_mut().find(|(k, _)| **k == *node.spki) {
             Some((_, have)) => {
                 for s in steps {
                     if !have.contains(&s) {
@@ -845,7 +911,7 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
                     }
                 }
             }
-            None => keys.push((node.spki.to_vec(), steps)),
+            None => keys.push((loading.kept(node.spki), steps)),
         }
     }
     for (subject, keys) in &anchors {
@@ -863,7 +929,7 @@ pub(crate) fn load(s: &Settings<'_>, ca: &CaFile, loading: &mut Loading) -> Resu
             let covered = set
                 .by_issuer
                 .get(node.subject)
-                .is_some_and(|keys| keys.iter().any(|(k, _)| k.as_slice() == node.spki));
+                .is_some_and(|keys| keys.iter().any(|(k, _)| **k == *node.spki));
             if !covered && !seen.contains(&key) && may_sign_certs(node.der) {
                 seen.push(key);
                 set.uncovered.push(name_text(node.subject));
@@ -1287,10 +1353,17 @@ fn parse_error(e: webpki::Error) -> String {
 /// CRLs by the name and key of their CA.
 type ByCa<'a> = HashMap<(&'a [u8], &'a [u8]), Vec<&'a Arc<CrlFile>>>;
 
+/// `sets`, each that entries share ([`shared`]) once, in the same order.
+fn distinct<'a>(sets: impl Iterator<Item = &'a CrlSet>) -> Vec<&'a CrlSet> {
+    let mut seen = HashSet::new();
+    sets.filter(|set| seen.insert(std::ptr::from_ref(*set)))
+        .collect()
+}
+
 /// Every CRL in `sets`, by the name and key of its CA.
 fn by_ca<'a>(sets: impl Iterator<Item = &'a CrlSet>) -> ByCa<'a> {
     let mut out = ByCa::new();
-    for set in sets {
+    for set in distinct(sets) {
         for (name, spki, crl) in set.crls() {
             out.entry((name, spki)).or_default().push(crl);
         }
@@ -1301,7 +1374,7 @@ fn by_ca<'a>(sets: impl Iterator<Item = &'a CrlSet>) -> ByCa<'a> {
 /// [`by_ca`] of the CRLs in force: those ignored at load left out.
 fn in_force_by_ca<'a>(sets: impl Iterator<Item = &'a CrlSet>) -> ByCa<'a> {
     let mut out = ByCa::new();
-    for set in sets {
+    for set in distinct(sets) {
         for (name, spki, crl) in set.crls_in_force() {
             out.entry((name, spki)).or_default().push(crl);
         }
@@ -1373,10 +1446,11 @@ pub(crate) fn check_not_older<'a>(
 /// whose CRL was ignored (certificates it issues are refused). By subject name, never by
 /// path. The CAs without a CRL are in the check's warnings instead
 /// ([`CrlSet::missing_warning`]).
-pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet> + Clone) {
+pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet>) {
+    let sets = distinct(sets);
     let mut revoked = HashSet::new();
     let mut ignored = HashSet::new();
-    for set in sets.clone() {
+    for set in &sets {
         for (name, why) in &set.ignored_crls {
             if !ignored.insert((name.as_str(), *why)) {
                 continue;
@@ -1407,11 +1481,11 @@ pub(crate) fn log_in_force<'a>(sets: impl Iterator<Item = &'a CrlSet> + Clone) {
                 );
             }
         }
-        // The CAs without a CRL are warned about per entry by the check of the lists
+        // The CAs without a CRL are warned about per set by the check of the lists
         // ([`CrlSet::missing_warning`]): a start logs those warnings, and a reload logs and
         // answers them.
     }
-    for crls in in_force_by_ca(sets).values() {
+    for crls in in_force_by_ca(sets.iter().copied()).values() {
         let c = crls[0];
         tracing::info!(
             path = %c.path.display(),
@@ -1687,6 +1761,96 @@ mod tests {
         let der = CertificateDer::from(der);
         let ee = webpki::EndEntityCert::try_from(&der).unwrap();
         ee.serial().to_vec()
+    }
+
+    /// The entries of one load with the same settings and the same CA certificates have one set of
+    /// CRLs; one with another setting has its own, and the names and keys in it are the same
+    /// copies.
+    #[test]
+    fn entries_with_the_same_settings_share_their_crls() {
+        let (root, other) = (Ca::new("root", None), Ca::new("other", None));
+        let mid = Ca::new("mid", Some(&root));
+        let dir = Dir::new();
+        let crl = |ca: &Ca, name: &str| dir.write(name, ca.crl(&[5], NOW - 60, NOW + 3600, 1));
+        let both = [crl(&root, "root.crl"), crl(&mid, "mid.crl")];
+        let ca = dir.ca_file("ca.pem", &[&root, &mid]);
+        let again = dir.ca_file("again.pem", &[&root, &mid]);
+        let more = dir.ca_file("more.pem", &[&root, &mid, &other]);
+        let turned = [both[1].clone(), both[0].clone()];
+        let allow = Some(ClientCrlRule::Allow);
+        let refuse = Some(ClientCrlRule::Refuse);
+        let mut loading = Loading::new(at(NOW));
+        let mut of = |s: Settings<'_>, ca: &CaFile| shared(&s, ca, &mut loading).unwrap();
+        let first = of(settings(&both), &ca);
+        let refusing = Settings {
+            stale: refuse,
+            missing: refuse,
+            ..settings(&both)
+        };
+        for same in [
+            of(settings(&both), &ca),
+            of(settings(&both), &again),
+            of(refusing, &ca),
+        ] {
+            assert!(Arc::ptr_eq(&first, &same));
+        }
+        let issuers = dir.write("mid.pem", mid.cert.pem());
+        let others = [
+            of(settings(&both), &more),
+            of(settings(&both[..1]), &ca),
+            of(settings(&turned), &ca),
+            of(
+                Settings {
+                    issuers: Some(&issuers),
+                    ..settings(&both)
+                },
+                &ca,
+            ),
+            of(
+                Settings {
+                    stale: allow,
+                    ..settings(&both)
+                },
+                &ca,
+            ),
+            of(
+                Settings {
+                    missing: allow,
+                    ..settings(&both)
+                },
+                &ca,
+            ),
+        ];
+        assert_eq!(others[0].uncovered, ["CN=other"]);
+        assert_eq!(others[1].uncovered, ["CN=mid"]);
+        assert_eq!(
+            others[2].row()["tls_client_crl_paths"][0],
+            *turned[0].to_str().unwrap()
+        );
+        assert!(others[3].issuers.is_some());
+        assert_eq!(
+            (others[4].stale, others[5].missing),
+            (ClientCrlRule::Allow, ClientCrlRule::Allow)
+        );
+        let all = || std::iter::once(&*first).chain(others.iter().map(|o| &**o));
+        assert_eq!(distinct(all().chain(all())).len(), 7);
+        let name = |set: &CrlSet| {
+            let (name, keys) = set.by_issuer.get_key_value(&*subject(&root)).unwrap();
+            let steps: Vec<Part> = (set.anchors.values().flatten())
+                .flat_map(|(_, steps)| steps.iter().map(|s| s.issuer.clone()))
+                .collect();
+            (name.clone(), keys[0].0.clone(), steps)
+        };
+        let (kept, key, steps) = name(&first);
+        assert!(!steps.is_empty() && steps.iter().all(|s| Arc::ptr_eq(s, &kept)));
+        for set in &others {
+            let (name, its_key, steps) = name(set);
+            assert!(Arc::ptr_eq(&name, &kept) && Arc::ptr_eq(&its_key, &key));
+            assert!(steps.iter().all(|s| Arc::ptr_eq(s, &kept)));
+        }
+        // Another load reads the files again.
+        let next = shared(&settings(&both), &ca, &mut Loading::new(at(NOW))).unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
     }
 
     #[test]

@@ -47,15 +47,18 @@ pub mod fsutil;
 mod hmac_keys;
 pub mod key_bundle;
 pub mod key_check;
+pub mod key_history;
 pub mod key_rows;
 mod key_waits;
 pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod newer;
 pub mod open_check;
 mod opened_export;
 mod opening;
+mod pass_answers;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -68,6 +71,7 @@ pub mod replay;
 pub mod scoped;
 pub mod seal;
 mod sealed_approvals;
+mod sealed_connections;
 mod sealed_console;
 pub mod sealed_log;
 mod sealed_rows;
@@ -79,6 +83,7 @@ mod store_copy;
 mod strict_json;
 mod tenant_files;
 pub mod tenant_import;
+pub mod user_connections;
 pub mod value_seal;
 pub mod window;
 
@@ -144,6 +149,9 @@ pub use export::{
 pub use hmac_keys::{run_limit_keys_open, RunLimitKeys, RunLimitKeysIn};
 pub use key_bundle::{KeyBundle, KeyBundleError, KEY_BUNDLE_FORMAT};
 pub use key_check::{KeyCheck, KeyRefusal};
+pub use key_history::{
+    KeyHistoryEvent, KeyHistoryIn, KeyHistoryRow, KEY_HISTORY_MAX, KEY_SOURCE_FILE,
+};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;
@@ -170,6 +178,7 @@ pub use names::{
     TENANT_NAME_KEYS_IN_FORCE, TENANT_NOT_RETIRED, TENANT_RETIRED_UNSIGNED,
     TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
+pub use newer::NewerRecords;
 pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
@@ -239,4 +248,11 @@ pub use store::{
 };
 pub use strict_json::strict_json;
 pub use tenant_files::TenantFileKey;
+pub use user_connections::{
+    ConnectionChange, ConnectionCredential, ConnectionOfUser, ConnectionPage, ConnectionRef,
+    ConnectionState, ConnectionUser, CredentialKind, DeletedConnection, ListedConnection,
+    ListedUser, NewConnectionId, ProviderDeletion, PutConnection, PutError, UserConnection,
+    UserConnectionsIn, MAX_CONNECTIONS_DELETED, MAX_CONNECTIONS_LISTED, MAX_CONNECTION_DATA,
+    MAX_CONNECTION_DATA_DEPTH, MAX_CONNECTION_TOKEN,
+};
 pub use window::{window_prunable, WindowPrune};

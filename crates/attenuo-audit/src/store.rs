@@ -62,6 +62,7 @@ use crate::lease::{
 use crate::replay::ReplayStore;
 use crate::spans::SpanHit;
 use crate::sqlite::{NewNotice, OutboxNotice, SpanCountMismatch};
+use crate::user_connections::UserConnectionsIn;
 use crate::window::WindowPrune;
 #[cfg(doc)]
 use crate::{
@@ -466,7 +467,9 @@ pub trait RunState: Send + Sync {
     /// are one transaction.
     /// The store keeps one label per source, the one with the smallest `seq`, so reading the
     /// taint state costs the same however many results the run reads (every result is in the
-    /// audit log as a `tool_result` record). Labels are never removed: taint only grows.
+    /// audit log as a `tool_result` record). Labels are never removed: taint only grows. A label
+    /// with [`left_out`](RunLabel::left_out) sets it on the one kept, whichever `seq` is smaller,
+    /// and nothing clears it.
     ///
     /// # Errors
     ///
@@ -488,7 +491,9 @@ pub trait RunState: Send + Sync {
     /// (ADR-0009 phase 2, [`crate::spans`]), tagged with `seq`, the audit `seq` of the result's
     /// `tool_result` record. The run's lease must be known. Keeps at most [`MAX_SPANS_PER_RUN`] per
     /// run, evicting the oldest results' sets first; the check, the eviction and the write are one
-    /// transaction. Nothing is written for an empty `spans`.
+    /// transaction. When another result's set is evicted, or `spans` alone is more than the run may
+    /// hold, the same transaction sets [`RunLabel::left_out`] on every label the run has, so the
+    /// result's own label is added first. Nothing is written for an empty `spans`.
     ///
     /// # Errors
     ///
@@ -506,7 +511,8 @@ pub trait RunState: Send + Sync {
     /// does, except that it evicts nothing: only the first of `spans` (distinct) that fit while
     /// the run holds at most [`MESSAGE_SPAN_ROOM`](crate::spans::MESSAGE_SPAN_ROOM) are kept, so
     /// messages never push a result's fingerprints out. Returns how many were kept (0 when the
-    /// run's index is that full already). The check and the write are one transaction.
+    /// run's index is that full already). When one is left out, [`RunLabel::left_out`] is set as
+    /// there. The check and the write are one transaction.
     ///
     /// # Errors
     ///
@@ -2028,8 +2034,8 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
 /// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`],
-/// [`ConsoleAccountStore`], [`KeyRowsIn`], [`DelegatedKeysIn`] and [`RunLimitKeysIn`] together (and
-/// `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
+/// [`ConsoleAccountStore`], [`KeyRowsIn`], [`DelegatedKeysIn`], [`RunLimitKeysIn`] and
+/// [`UserConnectionsIn`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
@@ -2046,6 +2052,7 @@ pub trait ServerStore:
     + KeyRowsIn
     + DelegatedKeysIn
     + RunLimitKeysIn
+    + UserConnectionsIn
     + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
@@ -2068,6 +2075,7 @@ where
         + KeyRowsIn
         + DelegatedKeysIn
         + RunLimitKeysIn
+        + UserConnectionsIn
         + Debug
         + 'static,
 {

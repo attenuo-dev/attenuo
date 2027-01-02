@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub use attenuo_core::jsonrpc::{
     CODE_APPROVAL_REQUIRED, CODE_DENIED, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
     CODE_PARSE_ERROR, CODE_TOO_MANY, CODE_UNAUTHORIZED, CODE_UNAVAILABLE, CODE_UNKNOWN_SERVER,
-    CODE_UPSTREAM,
+    CODE_UPSTREAM, CODE_URL_ELICITATION_REQUIRED,
 };
 
 // MCP method names the proxy understands.
@@ -172,6 +172,25 @@ pub fn approval_required_response(
         message,
         Some(data),
     )
+}
+
+/// Add to the `data` of a `-32003` or `-32008` error response what its `untrusted_args` does not
+/// say: `untrusted_args_left_out`, how many more arguments count as untrusted, when there are any,
+/// and `index_incomplete`, when the run has read more than the server indexed.
+pub fn with_unnamed(mut response: Value, left_out: u64, index_incomplete: bool) -> Value {
+    if let Some(data) = response
+        .get_mut("error")
+        .and_then(|e| e.get_mut("data"))
+        .and_then(Value::as_object_mut)
+    {
+        if left_out > 0 {
+            data.insert("untrusted_args_left_out".into(), json!(left_out));
+        }
+        if index_incomplete {
+            data.insert("index_incomplete".into(), json!(true));
+        }
+    }
+    response
 }
 
 /// Add the run's usage of a destructive tool (run-limits design section 3.5) to the `data` of
@@ -389,6 +408,27 @@ mod tests {
         let v = denied_response_with(json!(9), "policy_deny", id, None, Some(&args));
         assert_eq!(v["error"]["data"]["untrusted_args"], args);
         assert!(v["error"]["data"].get("limit").is_none());
+    }
+
+    /// What `untrusted_args` does not say stands beside it in the error data of both refusals, and
+    /// is left out when there is nothing to say.
+    #[test]
+    fn a_refusal_says_what_its_arguments_leave_unsaid() {
+        let id = Uuid::nil();
+        for v in [
+            denied_response_with(json!(1), "policy_deny", id, None, None),
+            approval_required_response(json!(1), id, "ab12", None, None),
+        ] {
+            assert_eq!(with_unnamed(v.clone(), 0, false), v);
+            let data = with_unnamed(v.clone(), 3, false)["error"]["data"].clone();
+            assert_eq!(data["untrusted_args_left_out"], 3);
+            assert!(data.get("index_incomplete").is_none());
+            let data = with_unnamed(v, 0, true)["error"]["data"].clone();
+            assert_eq!(data["index_incomplete"], true);
+            assert!(data.get("untrusted_args_left_out").is_none());
+        }
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        assert_eq!(with_unnamed(answer.clone(), 3, true), answer);
     }
 
     #[test]

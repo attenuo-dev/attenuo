@@ -29,7 +29,7 @@ use attenuo_audit::{
     canonical_record_json, entry_hash_from_json, Approval, ApprovalMethod, ApprovalState,
     ApprovalStore, Approver, AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink,
     AuditStore, ChainImport, ChainOptions, Checkpoint, CheckpointTrust, ExportSinkSpec,
-    ExportStart, Fence, Filesystem, HopLimit, LeaseRegistry, NewNotice, NoticeOutbox,
+    ExportStart, Fence, Filesystem, HopLimit, KeyHistoryIn, LeaseRegistry, NewNotice, NoticeOutbox,
     PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore,
     RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence,
 };
@@ -117,6 +117,8 @@ fn approval(n: u32, lease: &str, expires_at: OffsetDateTime) -> Approval {
         arguments: json!({"repo": "carol/site", "n": n}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: format!("src-gated-{n}"),
         chain: chain("carol", (&format!("{p}0"), lease)),
         created_at: wall(),
@@ -211,6 +213,7 @@ fn single_as(dir: &Path, name: &str, signer: &Issuer, p: &str, n0: u32) -> PathB
                 decision_id: format!("{p}-d-label"),
                 seq: 5,
                 at: wall(),
+                left_out: false,
             },
         )
         .unwrap();
@@ -1490,6 +1493,12 @@ fn a_source_that_served_tenants_is_refused() {
         Side::Postgres(..) => unreachable!(),
     };
     let enabled_copy = crate::import_chains::changed(&enabled, "served.db", "");
+    // A row of the platform in the key history, which the import leaves behind.
+    let platform_key = crate::import_chains::changed(
+        &source,
+        "platform-key.db",
+        &crate::common::history::insert_sql(false, &[("tenant", "'platform'")]),
+    );
     // The tenancy marker alone, with the record format gate it comes with.
     let marker: String = rusqlite::Connection::open(&enabled)
         .unwrap()
@@ -1533,6 +1542,7 @@ fn a_source_that_served_tenants_is_refused() {
     for file in [
         &row,
         &window,
+        &platform_key,
         &enabled_copy,
         &marker_only,
         &import_only,
@@ -1551,8 +1561,9 @@ fn a_source_that_served_tenants_is_refused() {
     }
 }
 
-/// A source with a row of customer-held encryption keys is refused, before a value of it is
-/// copied: its values can be sealed under keys the target does not have.
+/// A source with a row of customer-held encryption keys, or with a connection of a user, is
+/// refused, before a value of it is copied: its values can be sealed under keys the target does
+/// not have.
 #[test]
 fn a_source_with_encryption_keys_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -1573,9 +1584,18 @@ fn a_source_with_encryption_keys_is_refused() {
         "INSERT INTO encryption_state (tenant, values_sealed_at) \
          VALUES ('default', '2026-01-01T00:00:00Z')",
     );
+    let connected = crate::import_chains::changed(
+        &source,
+        "connected.db",
+        &crate::common::connections::insert_sql(&[("tenant", "'default'")]),
+    );
     for side in sides("a_source_with_encryption_keys_is_refused", dir.path(), &k) {
         let before = side.state();
-        for (file, table) in [(&key, "encryption_keys"), (&sealed, "encryption_state")] {
+        for (file, table) in [
+            (&key, "encryption_keys"),
+            (&sealed, "encryption_state"),
+            (&connected, "user_connections"),
+        ] {
             let why = refused_clean(
                 &side,
                 &before,
@@ -1945,6 +1965,17 @@ fn a_report_says_what_was_copied() {
     let k = Keys::new();
     let src_key = issuer();
     let source = single(dir.path(), "single.db", &src_key);
+    SqliteAudit::open(&source)
+        .unwrap()
+        .add_key_history(
+            &TenantId::default_tenant(),
+            &[
+                crate::common::history::row(1, 1),
+                crate::common::history::tokens_row(2, 2),
+            ],
+        )
+        .unwrap();
+    checkpoint_wal(&source);
     let rows_of = |r| match r {
         Ok(
             TenantImportReport::Imported(_, rows)
@@ -1962,7 +1993,11 @@ fn a_report_says_what_was_copied() {
         assert_eq!(dry, real);
         assert_eq!(rows_of(tenant_import(side.target(), &a)), real);
         assert_eq!((real.entries, real.pruned_through), (9, Some(4)));
+        // The key history stays behind, and the report counts it.
+        assert_eq!(real.key_history_left, 2);
+        assert!(real.tables.iter().all(|t| t.table != "key_history"));
         let stored = side.rows_of("gamma");
+        assert_eq!(stored["key_history"], 0);
         for (n, table) in [
             (real.entries, "tenant_audit"),
             (real.checkpoints, "tenant_checkpoints"),

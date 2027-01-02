@@ -87,8 +87,10 @@ impl Fixture {
             root.join("issuer.pem").display().to_string()
         ))
         .unwrap();
-        // Reachable from another host by its `public_url`, so the start wants a strong token.
+        // Reachable from another host by its `public_url`, so the start wants a strong token
+        // and `serve_on_main_listener`.
         config.admin.token = Some("0123456789abcdef0123456789abcdef".into());
+        config.admin.serve_on_main_listener = true;
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(root.join("tenants")),
@@ -363,6 +365,67 @@ fn a_restored_enabled_store_is_recorded_in_the_platform_chain() {
     assert_eq!(f.written().1, one_more);
     drop(f.start().unwrap());
     assert_eq!(f.written().1, one_more, "recorded once");
+}
+
+/// The record of that start counts the sign-ins at tools of every tenant's users, and no
+/// tenant's chain gets a record of it.
+#[test]
+fn the_record_of_a_restored_enabled_store_counts_the_sign_ins_of_every_tenant() {
+    let (f, _) = Fixture::new().pending();
+    drop(f.start().unwrap());
+    let sql = rusqlite::Connection::open(f.db()).unwrap();
+    for (n, tenant) in [(1, "default"), (2, "acme"), (3, "zeta")] {
+        sql.execute(
+            "INSERT INTO user_connections (tenant, id, provider, user_tag, user_info, \
+             credential, state, version, created_at, updated_at) VALUES (?1, \
+             printf('%032x', ?2), 'github', 't1:' || printf('%032x', ?2), '{\"ct\":\"AA\"}', \
+             '{\"ct\":\"AB\"}', 'connected', 1, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            rusqlite::params![tenant, n],
+        )
+        .unwrap();
+    }
+    sql.execute_batch(
+        "INSERT INTO leases (tenant, id, expires_at) \
+         VALUES ('default', 'l', '2100-01-01T00:00:00Z')",
+    )
+    .unwrap();
+    drop(sql);
+    let copy = f.root.join("copy.sqlite");
+    attenuo_audit::backup(&f.db(), &copy).unwrap();
+    for beside in ["audit.db-wal", "audit.db-shm"] {
+        let _ = std::fs::remove_file(f.root.join("store").join(beside));
+    }
+    std::fs::copy(&copy, f.db()).unwrap();
+    let show = attenuo_audit::BackupMarkAsk::Show;
+    let mark = attenuo_audit::backup_mark(&f.db(), show).unwrap().mark;
+    let mark = mark.unwrap();
+
+    let state = f.start().unwrap();
+    let log = state.unscoped_audit();
+    let head = log.chain_head(&TenantId::platform()).unwrap().unwrap();
+    assert_eq!(head.record.tool, crate::restored::RESTORE_TOOL);
+    let sql = rusqlite::Connection::open(f.db()).unwrap();
+    let text = |query: &str| -> String { sql.query_row(query, [], |r| r.get(0)).unwrap() };
+    let details = serde_json::json!({
+        "taken_at": mark.taken_at,
+        "head_seq": mark.head_seq,
+        "head_hash": mark.head_hash,
+        "ended": {
+            "at": text("SELECT revoked_at FROM leases WHERE id = 'l'"),
+            "leases": 1,
+            "console_sessions": 0,
+            "user_connections": 3,
+        },
+    });
+    let server = head.record.server.clone();
+    let call = attenuo_core::ToolCall::new(server, crate::restored::RESTORE_TOOL, details);
+    assert_eq!(head.record.arguments_digest, call.arguments_digest());
+    for none_left in [
+        "SELECT CAST(count(*) AS TEXT) FROM user_connections",
+        "SELECT CAST(count(*) AS TEXT) FROM tenant_audit WHERE tenant <> 'platform'",
+    ] {
+        assert_eq!(text(none_left), "0", "{none_left}");
+    }
 }
 
 /// The checkpoint timer signs the platform chain's head when it moved, with the platform's

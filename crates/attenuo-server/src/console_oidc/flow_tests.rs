@@ -28,6 +28,11 @@ const ADMIN: &str = "console-flow-admin-0123456789abcdef";
 const CLIENT_ID: &str = "attenuo-console";
 const ADMINS: &str = "attenuo-admins";
 const VIEWERS: &str = "attenuo-viewers";
+/// Whose look-up it is, for a test that asks the store itself.
+const ANYONE: super::lookups::Asks = super::lookups::Asks {
+    account: [0; 16],
+    of_tenants: false,
+};
 
 // ---------------------------------------------------------------------------------------------
 // The test identity provider.
@@ -404,6 +409,12 @@ fn cookie_value(cookies: &[String], name: &str) -> Option<String> {
     })
 }
 
+/// The session's id in the value of a session cookie.
+fn session_id(cookie: &str) -> [u8; 32] {
+    let raw = URL_SAFE_NO_PAD.decode(cookie.strip_prefix("v1.").unwrap());
+    *raw.unwrap().first_chunk().unwrap()
+}
+
 /// The sign-in a `303` from `GET /admin/ui/login` started, from its headers.
 fn started(headers: &reqwest::header::HeaderMap) -> Started {
     let location = headers["location"].to_str().unwrap().to_owned();
@@ -481,6 +492,8 @@ impl H {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut cfg = config(dir.path(), addr, &idp.issuer, &secret);
+        // In a file, so that a restart keeps it.
+        cfg.issuer.private_key_pem_path = Some(dir.path().join("issuer.pem"));
         tweak(&mut cfg, dir.path());
         Self::serve(idp, clock, cfg, dir, listener).await
     }
@@ -584,6 +597,18 @@ impl H {
             .await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{:?}", r.text().await);
         cookie_value(&set_cookies(r.headers()), super::SESSION_COOKIE).unwrap()
+    }
+
+    /// The cookie of a session with this id, as this server makes it, whether there is one or
+    /// not: of the account that signs in, for ten hours.
+    fn made_cookie(&self, id: [u8; 32]) -> String {
+        let cookies = &self.oidc.sign_ins;
+        cookies.session(&super::SessionCookie {
+            id,
+            ends_at: self.state.now().unix_timestamp() + 36_000,
+            account: cookies.session_account(&self.idp.issuer, "alice-0001"),
+            waits_with_tenants: false,
+        })
     }
 
     /// A refused callback: its status and code, and that it set no session cookie.
@@ -787,7 +812,7 @@ async fn sign_in_end_to_end_then_a_write_with_csrf() {
         Some("")
     );
     let session = cookie_value(&cookies, super::SESSION_COOKIE).unwrap();
-    assert_eq!(URL_SAFE_NO_PAD.decode(&session).unwrap().len(), 32);
+    assert!(h.oidc.sign_ins.open_session(&session).is_some());
     assert_eq!(h.live().await, 1);
 
     // whoami: the identity, its role and the CSRF token.
@@ -802,16 +827,7 @@ async fn sign_in_end_to_end_then_a_write_with_csrf() {
     assert!(who["sso"]["auth_time"].is_i64());
     assert_eq!(who["console"]["sso"]["allow_token_login"], true);
     let csrf = who["csrf_token"].as_str().unwrap().to_owned();
-    assert_eq!(
-        csrf,
-        super::csrf_token_of(
-            &URL_SAFE_NO_PAD
-                .decode(&session)
-                .unwrap()
-                .try_into()
-                .unwrap()
-        )
-    );
+    assert_eq!(csrf, super::csrf_token_of(&session_id(&session)));
 
     // The sign-in is audited under the SSO subject.
     let subject = format!(
@@ -1745,7 +1761,7 @@ async fn the_database_holds_no_secret_of_a_sign_in() {
         q["code_challenge"],
         URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
     );
-    let id = URL_SAFE_NO_PAD.decode(&session).unwrap();
+    let id = session_id(&session);
     let mut files = Vec::new();
     for e in std::fs::read_dir(h.dir.path()).unwrap() {
         let p = e.unwrap().path();
@@ -1764,7 +1780,7 @@ async fn the_database_holds_no_secret_of_a_sign_in() {
     };
     // The scan sees the rows: their digests are there.
     assert!(
-        has(&Sha256::digest(&id)),
+        has(&Sha256::digest(id)),
         "the session row is not in the files"
     );
     // And nothing of a sign-in in progress is, not even a digest.
@@ -1789,7 +1805,7 @@ async fn a_session_keeps_the_client_id_of_its_sign_in() {
     use attenuo_audit::ConsoleSessionStore;
     let h = H::start().await;
     let session = h.sign_in().await;
-    let id: [u8; 32] = Sha256::digest(URL_SAFE_NO_PAD.decode(&session).unwrap()).into();
+    let id: [u8; 32] = Sha256::digest(session_id(&session)).into();
     let limits = attenuo_audit::ConsoleLimits {
         idle_seconds: 900,
         touch_every_seconds: 60,
@@ -1813,7 +1829,7 @@ async fn a_session_keeps_the_client_id_of_its_sign_in() {
 async fn a_session_of_another_issuer_or_client_id_ends() {
     let h = H::start().await;
     let row = |session: &str, set: &str| {
-        let id = Sha256::digest(URL_SAFE_NO_PAD.decode(session).unwrap());
+        let id = Sha256::digest(session_id(session));
         rusqlite::Connection::open(&h.cfg.audit.sqlite_path)
             .unwrap()
             .execute(
@@ -1840,13 +1856,16 @@ async fn a_session_of_another_issuer_or_client_id_ends() {
         } else {
             assert_eq!(st, StatusCode::UNAUTHORIZED, "{set}: {v}");
             assert_eq!(v["code"], "console_session_invalid", "{set}: {v}");
-            assert_eq!(h.live().await, live - 1, "{set}: it is deleted");
+            // With another issuer the row is not of the account in the cookie, so it is not the
+            // session of this cookie.
+            let ended = usize::from(!set.starts_with("issuer"));
+            assert_eq!(h.live().await, live - ended, "{set}");
         }
     }
 }
 
-/// After a restart with another client id, a session of the one before ends at its next request,
-/// also with no `[admin_ui.scim]`.
+/// After a restart with another client id, the cookie of a session of the one before is none of
+/// this server's, also with no `[admin_ui.scim]`. The row goes when its idle time is over.
 #[tokio::test]
 async fn a_new_client_id_ends_the_sessions_of_the_old_one() {
     let mut h = H::start().await;
@@ -1857,6 +1876,7 @@ async fn a_new_client_id_ends_the_sessions_of_the_old_one() {
     let (st, v) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
     assert_eq!(v["code"], "console_session_invalid", "{v}");
+    h.clock.advance(Duration::from_secs(16 * 60));
     assert_eq!(h.live().await, 0);
 }
 
@@ -1865,10 +1885,7 @@ async fn a_new_client_id_ends_the_sessions_of_the_old_one() {
 /// issuer's key in a file.
 #[tokio::test]
 async fn sessions_and_sign_ins_survive_a_restart() {
-    let h = H::start_config(|cfg, dir| {
-        cfg.issuer.private_key_pem_path = Some(dir.join("issuer.pem"));
-    })
-    .await;
+    let h = H::start().await;
     let session = h.sign_in().await;
     let gone = h.sign_in().await;
     let csrf = h.csrf(&gone).await;
@@ -2344,6 +2361,7 @@ mod email_tests;
 mod known_browser_tests;
 mod lookup_tests;
 mod scim_tests;
+mod session_cookie_tests;
 mod step_up_tests;
 mod tenant_views_tests;
 
@@ -2381,6 +2399,8 @@ async fn the_console_checks_the_admin_scope_with_tenancy_on() {
     .unwrap();
     let mut with = cfg.clone();
     with.server.public_url = Some("https://attenuo.example".into());
+    with.admin.serve_on_main_listener = true;
+    with.dev.allow_root_mint_off_loopback = true;
     with.tenancy = Some(crate::config::TenancySection {
         enabled: true,
         directory: Some(tenants),
@@ -2440,7 +2460,7 @@ async fn the_console_checks_the_admin_scope_with_tenancy_on() {
     let (st, who) = h.whoami(&session).await;
     assert_eq!(st, StatusCode::OK, "{who}");
     assert_eq!(who["roles"], json!({"platform": "admin", "tenants": []}));
-    let csrf = super::csrf_token_of(&super::cookie_bytes(&session).unwrap());
+    let csrf = super::csrf_token_of(&session_id(&session));
     for path in ["/admin/audit", "/admin/policies"] {
         let r = h
             .session_req(reqwest::Method::GET, path, &session)

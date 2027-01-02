@@ -280,6 +280,10 @@ fn admin_evaluate_body(input: &testing::CaseInput, budget: Option<&testing::Budg
         "untrusted_args": l.args.untrusted,
         "args_contain_untrusted": l.args.contain_untrusted,
     });
+    // Only when it is so: a server before 0.7.0 refuses a member it does not know.
+    if l.session.index_incomplete {
+        body["session"]["index_incomplete"] = json!(true);
+    }
     body["usage"] = json!({
         "calls": l.usage.calls,
         "amount": l.usage.amount,

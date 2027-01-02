@@ -32,8 +32,9 @@
 //! Trust: a key URL's certificate is checked against the web PKI roots built in (the
 //! `webpki-roots` set), plus, for an entry that sets `ca_pem_path`, the CA certificates in that
 //! file ([`read_ca_pem`]). The extra roots are added to the built-in ones, never replace them,
-//! and belong to that entry's client alone: another entry, and every other outbound client of
-//! the server, does not trust them (the checkpoint sink has its own `[audit.sink]
+//! and only the entries of one list that name that file share the client that has them
+//! ([`CaClients`]): another entry, and every other outbound client of the server, does not trust
+//! them (the checkpoint sink has its own `[audit.sink]
 //! ca_pem_path`). Nothing here can turn verification or the hostname check off.
 
 use std::str::FromStr;
@@ -244,45 +245,114 @@ fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     attenuo_kms::ca_file::read(path)
 }
 
-/// The key-fetch client of one entry: `shared` (built-in roots only) when it names no
-/// `ca_pem_path`, else a client of its own that also trusts that file's CAs.
-///
-/// # Errors
-///
-/// A message, without the entry's name (callers give it), naming the path and the problem.
-pub(crate) fn entry_client(
-    shared: &FetchClient,
-    ca_pem_path: Option<&std::path::Path>,
+/// The clients made for CA files, one for each file, which every entry that names it gets. They
+/// belong to one list at one load: a file is read once for them, and the next load reads it
+/// again.
+pub(crate) struct CaClients {
     timeout: Duration,
-) -> Result<FetchClient, String> {
-    entry_client_and_ca_digest(shared, ca_pem_path, timeout).map(|(client, _)| client)
+    /// Whether they trust the CAs of the file alone, and not the built-in roots too.
+    only: bool,
+    /// By the path as the config names it (a tenant's is canonical,
+    /// [`crate::tenancy::paths`]), with the SHA-256 of the file as it was read.
+    by_path: std::collections::HashMap<std::path::PathBuf, (FetchClient, String)>,
 }
 
-/// [`entry_client`], and the SHA-256 of the `ca_pem_path` file's bytes as they were read for
-/// it (lowercase hex), so that a change of the file's content can be told.
-///
-/// # Errors
-///
-/// As [`entry_client`].
-pub(crate) fn entry_client_and_ca_digest(
-    shared: &FetchClient,
-    ca_pem_path: Option<&std::path::Path>,
-    timeout: Duration,
-) -> Result<(FetchClient, Option<String>), String> {
-    use sha2::{Digest, Sha256};
-    let Some(path) = ca_pem_path else {
-        return Ok((shared.clone(), None));
-    };
-    let fail = |e: String| format!("ca_pem_path {:?}: {e}", path.display().to_string());
-    let pem = read_ca_file(path).map_err(fail)?;
-    let roots = attenuo_kms::ca_file::certificates(&pem).map_err(fail)?;
-    let client = fetch_client(timeout, &roots).map_err(|e| {
-        fail(format!(
-            "a certificate cannot be used as a trust anchor ({})",
-            error_chain(&e)
-        ))
-    })?;
-    Ok((client, Some(hex::encode(Sha256::digest(&pem)))))
+impl CaClients {
+    /// Clients that trust the CAs of their file and the built-in roots, as [`fetch_client`].
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            only: false,
+            by_path: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Clients that trust the CAs of their file and nothing else, as [`fetch_client_only`].
+    pub(crate) fn only(timeout: Duration) -> Self {
+        Self {
+            only: true,
+            ..Self::new(timeout)
+        }
+    }
+
+    /// The client for the CA file at `path`, and the SHA-256 (lowercase hex) of the file's bytes
+    /// as they were read for it, so that a change of the file's content can be told.
+    ///
+    /// # Errors
+    ///
+    /// A message, without the path (callers name it), when the file is missing, is not a regular
+    /// file, holds over 1 MiB, or holds no certificate this build can read, and when the client
+    /// cannot be built.
+    pub(crate) fn client(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(FetchClient, String), String> {
+        use sha2::{Digest, Sha256};
+        if let Some(made) = self.by_path.get(path) {
+            return Ok(made.clone());
+        }
+        #[cfg(test)]
+        CA_CLIENTS_MADE.with(|n| n.set(n.get() + 1));
+        let made = if self.only {
+            let (roots, sha256) = read_ca_pem_ders_and_digest(path)?;
+            (fetch_client_only(self.timeout, &roots)?, sha256)
+        } else {
+            let pem = read_ca_file(path)?;
+            let roots = attenuo_kms::ca_file::certificates(&pem)?;
+            let client = fetch_client(self.timeout, &roots).map_err(|e| {
+                format!(
+                    "a certificate cannot be used as a trust anchor ({})",
+                    error_chain(&e)
+                )
+            })?;
+            (client, hex::encode(Sha256::digest(&pem)))
+        };
+        self.by_path.insert(path.to_owned(), made.clone());
+        Ok(made)
+    }
+}
+
+/// The key-fetch clients of one list: one for all entries without a `ca_pem_path` (built-in
+/// roots only), and one for each CA file ([`CaClients`]). Each is made when the first entry
+/// needs it.
+pub(crate) struct EntryClients {
+    without_ca: Option<FetchClient>,
+    with_ca: CaClients,
+}
+
+impl EntryClients {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            without_ca: None,
+            with_ca: CaClients::new(timeout),
+        }
+    }
+
+    /// The client of an entry, with the SHA-256 of its CA file when it names one.
+    ///
+    /// # Errors
+    ///
+    /// As [`CaClients::client`]; the text names the key and the path.
+    pub(crate) fn client(
+        &mut self,
+        ca_pem_path: Option<&std::path::Path>,
+    ) -> Result<(FetchClient, Option<String>), String> {
+        if let Some(path) = ca_pem_path {
+            let (client, sha256) = self
+                .with_ca
+                .client(path)
+                .map_err(|e| format!("ca_pem_path {:?}: {e}", path.display().to_string()))?;
+            return Ok((client, Some(sha256)));
+        }
+        let client =
+            match &mut self.without_ca {
+                Some(c) => c,
+                none => none.insert(fetch_client(self.with_ca.timeout, &[]).map_err(|e| {
+                    format!("the HTTP client cannot be built ({})", error_chain(&e))
+                })?),
+            };
+        Ok((client.clone(), None))
+    }
 }
 
 thread_local! {
@@ -339,6 +409,13 @@ thread_local! {
     /// sources it makes are the platform's (what a source made off the thread would be).
     pub(crate) static UNBOUND_FOR_TESTS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many clients with roots of their own were made on this thread: by [`CaClients`], and for
+    /// the `[[upstream_providers]]` entries.
+    pub(crate) static CA_CLIENTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The discovery document's URL of the issuer `issuer`.
@@ -2338,6 +2415,107 @@ mod tests {
         assert!(msg.contains("stopped"), "{msg}");
     }
 
+    /// A server at `https://127.0.0.1` with a certificate made here, and that certificate as PEM:
+    /// only a client that trusts it reaches the server.
+    async fn with_own_certificate() -> (String, String) {
+        use rustls::pki_types::PrivateKeyDer;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let _ = tls.read(&mut [0; 1024]).await;
+                        let answer = b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+                        let _ = tls.write_all(answer).await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        (url, cert.pem())
+    }
+
+    /// The entries that name one CA file share its client, and no entry has a client with the
+    /// roots of another file, nor with those its file had at an earlier load.
+    #[tokio::test]
+    async fn an_entrys_client_trusts_the_file_it_names_as_it_is_now() {
+        let (at_a, ca_a) = with_own_certificate().await;
+        let (at_b, ca_b) = with_own_certificate().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.pem"), dir.path().join("b.pem"));
+        std::fs::write(&a, &ca_a).unwrap();
+        std::fs::write(&b, &ca_b).unwrap();
+        let reaches =
+            |client: FetchClient, url: String| async move { client.get(&url).send().await.is_ok() };
+        let digest = |pem: &str| {
+            use sha2::{Digest as _, Sha256};
+            hex::encode(Sha256::digest(pem))
+        };
+        let made = || CA_CLIENTS_MADE.with(std::cell::Cell::get);
+
+        for only in [false, true] {
+            std::fs::write(&a, &ca_a).unwrap();
+            let fresh = || CaClients {
+                only,
+                ..CaClients::new(BOUND)
+            };
+            let (before, mut load) = (made(), fresh());
+            for (path, own, other, pem) in [
+                (&a, &at_a, &at_b, &ca_a),
+                (&b, &at_b, &at_a, &ca_b),
+                (&a, &at_a, &at_b, &ca_a),
+                (&b, &at_b, &at_a, &ca_b),
+            ] {
+                let (client, sha256) = load.client(path).unwrap();
+                assert_eq!(sha256, digest(pem));
+                assert!(reaches(client.clone(), own.clone()).await, "{path:?}");
+                assert!(!reaches(client, other.clone()).await, "{path:?}");
+            }
+            assert_eq!(made(), before + 2);
+            // The same path with other content: the next load reads it again.
+            std::fs::write(&a, &ca_b).unwrap();
+            let (client, sha256) = fresh().client(&a).unwrap();
+            assert_eq!(sha256, digest(&ca_b));
+            assert!(reaches(client.clone(), at_b.clone()).await);
+            assert!(!reaches(client, at_a.clone()).await);
+            assert_eq!(made(), before + 3);
+        }
+
+        // An entry without a file has the built-in roots, which are neither, also beside one
+        // with a file.
+        let (before, mut load) = (made(), EntryClients::new(BOUND));
+        for _ in 0..2 {
+            let (client, sha256) = load.client(Some(&b)).unwrap();
+            assert_eq!(sha256, Some(digest(&ca_b)));
+            assert!(reaches(client, at_b.clone()).await);
+            let (client, sha256) = load.client(None).unwrap();
+            assert_eq!(sha256, None);
+            assert!(!reaches(client.clone(), at_a.clone()).await);
+            assert!(!reaches(client, at_b.clone()).await);
+        }
+        assert_eq!(made(), before + 1);
+    }
+
     /// A `ca_pem_path` file over 1 MiB, or one that is not a regular file, is refused with
     /// a message that says why; one at the limit is read.
     #[test]
@@ -2350,8 +2528,8 @@ mod tests {
         assert!(e.contains("larger than 1 MiB"), "{e}");
         // Some settings trust the file's CAs and no built-in one: the text fits both.
         assert!(!e.contains("built-in"), "{e}");
-        let shared = fetch_client(Duration::from_secs(1), &[]).unwrap();
-        let e = entry_client(&shared, Some(&path), Duration::from_secs(1)).unwrap_err();
+        let mut clients = EntryClients::new(Duration::from_secs(1));
+        let e = clients.client(Some(&path)).unwrap_err();
         assert!(
             e.contains("ca.pem") && e.contains("larger than 1 MiB"),
             "{e}"

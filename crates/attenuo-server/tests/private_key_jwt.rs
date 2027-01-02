@@ -208,7 +208,9 @@ impl Harness {
             idp,
             server: spawn_router(router).await.unwrap(),
             state,
-            client: reqwest::Client::new(),
+            client: attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap(),
         }
     }
 
@@ -639,7 +641,9 @@ async fn an_assertion_used_before_a_restart_is_refused_after_it() {
             state,
         )
     };
-    let client = reqwest::Client::new();
+    let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap();
     let mint = |server: &common::Running| {
         let req = client
             .post(server.url("/admin/root-token"))

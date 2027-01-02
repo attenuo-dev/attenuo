@@ -70,8 +70,9 @@
 //! **Admin listener.** With `[admin] listen` set, every `/admin/*` route above is served on
 //! that address only ([`admin_router`]), behind the same admin bearer, and the main listener
 //! answers those paths as it answers any unknown path. Without it they are on the main
-//! listener, which the server accepts off loopback only with `[admin] serve_on_main_listener =
-//! true` (S-1). `/healthz`, `/readyz` and everything else stay on the main listener.
+//! listener, which the server accepts, when `[server] listen` or the host of `[server]
+//! public_url` is not loopback, only with `[admin] serve_on_main_listener = true` (S-1).
+//! `/healthz`, `/readyz` and everything else stay on the main listener.
 //!
 //! **Identity provider's listener.** With `[admin_ui.scim]` a listener of its own on
 //! `[admin_ui.scim] listen` serves `/scim/v2/*` to the console's identity provider, behind the
@@ -122,8 +123,10 @@ pub mod cloud;
 pub mod cluster;
 pub mod cluster_status;
 pub mod config;
+mod connect;
 pub mod console_oidc;
 pub mod console_scim;
+pub(crate) mod cpu_turn;
 mod delegated_keys;
 #[cfg(test)]
 pub(crate) mod delivery_proxy_tests;
@@ -168,6 +171,9 @@ pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
 mod restored;
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) mod test_memory;
 // Every test of this crate that captures log lines needs it, whatever other tests run beside it.
 #[cfg(test)]
 #[allow(dead_code, unreachable_pub, unsafe_code)]
@@ -181,9 +187,12 @@ pub mod rollback;
 // Used by the integration tests.
 pub mod routes;
 // Each tenant's share of `[proxy] max_sessions` (ADR-0039 section 8).
+pub(crate) mod body_rooms;
 pub(crate) mod session_shares;
 // The listener that the console's identity provider calls (ADR-0045).
 pub(crate) mod scim;
+// Used by the two sources of users' tokens.
+pub(crate) mod searched_tokens;
 // Used by the integration tests.
 pub mod sink;
 pub(crate) mod state;
@@ -194,8 +203,18 @@ pub mod tenant;
 // The tenant registry from files (ADR-0039, PR 6 of the multi-tenancy plan).
 pub mod tenancy;
 pub(crate) mod tls;
+pub(crate) mod token_endpoint;
 // Used by the integration tests.
 pub mod upstream_credentials;
+// The client of a tool at which users sign in (ADR-0046 section 8); not reachable from a running
+// server yet.
+pub mod upstream_provider;
+// Used by the two sources of users' tokens.
+pub(crate) mod unanswered;
+// The logins that users left at the tools, and the access tokens got with them (ADR-0046 section
+// 8); not reachable from a running server yet.
+#[allow(dead_code)]
+pub(crate) mod user_connection;
 pub mod user_exchange;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
@@ -775,6 +794,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if state.tenancy().is_some() {
         api = api.merge(tenancy::routes::routes(&state));
     }
+    // The pages of the users' sign-ins (ADR-0046 section 8): in no released server, since
+    // `[connect]` is refused at start.
+    if state.connect.is_some() {
+        api = api.merge(connect::routes());
+    }
     let api = api
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
@@ -800,7 +824,9 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     // Validated in `AppState::from_config`.
     let mut proxy_config = config
         .proxy
-        .apply(ProxyConfig::new(config.server.listen, upstreams));
+        .apply(ProxyConfig::new(config.server.listen, upstreams))
+        .with_max_request_body_values(state.body_rooms.max_values())
+        .with_body_room(state.body_rooms.known_of(None));
     // With tenancy on, the default tenant's sessions count in the whole of `[proxy]
     // max_sessions` that the tenants' shares are part of ([`session_shares`]). Off, nothing
     // changes: `max_sessions` alone bounds them.
@@ -873,8 +899,14 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     };
     // `[server.forwarded_client_cert]`: outermost, so on the forwarding listener a route that
     // is not listed answers as an unknown path before anything else runs.
-    if state.forwarded.is_some() {
+    let app = if state.forwarded.is_some() {
         app.layer(axum::middleware::from_fn(forwarded::only_served_routes))
+    } else {
+        app
+    };
+    // Around everything, so that the answers of the layers have the headers too.
+    if state.connect.is_some() {
+        app.layer(axum::middleware::from_fn(connect::with_headers))
     } else {
         app
     }
@@ -1532,6 +1564,26 @@ pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// hold the state or its stores, until they end.
 pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many threads the server's runtime may start for blocking work (they start when needed
+/// and end when idle). Tokio's own 512, and with tenancy on one more for each request that
+/// `[limits] max_in_flight` lets in: a call waits for its turn on a thread of
+/// its own (`authz::turns`), and with fewer threads than such calls one tenant's could keep
+/// every thread from the others. The 512 are for what does not count there: the records of
+/// streamed answers, of which a tenant has at most 64 at once, and the console's and the
+/// listeners' own work. At most 10,000, so with a `max_in_flight` over 9,488 there are fewer.
+pub fn blocking_threads(config: &Config) -> usize {
+    const TOKIO: usize = 512;
+    const MOST: usize = 10_000;
+    if !config.tenancy.as_ref().is_some_and(|t| t.enabled) {
+        return TOKIO;
+    }
+    match usize::try_from(config.limits.max_in_flight) {
+        // No cap on the requests.
+        Ok(0) | Err(_) => MOST,
+        Ok(n) => n.saturating_add(TOKIO).min(MOST),
+    }
+}
+
 /// Bind `[server] listen` and serve until SIGINT or SIGTERM, then drain for [`DRAIN_TIMEOUT`]
 /// and stop as [`run`] does. Returns once the state has been dropped, so the database's
 /// single-writer fence is released before this returns (a supervisor or an embedder can start
@@ -2094,7 +2146,17 @@ mod shutdown_tests {
     async fn in_flight_request_finishes_during_drain() {
         let (base, stop, task) = start(Duration::from_secs(5)).await;
         let url = format!("{base}/slow");
-        let req = tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await });
+        let req = tokio::spawn(async move {
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(100)).await;
         stop.send(()).unwrap();
         assert_eq!(req.await.unwrap().unwrap(), "done");
@@ -2105,7 +2167,15 @@ mod shutdown_tests {
     async fn stuck_request_is_cut_off_after_drain_timeout() {
         let (base, stop, task) = start(Duration::from_millis(300)).await;
         let url = format!("{base}/forever");
-        let req = tokio::spawn(async move { reqwest::get(url).await.map(|_| ()) });
+        let req = tokio::spawn(async move {
+            attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .map(|_| ())
+        });
         tokio::time::sleep(Duration::from_millis(100)).await;
         let t = Instant::now();
         stop.send(()).unwrap();
@@ -2173,7 +2243,9 @@ mod shutdown_tests {
         if own_admin_listener {
             cfg.admin.listen = Some(free_port());
         }
-        let client = reqwest::Client::new();
+        let client = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+            .build()
+            .unwrap();
         let (mut app, mut state) = build(&cfg).unwrap();
         assert!(state.store_fence().is_some());
         for round in 0..20 {
@@ -2526,4 +2598,30 @@ pub(crate) fn test_mkfifo(path: &std::path::Path) {
         .status()
         .expect("run mkfifo");
     assert!(status.success(), "mkfifo {}: {status}", path.display());
+}
+
+/// Ends every read that waits on the FIFO at `path`: a writer that comes and goes is the end of
+/// the file. On macOS one such writer can leave readers waiting in their `read`, so writers come
+/// until none finds a reader, which the open says (`ENXIO`). It gives up after 20 s, so that a
+/// test that failed still says why. It returns at once when `path` is no FIFO (a test has put the
+/// file back), and changes nothing there.
+///
+/// A test whose read of a FIFO may be left behind calls this before it ends, also when it fails:
+/// its runtime waits for the thread of that read.
+#[cfg(all(test, unix))]
+pub(crate) fn test_end_fifo_reads(path: &std::path::Path) {
+    use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+    let mut writer = std::fs::OpenOptions::new();
+    writer
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Ok(file) = writer.open(path) {
+        let fifo = file.metadata().is_ok_and(|m| m.file_type().is_fifo());
+        drop(file);
+        if !fifo || std::time::Instant::now() >= end {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }

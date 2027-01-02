@@ -129,6 +129,18 @@ fn fill_delegated_keys(db: &Path) {
     }
 }
 
+/// Two rows of the key history in the file of a stopped server: no server writes them yet.
+fn fill_key_history(db: &Path) {
+    use attenuo_audit::KeyHistoryIn as _;
+    let log = attenuo_audit::SqliteAudit::open(db).unwrap();
+    let rows = [
+        audit_common::history::row(1, 1),
+        audit_common::history::tokens_row(2, 2),
+    ];
+    log.add_key_history(&attenuo_core::TenantId::default_tenant(), &rows)
+        .unwrap();
+}
+
 /// A console operator in a group, and blocked, in the file of a stopped server: no server
 /// writes accounts yet.
 fn fill_accounts(db: &Path) {
@@ -224,6 +236,7 @@ fn fill(state: &AppState, root: &str, child: &str) {
             decision_id: "d-label".into(),
             seq: 5,
             at: now,
+            left_out: false,
         },
     )
     .unwrap();
@@ -277,6 +290,8 @@ fn fill(state: &AppState, root: &str, child: &str) {
         arguments: json!({"repo": "alice/site"}),
         labels: Vec::new(),
         untrusted_args: Vec::new(),
+        untrusted_args_left_out: 0,
+        index_incomplete: false,
         decision_id: "d-gated-1".into(),
         chain: audit_common::chain("alice", (root, child)),
         created_at: now,
@@ -344,9 +359,9 @@ fn postgres(test: &str) -> Option<PostgresConfig> {
 }
 
 fn uuid_like() -> String {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 16];
-    ring::rand::SystemRandom::new().fill(&mut b).unwrap();
+    aws_lc_rs::rand::SystemRandom::new().fill(&mut b).unwrap();
     hex::encode(b)
 }
 
@@ -429,7 +444,11 @@ async fn a_real_servers_store_is_imported() {
     })
     .await;
     export_cursor(&state);
-    let jwks = reqwest::get(format!("{url}/.well-known/jwks.json"))
+    let jwks = attenuo_tls::http_client_builder(attenuo_tls::Peer::Other)
+        .build()
+        .unwrap()
+        .get(format!("{url}/.well-known/jwks.json"))
+        .send()
         .await
         .unwrap()
         .text()
@@ -459,7 +478,26 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(v["refused"]["code"], "in_use", "{v}");
     stop(server, state).await;
     fill_delegated_keys(&db);
+    fill_key_history(&db);
     fill_accounts(&db);
+    // A connection of a user is sealed under keys that the import does not carry: the source is
+    // refused until it holds none.
+    let change = |sql: &str| {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    change(&audit_common::connections::insert_sql(&[(
+        "tenant",
+        "'default'",
+    )]));
+    for dry_run in [&["--dry-run"][..], &[]] {
+        let out = store(&pg, true, "import", &[&args[..], dry_run].concat()).await;
+        assert_exit(&out, 2);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["refused"]["code"], "encryption", "{v}");
+        assert!(v.to_string().contains("user_connections"), "{v}");
+    }
+    change("DELETE FROM user_connections");
     let was = bytes(&db);
 
     // A backup is for a rehearsal: a dry run takes it and says so, a real import refuses it.
@@ -488,12 +526,11 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 28);
+    assert_eq!(tables.len(), 30);
     for t in tables {
-        assert!(
-            t["rows"].as_u64().unwrap() > 0,
-            "empty in the server's store: {t}"
-        );
+        // No server signs a user in at a tool yet, and the row would be sealed.
+        let empty = t["table"] == "user_connections";
+        assert_eq!(t["rows"].as_u64().unwrap() == 0, empty, "rows of {t}");
     }
     assert_eq!(report["leases"]["revoked"].as_u64(), Some(2), "{report}");
     // Not a byte changed. A read-only SQLite connection makes an empty `-wal` (and `-shm`)
@@ -642,6 +679,45 @@ async fn waiting(h: &Arc<PostgresLeaseStore>, wait: &str) -> String {
     }
 }
 
+/// Wait until a commit waits for the standby that `synchronous_standby_names` names.
+///
+/// The setting of a session does not tell this. A commit waits once the checkpointer has read the
+/// setting too, and that can be later, when it is busy with a checkpoint. So this commits until
+/// one waits, and cancels that one. It has 4 s: the import that waits for the test's lock
+/// meanwhile gives up after 5.
+async fn commits_wait(h: &Arc<PostgresLeaseStore>) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let own = h.clone();
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let commit = tokio::task::spawn_blocking(move || {
+            own.with_raw_tx(|tx| {
+                tx.value_text("SELECT pg_logical_emit_message(true, 'attenuo test', '')::text")?;
+                let _ = pid_tx.send(tx.value_text("SELECT pg_backend_pid()::text")?);
+                Ok(())
+            })
+        });
+        let Ok(pid) = pid_rx.await else {
+            panic!("no commit to wait for: {:?}", commit.await);
+        };
+        let waits = format!(
+            "SELECT pg_cancel_backend(pid)::text FROM pg_stat_activity \
+             WHERE pid = {pid} AND wait_event = 'SyncRep'"
+        );
+        let mut waited = false;
+        while !commit.is_finished() {
+            waited |= !text(h, &waits).await.is_empty();
+            assert!(std::time::Instant::now() < end, "a commit does not end");
+        }
+        // Its result says only that the cancelled one was not replicated.
+        let _ = commit.await.unwrap();
+        if waited {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "no commit waits");
+    }
+}
+
 fn throwaway(test: &str) -> Option<PostgresConfig> {
     let pg = postgres(test)?;
     if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
@@ -737,6 +813,12 @@ async fn an_import_whose_commit_was_not_confirmed_exits_4() {
     ];
     assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
     let h = handle(&pg).await;
+    // A checkpoint now, so that the timed one does not begin during the test. It only helps, so
+    // one that is not done in time is no fault.
+    let checkpoint = h.clone();
+    let _ = tokio::task::spawn_blocking(move || checkpoint.execute_batch("CHECKPOINT"))
+        .await
+        .unwrap();
     // The copy waits on the lock, after the marker committed; then every commit waits for
     // a standby named so, and the lock goes.
     let release = hold_budget_keys(&h).await;
@@ -766,6 +848,7 @@ async fn an_import_whose_commit_was_not_confirmed_exits_4() {
         assert!(std::time::Instant::now() < end, "the reload did not take");
         tokio::task::yield_now().await;
     }
+    commits_wait(&h).await;
     release.send(()).unwrap();
     let pid = waiting(&h, "wait_event = 'SyncRep'").await;
     text(&h, &format!("SELECT pg_cancel_backend({pid})::text")).await;
